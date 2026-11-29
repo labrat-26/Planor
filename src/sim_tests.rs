@@ -9387,6 +9387,9 @@ fn axis_lock_holds_outside_the_group_column_and_returns_to_the_line() {
     ] {
         let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
         make_group(&mut h, mon, &[id, id + 1]);
+        // The pick-up keeps the cursor where it is; start it on the window's centre so the carry geometry is fixed.
+        let f = h.engine.backend.frame(id).unwrap();
+        h.desktop.0.lock().unwrap().cursor = (f.x + f.w / 2, f.y + f.h / 2);
         let horizontal = mon == "MON0";
         let cross_of = |c: (f64, f64)| if horizontal { c.1 } else { c.0 };
         let (mut x, mut y) = (500., 500.);
@@ -10820,6 +10823,39 @@ fn new_drag_settings_are_validated_with_documented_bounds() {
     assert!(!m.entries.iter().any(|e| e.key == "stack_zone_percent"));
 }
 
+/// Owner request: picking a window up with the trackpad must not recentre the cursor on it.
+#[test]
+fn pad_drag_pickup_does_not_recentre_the_cursor() {
+    let mut cfg = note_cfg();
+    cfg["touchpad"]["swipe_fling_enabled"] = toml::Value::Boolean(false);
+    let mut h = SimHarness::with_setup(three_monitor_rig(), cfg, three_per_monitor);
+    focus(&mut h, 101);
+    // A spot inside the focused window but well away from its centre.
+    let f = h.engine.backend.frame(101).unwrap();
+    let spot = (f.x + 40, f.y + 40); // inside the window, far from its centre
+    h.desktop.0.lock().unwrap().cursor = spot;
+    h.engine.event(Event::Contacts(four(500., 500.)));
+    let mut x = 500.;
+    for _ in 0..30 {
+        x += 8.;
+        h.engine.event(Event::Contacts(four(x, 500.)));
+        h.engine.tick().unwrap();
+        if h.engine.pad.is_some() {
+            break;
+        }
+    }
+    assert!(h.engine.pad.is_some(), "the pad drag started");
+    let c = h.desktop.0.lock().unwrap().cursor;
+    // The cursor only moves by the swipe itself (a few px per step), never jumps to the window centre.
+    let centre = (f.x + f.w / 2, f.y + f.h / 2);
+    assert!(
+        (c.0 - spot.0).abs() < 400 && (c.0 - centre.0).abs() > 100,
+        "cursor {c:?} started at {spot:?}, window centre {centre:?}"
+    );
+    h.engine.event(Event::Contacts(vec![]));
+    h.settle();
+    h.stop_clean();
+}
 /// A pad drag cancelled mid-preview restores everything at once: no session, no pad carry, no cue (#113/#114).
 #[test]
 fn pad_drag_cancel_during_preview_clears_session_cue_and_layout() {

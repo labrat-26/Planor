@@ -2887,9 +2887,6 @@ impl<B: WindowBackend> Engine<B> {
         else {
             return;
         };
-        let Some(frame) = self.backend.frame(id) else {
-            return;
-        };
         let Some(rect) = self.backend.window_rect(id) else {
             return;
         };
@@ -2900,9 +2897,20 @@ impl<B: WindowBackend> Engine<B> {
         d.pad_drag = true;
         d.moved = true;
         d.saw_lbutton_down = false;
-        // Grab the window at its centre so the cursor and the window stay together.
-        let (cx, cy) = (frame.x + frame.w / 2, frame.y + frame.h / 2);
-        self.backend.set_cursor_pos(cx, cy);
+        // Keep the cursor where it is when it is over the window, and carry the window by the offset between
+        // the two (no recentring). A cursor elsewhere (another monitor, a desktop gap) would make the window
+        // jump by that offset, so only then is it brought to the window's centre.
+        let frame = self.backend.frame(id).unwrap_or(rect);
+        let (px, py) = self.backend.cursor_pos();
+        let over_window =
+            px >= frame.x && px < frame.x + frame.w && py >= frame.y && py < frame.y + frame.h;
+        let (cx, cy) = if over_window {
+            (px, py)
+        } else {
+            let c = (frame.x + frame.w / 2, frame.y + frame.h / 2);
+            self.backend.set_cursor_pos(c.0, c.1);
+            c
+        };
         // #111: four-finger movement stays strictly on its starting monitor; only a qualifying fling transfers.
         let home = self.owning(id);
         let own = home

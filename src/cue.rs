@@ -358,12 +358,12 @@ pub fn evaluate_cue(
         // restarts from the middle. Three chevrons like runway lights show the direction and light up in turn.
         let dir0 = if cue.first_toward_end { 1.0f32 } else { -1.0 };
         let t01 = (phase_ms % DROP_BOX_CYCLE_MS) as f32 / DROP_BOX_CYCLE_MS as f32;
-        let run = (t01 / 0.8).min(1.0);
+        let run = (t01 / 0.9).min(1.0);
         let progress = run * run * (3.0 - 2.0 * run); // 0 in the middle -> 1 at the edge
         // Fade in at the start of a loop and out at its end so the restart is not a visible jump.
         let fade = (t01 / 0.1)
             .min(1.0)
-            .min(((1.0 - t01) / 0.15).clamp(0.0, 1.0));
+            .min(((1.0 - t01) / 0.1).clamp(0.0, 1.0));
         let pad = 10.0 * dpi;
         let (zw, zh) = (w as f32, h as f32);
         // A normal window shape (about 8:5), well inside the zone on the cross axis.
@@ -396,20 +396,27 @@ pub fn evaluate_cue(
             fill: Some((rgb, 0.35)),
             stroke: Some((rgb, 1.0, (3.0 * dpi).max(2.0))),
         }];
-        // Landing-strip chevrons, drawn under the window, pointing the way it travels.
+        // Landing-strip chevrons ride with the window, just past its leading edge (below it when it slides
+        // down, above when it slides up; beside it on portrait), pointing the way it travels and lighting up
+        // outward one after another.
         let d = dir0;
         let lit = ((phase_ms / 300) % 3) as usize;
-        let span = zw.min(zh) * 0.9;
-        let (cw, chh) = (span * 0.5, span * 0.2);
+        let (cw, chh) = if landscape {
+            (mw * 0.34, (mh * 0.16).max(6.0 * dpi))
+        } else {
+            ((mh * 0.34).min(mw), (mw * 0.16).max(6.0 * dpi))
+        };
+        let step = chh * 1.7;
         for i in 0..3usize {
-            let frac = 0.2 + 0.3 * i as f32;
-            let k = if d > 0.0 { i } else { 2 - i };
-            let alpha = if k == lit { 1.0 } else { 0.35 };
+            let off = chh + step * i as f32;
             let (cx, cy) = if landscape {
-                (zw / 2.0, zh * frac)
+                let lead = if d > 0.0 { my + mh + off } else { my - off };
+                (mx + mw / 2.0, lead.clamp(chh, (zh - chh).max(chh)))
             } else {
-                (zw * frac, zh / 2.0)
+                let lead = if d > 0.0 { mx + mw + off } else { mx - off };
+                (lead.clamp(chh, (zw - chh).max(chh)), my + mh / 2.0)
             };
+            let alpha = (if i == lit { 1.0 } else { 0.35 }) * fade;
             let points = if landscape {
                 vec![
                     (cx - cw / 2.0, cy - d * chh / 2.0),
@@ -461,16 +468,6 @@ pub fn evaluate_cue(
             alpha: fade,
             width: (1.5 * dpi).max(1.0),
         };
-        // App icon (left).
-        elements.push(SvgElem::RoundedRect {
-            x: mx + bar * 0.3,
-            y: gy - g,
-            w: 2.0 * g,
-            h: 2.0 * g,
-            rx: 2.0 * dpi,
-            fill: Some((0xFFFFFF, 0.9 * fade)),
-            stroke: None,
-        });
         // Close (X), maximise (square), minimise (dash), right to left.
         let cx = mx + mw - bar * 0.6;
         elements.push(line(cx - g, gy - g, cx + g, gy + g));
