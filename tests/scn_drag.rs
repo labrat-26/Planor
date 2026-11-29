@@ -1197,8 +1197,8 @@ fn edge_scroll_steps_are_even() {
     );
 }
 
-/// Drop box colour (src/daemon.rs DROP_BOX_RGB = #0EA5E9) as 0x00RRGGBB.
-const DROP_BOX_RGB_PX: u32 = 0x000ea5e9;
+/// Drop box colour (src/daemon.rs DROP_BOX_RGB = #A855F7) as 0x00RRGGBB.
+const DROP_BOX_RGB_PX: u32 = 0x00a855f7;
 
 /// Owner report: the small drop box never showed on landscape. Captures the real screen while a window hovers
 /// the middle of its neighbour: the box colour must be on screen during the hover, and gone after the drop.
@@ -1262,7 +1262,7 @@ fn drop_box_is_drawn_while_hovering_the_middle_of_a_neighbour() {
     thread::sleep(SETTLE);
     assert!(
         seen,
-        "drop box colour #0EA5E9 never appeared on screen while hovering the middle of the neighbour; {}",
+        "drop box colour #A855F7 never appeared on screen while hovering the middle of the neighbour; {}",
         describe(&ws)
     );
     assert!(

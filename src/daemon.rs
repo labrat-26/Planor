@@ -183,7 +183,7 @@ pub(crate) struct HotCfg {
 }
 
 /// Fill and outline of the drop box: distinct from the focus (blue), stack (mauve) and pin (amber) borders.
-pub(crate) const DROP_BOX_RGB: u32 = 0x0EA5E9;
+pub(crate) const DROP_BOX_RGB: u32 = 0xA855F7;
 
 fn parse_hex_color(v: &toml::Value) -> Option<u32> {
     v.as_str()

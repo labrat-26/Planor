@@ -349,25 +349,57 @@ pub fn evaluate_cue(
             w,
             h,
         };
+        // A small window loops through the zone: up and down on a landscape monitor, left to right on a
+        // portrait one (ping-pong, one cycle per CUE_CYCLE_MS).
+        let t01 = (phase_ms % CUE_CYCLE_MS) as f32 / CUE_CYCLE_MS as f32;
+        let ping = if t01 < 0.5 {
+            t01 * 2.0
+        } else {
+            2.0 - t01 * 2.0
+        };
+        let ease = ping * ping * (3.0 - 2.0 * ping);
+        let pad = 10.0 * dpi;
+        let (zw, zh) = (w as f32, h as f32);
+        let (mw, mh) = if landscape {
+            ((zw - 2.0 * pad).max(1.0), ((zh - 2.0 * pad) * 0.3).max(1.0))
+        } else {
+            (((zw - 2.0 * pad) * 0.3).max(1.0), (zh - 2.0 * pad).max(1.0))
+        };
+        let (mx, my) = if landscape {
+            (pad, pad + (zh - 2.0 * pad - mh).max(0.0) * ease)
+        } else {
+            (pad + (zw - 2.0 * pad - mw).max(0.0) * ease, pad)
+        };
         return SvgScene {
             rect,
             dpi,
             horizontal: cue.horizontal,
             input: cue.input,
             kind: cue.kind,
-            slide_offset: (0.0, 0.0),
+            slide_offset: (mx - pad, my - pad),
             arrow_vector: (0.0, 0.0),
             key_label: None,
             committed: false,
-            elements: vec![SvgElem::RoundedRect {
-                x: 0.0,
-                y: 0.0,
-                w: w as f32,
-                h: h as f32,
-                rx: 8.0 * dpi,
-                fill: Some((rgb, 0.55)),
-                stroke: Some((rgb, 1.0, (3.0 * dpi).max(2.0))),
-            }],
+            elements: vec![
+                SvgElem::RoundedRect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: zw,
+                    h: zh,
+                    rx: 8.0 * dpi,
+                    fill: Some((rgb, 0.35)),
+                    stroke: Some((rgb, 1.0, (3.0 * dpi).max(2.0))),
+                },
+                SvgElem::RoundedRect {
+                    x: mx,
+                    y: my,
+                    w: mw,
+                    h: mh,
+                    rx: 6.0 * dpi,
+                    fill: Some((0xFFFFFF, 0.55)),
+                    stroke: Some((rgb, 1.0, (2.0 * dpi).max(1.5))),
+                },
+            ],
         };
     }
     let rect = place_cue_rect(cue, holes, dpi);
@@ -940,8 +972,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn drop_box_window_slides_vertically_on_landscape_laterally_on_portrait_and_loops() {
+        let kind = CueKind::DropBox { rgb: 0xA855F7 };
+        let pal = CuePalette::from_system(true, 0);
+        let at = |horizontal: bool, ms: u64| {
+            evaluate_cue(
+                &sample_cue(horizontal, CueInput::Trackpad, kind),
+                ms,
+                pal,
+                &[],
+                1.0,
+            )
+            .slide_offset
+        };
+        // Landscape: only y moves, and it travels between the two ends.
+        let (a, b) = (at(true, 0), at(true, CUE_CYCLE_MS / 2));
+        assert_eq!(a.0, 0.0);
+        assert_eq!(b.0, 0.0);
+        assert!(b.1 > a.1 + 50.0, "slides down: {a:?} -> {b:?}");
+        // Portrait: only x moves.
+        let (a, b) = (at(false, 0), at(false, CUE_CYCLE_MS / 2));
+        assert_eq!(a.1, 0.0);
+        assert_eq!(b.1, 0.0);
+        assert!(b.0 > a.0 + 50.0, "slides across: {a:?} -> {b:?}");
+        // Loops: a full cycle later it is back at the start, and the middle differs from the start.
+        assert_eq!(at(true, 0), at(true, CUE_CYCLE_MS));
+        assert_eq!(at(true, 100), at(true, 100 + 3 * CUE_CYCLE_MS));
+    }
+    #[test]
     fn drop_box_is_half_the_target_vertical_on_landscape_lateral_on_portrait() {
-        let kind = CueKind::DropBox { rgb: 0x0EA5E9 };
+        let kind = CueKind::DropBox { rgb: 0xA855F7 };
         let pal = CuePalette::from_system(true, 0);
         let land = evaluate_cue(
             &sample_cue(true, CueInput::Trackpad, kind),
