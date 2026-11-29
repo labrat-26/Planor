@@ -51,6 +51,23 @@ Set `expected_frames_dir = 'C:/path/to/goldens'` to use an external golden root;
 accept the equivalent `PLANOR_EXPECTED_FRAMES_DIR` environment variable. The root contains
 `monitor-N/frame-000000.png` subpaths.
 
+**Visual contract (no PNGs needed).** Put `contract.json` in the recording directory; strict mode then renders
+each frame's expected image itself and compares every opaque pixel exactly:
+
+```json
+{"monitors": {"0": [
+  {"from_mark": "start", "to_mark": "step-1", "background": [0,0,90],
+   "elements": [{"rect": [40,30,120,90], "rgb": [255,0,255]}],
+   "masks": [[38,28,124,94]]},
+  {"from_ms": 3000, "to_ms": 3400, "mask_all": true}
+]}}
+```
+
+Rects are monitor-local. Segments must not overlap; any captured frame outside every segment, any
+unknown marker, a skipped/dropped/lost frame, a misplaced element, a wrong colour or an unexpected
+pixel in the unmasked area fails. `masks` and `mask_all` are explicit exclusions (shadows, borders,
+animation frames) that the test author owns; everything unmasked is certified exactly.
+
 ### Recording
 
 ```powershell
