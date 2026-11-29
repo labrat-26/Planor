@@ -916,8 +916,36 @@ impl Surface {
                     );
                     rt.PopAxisAlignedClip();
                 }
-                // The cue sits UNDER the holes: the dragged window and every other real window punch through the
-                // overlay, so the dragged window is always the topmost window and the drop zone never covers it.
+                if !holes.is_empty() {
+                    // Punch holes for unmanaged windows / system flyouts directly in Direct2D
+                    // (pure transparent COPY) instead of mutating SetWindowRgn on the fullscreen
+                    // overlay window, which caused DWM black flashes while moving Task Manager.
+                    let clear = match self.clear_brush.as_ref() {
+                        Some(b) => b,
+                        None => {
+                            let b = rt.CreateSolidColorBrush(&D2D1_COLOR_F::default(), None)?;
+                            self.clear_brush.insert(b)
+                        }
+                    };
+                    self.context.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
+                    for h in *holes {
+                        let x = (h.x + off.x) as f32;
+                        let y = (h.y + off.y) as f32;
+                        rt.FillRectangle(
+                            &D2D_RECT_F {
+                                left: x,
+                                top: y,
+                                right: x + h.w as f32,
+                                bottom: y + h.h as f32,
+                            },
+                            clear,
+                        );
+                    }
+                    self.context
+                        .SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+                }
+                // The cue is drawn AFTER the holes so it shows over the dragged window (whose own hole would erase it);
+                // unmanaged windows, flyouts and PiP are re-punched on top again, so they always stay above it.
                 // The theme and accent are registry/DWM reads: cached on the surface, refreshed at
                 // most once a second, and only while an animated SVG cue is drawn (#102, #112).
                 if let Some(cd) = *cue {
@@ -1009,34 +1037,48 @@ impl Surface {
                             }
                         }
                     }
-                }
-                if !holes.is_empty() {
-                    // Punch holes for unmanaged windows / system flyouts directly in Direct2D
-                    // (pure transparent COPY) instead of mutating SetWindowRgn on the fullscreen
-                    // overlay window, which caused DWM black flashes while moving Task Manager.
-                    let clear = match self.clear_brush.as_ref() {
-                        Some(b) => b,
-                        None => {
-                            let b = rt.CreateSolidColorBrush(&D2D1_COLOR_F::default(), None)?;
-                            self.clear_brush.insert(b)
+                    // Unmanaged windows, system flyouts and PiP always stay above the zone: punch their holes again
+                    // after it. The dragged window's own hole is the one that matches the cue's held rect best; it is
+                    // skipped so the zone shows over the window being dragged.
+                    let held = cd.cue.held_rect;
+                    let overlap =
+                        |h: &Rect| intersect(*h, held).map_or(0i64, |r| r.w as i64 * r.h as i64);
+                    let dragged = cd
+                        .world_holes
+                        .iter()
+                        .enumerate()
+                        .map(|(i, h)| (i, overlap(h)))
+                        .filter(|(_, a)| *a * 5 >= held.w as i64 * held.h as i64 * 4)
+                        .max_by_key(|(_, a)| *a)
+                        .map(|(i, _)| i);
+                    if cd.world_holes.len() > usize::from(dragged.is_some()) {
+                        let clear = match self.clear_brush.as_ref() {
+                            Some(b) => b,
+                            None => {
+                                let b = rt.CreateSolidColorBrush(&D2D1_COLOR_F::default(), None)?;
+                                self.clear_brush.insert(b)
+                            }
+                        };
+                        self.context.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
+                        for (i, h) in cd.world_holes.iter().enumerate() {
+                            if Some(i) == dragged {
+                                continue;
+                            }
+                            let x = (h.x - cd.host_origin.0 + off.x) as f32;
+                            let y = (h.y - cd.host_origin.1 + off.y) as f32;
+                            rt.FillRectangle(
+                                &D2D_RECT_F {
+                                    left: x,
+                                    top: y,
+                                    right: x + h.w as f32,
+                                    bottom: y + h.h as f32,
+                                },
+                                clear,
+                            );
                         }
-                    };
-                    self.context.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
-                    for h in *holes {
-                        let x = (h.x + off.x) as f32;
-                        let y = (h.y + off.y) as f32;
-                        rt.FillRectangle(
-                            &D2D_RECT_F {
-                                left: x,
-                                top: y,
-                                right: x + h.w as f32,
-                                bottom: y + h.h as f32,
-                            },
-                            clear,
-                        );
+                        self.context
+                            .SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
                     }
-                    self.context
-                        .SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
                 }
                 let end = rt.EndDraw(None, None);
                 self.context.SetTarget(None);
