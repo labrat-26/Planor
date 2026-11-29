@@ -1804,22 +1804,23 @@ fn intersect(a: Rect, b: Rect) -> Option<Rect> {
     let h = (a.y + a.h).min(b.y + b.h) - y;
     (w > 0 && h > 0).then_some(Rect { x, y, w, h })
 }
-/// Index of the hole that is the dragged window's own live frame: the hole covering at least 80% of the cue's
-/// held rect (the cue's `held_rect` is that frame), the best match when several do. `None` when no hole fits.
+/// Index of the hole that is the dragged window's own live frame: the hole lying (at least 80% of ITS area)
+/// inside the cue's held rect, which is that frame; the largest overlap wins. Holes are clipped to the monitor, so
+/// the fraction is taken of the hole, not of the held rect (a window straddling a screen edge). `None` when no hole fits.
 pub(crate) fn dragged_hole_index(held: Rect, holes: &[Rect]) -> Option<usize> {
-    let area = held.w as i64 * held.h as i64;
     holes
         .iter()
         .enumerate()
         .map(|(i, h)| {
             (
                 i,
+                h.w as i64 * h.h as i64,
                 intersect(*h, held).map_or(0i64, |r| r.w as i64 * r.h as i64),
             )
         })
-        .filter(|(_, a)| area > 0 && *a * 5 >= area * 4)
-        .max_by_key(|(_, a)| *a)
-        .map(|(i, _)| i)
+        .filter(|(_, area, a)| *area > 0 && *a * 5 >= *area * 4)
+        .max_by_key(|(_, _, a)| *a)
+        .map(|(i, _, _)| i)
 }
 /// Filter `holes` to only those that intersect at least one active DWM thumbnail rect.
 /// Direct2D borders/zones/cards are masked inside `Surface::draw`, so `SetWindowRgn` is only
@@ -2930,7 +2931,7 @@ impl RenderState {
                             && (!defer_show || host.thumbs.get(&tile.id).is_some_and(|t| t.visible))
                             && let Some(cut) = holes_needed_before_showing(
                                 host.applied_holes.as_deref().unwrap_or(&[]),
-                                &scratch.mine,
+                                &scratch.region_holes,
                                 c,
                             )
                         {
@@ -6060,5 +6061,21 @@ mod park_range_tests {
             let y = park_y_for_monitor(3584, mon, mon, &all);
             assert!(y >= -32768, "{mon:?} -> {y}");
         }
+    }
+}
+
+#[cfg(test)]
+mod dragged_hole_tests {
+    use super::*;
+    fn r(x: i32, y: i32, w: i32, h: i32) -> Rect {
+        Rect { x, y, w, h }
+    }
+    #[test]
+    fn dragged_hole_is_found_even_when_clipped_to_the_monitor_and_pip_is_not_taken() {
+        let held = r(1500, 800, 900, 700); // straddles the monitor's right edge at 1920
+        let pip = r(1600, 900, 200, 120);
+        let clipped = r(1500, 800, 420, 700); // the dragged window's hole after clipping to the host
+        assert_eq!(dragged_hole_index(held, &[pip, clipped]), Some(1));
+        assert_eq!(dragged_hole_index(held, &[r(0, 0, 100, 100)]), None);
     }
 }
