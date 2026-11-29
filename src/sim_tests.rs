@@ -11619,6 +11619,83 @@ fn drop_box_first_slide_heads_toward_the_nearest_edge_and_keeps_its_start() {
         h.stop_clean();
     }
 }
+
+/// Owner request: the side of the zone the window is carried to is where it lands, and while hovering the zone
+/// nothing but the zone's own windows moves (no gap closing, no neighbours filling in).
+#[test]
+fn drop_zone_lands_on_the_carried_side_and_moves_nothing_else() {
+    for (mon, ids, horizontal) in [
+        ("MON0", [101, 102, 103], true),
+        ("MON2", [301, 302, 303], false),
+    ] {
+        for after in [false, true] {
+            let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+            h.engine.hot.drag_dwell_ms = 0;
+            let key = (1, mon.to_string());
+            focus(&mut h, ids[0]);
+            let zero = Rect {
+                x: 0,
+                y: 0,
+                w: 0,
+                h: 0,
+            };
+            let b = visible_rect(&h, ids[1], zero);
+            let drawn = |h: &SimHarness, id: isize| {
+                h.desktop
+                    .0
+                    .lock()
+                    .unwrap()
+                    .scenes
+                    .last()
+                    .unwrap()
+                    .tiles
+                    .iter()
+                    .find(|t| t.0 == id)
+                    .map(|t| t.1)
+            };
+            let others_before: Vec<_> = ids[2..].iter().map(|&i| drawn(&h, i)).collect();
+            let frac = if after { 0.62 } else { 0.38 };
+            let at = if horizontal {
+                (b.x + b.w * 5 / 8, b.y + (b.h as f64 * frac) as i32)
+            } else {
+                (b.x + (b.w as f64 * frac) as i32, b.y + b.h * 5 / 8)
+            };
+            mouse_hold(&mut h, ids[0], at);
+            for _ in 0..4 {
+                h.engine.tick().unwrap();
+                h.settle_quiet();
+            }
+            assert!(
+                matches!(
+                    phase(&h),
+                    Some(crate::daemon::DragPhase::MiddlePreview { .. })
+                ),
+                "{mon}: in the zone"
+            );
+            let others_now: Vec<_> = ids[2..].iter().map(|&i| drawn(&h, i)).collect();
+            assert_eq!(
+                others_now, others_before,
+                "{mon}: windows outside the zone do not move"
+            );
+            h.desktop.0.lock().unwrap().keys_down.remove(&0x01);
+            drop_now(&mut h, ids[0]);
+            let order: Vec<isize> = h.engine.strips[&key]
+                .columns
+                .iter()
+                .map(|c| c.members[0])
+                .collect();
+            let p0 = order.iter().position(|&i| i == ids[0]).unwrap();
+            let p1 = order.iter().position(|&i| i == ids[1]).unwrap();
+            assert_eq!(
+                p0 > p1,
+                after,
+                "{mon}: dropped {} the target: {order:?}",
+                if after { "after" } else { "before" }
+            );
+            h.stop_clean();
+        }
+    }
+}
 /// Owner request: the drop box follows the window across monitors.
 #[test]
 fn drop_box_follows_the_window_to_the_other_monitor() {

@@ -367,6 +367,8 @@ pub(crate) struct DragSession {
     pub mode: planor::Drag,
     pub cue_started_at: Option<Instant>,
     pub cue_first_end: bool,
+    /// Middle range: the pointer is on the far (lower / right) half of the target, so a drop lands after it.
+    pub drop_after: bool,
     pub cue_sig: Option<(crate::cue::CueInput, crate::cue::CueKind, String)>,
     pub pad_perp_accum: f64,
     pub destination: Option<Key>,
@@ -1856,6 +1858,16 @@ impl<B: WindowBackend> Engine<B> {
                         modifier: hot.drag_stack_modifier_name,
                     }
                 };
+                // Live drop side: where the window is carried within the zone is where it lands (above / below
+                // the target on landscape, left / right on portrait).
+                {
+                    let (px, py) = self.backend.cursor_pos();
+                    d.drop_after = if dest_strip.area.horizontal() {
+                        py >= target_rect.y + target_rect.h / 2
+                    } else {
+                        px >= target_rect.x + target_rect.w / 2
+                    };
+                }
                 // Pin the loop to the moment the box appeared; the first leg heads toward the edge the
                 // pointer is closest to (nearer the far end: down / right).
                 let started = match prev_cue_start {
@@ -1890,7 +1902,8 @@ impl<B: WindowBackend> Engine<B> {
                 d.phase,
                 DragPhase::MiddlePreview { .. } | DragPhase::MiddleGroup { .. }
             );
-            let close_home = dest_key != d.key && preview_active;
+            // Only a stack (group mode) closes the vacated home slot; merely hovering the zone moves nothing else.
+            let close_home = dest_key != d.key && matches!(d.phase, DragPhase::MiddleGroup { .. });
             if close_home
                 && !(dest_key == d.key && preview_active)
                 && let Some(home_s) = self.strips.get(&d.key)
@@ -2479,6 +2492,7 @@ impl<B: WindowBackend> Engine<B> {
                 mode: planor::Drag::None,
                 cue_started_at: None,
                 cue_first_end: false,
+                drop_after: false,
                 cue_sig: None,
                 pad_perp_accum: 0.0,
                 destination: None,
@@ -3938,9 +3952,12 @@ impl<B: WindowBackend> Engine<B> {
             DragPhase::MiddleGroup { target, direction } => {
                 s.group_at(id, target, direction < 0);
             }
-            DragPhase::MiddleWaiting { target, after }
-            | DragPhase::MiddlePreview { target, after }
-            | DragPhase::PastThreeQuarters { target, after } => {
+            DragPhase::MiddleWaiting { target, .. } | DragPhase::MiddlePreview { target, .. } => {
+                // Dropped in the zone: it lands on the side it was carried to (above / below on landscape,
+                // left / right on portrait), like any normal drop.
+                s.reorder(id, target, d.drop_after);
+            }
+            DragPhase::PastThreeQuarters { target, after } => {
                 s.reorder(id, target, after);
             }
             _ => (),
