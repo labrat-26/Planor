@@ -61,6 +61,8 @@ pub struct Config {
     pub gap_px: i32,
     /// Compare every captured frame against an independent, full-frame RGB PNG; fail on incomplete capture.
     pub strict_frames: bool,
+    /// Strict mode: do not fail on capture-timeline gaps (frame pacing); pixel, position and frame-count checks stay.
+    pub strict_ignore_pacing: bool,
     /// Optional directory containing monitor-N/frame-XXXXXX.png golden frames.
     /// Relative paths are resolved from the recording directory.
     pub expected_frames_dir: Option<std::path::PathBuf>,
@@ -80,6 +82,7 @@ impl Default for Config {
             settle_margin_ms: d_settle(),
             gap_px: d_gap(),
             strict_frames: false,
+            strict_ignore_pacing: false,
             expected_frames_dir: None,
         }
     }
