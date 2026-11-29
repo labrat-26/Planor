@@ -2269,6 +2269,118 @@ fn exact_rgb_mismatch(
     Ok((count, first))
 }
 
+/// Test-authored description of what a monitor must show, independent of the captured video.
+/// `contract.json` in the recording directory (or `visual_contract` in the config):
+/// `{"monitors": {"0": [{"from_mark": "a", "to_mark": "b", "background": [0,0,90],
+///   "elements": [{"rect": [x,y,w,h], "rgb": [r,g,b]}], "masks": [[x,y,w,h]], "mask_all": false}]}}`
+/// Rects are monitor-local pixels. Times are `from_ms`/`to_ms` since recording start or marker names.
+#[derive(serde::Deserialize, Clone, Debug)]
+pub struct VisualContract {
+    pub monitors: HashMap<String, Vec<ContractSegment>>,
+}
+
+#[derive(serde::Deserialize, Clone, Debug, Default)]
+pub struct ContractSegment {
+    pub from_ms: Option<i64>,
+    pub to_ms: Option<i64>,
+    pub from_mark: Option<String>,
+    pub to_mark: Option<String>,
+    pub background: Option<[u8; 3]>,
+    #[serde(default)]
+    pub elements: Vec<ContractElement>,
+    #[serde(default)]
+    pub masks: Vec<[i32; 4]>,
+    #[serde(default)]
+    pub mask_all: bool,
+}
+
+#[derive(serde::Deserialize, Clone, Debug)]
+pub struct ContractElement {
+    pub rect: [i32; 4],
+    pub rgb: [u8; 3],
+}
+
+struct ResolvedSegment {
+    from_us: i64,
+    to_us: i64,
+    seg: ContractSegment,
+}
+
+fn resolve_contract(
+    contract: &VisualContract,
+    monitor_index: u32,
+    base_us: i64,
+    start_us: i64,
+    end_us: i64,
+    marks: &[(i64, String)],
+) -> Result<Vec<ResolvedSegment>, String> {
+    let segments = contract
+        .monitors
+        .get(&monitor_index.to_string())
+        .ok_or_else(|| format!("visual contract has no entry for monitor {monitor_index}"))?;
+    let mark_time = |name: &str| {
+        marks
+            .iter()
+            .find(|(_, text)| text == name)
+            .map(|(t, _)| *t)
+            .ok_or_else(|| format!("visual contract marker {name:?} was not recorded"))
+    };
+    let mut out = Vec::new();
+    for seg in segments {
+        let from_us = match (&seg.from_mark, seg.from_ms) {
+            (Some(m), _) => mark_time(m)?,
+            (None, Some(ms)) => base_us + ms * 1000,
+            _ => start_us,
+        };
+        let to_us = match (&seg.to_mark, seg.to_ms) {
+            (Some(m), _) => mark_time(m)?,
+            (None, Some(ms)) => base_us + ms * 1000,
+            _ => end_us + 1,
+        };
+        if to_us <= from_us {
+            return Err("visual contract segment ends before it starts".into());
+        }
+        out.push(ResolvedSegment {
+            from_us,
+            to_us,
+            seg: seg.clone(),
+        });
+    }
+    Ok(out)
+}
+
+/// `Ok(None)`: the frame is explicitly excluded (`mask_all`). `Err`: no segment covers it.
+fn render_contract_frame(
+    segments: &[ResolvedSegment],
+    t_us: i64,
+    w: i32,
+    h: i32,
+) -> Result<Option<Image>, String> {
+    let hit: Vec<&ResolvedSegment> = segments
+        .iter()
+        .filter(|s| s.from_us <= t_us && t_us < s.to_us)
+        .collect();
+    let seg = match hit.as_slice() {
+        [one] => &one.seg,
+        [] => return Err("no visual-contract segment covers this frame".into()),
+        _ => return Err("overlapping visual-contract segments cover this frame".into()),
+    };
+    if seg.mask_all {
+        return Ok(None);
+    }
+    let mut img = Image::new(w, h, vec![0u8; (w.max(1) * h.max(1) * 4) as usize]);
+    if let Some(bg) = seg.background {
+        img.fill(Rect::new(0, 0, w, h), bg);
+    }
+    for e in &seg.elements {
+        img.fill(Rect::new(e.rect[0], e.rect[1], e.rect[2], e.rect[3]), e.rgb);
+    }
+    for m in &seg.masks {
+        img.fill_bgra(Rect::new(m[0], m[1], m[2], m[3]), [0, 0, 0, 0]);
+    }
+    Ok(Some(img))
+}
+
 fn decode_frames(
     path: &Path,
     w: i32,
@@ -2447,6 +2559,27 @@ fn analyze_monitor(
             }
         },
     );
+    let contract_path = rec.dir.join("contract.json");
+    let contract_segments: Option<Vec<ResolvedSegment>> =
+        if rec.config.strict_frames && contract_path.is_file() {
+            let text = std::fs::read_to_string(&contract_path)
+                .map_err(|e| util::fmt_err(format!("reading {}: {e}", contract_path.display())))?;
+            let contract: VisualContract = serde_json::from_str(&text)
+                .map_err(|e| util::fmt_err(format!("parsing {}: {e}", contract_path.display())))?;
+            Some(
+                resolve_contract(
+                    &contract,
+                    monitor.index,
+                    rec.meta.qpc_start_us,
+                    start_us,
+                    end_us,
+                    &rec.marks,
+                )
+                .map_err(util::fmt_err)?,
+            )
+        } else {
+            None
+        };
     if rec.config.strict_frames {
         if times.is_empty() {
             return util::anyhow_lite::err(format!(
@@ -2454,14 +2587,16 @@ fn analyze_monitor(
                 monitor.index
             ));
         }
-        for frame in 0..times.len() {
-            let golden =
-                expected_root.join(format!("monitor-{}/frame-{frame:06}.png", monitor.index));
-            if !golden.is_file() {
-                return util::anyhow_lite::err(format!(
-                    "strict_frames has no expected frame at {}; supply independent golden PNGs before analysis",
-                    golden.display()
-                ));
+        if contract_segments.is_none() {
+            for frame in 0..times.len() {
+                let golden =
+                    expected_root.join(format!("monitor-{}/frame-{frame:06}.png", monitor.index));
+                if !golden.is_file() {
+                    return util::anyhow_lite::err(format!(
+                        "strict_frames has no contract.json and no expected frame at {}; supply a visual contract or independent golden PNGs",
+                        golden.display()
+                    ));
+                }
             }
         }
     }
@@ -2500,28 +2635,31 @@ fn analyze_monitor(
         if rec.config.strict_frames {
             let expected_path =
                 expected_root.join(format!("monitor-{}/frame-{frame_no:06}.png", monitor.index));
-            let (verdict, detail, crop) = match image::read_png(&expected_path) {
-                Ok(expected) => match exact_rgb_mismatch(&expected, img) {
-                    Ok((0, _)) => (
-                        Verdict::Pass,
-                        "all RGB pixels match the expected frame".into(),
-                        None,
-                    ),
+            let loaded: Result<Option<Image>, String> = match &contract_segments {
+                Some(segments) => render_contract_frame(segments, t_us, width, height),
+                None => image::read_png(&expected_path).map(Some).map_err(|err| {
+                    format!(
+                        "expected frame {} is unavailable: {err}",
+                        expected_path.display()
+                    )
+                }),
+            };
+            let (verdict, detail, crop) = match loaded {
+                Ok(None) => (
+                    Verdict::Pass,
+                    "frame excluded by the visual contract (mask_all)".into(),
+                    None,
+                ),
+                Ok(Some(expected)) => match exact_rgb_mismatch(&expected, img) {
+                    Ok((0, _)) => (Verdict::Pass, "all expected pixels match".into(), None),
                     Ok((count, first)) => (
                         Verdict::Fail,
-                        format!("{count} RGB pixel(s) differ; first mismatch at {first:?}"),
+                        format!("{count} expected pixel(s) differ; first mismatch at {first:?}"),
                         first.map(|(x, y)| Rect::new(x, y, 1, 1)),
                     ),
                     Err(detail) => (Verdict::Fail, detail, None),
                 },
-                Err(err) => (
-                    Verdict::Fail,
-                    format!(
-                        "expected frame {} is unavailable: {err}",
-                        expected_path.display()
-                    ),
-                    None,
-                ),
+                Err(detail) => (Verdict::Fail, detail, None),
             };
             let capture_mismatch = crop.is_some() && runner.suspects.len() < 20;
             runner.report(

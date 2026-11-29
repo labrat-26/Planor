@@ -286,6 +286,57 @@ fn analyzes_a_synthetic_expect_recording_end_to_end() {
     let err = planor_rec::analyze::run(&dir, None)
         .expect_err("missing first golden must fail before decoding");
     assert!(err.to_string().contains("frame-000000.png"), "{err}");
+
+    // ---- visual contract: no golden PNGs; element/placement/anomaly/coverage verdicts per frame.
+    let contract = |mask: [i32; 4], to_ms: Option<i64>| {
+        let mut seg = serde_json::json!({
+            "background": [0, 0, 90],
+            "masks": [mask, [58, 163, 44, 6]],
+        });
+        if let Some(ms) = to_ms {
+            seg["to_ms"] = serde_json::json!(ms);
+        }
+        std::fs::write(
+            dir.join("contract.json"),
+            serde_json::json!({"monitors": {"0": [seg]}}).to_string(),
+        )
+        .unwrap();
+    };
+    let report_of = |dir: &std::path::Path| -> Value {
+        serde_json::from_str(&std::fs::read_to_string(dir.join("report.json")).unwrap()).unwrap()
+    };
+    // Correct placement (window + 2 px border masked): every frame passes.
+    contract([38, 28, 124, 94], None);
+    planor_rec::analyze::run(&dir, None).expect("contract with correct placement passes");
+    let ok = report_of(&dir);
+    let exact = |r: &Value| {
+        r["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["kind"] == "exact_pixels")
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(exact(&ok).len(), FRAMES);
+    assert!(exact(&ok).iter().all(|c| c["verdict"] == "pass"));
+    // The program drew the window 5 px away from where the contract places it: placement anomaly.
+    contract([43, 28, 124, 94], None);
+    planor_rec::analyze::run(&dir, None).expect_err("misplaced window must fail");
+    assert!(
+        exact(&report_of(&dir))
+            .iter()
+            .any(|c| c["verdict"] == "fail")
+    );
+    // Frames outside every contract segment (a skipped/uncovered stretch) fail.
+    contract([38, 28, 124, 94], Some(100));
+    planor_rec::analyze::run(&dir, None).expect_err("uncovered frames must fail");
+    assert!(exact(&report_of(&dir)).iter().any(|c| {
+        c["detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("no visual-contract segment")
+    }));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
