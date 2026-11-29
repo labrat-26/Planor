@@ -11465,7 +11465,7 @@ fn drop_box_shows_only_in_the_middle_range_and_clears_on_drop() {
     h.engine.tick().unwrap();
     h.settle_quiet();
     assert!(zones(&h).is_empty(), "no drop box before 1/4");
-    // Middle range: the small box, inside the target and much smaller than it.
+    // Middle range: the box fills the target (inset slightly).
     h.desktop.0.lock().unwrap().cursor = at(0.5);
     h.engine.tick().unwrap();
     h.settle_quiet();
@@ -11476,8 +11476,11 @@ fn drop_box_shows_only_in_the_middle_range_and_clears_on_drop() {
     let svg =
         crate::cue::evaluate_cue(c, 0, crate::cue::CuePalette::from_system(true, 0), &[], 1.0);
     assert!(
-        svg.rect.w * 2 <= b.w && svg.rect.h * 2 <= b.h,
-        "the box is way smaller than the target: {:?} vs {b:?}",
+        svg.rect.w <= b.w
+            && svg.rect.h <= b.h
+            && svg.rect.w * 10 >= b.w * 8
+            && svg.rect.h * 10 >= b.h * 8,
+        "the box is the size of the target (owner: same as the dropdown): {:?} vs {b:?}",
         svg.rect
     );
     // Drop: no box left behind.

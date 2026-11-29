@@ -334,13 +334,15 @@ pub fn evaluate_cue(
         // A small filled box centred in the target (owner request: "way smaller", always filled, on the
         // monitor the window is over). No card, no animation.
         let t = cue.target_rect.unwrap_or(cue.monitor_area);
-        let side = ((t.w.min(t.h) as f32 / 4.0).max(28.0 * dpi)).round() as i32;
-        let side = side.min(t.w.min(t.h).max(1));
+        // Owner request: the box is as big as the grouping target (the dropdown area), inset a little.
+        let inset = (4.0 * dpi).round() as i32;
+        let w = (t.w - 2 * inset).max(1);
+        let h = (t.h - 2 * inset).max(1);
         let rect = Rect {
-            x: t.x + (t.w - side) / 2,
-            y: t.y + (t.h - side) / 2,
-            w: side,
-            h: side,
+            x: t.x + (t.w - w) / 2,
+            y: t.y + (t.h - h) / 2,
+            w,
+            h,
         };
         return SvgScene {
             rect,
@@ -355,8 +357,8 @@ pub fn evaluate_cue(
             elements: vec![SvgElem::RoundedRect {
                 x: 0.0,
                 y: 0.0,
-                w: side as f32,
-                h: side as f32,
+                w: w as f32,
+                h: h as f32,
                 rx: 8.0 * dpi,
                 fill: Some((rgb, 0.55)),
                 stroke: Some((rgb, 1.0, (3.0 * dpi).max(2.0))),
