@@ -11476,11 +11476,12 @@ fn drop_box_shows_only_in_the_middle_range_and_clears_on_drop() {
     let svg =
         crate::cue::evaluate_cue(c, 0, crate::cue::CuePalette::from_system(true, 0), &[], 1.0);
     assert!(
-        svg.rect.w <= b.w
-            && svg.rect.h <= b.h
-            && svg.rect.w * 10 >= b.w * 8
-            && svg.rect.h * 10 >= b.h * 8,
-        "the box is the size of the target (owner: same as the dropdown): {:?} vs {b:?}",
+        // Landscape monitor: a vertical strip, half the target wide and (nearly) its full height.
+        svg.rect.w * 10 >= b.w * 4
+            && svg.rect.w * 10 <= b.w * 5
+            && svg.rect.h * 10 >= b.h * 9
+            && svg.rect.h <= b.h,
+        "the box is 2/4 of the target, vertical on landscape: {:?} vs {b:?}",
         svg.rect
     );
     // Drop: no box left behind.

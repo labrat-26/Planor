@@ -334,10 +334,15 @@ pub fn evaluate_cue(
         // A small filled box centred in the target (owner request: "way smaller", always filled, on the
         // monitor the window is over). No card, no animation.
         let t = cue.target_rect.unwrap_or(cue.monitor_area);
-        // Owner request: the box is as big as the grouping target (the dropdown area), inset a little.
+        // Owner request: the box is 2/4 of the target, the middle range. Landscape monitor: a vertical strip
+        // (half the width, full height); portrait: a lateral strip (full width, half the height).
         let inset = (4.0 * dpi).round() as i32;
-        let w = (t.w - 2 * inset).max(1);
-        let h = (t.h - 2 * inset).max(1);
+        let landscape = cue.monitor_area.w >= cue.monitor_area.h;
+        let (w, h) = if landscape {
+            ((t.w / 2 - 2 * inset).max(1), (t.h - 2 * inset).max(1))
+        } else {
+            ((t.w - 2 * inset).max(1), (t.h / 2 - 2 * inset).max(1))
+        };
         let rect = Rect {
             x: t.x + (t.w - w) / 2,
             y: t.y + (t.h - h) / 2,
@@ -933,6 +938,28 @@ fn push_vector_label(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drop_box_is_half_the_target_vertical_on_landscape_lateral_on_portrait() {
+        let kind = CueKind::DropBox { rgb: 0x0EA5E9 };
+        let pal = CuePalette::from_system(true, 0);
+        let land = evaluate_cue(
+            &sample_cue(true, CueInput::Trackpad, kind),
+            0,
+            pal,
+            &[],
+            1.0,
+        );
+        assert_eq!((land.rect.w, land.rect.h), (700 / 2 - 8, 600 - 8));
+        let port = evaluate_cue(
+            &sample_cue(false, CueInput::Trackpad, kind),
+            0,
+            pal,
+            &[],
+            1.0,
+        );
+        assert_eq!((port.rect.w, port.rect.h), (700 - 8, 600 / 2 - 8));
+    }
 
     fn sample_cue(horizontal: bool, input: CueInput, kind: CueKind) -> GestureCue {
         let monitor_area = if horizontal {
