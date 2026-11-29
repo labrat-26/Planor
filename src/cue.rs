@@ -12,6 +12,8 @@ use std::time::Instant;
 
 /// Animation cycle length in milliseconds for preview oscillation.
 pub const CUE_CYCLE_MS: u64 = 1200;
+/// One full loop of the drop-box window animation (slow: start, edge, back through the middle, other edge).
+pub const DROP_BOX_CYCLE_MS: u64 = 4000;
 
 /// Which input method owns the active gesture cue (#112, #113).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -47,6 +49,8 @@ pub struct GestureCue {
     pub held_rect: Rect,
     pub target_rect: Option<Rect>,
     pub horizontal: bool,
+    /// Drop box only: the first leg of the sliding-window loop heads toward the far (right/bottom) end.
+    pub first_toward_end: bool,
     pub input: CueInput,
     pub kind: CueKind,
     pub started_at: Instant,
@@ -349,15 +353,15 @@ pub fn evaluate_cue(
             w,
             h,
         };
-        // A small window loops through the zone: up and down on a landscape monitor, left to right on a
-        // portrait one (ping-pong, one cycle per CUE_CYCLE_MS).
-        let t01 = (phase_ms % CUE_CYCLE_MS) as f32 / CUE_CYCLE_MS as f32;
-        let ping = if t01 < 0.5 {
-            t01 * 2.0
-        } else {
-            2.0 - t01 * 2.0
-        };
-        let ease = ping * ping * (3.0 - 2.0 * ping);
+        // A window template loops through the zone: along the screen's vertical axis on a landscape monitor,
+        // left to right on a portrait one. It starts in the middle and its first leg heads for the edge the
+        // pointer is closest to (`first_toward_end` is frozen when the cue appears). Three chevrons like
+        // runway lights show the current direction of travel and light up in sequence.
+        let dir0 = if cue.first_toward_end { 1.0f32 } else { -1.0 };
+        let t01 = (phase_ms % DROP_BOX_CYCLE_MS) as f32 / DROP_BOX_CYCLE_MS as f32;
+        let swing = (t01 * std::f32::consts::TAU).sin(); // -1..1, 0 at the start, first leg toward +
+        let vel = (t01 * std::f32::consts::TAU).cos() * dir0; // sign: current direction of travel
+        let pos = dir0 * swing;
         let pad = 10.0 * dpi;
         let (zw, zh) = (w as f32, h as f32);
         let (mw, mh) = if landscape {
@@ -365,11 +369,91 @@ pub fn evaluate_cue(
         } else {
             (((zw - 2.0 * pad) * 0.3).max(1.0), (zh - 2.0 * pad).max(1.0))
         };
+        let room_x = (zw - 2.0 * pad - mw).max(0.0);
+        let room_y = (zh - 2.0 * pad - mh).max(0.0);
         let (mx, my) = if landscape {
-            (pad, pad + (zh - 2.0 * pad - mh).max(0.0) * ease)
+            (pad, pad + room_y * (0.5 + 0.5 * pos))
         } else {
-            (pad + (zw - 2.0 * pad - mw).max(0.0) * ease, pad)
+            (pad + room_x * (0.5 + 0.5 * pos), pad)
         };
+        let ink = (rgb, 1.0f32);
+        let mut elements = vec![SvgElem::RoundedRect {
+            x: 0.0,
+            y: 0.0,
+            w: zw,
+            h: zh,
+            rx: 8.0 * dpi,
+            fill: Some((rgb, 0.35)),
+            stroke: Some((ink.0, ink.1, (3.0 * dpi).max(2.0))),
+        }];
+        // Landing-strip chevrons, drawn under the window.
+        let d = if vel >= 0.0 { 1.0f32 } else { -1.0 };
+        let lit = ((phase_ms / 250) % 3) as usize;
+        let (cw, chh) = (
+            (if landscape { zw } else { zh }).min(zw.min(zh) * 0.9) * 0.5,
+            (if landscape { zw } else { zh }).min(zw.min(zh) * 0.9) * 0.2,
+        );
+        for i in 0..3usize {
+            let frac = 0.2 + 0.3 * i as f32;
+            let k = if d > 0.0 { i } else { 2 - i };
+            let alpha = if k == lit { 1.0 } else { 0.35 };
+            let (cx, cy) = if landscape {
+                (zw / 2.0, zh * frac)
+            } else {
+                (zw * frac, zh / 2.0)
+            };
+            let points = if landscape {
+                vec![
+                    (cx - cw / 2.0, cy - d * chh / 2.0),
+                    (cx, cy + d * chh / 2.0),
+                    (cx + cw / 2.0, cy - d * chh / 2.0),
+                ]
+            } else {
+                vec![
+                    (cx - d * chh / 2.0, cy - cw / 2.0),
+                    (cx + d * chh / 2.0, cy),
+                    (cx - d * chh / 2.0, cy + cw / 2.0),
+                ]
+            };
+            elements.push(SvgElem::Polyline {
+                points,
+                color: 0xFFFFFF,
+                alpha,
+                width: (3.0 * dpi).max(2.0),
+            });
+        }
+        // The window template: outline, title bar and three caption dots.
+        let bar = (mh.min(mw) * 0.22).clamp(6.0 * dpi, 18.0 * dpi);
+        elements.push(SvgElem::RoundedRect {
+            x: mx,
+            y: my,
+            w: mw,
+            h: mh,
+            rx: 6.0 * dpi,
+            fill: Some((0xFFFFFF, 0.28)),
+            stroke: Some((0xFFFFFF, 0.95, (2.0 * dpi).max(1.5))),
+        });
+        elements.push(SvgElem::RoundedRect {
+            x: mx,
+            y: my,
+            w: mw,
+            h: bar.min(mh),
+            rx: 6.0 * dpi,
+            fill: Some((0xFFFFFF, 0.6)),
+            stroke: None,
+        });
+        for j in 0..3 {
+            let r = (bar * 0.14).max(1.5 * dpi);
+            elements.push(SvgElem::RoundedRect {
+                x: mx + bar * 0.5 + j as f32 * bar * 0.5,
+                y: my + bar * 0.5 - r,
+                w: 2.0 * r,
+                h: 2.0 * r,
+                rx: r,
+                fill: Some((rgb, 1.0)),
+                stroke: None,
+            });
+        }
         return SvgScene {
             rect,
             dpi,
@@ -377,29 +461,10 @@ pub fn evaluate_cue(
             input: cue.input,
             kind: cue.kind,
             slide_offset: (mx - pad, my - pad),
-            arrow_vector: (0.0, 0.0),
+            arrow_vector: if landscape { (0.0, d) } else { (d, 0.0) },
             key_label: None,
             committed: false,
-            elements: vec![
-                SvgElem::RoundedRect {
-                    x: 0.0,
-                    y: 0.0,
-                    w: zw,
-                    h: zh,
-                    rx: 8.0 * dpi,
-                    fill: Some((rgb, 0.35)),
-                    stroke: Some((rgb, 1.0, (3.0 * dpi).max(2.0))),
-                },
-                SvgElem::RoundedRect {
-                    x: mx,
-                    y: my,
-                    w: mw,
-                    h: mh,
-                    rx: 6.0 * dpi,
-                    fill: Some((0xFFFFFF, 0.55)),
-                    stroke: Some((rgb, 1.0, (2.0 * dpi).max(1.5))),
-                },
-            ],
+            elements,
         };
     }
     let rect = place_cue_rect(cue, holes, dpi);
@@ -975,29 +1040,43 @@ mod tests {
     fn drop_box_window_slides_vertically_on_landscape_laterally_on_portrait_and_loops() {
         let kind = CueKind::DropBox { rgb: 0xA855F7 };
         let pal = CuePalette::from_system(true, 0);
-        let at = |horizontal: bool, ms: u64| {
-            evaluate_cue(
-                &sample_cue(horizontal, CueInput::Trackpad, kind),
-                ms,
-                pal,
-                &[],
-                1.0,
-            )
-            .slide_offset
+        let at = |horizontal: bool, toward_end: bool, ms: u64| {
+            let mut c = sample_cue(horizontal, CueInput::Trackpad, kind);
+            c.first_toward_end = toward_end;
+            evaluate_cue(&c, ms, pal, &[], 1.0).slide_offset
         };
-        // Landscape: only y moves, and it travels between the two ends.
-        let (a, b) = (at(true, 0), at(true, CUE_CYCLE_MS / 2));
-        assert_eq!(a.0, 0.0);
-        assert_eq!(b.0, 0.0);
-        assert!(b.1 > a.1 + 50.0, "slides down: {a:?} -> {b:?}");
-        // Portrait: only x moves.
-        let (a, b) = (at(false, 0), at(false, CUE_CYCLE_MS / 2));
-        assert_eq!(a.1, 0.0);
-        assert_eq!(b.1, 0.0);
-        assert!(b.0 > a.0 + 50.0, "slides across: {a:?} -> {b:?}");
-        // Loops: a full cycle later it is back at the start, and the middle differs from the start.
-        assert_eq!(at(true, 0), at(true, CUE_CYCLE_MS));
-        assert_eq!(at(true, 100), at(true, 100 + 3 * CUE_CYCLE_MS));
+        let q = DROP_BOX_CYCLE_MS / 4;
+        for toward_end in [false, true] {
+            // Landscape: only y moves. Starts in the middle, first leg toward the chosen edge.
+            let (start, leg1, leg2) = (
+                at(true, toward_end, 0),
+                at(true, toward_end, q),
+                at(true, toward_end, 3 * q),
+            );
+            assert_eq!((start.0, leg1.0, leg2.0), (0.0, 0.0, 0.0));
+            let (d1, d2) = (leg1.1 - start.1, leg2.1 - start.1);
+            assert!(
+                d1.abs() > 50.0 && d2.abs() > 50.0,
+                "{start:?} {leg1:?} {leg2:?}"
+            );
+            assert_eq!(d1 > 0.0, toward_end, "first leg direction");
+            assert!(d1 * d2 < 0.0, "second leg goes the other way");
+            // Portrait: only x moves, same rules.
+            let (start, leg1) = (at(false, toward_end, 0), at(false, toward_end, q));
+            assert_eq!((start.1, leg1.1), (0.0, 0.0));
+            assert_eq!(leg1.0 > start.0, toward_end);
+            // Loops.
+            assert_eq!(
+                at(true, toward_end, 0),
+                at(true, toward_end, DROP_BOX_CYCLE_MS)
+            );
+            assert_eq!(
+                at(true, toward_end, 100),
+                at(true, toward_end, 100 + 3 * DROP_BOX_CYCLE_MS)
+            );
+        }
+        // Slower than the other cues.
+        assert!(DROP_BOX_CYCLE_MS >= 3 * CUE_CYCLE_MS);
     }
     #[test]
     fn drop_box_is_half_the_target_vertical_on_landscape_lateral_on_portrait() {
@@ -1053,6 +1132,7 @@ mod tests {
                 h: 600,
             }),
             horizontal,
+            first_toward_end: false,
             input,
             kind,
             started_at: Instant::now(),

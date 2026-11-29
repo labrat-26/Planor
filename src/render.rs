@@ -5647,6 +5647,7 @@ mod tests {
                     h: 100,
                 },
                 target_rect: None,
+                first_toward_end: false,
                 horizontal: true,
                 input: crate::cue::CueInput::Trackpad,
                 kind: crate::cue::CueKind::StackEntryPreview { after: false },

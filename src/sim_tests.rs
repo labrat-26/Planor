@@ -11538,6 +11538,50 @@ fn hovering_the_middle_of_a_window_does_not_move_it() {
     h.stop_clean();
 }
 
+/// Owner request: the box's first slide heads toward the screen edge the pointer is closest to, and the
+/// loop keeps its start while the hover lasts.
+#[test]
+fn drop_box_first_slide_heads_toward_the_nearest_edge_and_keeps_its_start() {
+    for (frac_y, toward_end) in [(0.8f64, true), (0.2, false)] {
+        let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+        h.engine.hot.drag_dwell_ms = 0;
+        focus(&mut h, 101);
+        let zero = Rect {
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+        };
+        let b = visible_rect(&h, 102, zero);
+        let at = (b.x + b.w * 5 / 8, b.y + (b.h as f64 * frac_y) as i32);
+        mouse_hold(&mut h, 101, at);
+        for _ in 0..3 {
+            h.engine.tick().unwrap();
+            h.settle_quiet();
+        }
+        let c = zones(&h).remove(0);
+        assert_eq!(
+            c.first_toward_end, toward_end,
+            "pointer at {frac_y} of the height"
+        );
+        // Moving the pointer to the other half while still hovering must not flip or restart the loop.
+        let other = (
+            b.x + b.w * 5 / 8,
+            b.y + (b.h as f64 * (1.0 - frac_y)) as i32,
+        );
+        h.desktop.0.lock().unwrap().cursor = other;
+        h.engine.tick().unwrap();
+        h.settle_quiet();
+        let c2 = zones(&h).remove(0);
+        assert_eq!(
+            c2.first_toward_end, toward_end,
+            "direction frozen while hovering"
+        );
+        assert_eq!(c2.started_at, c.started_at, "loop keeps its start");
+        h.desktop.0.lock().unwrap().keys_down.remove(&0x01);
+        h.stop_clean();
+    }
+}
 /// Owner request: the drop box follows the window across monitors.
 #[test]
 fn drop_box_follows_the_window_to_the_other_monitor() {

@@ -366,6 +366,7 @@ pub(crate) struct DragSession {
     pub phase: DragPhase,
     pub mode: planor::Drag,
     pub cue_started_at: Option<Instant>,
+    pub cue_first_end: bool,
     pub cue_sig: Option<(crate::cue::CueInput, crate::cue::CueKind, String)>,
     pub pad_perp_accum: f64,
     pub destination: Option<Key>,
@@ -1813,7 +1814,7 @@ impl<B: WindowBackend> Engine<B> {
 
             // No cue card. The target gets a small filled drop box in the middle range and, in group mode, a mauve border.
             d.cue_sig = None;
-            d.cue_started_at = None;
+            let prev_cue_start = d.cue_started_at.take();
             // The drop box: a small filled box in the target while the pointer is between 1/4 and 3/4 of it,
             // on the monitor the window is over (it moves to the next monitor when the window crosses).
             if let DragPhase::MiddleWaiting { target, .. } | DragPhase::MiddlePreview { target, .. } =
@@ -1833,6 +1834,22 @@ impl<B: WindowBackend> Engine<B> {
                         modifier: hot.drag_stack_modifier_name,
                     }
                 };
+                // Pin the loop to the moment the box appeared; the first leg heads toward the edge the
+                // pointer is closest to (nearer the far end: down / right).
+                let started = match prev_cue_start {
+                    Some(t) => t,
+                    None => {
+                        let (px, py) = self.backend.cursor_pos();
+                        let vertical_axis = dest_strip.area.horizontal();
+                        d.cue_first_end = if vertical_axis {
+                            py >= target_rect.y + target_rect.h / 2
+                        } else {
+                            px >= target_rect.x + target_rect.w / 2
+                        };
+                        Instant::now()
+                    }
+                };
+                d.cue_started_at = Some(started);
                 cue = Some(crate::cue::GestureCue {
                     monitor: dest_key.1.clone(),
                     monitor_area: dest_strip.area,
@@ -1841,7 +1858,8 @@ impl<B: WindowBackend> Engine<B> {
                     horizontal: dest_strip.area.horizontal(),
                     input,
                     kind: crate::cue::CueKind::DropBox { rgb: DROP_BOX_RGB },
-                    started_at: Instant::now(),
+                    first_toward_end: d.cue_first_end,
+                    started_at: started,
                 });
             }
 
@@ -2438,6 +2456,7 @@ impl<B: WindowBackend> Engine<B> {
                 phase: DragPhase::None,
                 mode: planor::Drag::None,
                 cue_started_at: None,
+                cue_first_end: false,
                 cue_sig: None,
                 pad_perp_accum: 0.0,
                 destination: None,
