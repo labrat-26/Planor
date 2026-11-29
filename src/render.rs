@@ -916,35 +916,8 @@ impl Surface {
                     );
                     rt.PopAxisAlignedClip();
                 }
-                if !holes.is_empty() {
-                    // Punch holes for unmanaged windows / system flyouts directly in Direct2D
-                    // (pure transparent COPY) instead of mutating SetWindowRgn on the fullscreen
-                    // overlay window, which caused DWM black flashes while moving Task Manager.
-                    let clear = match self.clear_brush.as_ref() {
-                        Some(b) => b,
-                        None => {
-                            let b = rt.CreateSolidColorBrush(&D2D1_COLOR_F::default(), None)?;
-                            self.clear_brush.insert(b)
-                        }
-                    };
-                    self.context.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
-                    for h in *holes {
-                        let x = (h.x + off.x) as f32;
-                        let y = (h.y + off.y) as f32;
-                        rt.FillRectangle(
-                            &D2D_RECT_F {
-                                left: x,
-                                top: y,
-                                right: x + h.w as f32,
-                                bottom: y + h.h as f32,
-                            },
-                            clear,
-                        );
-                    }
-                    self.context
-                        .SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
-                }
-                // Drawn AFTER the holes are punched: the box sits under the dragged window, whose own hole would erase it.
+                // The cue sits UNDER the holes: the dragged window and every other real window punch through the
+                // overlay, so the dragged window is always the topmost window and the drop zone never covers it.
                 // The theme and accent are registry/DWM reads: cached on the surface, refreshed at
                 // most once a second, and only while an animated SVG cue is drawn (#102, #112).
                 if let Some(cd) = *cue {
@@ -1036,6 +1009,34 @@ impl Surface {
                             }
                         }
                     }
+                }
+                if !holes.is_empty() {
+                    // Punch holes for unmanaged windows / system flyouts directly in Direct2D
+                    // (pure transparent COPY) instead of mutating SetWindowRgn on the fullscreen
+                    // overlay window, which caused DWM black flashes while moving Task Manager.
+                    let clear = match self.clear_brush.as_ref() {
+                        Some(b) => b,
+                        None => {
+                            let b = rt.CreateSolidColorBrush(&D2D1_COLOR_F::default(), None)?;
+                            self.clear_brush.insert(b)
+                        }
+                    };
+                    self.context.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
+                    for h in *holes {
+                        let x = (h.x + off.x) as f32;
+                        let y = (h.y + off.y) as f32;
+                        rt.FillRectangle(
+                            &D2D_RECT_F {
+                                left: x,
+                                top: y,
+                                right: x + h.w as f32,
+                                bottom: y + h.h as f32,
+                            },
+                            clear,
+                        );
+                    }
+                    self.context
+                        .SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
                 }
                 let end = rt.EndDraw(None, None);
                 self.context.SetTarget(None);
