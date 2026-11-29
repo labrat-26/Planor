@@ -596,6 +596,7 @@ fn reorder_before_after() {
 #[ignore]
 fn drop_on_center_stacks() {
     aware();
+    let rec = Recording::start("drop_on_center_stacks", "s4-stack");
     let ws: Vec<Sentinel> = (0..2).map(|i| Sentinel::new(i, 0)).collect();
     let cap = Capture::open(0).expect("desktop duplication for the stacked border colour check");
     let mut d = Daemon::new("s4-stack");
@@ -664,6 +665,7 @@ fn drop_on_center_stacks() {
         describe(&ws)
     );
     d.stop();
+    assert_recording_clean(&rec);
 }
 
 #[test]
@@ -724,6 +726,7 @@ fn before_quarter_keeps_neighbours_fixed() {
 #[ignore]
 fn drag_out_of_stack() {
     aware();
+    let rec = Recording::start("drag_out_of_stack", "s4-unstack");
     let ws: Vec<Sentinel> = (0..3).map(|i| Sentinel::new(i, 0)).collect();
     let mut d = Daemon::new("s4-unstack");
     let mut m = Mouse::begin();
@@ -809,6 +812,7 @@ fn drag_out_of_stack() {
         describe(&ws)
     );
     d.stop();
+    assert_recording_clean(&rec);
 }
 
 #[test]
@@ -1090,6 +1094,7 @@ fn drag_to_edge_scrolls_landscape() {
 #[ignore]
 fn drag_out_of_vertical_group_by_pulling_down() {
     aware();
+    let rec = Recording::start("drag_out_of_vertical_group_by_pulling_down", "s4-vexit");
     let ws: Vec<Sentinel> = (0..3).map(|i| Sentinel::new(i, 0)).collect();
     let mut d = Daemon::new("s4-vexit");
     let mut m = Mouse::begin();
@@ -1141,6 +1146,8 @@ fn drag_out_of_vertical_group_by_pulling_down() {
             describe(&ws)
         );
     }
+    drop(d);
+    assert_recording_clean(&rec);
 }
 
 /// Owner item 3: while a window is resized by its edge it stays above its neighbours: the pixel at the middle

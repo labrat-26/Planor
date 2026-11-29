@@ -358,6 +358,7 @@ fn window_sizes_stable_while_scrolling() {
 #[ignore]
 fn stack_cycle() {
     aware();
+    let rec = Recording::start("stack_cycle", "stack");
     let n = 4;
     let ws: Vec<Sentinel> = (0..n).map(|i| Sentinel::new(i, 0)).collect();
     let mut d = Daemon::new("stack");
@@ -434,6 +435,7 @@ fn stack_cycle() {
         );
     }
     drop(d);
+    assert_recording_clean(&rec);
 }
 
 // ---- 5. move_reorders -----------------------------------------------------------------------------

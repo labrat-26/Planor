@@ -2426,6 +2426,16 @@ fn analyze_monitor(
             }
         },
     );
+    if rec.config.strict_frames {
+        let first_golden =
+            expected_root.join(format!("monitor-{}/frame-000000.png", monitor.index));
+        if !first_golden.is_file() {
+            return util::anyhow_lite::err(format!(
+                "strict_frames has no initial expected frame at {}; supply independent golden PNGs before analysis",
+                first_golden.display()
+            ));
+        }
+    }
     let mut frame_no = 0usize;
     let decoded = decode_frames(&video, width, height, |img| {
         if frame_no >= times.len() {

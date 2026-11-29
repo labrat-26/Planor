@@ -270,6 +270,13 @@ fn analyzes_a_synthetic_expect_recording_end_to_end() {
                 && c["verdict"] == "fail")
     );
 
+    std::fs::remove_file(expected_dir.join("frame-000000.png")).unwrap();
+    let err = planor_rec::analyze::run(&dir, None)
+        .expect_err("missing first golden must fail before decoding");
+    assert!(
+        err.to_string().contains("no initial expected frame"),
+        "{err}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
