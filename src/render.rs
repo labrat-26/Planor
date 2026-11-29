@@ -122,6 +122,7 @@ struct Source {
     session: GraphicsCaptureSession,
     winrt: IDirect3DDevice,
     size: windows::Graphics::SizeInt32,
+    hwnd: isize,
     bitmap: Option<ID2D1Bitmap1>,
     /// The GPU texture `bitmap` wraps; live frames are copied into it in place.
     copy: Option<ID3D11Texture2D>,
@@ -156,6 +157,7 @@ impl Source {
                 session,
                 winrt,
                 size,
+                hwnd: id,
                 bitmap: None,
                 copy: None,
             })
@@ -170,7 +172,19 @@ impl Source {
                     Err(_) => break,
                 }
             }
-            let Some(frame) = newest else { return Ok(()) };
+            let Some(frame) = newest else {
+                if self.bitmap.is_none() {
+                    // A window that is not repainting gives WGC nothing to deliver: ask it for one paint.
+                    windows_sys::Win32::Graphics::Gdi::RedrawWindow(
+                        self.hwnd as _,
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        windows_sys::Win32::Graphics::Gdi::RDW_INVALIDATE
+                            | windows_sys::Win32::Graphics::Gdi::RDW_ALLCHILDREN,
+                    );
+                }
+                return Ok(());
+            };
             if frame.SystemRelativeTime()?.Duration < after {
                 frame.Close()?;
                 return Ok(());
@@ -2724,8 +2738,19 @@ impl RenderState {
                     if stale {
                         source.bitmap = None;
                     }
-                    if intersect(r, host.b) == Some(r)
-                        && let Err(e) = source.update(surface, if stale { 0 } else { self.settled })
+                    // A source with no picture yet also takes its first frame while the window is parked off
+                    // screen (a drag hover parks the target before a static window ever delivered one).
+                    if (intersect(r, host.b) == Some(r) || source.bitmap.is_none())
+                        && let Err(e) = source.update(
+                            surface,
+                            // No picture yet: take any frame. A static window delivers no newer one, so a first frame
+                            // older than `settled` must not be thrown away (the stand-in would stay empty).
+                            if stale || source.bitmap.is_none() {
+                                0
+                            } else {
+                                self.settled
+                            },
+                        )
                         && (is_device_lost_hr(e.code().0)
                             || unsafe { surface.gpu.GetDeviceRemovedReason() }.is_err())
                     {
@@ -2797,6 +2822,7 @@ impl RenderState {
                 }
                 let mut full = false;
                 let mut source_device_lost: Option<u64> = None;
+                let cue_on_monitor = s.cue.as_ref().is_some_and(|c| &c.monitor == name);
                 for tile in s.tiles.iter().filter(|tile| &tile.monitor == name) {
                     if GetPropW(tile.id as _, self.tag.as_ptr()) as usize != tile.cookie
                         || IsIconic(tile.id as _) != 0
@@ -2903,6 +2929,10 @@ impl RenderState {
                     if live_proxy {
                         self.live_ids.insert(tile.id);
                     }
+                    // A DWM thumbnail is composed by DWM above everything this overlay draws, so the drop zone
+                    // would hide under a neighbour's stand-in. While a cue shows on this monitor, stand-ins are
+                    // captured pictures (drawn before the cue) instead of thumbnails.
+                    let live_proxy = live_proxy || (cue_on_monitor && !tile.pinned);
                     if !moving && !s.live && tile.fullscreen && tile.rect == host.b {
                         full = true
                     }

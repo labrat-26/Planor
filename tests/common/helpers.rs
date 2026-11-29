@@ -1452,6 +1452,12 @@ struct ContractStep {
     /// (title bar, frame, shadow, Planor border) that the author excludes.
     elements: Vec<([i32; 4], [u8; 3])>,
     masks: Vec<[i32; 4]>,
+    /// A hover/drag interval: the picture is animated, so it is excluded wholesale and only the predicates run.
+    mask_all: bool,
+    /// (world rect, rgb, tolerance, min pixels): at least that many pixels of the rect are within tolerance of rgb.
+    must_contain: Vec<([i32; 4], [u8; 3], u8, u64)>,
+    /// (world rect, rgb, tolerance): no pixel of the rect may be within tolerance of rgb.
+    must_differ: Vec<([i32; 4], [u8; 3], u8)>,
 }
 
 /// Pixels of a window edge the Planor border may cover, and the width of the excluded ring around the interior.
@@ -1559,6 +1565,46 @@ impl Recording {
                 to_mark: to,
                 elements,
                 masks,
+                mask_all: false,
+                must_contain: vec![],
+                must_differ: vec![],
+            });
+        }
+    }
+
+    /// Certify a hover over a drop target. `zone` is the world rect Planor draws its purple drop zone in (the target
+    /// tile before the drag, from the OS window state); `under` are the sentinel colours below the zone: the target's
+    /// and the dragged window's. The zone is a 35% purple fill drawn above everything, so: no pixel of the zone's
+    /// interior may still show a bare sentinel colour, and the interior must show purple blended over each of them.
+    /// The picture inside is animated (window preview, chevrons), so only these predicates run in the interval.
+    fn hover_zone(&self, name: &str, zone: [i32; 4], target_rgb: [u8; 3], dragged_rgb: [u8; 3]) {
+        if !strict_recording_enabled() || !self.enabled() {
+            return;
+        }
+        let safe: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+        let n = self.inner.borrow().as_ref().map_or(0, |r| r.steps.len());
+        let (from, to) = (format!("{safe}-{n}-start"), format!("{safe}-{n}-end"));
+        let inset = 24;
+        let interior = [zone[0] + inset, zone[1] + inset, zone[2] - 2 * inset, zone[3] - 2 * inset];
+        let blend = |under: [u8; 3]| -> [u8; 3] {
+            let purple = [168.0f32, 85.0, 247.0];
+            [0, 1, 2].map(|i| (purple[i] * 0.35 + under[i] as f32 * 0.65).round() as u8)
+        };
+        let area = interior[2].max(0) as u64 * interior[3].max(0) as u64;
+        self.mark(&from);
+        thread::sleep(Duration::from_millis(500));
+        self.mark(&to);
+        if let Some(r) = self.inner.borrow_mut().as_mut() {
+            r.steps.push(ContractStep {
+                from_mark: from,
+                to_mark: to,
+                elements: vec![],
+                masks: vec![],
+                mask_all: true,
+                must_contain: vec![
+                    (interior, blend(target_rgb), 12, area / 10),
+                ],
+                must_differ: vec![(interior, target_rgb, 0), (interior, dragged_rgb, 0)],
             });
         }
     }
@@ -1603,10 +1649,29 @@ impl Recording {
                     .chain(taskbars.iter())
                     .filter_map(|w| local(*w))
                     .collect();
-                segs.push(serde_json::json!({
-                    "from_mark": s.from_mark, "to_mark": s.to_mark, "background": [0, 0, 90],
-                    "elements": elements, "masks": masks
-                }));
+                let contain: Vec<_> = s
+                    .must_contain
+                    .iter()
+                    .filter_map(|(w, rgb, tol, min)| {
+                        local(*w).map(|l| serde_json::json!({"rect": l, "rgb": rgb, "tolerance": tol, "min_pixels": min}))
+                    })
+                    .collect();
+                let differ: Vec<_> = s
+                    .must_differ
+                    .iter()
+                    .filter_map(|(w, rgb, tol)| local(*w).map(|l| serde_json::json!({"rect": l, "rgb": rgb, "tolerance": tol})))
+                    .collect();
+                if s.mask_all {
+                    segs.push(serde_json::json!({
+                        "from_mark": s.from_mark, "to_mark": s.to_mark, "mask_all": true,
+                        "must_contain": contain, "must_differ": differ
+                    }));
+                } else {
+                    segs.push(serde_json::json!({
+                        "from_mark": s.from_mark, "to_mark": s.to_mark, "background": [0, 0, 90],
+                        "elements": elements, "masks": masks
+                    }));
+                }
                 prev_end = Some(&s.to_mark);
             }
             let mut tail = serde_json::json!({"mask_all": true});
