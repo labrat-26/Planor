@@ -233,6 +233,50 @@ impl Drop for Mouse {
 }
 
 /// Number of pixels in the captured desktop frame equal to `rgb`. 0 when no new frame arrives within 250 ms.
+/// Like `count_rgb`, but only inside the screen rectangle `r` = [left, top, right, bottom].
+fn count_rgb_in(cap: &Capture, rgb: u32, r: [i32; 4]) -> usize {
+    unsafe {
+        let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+        let mut res = None;
+        if cap.dupl.AcquireNextFrame(250, &mut info, &mut res).is_err() {
+            return 0;
+        }
+        let result = (|| -> windows::core::Result<usize> {
+            let tex: ID3D11Texture2D = res.unwrap().cast()?;
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            tex.GetDesc(&mut desc);
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as _;
+            desc.BindFlags = 0;
+            desc.MiscFlags = 0;
+            let mut copy = None;
+            cap.dev.CreateTexture2D(&desc, None, Some(&mut copy))?;
+            let copy = copy.unwrap();
+            cap.ctx.CopyResource(&copy, &tex);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            cap.ctx
+                .Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            let mut n = 0usize;
+            for y in (r[1].max(0) as usize)..(r[3].max(0) as usize).min(desc.Height as usize) {
+                let row = std::slice::from_raw_parts(
+                    (mapped.pData as *const u8)
+                        .add(y * mapped.RowPitch as usize)
+                        .cast::<u32>(),
+                    (r[2].max(0) as usize).min(desc.Width as usize),
+                );
+                n += row
+                    .iter()
+                    .skip(r[0].max(0) as usize)
+                    .filter(|px| **px & 0xffffff == rgb)
+                    .count();
+            }
+            cap.ctx.Unmap(&copy, 0);
+            Ok(n)
+        })();
+        let _ = cap.dupl.ReleaseFrame();
+        result.unwrap_or(0)
+    }
+}
 fn count_rgb(cap: &Capture, rgb: u32) -> usize {
     unsafe {
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
@@ -1279,6 +1323,114 @@ fn drop_box_is_drawn_while_hovering_the_middle_of_a_neighbour() {
     assert!(
         eventually(4, || count_rgb(&cap, DROP_BOX_RGB_PX) == 0),
         "drop box left behind after the drop"
+    );
+    d.stop();
+}
+fn purple_bbox(cap: &Capture, rgb: u32) -> Option<[i32; 4]> {
+    unsafe {
+        let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+        let mut res = None;
+        if cap.dupl.AcquireNextFrame(250, &mut info, &mut res).is_err() {
+            return None;
+        }
+        let result = (|| -> windows::core::Result<Option<[i32; 4]>> {
+            let tex: ID3D11Texture2D = res.unwrap().cast()?;
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            tex.GetDesc(&mut desc);
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as _;
+            desc.BindFlags = 0;
+            desc.MiscFlags = 0;
+            let mut copy = None;
+            cap.dev.CreateTexture2D(&desc, None, Some(&mut copy))?;
+            let copy = copy.unwrap();
+            cap.ctx.CopyResource(&copy, &tex);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            cap.ctx
+                .Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            let (mut x0, mut y0, mut x1, mut y1) = (i32::MAX, i32::MAX, -1i32, -1i32);
+            for y in 0..desc.Height as usize {
+                let row = std::slice::from_raw_parts(
+                    (mapped.pData as *const u8)
+                        .add(y * mapped.RowPitch as usize)
+                        .cast::<u32>(),
+                    desc.Width as usize,
+                );
+                for (x, px) in row.iter().enumerate() {
+                    if *px & 0xffffff == rgb {
+                        x0 = x0.min(x as i32);
+                        x1 = x1.max(x as i32);
+                        y0 = y0.min(y as i32);
+                        y1 = y1.max(y as i32);
+                    }
+                }
+            }
+            cap.ctx.Unmap(&copy, 0);
+            Ok(if x1 >= 0 {
+                Some([x0, y0, x1, y1])
+            } else {
+                None
+            })
+        })();
+        let _ = cap.dupl.ReleaseFrame();
+        result.unwrap_or(None)
+    }
+}
+
+/// Owner report: the purple strip was BEHIND the window being dragged. While hovering the middle of a neighbour the
+/// zone must show over the dragged window's own rectangle (the overlay's hole for it must not erase the strip).
+#[test]
+#[ignore]
+fn drop_zone_shows_over_the_dragged_window() {
+    aware();
+    let ws: Vec<Sentinel> = (0..2).map(|i| Sentinel::new(i, 0)).collect();
+    let cap = Capture::open(0).expect("desktop duplication for the drop zone check");
+    unsafe { std::env::set_var("PLANOR_HOLES", "PlanorNoSuchClass") };
+    let mut d = Daemon::new("s4-dropzone-over");
+    let mut m = Mouse::begin();
+    d.start();
+    assert!(
+        wait_settled(&d, 1, Duration::from_millis(2500)),
+        "drag daemon did not settle within 2.5 s"
+    );
+    thread::sleep(Duration::from_millis(120));
+    let from = grab_raised(&ws[1]).unwrap_or_else(|| {
+        panic!(
+            "precondition: window 1 has no on-screen caption to grab; {}",
+            describe(&ws)
+        )
+    });
+    let tv = vis(&ws[0]);
+    // Pointer in the upper part of the target: the dragged window hangs below it and so covers the zone.
+    let to = ((tv[0] + tv[2]) / 2, tv[1] + 120);
+    m.down(from);
+    m.glide(from, to);
+    let mut best_inside = 0usize;
+    for i in 0..30u64 {
+        let dx: i32 = if i % 2 == 0 { 2 } else { -2 };
+        m.put((to.0 + dx, to.1));
+        thread::sleep(Duration::from_millis(50));
+        // The dragged window's live frame (it follows the pointer).
+        let v = vis(&ws[1]);
+        let dragged = [
+            v[0] - cap.origin.0,
+            v[1] - cap.origin.1,
+            v[2] - cap.origin.0,
+            v[3] - cap.origin.1,
+        ];
+        println!(
+            "DBG i={i} dragged_world={v:?} dragged={dragged:?} purple={:?} origin={:?}",
+            purple_bbox(&cap, DROP_BOX_RGB_PX),
+            cap.origin
+        );
+        best_inside = best_inside.max(count_rgb_in(&cap, DROP_BOX_RGB_PX, dragged));
+    }
+    m.up();
+    thread::sleep(SETTLE);
+    assert!(
+        best_inside > 0,
+        "the drop zone never showed over the dragged window's own rectangle (it is drawn behind it); {}",
+        describe(&ws)
     );
     d.stop();
 }

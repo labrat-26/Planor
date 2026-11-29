@@ -1040,17 +1040,7 @@ impl Surface {
                     // Unmanaged windows, system flyouts and PiP always stay above the zone: punch their holes again
                     // after it. The dragged window's own hole is the one that matches the cue's held rect best; it is
                     // skipped so the zone shows over the window being dragged.
-                    let held = cd.cue.held_rect;
-                    let overlap =
-                        |h: &Rect| intersect(*h, held).map_or(0i64, |r| r.w as i64 * r.h as i64);
-                    let dragged = cd
-                        .world_holes
-                        .iter()
-                        .enumerate()
-                        .map(|(i, h)| (i, overlap(h)))
-                        .filter(|(_, a)| *a * 5 >= held.w as i64 * held.h as i64 * 4)
-                        .max_by_key(|(_, a)| *a)
-                        .map(|(i, _)| i);
+                    let dragged = dragged_hole_index(cd.cue.held_rect, &cd.world_holes);
                     if cd.world_holes.len() > usize::from(dragged.is_some()) {
                         let clear = match self.clear_brush.as_ref() {
                             Some(b) => b,
@@ -1814,6 +1804,23 @@ fn intersect(a: Rect, b: Rect) -> Option<Rect> {
     let h = (a.y + a.h).min(b.y + b.h) - y;
     (w > 0 && h > 0).then_some(Rect { x, y, w, h })
 }
+/// Index of the hole that is the dragged window's own live frame: the hole covering at least 80% of the cue's
+/// held rect (the cue's `held_rect` is that frame), the best match when several do. `None` when no hole fits.
+pub(crate) fn dragged_hole_index(held: Rect, holes: &[Rect]) -> Option<usize> {
+    let area = held.w as i64 * held.h as i64;
+    holes
+        .iter()
+        .enumerate()
+        .map(|(i, h)| {
+            (
+                i,
+                intersect(*h, held).map_or(0i64, |r| r.w as i64 * r.h as i64),
+            )
+        })
+        .filter(|(_, a)| area > 0 && *a * 5 >= area * 4)
+        .max_by_key(|(_, a)| *a)
+        .map(|(i, _)| i)
+}
 /// Filter `holes` to only those that intersect at least one active DWM thumbnail rect.
 /// Direct2D borders/zones/cards are masked inside `Surface::draw`, so `SetWindowRgn` is only
 /// needed when a DWM thumbnail overlaps an unmanaged window.
@@ -2114,6 +2121,7 @@ struct FrameScratch {
     mine: Vec<Rect>,
     local_holes: Vec<Rect>,
     thumb_rects: Vec<Rect>,
+    region_holes: Vec<Rect>,
     rgn_holes: Vec<Rect>,
     /// Thumbnails positioned hidden during motion that no picture replaced: shown after the region holes (#110).
     deferred_thumbs: Vec<isize>,
@@ -2772,6 +2780,20 @@ impl RenderState {
                         });
                     }
                 }
+                // The zone is drawn over the dragged window, so that window's own hole must not cut the overlay's
+                // window region (a region cut removes the overlay there and hides the zone). Unmanaged windows and
+                // PiP keep theirs: the cue block re-punches them above the zone.
+                let skip = s
+                    .cue
+                    .as_ref()
+                    .filter(|c| &c.monitor == name)
+                    .and_then(|c| dragged_hole_index(c.held_rect, &scratch.mine));
+                scratch.region_holes.clear();
+                for (i, h) in scratch.mine.iter().enumerate() {
+                    if Some(i) != skip {
+                        scratch.region_holes.push(*h);
+                    }
+                }
                 let mut full = false;
                 let mut source_device_lost: Option<u64> = None;
                 for tile in s.tiles.iter().filter(|tile| &tile.monitor == name) {
@@ -3310,7 +3332,7 @@ impl RenderState {
                     // DWM thumbnail actually overlaps a hole. Store `desired_rgn_holes` on the host
                     // so idle GPU recovery restores it without clearing active thumbnail holes.
                     holes_intersecting_rects(
-                        &scratch.mine,
+                        &scratch.region_holes,
                         &scratch.thumb_rects,
                         &mut scratch.rgn_holes,
                     );
