@@ -1297,8 +1297,16 @@ impl<'a> Runner<'a> {
                 f.hwnd,
                 f.expected.map(|r| r.to_array())
             )
-        } else if f.kind == "exact_pixels" || f.kind == "frame_coverage" {
+        } else if f.kind == "exact_pixels" {
             format!("{}|{:?}|{}", f.kind, f.frame, f.verdict.as_str())
+        } else if f.kind == "frame_coverage" {
+            format!(
+                "{}|{:?}|{}|{}",
+                f.kind,
+                f.frame,
+                f.verdict.as_str(),
+                f.detail
+            )
         } else {
             format!(
                 "{}|{:?}|{}|{}",
@@ -2427,13 +2435,21 @@ fn analyze_monitor(
         },
     );
     if rec.config.strict_frames {
-        let first_golden =
-            expected_root.join(format!("monitor-{}/frame-000000.png", monitor.index));
-        if !first_golden.is_file() {
+        if times.is_empty() {
             return util::anyhow_lite::err(format!(
-                "strict_frames has no initial expected frame at {}; supply independent golden PNGs before analysis",
-                first_golden.display()
+                "strict_frames: monitor {} has no captured frames",
+                monitor.index
             ));
+        }
+        for frame in 0..times.len() {
+            let golden =
+                expected_root.join(format!("monitor-{}/frame-{frame:06}.png", monitor.index));
+            if !golden.is_file() {
+                return util::anyhow_lite::err(format!(
+                    "strict_frames has no expected frame at {}; supply independent golden PNGs before analysis",
+                    golden.display()
+                ));
+            }
         }
     }
     let mut frame_no = 0usize;
@@ -2494,7 +2510,7 @@ fn analyze_monitor(
                     None,
                 ),
             };
-            let capture_mismatch = crop.is_some();
+            let capture_mismatch = crop.is_some() && runner.suspects.len() < 20;
             runner.report(
                 Finding {
                     kind: "exact_pixels",
@@ -2510,6 +2526,8 @@ fn analyze_monitor(
                 },
                 if capture_mismatch { Some(img) } else { None },
             );
+            frame_no += 1;
+            return true; // Exact full-frame oracle supersedes sampled geometry/colour heuristics.
         }
         runner.observe_frame(img, t_us, frame_no);
         if let Some(list) = jobs.get(&frame_no) {
@@ -2592,45 +2610,45 @@ fn analyze_monitor(
                 None,
             );
         }
-        if !has_planor_expectations && !trace_has_expect {
-            runner.report(Finding {
-                kind: "expectation_coverage", verdict: Verdict::Fail, hwnd: None,
-                t_us: start_us, frame: Some(0), expected: None, reported: None, measured: None,
-                detail: "no Planor EXPECT rectangles on this monitor; pixel-perfect placement cannot be certified".into(),
-                crop: None,
-            }, None);
-        }
-        let unverified = times
-            .iter()
-            .filter(|&&t| {
-                exps.iter().any(|e| {
-                    !e.hidden
-                        && e.kind != "parked"
-                        && e.t_us <= t
-                        && t < e.end_us
-                        && t < e.settle_us
-                })
-            })
-            .count();
-        if unverified > 0 {
+        let (dropped, first_drop) = dropped_frames(&rec.events, monitor.index);
+        if dropped > 0 {
             runner.report(
                 Finding {
-                    kind: "animation_coverage",
+                    kind: "frame_coverage",
                     verdict: Verdict::Fail,
                     hwnd: None,
-                    t_us: start_us,
+                    t_us: first_drop.unwrap_or(start_us),
                     frame: None,
                     expected: None,
                     reported: None,
                     measured: None,
                     detail: format!(
-                        "{unverified} animation frame(s) lack a frame-specific expected rectangle"
+                        "encoder dropped {dropped} frame(s) from monitor {}",
+                        monitor.index
                     ),
                     crop: None,
                 },
                 None,
             );
         }
+        if let Some((t, rect)) = change {
+            runner.report(
+                Finding {
+                    kind: "frame_coverage",
+                    verdict: Verdict::Fail,
+                    hwnd: None,
+                    t_us: t,
+                    frame: Some(frame_index(&times, t)),
+                    expected: Some(monitor.rect),
+                    reported: None,
+                    measured: Some(rect),
+                    detail: "monitor topology changed during recording".into(),
+                    crop: None,
+                },
+                None,
+            );
+        }
+        return Ok((runner.checks, runner.suspects, has_planor_expectations));
     }
 
     runner.finish_lag();
@@ -3229,6 +3247,14 @@ pub fn run(dir: &Path, trace_override: Option<&Path>) -> util::anyhow_lite::Resu
         "planor-rec: wrote {}",
         dir.join("suspects/suspects.json").display()
     );
+    if rec.config.strict_frames && (report.summary.fail > 0 || report.summary.unmeasurable > 0) {
+        return util::anyhow_lite::err(format!(
+            "strict frame verification failed: {} failed, {} unmeasurable; see {}",
+            report.summary.fail,
+            report.summary.unmeasurable,
+            dir.join("report.json").display()
+        ));
+    }
     Ok(())
 }
 

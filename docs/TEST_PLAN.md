@@ -176,8 +176,9 @@ test-authored expected PNGs for **every** frame and monitor at
 `<recording>/expected/monitor-N/frame-000000.png`. Alternatively, set
 `PLANOR_EXPECTED_FRAMES_DIR` to an existing golden root. The guard records lossless RGB H.264, sets
 `strict_frames=true`, and requires zero-pixel position tolerance. Missing expected frames, lost
-captures, timeline gaps, missing EXPECT rectangles, animation frames without per-frame geometry,
-and unmeasurable checks fail. Without the golden PNGs, strict mode fails rather than claiming a
+or dropped captures, timeline gaps, topology changes, and incomplete recordings fail. Complete
+per-frame goldens cover animation directly; the sampled geometry heuristics are not part of the
+strict verdict. Without independent goldens, strict mode fails rather than claiming a
 picture-perfect result. See `tools/planor-rec/README.md` for the exact visual contract.
 
 ```rust

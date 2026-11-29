@@ -41,11 +41,11 @@ Strict pixel verification (opt-in): record with `--lossless`, then put `strict_f
 `<dir>/planor-rec.toml` before `analyze`. Supply a test-authored **RGB PNG for every captured
 frame on every monitor** at `<dir>/expected/monitor-N/frame-000000.png` (zero-based frame index,
 recorder monitor index `N`). The analyzer compares every decoded pixel exactly, with no colour or
-position tolerance. Missing golden frames, lost captures, timeline gaps, incomplete or limit-stopped recordings,
-missing EXPECT rectangles, animation frames without per-frame geometry, and unmeasurable geometry
-all fail closed. Goldens must be produced independently from deterministic expected visuals;
-copying captured frames into `expected/` would only verify the copy, not the application. Normal
-outline/interior/border checks remain additional diagnostics.
+position tolerance. Missing golden frames, lost captures, dropped frames, timeline gaps, topology
+changes, incomplete or limit-stopped recordings all fail closed. Per-frame goldens also cover
+animation frames; strict mode does not run sampled outline/interior/border heuristics. Goldens
+must be produced independently from deterministic expected visuals: copying captured frames
+into `expected/` would only verify the copy, not the application.
 
 Set `expected_frames_dir = 'C:/path/to/goldens'` to use an external golden root; test guards
 accept the equivalent `PLANOR_EXPECTED_FRAMES_DIR` environment variable. The root contains

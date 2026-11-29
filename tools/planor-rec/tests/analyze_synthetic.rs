@@ -238,12 +238,33 @@ fn analyzes_a_synthetic_expect_recording_end_to_end() {
         .filter(|c| c["kind"] == "exact_pixels")
         .collect::<Vec<_>>();
     assert_eq!(exact.len(), FRAMES, "one exact check per captured frame");
+    assert_eq!(
+        strict["summary"]["fail"], 0,
+        "exact full-frame match must supersede heuristic border findings"
+    );
     assert!(exact.iter().all(|c| c["verdict"] == "pass"), "{exact:#?}");
 
+    // A complete pixel match is not enough when capture metadata omits a frame.
+    let mut incomplete_meta = meta.clone();
+    incomplete_meta.frames[0] -= 1;
+    util::write_json(&dir.join("meta.json"), &incomplete_meta).unwrap();
+    planor_rec::analyze::run(&dir, None)
+        .expect_err("inconsistent frame count must fail strict analysis");
+    let incomplete: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("report.json")).unwrap()).unwrap();
+    assert!(
+        incomplete["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["kind"] == "frame_coverage" && c["verdict"] == "fail")
+    );
+    util::write_json(&dir.join("meta.json"), &meta).unwrap();
     let mut altered = base.clone();
     altered.fill(Rect::new(1, 1, 1, 1), [1, 0, 90]);
     planor_rec::image::write_png(&expected_dir.join("frame-000005.png"), &altered).unwrap();
-    planor_rec::analyze::run(&dir, None).expect("strict analysis with a mismatched pixel");
+    planor_rec::analyze::run(&dir, None)
+        .expect_err("one mismatched pixel must fail strict analysis");
     let mismatch: Value =
         serde_json::from_str(&std::fs::read_to_string(dir.join("report.json")).unwrap()).unwrap();
     assert!(
@@ -257,26 +278,14 @@ fn analyzes_a_synthetic_expect_recording_end_to_end() {
     );
 
     std::fs::remove_file(expected_dir.join("frame-000006.png")).unwrap();
-    planor_rec::analyze::run(&dir, None).expect("strict analysis with a missing golden");
-    let missing: Value =
-        serde_json::from_str(&std::fs::read_to_string(dir.join("report.json")).unwrap()).unwrap();
-    assert!(
-        missing["checks"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|c| c["kind"] == "exact_pixels"
-                && c["frame_index"] == 6
-                && c["verdict"] == "fail")
-    );
+    let err = planor_rec::analyze::run(&dir, None)
+        .expect_err("a missing middle golden must fail before decoding");
+    assert!(err.to_string().contains("frame-000006.png"), "{err}");
 
     std::fs::remove_file(expected_dir.join("frame-000000.png")).unwrap();
     let err = planor_rec::analyze::run(&dir, None)
         .expect_err("missing first golden must fail before decoding");
-    assert!(
-        err.to_string().contains("no initial expected frame"),
-        "{err}"
-    );
+    assert!(err.to_string().contains("frame-000000.png"), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -59,7 +59,7 @@ pub struct Config {
     pub settle_margin_ms: u64,
     /// Planor's inter-tile gap (`layout.gap_px`), used to recognise a gap strip between tiles.
     pub gap_px: i32,
-    /// Audit every settled captured frame; reject missing or unmeasurable evidence.
+    /// Compare every captured frame against an independent, full-frame RGB PNG; fail on incomplete capture.
     pub strict_frames: bool,
     /// Optional directory containing monitor-N/frame-XXXXXX.png golden frames.
     /// Relative paths are resolved from the recording directory.
