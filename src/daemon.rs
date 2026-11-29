@@ -1107,6 +1107,28 @@ impl<B: WindowBackend> Engine<B> {
                 let Some((ci, member_idx)) = strip.locate(id) else {
                     continue;
                 };
+                // Middle-range hover: the window underneath slides by the stack-peek amount toward the side the
+                // pointer entered from (the same way the preview window travels), hinting at the group peek.
+                if let Some(d) = self.drag.as_ref()
+                    && d.moved
+                    && !d.resizing
+                    && let DragPhase::MiddlePreview { target, .. } = d.phase
+                    && target == id
+                    && d.destination
+                        .as_ref()
+                        .is_some_and(|dest| dest.0 == *desk && dest.1 == *name)
+                {
+                    let step = if d.cue_first_end {
+                        stack_peek
+                    } else {
+                        -stack_peek
+                    };
+                    if strip.area.horizontal() {
+                        rect.y += step;
+                    } else {
+                        rect.x += step;
+                    }
+                }
                 let fullscreen = strip.fullscreen_id() == Some(id);
                 if fullscreen {
                     if strip.area.horizontal() {

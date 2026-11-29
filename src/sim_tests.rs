@@ -11493,9 +11493,10 @@ fn drop_box_shows_only_in_the_middle_range_and_clears_on_drop() {
 
 /// Owner request: when the window crosses to another monitor the box leaves the first one and appears on the other.
 
-/// Owner request: dragging a window onto another must not move the one underneath while hovering.
+/// Owner request: while hovering the middle, the window underneath slides by the stack-peek amount toward the
+/// side the pointer is on (no other movement).
 #[test]
-fn hovering_the_middle_of_a_window_does_not_move_it() {
+fn hovering_the_middle_slides_the_window_underneath_by_the_stack_peek() {
     let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
     h.engine.hot.drag_dwell_ms = 0;
     focus(&mut h, 101);
