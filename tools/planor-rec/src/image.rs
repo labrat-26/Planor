@@ -1550,7 +1550,7 @@ pub fn read_png(path: &std::path::Path) -> std::io::Result<Image> {
     let (w, h) = (info.width as i32, info.height as i32);
     let mut bgra = Vec::with_capacity((w * h * 4) as usize);
     for px in buf[..info.buffer_size()].chunks_exact(channels) {
-        bgra.extend_from_slice(&[px[2], px[1], px[0], 255]);
+        bgra.extend_from_slice(&[px[2], px[1], px[0], if channels == 4 { px[3] } else { 255 }]);
     }
     Ok(Image::new(w, h, bgra))
 }
@@ -1883,6 +1883,24 @@ mod tests {
         let s = img.scaled_to_width(80);
         assert_eq!(s.w, 80);
         assert_eq!(s.h, 60);
+    }
+
+    #[test]
+    fn rgba_png_preserves_explicit_mask_alpha() {
+        let path =
+            std::env::temp_dir().join(format!("planor-rgba-mask-{}.png", std::process::id()));
+        let file = std::fs::File::create(&path).unwrap();
+        let mut encoder = png::Encoder::new(file, 2, 1);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&[255, 0, 0, 0, 0, 0, 90, 255])
+            .unwrap();
+        let img = read_png(&path).unwrap();
+        assert_eq!(img.bgra, vec![0, 0, 255, 0, 90, 0, 0, 255]);
+        std::fs::remove_file(path).unwrap();
     }
 }
 

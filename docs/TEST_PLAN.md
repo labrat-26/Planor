@@ -181,6 +181,10 @@ per-frame goldens cover animation directly; the sampled geometry heuristics are 
 strict verdict. Without independent goldens, strict mode fails rather than claiming a
 picture-perfect result. See `tools/planor-rec/README.md` for the exact visual contract.
 
+An RGBA golden can mask explicitly out-of-contract pixels with alpha 0; every alpha-255 pixel
+must match exactly, and a fully transparent frame fails. A masked pass does not certify the
+excluded desktop pixels.
+
 ```rust
 let rec = Recording::start("my_test_name", "s6-work");   // 2nd arg: the label given to Daemon::new
 // ... the scenario ...

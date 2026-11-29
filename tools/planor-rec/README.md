@@ -38,14 +38,14 @@ planor-rec probe <dir> --monitor N --rect x,y,w,h --from-ms A --to-ms B [--row Y
 ```
 
 Strict pixel verification (opt-in): record with `--lossless`, then put `strict_frames = true` in
-`<dir>/planor-rec.toml` before `analyze`. Supply a test-authored **RGB PNG for every captured
-frame on every monitor** at `<dir>/expected/monitor-N/frame-000000.png` (zero-based frame index,
-recorder monitor index `N`). The analyzer compares every decoded pixel exactly, with no colour or
-position tolerance. Missing golden frames, lost captures, dropped frames, timeline gaps, topology
-changes, incomplete or limit-stopped recordings all fail closed. Per-frame goldens also cover
-animation frames; strict mode does not run sampled outline/interior/border heuristics. Goldens
-must be produced independently from deterministic expected visuals: copying captured frames
-into `expected/` would only verify the copy, not the application.
+`<dir>/planor-rec.toml` before `analyze`. Supply a test-authored PNG for every captured frame
+on every monitor at `<dir>/expected/monitor-N/frame-000000.png` (zero-based frame index,
+recorder monitor index `N`). RGB PNGs compare the entire frame. RGBA PNGs compare every pixel
+with alpha 255 exactly; alpha 0 explicitly excludes a pixel outside the visual contract. Partial
+alpha and fully transparent frames fail. A masked pass certifies **only** opaque expected pixels,
+not the whole desktop. Missing goldens, lost/dropped frames, timeline gaps, topology changes, and
+incomplete or limit-stopped recordings fail closed. Goldens must be independent of the captured
+video: copying frames into `expected/` would only verify the copy, not the application.
 
 Set `expected_frames_dir = 'C:/path/to/goldens'` to use an external golden root; test guards
 accept the equivalent `PLANOR_EXPECTED_FRAMES_DIR` environment variable. The root contains

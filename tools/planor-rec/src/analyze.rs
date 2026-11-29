@@ -2240,18 +2240,31 @@ fn exact_rgb_mismatch(
     }
     let mut count = 0;
     let mut first = None;
+    let mut covered = 0usize;
     for (index, (want, got)) in expected
         .bgra
         .chunks_exact(4)
         .zip(actual.bgra.chunks_exact(4))
         .enumerate()
     {
+        match want[3] {
+            0 => continue, // Explicitly outside this frame's visual contract.
+            255 => covered += 1,
+            alpha => {
+                return Err(format!(
+                    "expected pixel {index} has partial alpha {alpha}; only 0 or 255 is allowed"
+                ));
+            }
+        }
         if want[..3] != got[..3] {
             count += 1;
             if first.is_none() {
                 first = Some(((index as i32) % actual.w, (index as i32) / actual.w));
             }
         }
+    }
+    if covered == 0 {
+        return Err("expected frame contains no covered pixels".into());
     }
     Ok((count, first))
 }
@@ -3366,6 +3379,32 @@ mod tests {
             Ok((1, Some((2, 1))))
         );
         assert!(exact_rgb_mismatch(&expected, &Image::solid(2, 2, [0, 0, 90])).is_err());
+    }
+
+    #[test]
+    fn exact_rgb_mask_checks_only_explicit_opaque_pixels() {
+        let mut expected = Image::solid(2, 1, [10, 20, 30]);
+        expected.bgra[3] = 0;
+        let mut actual = Image::solid(2, 1, [10, 20, 30]);
+        actual.fill(Rect::new(0, 0, 1, 1), [99, 99, 99]);
+        assert_eq!(exact_rgb_mismatch(&expected, &actual), Ok((0, None)));
+        actual.fill(Rect::new(1, 0, 1, 1), [10, 20, 31]);
+        assert_eq!(
+            exact_rgb_mismatch(&expected, &actual),
+            Ok((1, Some((1, 0))))
+        );
+        expected.bgra[7] = 0;
+        assert!(
+            exact_rgb_mismatch(&expected, &actual)
+                .unwrap_err()
+                .contains("no covered pixels")
+        );
+        expected.bgra[7] = 128;
+        assert!(
+            exact_rgb_mismatch(&expected, &actual)
+                .unwrap_err()
+                .contains("partial alpha")
+        );
     }
     #[test]
     fn position_verdict_never_passes_without_measurement() {
