@@ -20,7 +20,7 @@ coder) has NOT been done; coder runs do not substitute for it.
 | Row | Coverage |
 |---|---|
 | before 1/4, exact threshold edges | core: `neighbour_bands_are_measured_from_the_entry_edge`, `entry_edge_prefers_previous_pointer_then_column_order_then_half`; sim `release_before_a_quarter_returns_home_and_mouse_still_crosses_monitors`; live `before_quarter_keeps_neighbours_fixed` |
-| 250 ms dwell and configurable | sim: `dwell_restarts_on_movement_and_reversal_out_of_the_neighbour_cancels`, `zero_dwell_previews_on_the_first_middle_range_sample`, `new_drag_settings_are_validated_with_documented_bounds` |
+| Immediate preview (no dwell) | sim: `reversal_out_of_the_neighbour_cancels_the_preview`, `middle_range_previews_on_the_first_sample`, `arriving_over_a_zone_moves_every_group_member_against_the_arrows` |
 | middle-range preview | sim: `dwell_in_the_middle_range_previews_then_modifier_groups_both_orientations` |
 | midpoint-selected tile direction | sim: `n012_mouse_drop_tiles_beside_past_three_quarters_and_stacks_only_with_the_modifier`; live `reorder_before_after` |
 | reversal / cancellation | sim: `pad_drag_cancel_during_preview_clears_session_cue_and_layout`, `closing_the_dragged_window_mid_preview_clears_the_gesture`; live `drag_cancel_escape` |

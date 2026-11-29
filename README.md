@@ -141,7 +141,7 @@ Sometimes two windows belong in one place, such as a chat beside its notes. **St
 Pick a window up with **four fingers** (or drag it with the mouse) and bring it over a neighbour. What happens depends on how far in you go, measured from the edge you entered:
 
 - **Less than a quarter in:** letting go puts the window back where it was (a mouse drag arriving from another monitor has no origin slot there, so it tiles beside the neighbour instead).
-- **Between a quarter and three quarters:** hold still for a moment (`drag_dwell_ms`, 250 ms) and the neighbour previews where it would move. With the **mouse**, press the group key (`drag_stack_modifier`, Shift by default) to stack; with **four fingers**, swipe across the strip (up or down on landscape, sideways on portrait). Letting go without that tiles the window on the side of the neighbour's midpoint you are on.
+- **Between a quarter and three quarters:** the space opens at once: the neighbour (or the whole group) slides half the held window away against the arrows and a purple drop zone with an animated window shows where it will land. With the **mouse**, press the group key (`drag_stack_modifier`, Shift by default) to stack; with **four fingers**, swipe across the strip (up or down on landscape, sideways on portrait). Letting go without that tiles the window on the side of the neighbour's midpoint you are on.
 - **More than three quarters in:** the window tiles on the far side.
 - **Leaving a stack:** pull a member along the strip by a quarter of the neighbour's width (height on portrait); it leaves toward the side you pulled.
 

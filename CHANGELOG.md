@@ -14,6 +14,7 @@ Milestone 4.8 (#111-#117).
 
 ### Added
 - The space vacated by a dragged window stays reserved for the whole drag (#114; the delay setting `drag_vacancy_delay_ms` is gone and old configs still load), edge scroll for mouse and pad via `drag_edge_scroll_percent` (#116), `drag_dwell_ms`.
+- The middle-range preview has no dwell any more: the space opens in real time, half the held window wide, against the arrows (`drag_dwell_ms` is gone; old configs still load).
 
 ### Removed
 - `stack_zone_percent`, `swipe_drag_cross_monitors`, `drop_target_color` and `group_hover_color` (old configs still load; the keys are ignored silently).

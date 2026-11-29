@@ -1668,7 +1668,6 @@ fn drop_now(h: &mut SimHarness, id: isize) {
 fn n012_mouse_drop_tiles_beside_past_three_quarters_and_stacks_only_with_the_modifier() {
     for (mon, ids) in [("MON0", [101, 102, 103]), ("MON2", [301, 302, 303])] {
         let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
-        h.engine.hot.drag_dwell_ms = 0;
         let key = (1, mon.to_string());
         focus(&mut h, ids[0]);
         let visible: Vec<isize> = ids
@@ -4126,8 +4125,8 @@ fn repro_225940320_pad_drag_zones_match_drawn_tiles_and_left_drop_groups() {
 
     let drag_scene = h.desktop.0.lock().unwrap().scenes.last().unwrap().clone();
     assert_eq!(
-        drag_scene.duration, 0,
-        "drag hover scene must be instant so zones match tiles"
+        drag_scene.duration, 180,
+        "the hover preview animates (space opening in real time)"
     );
     assert!(
         drag_scene
@@ -4150,7 +4149,7 @@ fn repro_225940320_pad_drag_zones_match_drawn_tiles_and_left_drop_groups() {
         tile_rect(1376768),
         Rect {
             x: -1455,
-            y: -28, // makes room against the arrows by the stack peek on arrival
+            y: -570, // makes room against the arrows by half the held window on arrival
             w: 1920,
             h: 1140
         }
@@ -10205,24 +10204,13 @@ fn dwell_in_the_middle_range_previews_then_modifier_groups_both_orientations() {
         assert!(zones(&h).is_empty(), "{mon}: no cue before 1/4");
         h.desktop.0.lock().unwrap().cursor = at(0.375);
         h.engine.tick().unwrap();
-        assert!(
-            matches!(
-                phase(&h),
-                Some(crate::daemon::DragPhase::MiddleWaiting { .. })
-            ),
-            "{mon}: middle range waits for the dwell: {:?}",
-            phase(&h)
-        );
-        h.engine
-            .advance_drag_timers_for_test(Duration::from_millis(300));
-        h.engine.tick().unwrap();
         h.settle_quiet();
         assert!(
             matches!(
                 phase(&h),
                 Some(crate::daemon::DragPhase::MiddlePreview { after: false, .. })
             ),
-            "{mon}: dwell elapsed: preview on the pointer's side of the midpoint: {:?}",
+            "{mon}: no dwell: preview on the pointer's side of the midpoint at once: {:?}",
             phase(&h)
         );
         assert_ne!(
@@ -10271,9 +10259,9 @@ fn dwell_in_the_middle_range_previews_then_modifier_groups_both_orientations() {
     }
 }
 
-/// Moving again before the dwell elapses restarts it; reversing out of the neighbour cancels (#113).
+/// Reversing out of the neighbour cancels the preview (#113).
 #[test]
-fn dwell_restarts_on_movement_and_reversal_out_of_the_neighbour_cancels() {
+fn reversal_out_of_the_neighbour_cancels_the_preview() {
     let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
     let key = (1, "MON0".to_string());
     focus(&mut h, 101);
@@ -10284,29 +10272,15 @@ fn dwell_restarts_on_movement_and_reversal_out_of_the_neighbour_cancels() {
     )
     .unwrap();
     mouse_hold(&mut h, 101, (rb.x + rb.w * 3 / 8, rb.y + rb.h / 2));
-    h.engine
-        .advance_drag_timers_for_test(Duration::from_millis(200));
-    // Move 40 px: the dwell restarts, so another 200 ms is still waiting.
-    h.desktop.0.lock().unwrap().cursor = (rb.x + rb.w * 3 / 8 + 40, rb.y + rb.h / 2);
-    h.engine.tick().unwrap();
-    h.engine
-        .advance_drag_timers_for_test(Duration::from_millis(200));
     h.engine.tick().unwrap();
     assert!(
         matches!(
             phase(&h),
-            Some(crate::daemon::DragPhase::MiddleWaiting { .. })
+            Some(crate::daemon::DragPhase::MiddlePreview { .. })
         ),
-        "movement restarted the dwell: {:?}",
+        "no dwell: the preview is immediate: {:?}",
         phase(&h)
     );
-    h.engine
-        .advance_drag_timers_for_test(Duration::from_millis(100));
-    h.engine.tick().unwrap();
-    assert!(matches!(
-        phase(&h),
-        Some(crate::daemon::DragPhase::MiddlePreview { .. })
-    ));
     // Reverse back out into the gap/own tile: preview ends, no cue.
     h.desktop.0.lock().unwrap().cursor = (rb.x - 30, rb.y + rb.h / 2);
     h.engine.tick().unwrap();
@@ -10324,11 +10298,10 @@ fn dwell_restarts_on_movement_and_reversal_out_of_the_neighbour_cancels() {
     h.stop_clean();
 }
 
-/// A zero dwell previews immediately; a changed setting is honoured (#113 configurable dwell).
+/// There is no dwell: the first middle-range sample previews immediately.
 #[test]
-fn zero_dwell_previews_on_the_first_middle_range_sample() {
+fn middle_range_previews_on_the_first_sample() {
     let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
-    h.engine.hot.drag_dwell_ms = 0;
     let key = (1, "MON0".to_string());
     focus(&mut h, 101);
     let s = &h.engine.strips[&key];
@@ -10594,7 +10567,6 @@ fn pad_perpendicular_swipe_commits_group_mode_and_reverse_reverts() {
     cfg["touchpad"]["swipe_fling_enabled"] = toml::Value::Boolean(false);
     cfg["touchpad"]["drag_axis_lock"] = toml::Value::Boolean(false);
     let mut h = SimHarness::with_setup(three_monitor_rig(), cfg, three_per_monitor);
-    h.engine.hot.drag_dwell_ms = 0;
     focus(&mut h, 101);
     h.engine.event(Event::Contacts(four(500., 500.)));
     let mut x = 500.;
@@ -10661,7 +10633,6 @@ fn configured_group_modifier_ctrl_and_alt_activate_group_mode_and_shift_does_not
         let mut cfg = note_cfg();
         cfg["layout"]["drag_stack_modifier"] = toml::Value::String(name.into());
         let mut h = SimHarness::with_setup(three_monitor_rig(), cfg, three_per_monitor);
-        h.engine.hot.drag_dwell_ms = 0;
         focus(&mut h, 101);
         let s = &h.engine.strips[&(1, "MON0".to_string())];
         let rb = crate::daemon::clip(
@@ -10801,10 +10772,7 @@ fn stack_exit_toward_the_leading_side_places_the_member_before_the_stack() {
 #[test]
 fn new_drag_settings_are_validated_with_documented_bounds() {
     let int = toml::Value::Integer;
-    for (k, ok, bad) in [
-        ("drag_dwell_ms", 5000, 5001),
-        ("drag_edge_scroll_percent", 40, 41),
-    ] {
+    for (k, ok, bad) in [("drag_edge_scroll_percent", 40, 41)] {
         assert!(crate::valid_value(k, &int(1), &int(0)), "{k}: 0 is valid");
         assert!(crate::valid_value(k, &int(1), &int(ok)), "{k}: max valid");
         assert!(!crate::valid_value(k, &int(1), &int(bad)), "{k}: over max");
@@ -10812,7 +10780,7 @@ fn new_drag_settings_are_validated_with_documented_bounds() {
     }
     let m = crate::settings_model::Model::from_text(std::path::Path::new("p.toml"), crate::EXAMPLE)
         .unwrap();
-    for k in ["drag_dwell_ms", "drag_edge_scroll_percent"] {
+    for k in ["drag_edge_scroll_percent"] {
         assert!(
             m.entries.iter().any(|e| e.key == k),
             "{k} appears in the settings window"
@@ -10863,7 +10831,6 @@ fn pad_drag_cancel_during_preview_clears_session_cue_and_layout() {
     cfg["touchpad"]["swipe_fling_enabled"] = toml::Value::Boolean(false);
     cfg["touchpad"]["drag_axis_lock"] = toml::Value::Boolean(false);
     let mut h = SimHarness::with_setup(three_monitor_rig(), cfg, three_per_monitor);
-    h.engine.hot.drag_dwell_ms = 0;
     let key = (1, "MON0".to_string());
     focus(&mut h, 101);
     let before: Vec<_> = h.engine.strips[&key]
@@ -10911,7 +10878,6 @@ fn five(x: f64, y: f64) -> Vec<(f64, f64)> {
 #[test]
 fn closing_the_dragged_window_mid_preview_clears_the_gesture() {
     let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
-    h.engine.hot.drag_dwell_ms = 0;
     focus(&mut h, 101);
     let s = &h.engine.strips[&(1, "MON0".to_string())];
     let rb = crate::daemon::clip(
@@ -10935,7 +10901,6 @@ fn closing_the_dragged_window_mid_preview_clears_the_gesture() {
 fn mouse_group_across_monitors_transfers_and_stacks_only_with_the_modifier() {
     for with_modifier in [false, true] {
         let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
-        h.engine.hot.drag_dwell_ms = 0;
         to_start(&mut h, "MON1");
         focus(&mut h, 101);
         let s = &h.engine.strips[&(1, "MON1".to_string())];
@@ -11134,7 +11099,6 @@ fn fling_does_not_hijack_a_committed_group_entry() {
     let mut cfg = note_cfg();
     cfg["touchpad"]["swipe_fling_enabled"] = toml::Value::Boolean(true);
     let mut h = SimHarness::with_setup(three_monitor_rig(), cfg, three_per_monitor);
-    h.engine.hot.drag_dwell_ms = 0;
     focus(&mut h, 101);
     let before = h.engine.drag.is_none();
     assert!(before);
@@ -11260,7 +11224,6 @@ fn pad_perpendicular_swipe_groups_on_a_portrait_monitor() {
     cfg["touchpad"]["swipe_fling_enabled"] = toml::Value::Boolean(false);
     cfg["touchpad"]["drag_axis_lock"] = toml::Value::Boolean(false);
     let mut h = SimHarness::with_setup(three_monitor_rig(), cfg, three_per_monitor);
-    h.engine.hot.drag_dwell_ms = 0;
     focus(&mut h, 301);
     h.engine.event(Event::Contacts(four(500., 500.)));
     let (x, mut y) = (500., 500.);
@@ -11310,7 +11273,6 @@ fn pad_perpendicular_swipe_with_along_axis_drift_still_groups() {
         cfg["touchpad"]["swipe_fling_enabled"] = toml::Value::Boolean(false);
         cfg["touchpad"]["drag_axis_lock"] = toml::Value::Boolean(false);
         let mut h = SimHarness::with_setup(three_monitor_rig(), cfg, three_per_monitor);
-        h.engine.hot.drag_dwell_ms = 0;
         focus(&mut h, win);
         let (mut x, mut y) = (500., 500.);
         h.engine.event(Event::Contacts(four(x, y)));
@@ -11424,7 +11386,6 @@ fn stack_trigger_requests_the_drag_reflow_animation_at_once() {
     cfg["touchpad"]["swipe_fling_enabled"] = toml::Value::Boolean(false);
     cfg["touchpad"]["drag_axis_lock"] = toml::Value::Boolean(false);
     let mut h = SimHarness::with_setup(three_monitor_rig(), cfg, three_per_monitor);
-    h.engine.hot.drag_dwell_ms = 0;
     focus(&mut h, 101);
     let (mut x, mut y) = (500., 500.);
     h.engine.event(Event::Contacts(four(x, y)));
@@ -11534,7 +11495,6 @@ fn drop_box_shows_only_in_the_middle_range_and_clears_on_drop() {
 #[test]
 fn hovering_the_middle_slides_the_window_underneath_by_the_stack_peek() {
     let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
-    h.engine.hot.drag_dwell_ms = 0;
     focus(&mut h, 101);
     let zero = Rect {
         x: 0,
@@ -11543,6 +11503,7 @@ fn hovering_the_middle_slides_the_window_underneath_by_the_stack_peek() {
         h: 0,
     };
     let b = visible_rect(&h, 102, zero);
+    let held_h = h.rect(101).h;
     // Where the overlay scene draws window 102 (the preview layout, not the committed strip).
     let drawn = |h: &SimHarness| {
         h.desktop
@@ -11569,8 +11530,11 @@ fn hovering_the_middle_slides_the_window_underneath_by_the_stack_peek() {
     assert_eq!(zones(&h).len(), 1, "the drop box is showing");
     assert_eq!(
         drawn(&h),
-        Some(Rect { y: b.y - 96, ..b }), // pointer exactly mid-height counts as the far half: room is made against the arrows
-        "the window underneath makes room by the stack peek"
+        Some(Rect {
+            y: b.y - held_h / 2,
+            ..b
+        }), // pointer on the far half: room is made against the arrows by half the held window
+        "the window underneath makes room by half the held window"
     );
     h.stop_clean();
 }
@@ -11581,7 +11545,6 @@ fn hovering_the_middle_slides_the_window_underneath_by_the_stack_peek() {
 fn drop_box_first_slide_heads_toward_the_nearest_edge_and_keeps_its_start() {
     for (frac_y, toward_end) in [(0.8f64, true), (0.2, false)] {
         let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
-        h.engine.hot.drag_dwell_ms = 0;
         focus(&mut h, 101);
         let zero = Rect {
             x: 0,
@@ -11630,7 +11593,6 @@ fn drop_zone_lands_on_the_carried_side_and_moves_nothing_else() {
     ] {
         for after in [false, true] {
             let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
-            h.engine.hot.drag_dwell_ms = 0;
             let key = (1, mon.to_string());
             focus(&mut h, ids[0]);
             let zero = Rect {
@@ -11698,7 +11660,7 @@ fn drop_zone_lands_on_the_carried_side_and_moves_nothing_else() {
 }
 
 /// Owner request: on arrival over a zone (before any dwell) the existing window, or every member of a group,
-/// moves by the stack peek against the arrows to make room; nothing else moves.
+/// moves by half the held window against the arrows to make room; nothing else moves.
 #[test]
 fn arriving_over_a_zone_moves_every_group_member_against_the_arrows() {
     for after in [false, true] {
@@ -11712,6 +11674,7 @@ fn arriving_over_a_zone_moves_every_group_member_against_the_arrows() {
             h: 0,
         };
         let b = visible_rect(&h, 102, zero);
+        let held_h = h.rect(101).h;
         let drawn = |h: &SimHarness, id: isize| {
             h.desktop
                 .0
@@ -11744,7 +11707,8 @@ fn arriving_over_a_zone_moves_every_group_member_against_the_arrows() {
             drawn(&h, 102),
             drawn(&h, 103)
         );
-        let step = if after { -96 } else { 96 };
+        let half = held_h / 2;
+        let step = if after { -half } else { half };
         for (i, &id) in [102, 103].iter().enumerate() {
             let now = drawn(&h, id).unwrap();
             assert_eq!(
@@ -11765,7 +11729,6 @@ fn arriving_over_a_zone_moves_every_group_member_against_the_arrows() {
 #[test]
 fn drop_box_follows_the_window_to_the_other_monitor() {
     let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
-    h.engine.hot.drag_dwell_ms = 0;
     focus(&mut h, 101);
     let b = visible_rect(
         &h,

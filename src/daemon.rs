@@ -140,7 +140,6 @@ pub(crate) struct HotCfg {
     pub peek_enabled: bool,
     pub peek_width_px: i32,
     pub stack_peek_px: Option<i32>,
-    pub drag_dwell_ms: u64,
     pub drag_edge_scroll_percent: i32,
     pub spawn_on_cursor_monitor: bool,
     pub focus_follows_mouse: bool,
@@ -213,10 +212,6 @@ impl HotCfg {
             peek_enabled: layout["peek_enabled"].as_bool() == Some(true),
             peek_width_px: layout["peek_width_px"].as_integer().unwrap_or(48) as i32,
             stack_peek_px: layout["stack_peek_px"].as_integer().map(|v| v as i32),
-            drag_dwell_ms: layout["drag_dwell_ms"]
-                .as_integer()
-                .unwrap_or(250)
-                .clamp(0, 5000) as u64,
             drag_edge_scroll_percent: layout["drag_edge_scroll_percent"]
                 .as_integer()
                 .unwrap_or(10)
@@ -316,12 +311,7 @@ pub(crate) enum DragPhase {
     BeforeQuarter {
         target: isize,
     },
-    /// Inside neighbour middle range [1/4, 3/4), waiting for stationary `drag_dwell_ms`.
-    MiddleWaiting {
-        target: isize,
-        after: bool,
-    },
-    /// Stationary dwell elapsed: previewing neighbour shift + SVG cue.
+    /// Inside the neighbour middle range [1/4, 3/4): the space opens and the drop box shows at once.
     MiddlePreview {
         target: isize,
         after: bool,
@@ -1819,8 +1809,7 @@ impl<B: WindowBackend> Engine<B> {
             let prev_cue_start = d.cue_started_at.take();
             // The drop box: a small filled box in the target while the pointer is between 1/4 and 3/4 of it,
             // on the monitor the window is over (it moves to the next monitor when the window crosses).
-            if let DragPhase::MiddleWaiting { target, .. } | DragPhase::MiddlePreview { target, .. } =
-                d.phase
+            if let DragPhase::MiddlePreview { target, .. } = d.phase
                 && Some(dest_key.0) == self.desktop
                 && let Some(dest_strip) = self.strips.get(&dest_key)
                 && let Some(target_rect) = dest_strip
@@ -1920,13 +1909,12 @@ impl<B: WindowBackend> Engine<B> {
             let strip = preview_strips.get(key).unwrap_or(base_strip);
             for (id, mut rect) in strip.rects(stack_peek) {
                 // As soon as the pointer is over a zone, the target's column (the existing window, or every
-                // member of a group) moves by the stack-peek amount AGAINST the arrows, making room on the side
+                // member of a group) moves by half the held window AGAINST the arrows, making room on the side
                 // the arrows point to; a drop lands there (first or last, see `drop_after`). Nothing else moves.
                 if let Some(d) = self.drag.as_ref()
                     && d.moved
                     && !d.resizing
-                    && let DragPhase::MiddleWaiting { target, .. }
-                    | DragPhase::MiddlePreview { target, .. } = d.phase
+                    && let DragPhase::MiddlePreview { target, .. } = d.phase
                     && strip
                         .locate(target)
                         .is_some_and(|(c, _)| Some(c) == strip.locate(id).map(|x| x.0))
@@ -1934,11 +1922,13 @@ impl<B: WindowBackend> Engine<B> {
                         .as_ref()
                         .is_some_and(|dest| dest.0 == *desk && dest.1 == *name)
                 {
-                    let step = if d.cue_first_end {
-                        -stack_peek
+                    // Half of the held window's extent along the arrow axis: the preview of where it would land.
+                    let half = if strip.area.horizontal() {
+                        d.original.h
                     } else {
-                        stack_peek
-                    };
+                        d.original.w
+                    } / 2;
+                    let step = if d.cue_first_end { -half } else { half };
                     if strip.area.horizontal() {
                         rect.y += step;
                     } else {
@@ -3679,39 +3669,17 @@ impl<B: WindowBackend> Engine<B> {
                                 )
                             }
                         } else {
-                            // Stationary dwell detection inside middle range (1/4..3/4).
-                            // Stillness tolerance: looser than a bare 4 px (hi-DPI mice jitter) and much looser for a
-                            // trackpad, whose cursor carries the pad gain (one raw unit is several pixels).
-                            let tol = if d.pad_drag { 24 } else { 6 };
-                            let moved_far = (p.0 - d.dwell_anchor.0).abs() > tol
-                                || (p.1 - d.dwell_anchor.1).abs() > tol;
-                            if d.dwell_since.is_none() || moved_far || edge_scrolled {
-                                d.dwell_anchor = p;
-                                d.dwell_since = Some(now);
-                            }
-                            let dwell_done = !edge_scrolled
-                                && d.dwell_since.is_some_and(|since| {
-                                    now.duration_since(since)
-                                        >= Duration::from_millis(hot.drag_dwell_ms)
-                                });
-                            if dwell_done {
-                                d.dwell_since = None;
-                                // Always enter the preview first: the press-key cue shows, and only a press seen
-                                // afterwards activates group mode (review #21).
-                                d.modifier_held_at_preview =
-                                    self.backend.key_down(hot.drag_stack_modifier_vk);
-                                (
-                                    Some(tid),
-                                    DragPhase::MiddlePreview { target: tid, after },
-                                    tile_mode,
-                                )
-                            } else {
-                                (
-                                    Some(tid),
-                                    DragPhase::MiddleWaiting { target: tid, after },
-                                    tile_mode,
-                                )
-                            }
+                            // No dwell: entering the middle range previews at once (the space opens and the
+                            // drop box shows in real time). Always enter the preview first: only a press seen
+                            // afterwards activates group mode (review #21).
+                            d.dwell_since = None;
+                            d.modifier_held_at_preview =
+                                self.backend.key_down(hot.drag_stack_modifier_vk);
+                            (
+                                Some(tid),
+                                DragPhase::MiddlePreview { target: tid, after },
+                                tile_mode,
+                            )
                         }
                     }
                     planor::NeighbourBand::PastThreeQuarters { after } => {
@@ -3949,7 +3917,7 @@ impl<B: WindowBackend> Engine<B> {
             DragPhase::MiddleGroup { target, direction } => {
                 s.group_at(id, target, direction < 0);
             }
-            DragPhase::MiddleWaiting { target, .. } | DragPhase::MiddlePreview { target, .. } => {
+            DragPhase::MiddlePreview { target, .. } => {
                 // Dropped in the zone: it lands on the side it was carried to (above / below on landscape,
                 // left / right on portrait), like any normal drop.
                 s.reorder(id, target, d.drop_after);
