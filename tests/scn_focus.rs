@@ -367,6 +367,7 @@ fn stack_cycle() {
     start_at_window_0(&ws);
     press(&[ALT], RIGHT);
     expect_focus(&ws, 1, "Alt+Right to window 1 before grouping");
+    rec.checkpoint("ungrouped", &ws, false);
 
     // Alt+S groups window 1 with its left neighbour (window 0).
     press(&[ALT], KEY_S);
@@ -387,6 +388,7 @@ fn stack_cycle() {
         "Alt+S (group): expected exactly one stack member reachable (the focused one {fgw:?}), observed reachable members {reach:?}"
     );
 
+    rec.checkpoint("grouped", &ws, true);
     // Alt+Up / Alt+Down cycle the members; focus must stay in the stack with exactly one reachable.
     let mut prev = fgw.unwrap();
     let cyc = [UP, DOWN, UP, DOWN];

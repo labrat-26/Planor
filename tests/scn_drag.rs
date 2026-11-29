@@ -658,6 +658,7 @@ fn drop_on_center_stacks() {
         HOVER.as_millis(),
         describe(&ws)
     );
+    rec.checkpoint("stacked", &ws, true);
     let seen = eventually(4, || count_rgb(&cap, STACKED_RGB) > 0);
     assert!(
         seen,
@@ -765,6 +766,7 @@ fn drag_out_of_stack() {
         describe(&ws)
     );
     let active = if r[0] { 0 } else { 1 };
+    rec.checkpoint("stacked", &ws, true);
 
     // Drag the stack's active member out, dropping it on the outer 25% left edge of window 2 (Before).
     let from = grab_raised(&ws[active]).unwrap_or_else(|| {
@@ -804,6 +806,7 @@ fn drag_out_of_stack() {
             describe(&ws)
         );
     }
+    rec.checkpoint("unstacked", &ws, false);
     let focused = eventually(3, || fg_index(&ws) == Some(active));
     assert!(
         focused,
@@ -1126,6 +1129,7 @@ fn drag_out_of_vertical_group_by_pulling_down() {
         describe(&ws)
     );
     let active = if reach(&ws[0]) { 0 } else { 1 };
+    rec.checkpoint("stacked", &ws, true);
     let from = grab_raised(&ws[active]).expect("stack member caption");
     let (_, work) = mons()[0];
     let pull = (work.bottom - work.top) * 2 / 5;
@@ -1146,6 +1150,7 @@ fn drag_out_of_vertical_group_by_pulling_down() {
             describe(&ws)
         );
     }
+    rec.checkpoint("exited", &ws, false);
     drop(d);
     assert_recording_clean(&rec);
 }
