@@ -3026,7 +3026,9 @@ impl RenderState {
                         host_origin: (host.b.x, host.b.y),
                         world_holes: scratch.mine.clone(),
                         phase_ms,
-                        phase_bucket: phase_ms / 33,
+                        // One bucket per millisecond: every refresh-cadence poll draws a new frame (a 33 ms bucket capped
+                        // the animation at ~30 fps, which looked choppy).
+                        phase_bucket: phase_ms,
                     }
                 });
                 if let Some(dead_gen) = source_device_lost {
