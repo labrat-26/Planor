@@ -11492,6 +11492,53 @@ fn drop_box_shows_only_in_the_middle_range_and_clears_on_drop() {
 }
 
 /// Owner request: when the window crosses to another monitor the box leaves the first one and appears on the other.
+
+/// Owner request: dragging a window onto another must not move the one underneath while hovering.
+#[test]
+fn hovering_the_middle_of_a_window_does_not_move_it() {
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    h.engine.hot.drag_dwell_ms = 0;
+    focus(&mut h, 101);
+    let zero = Rect {
+        x: 0,
+        y: 0,
+        w: 0,
+        h: 0,
+    };
+    let b = visible_rect(&h, 102, zero);
+    // Where the overlay scene draws window 102 (the preview layout, not the committed strip).
+    let drawn = |h: &SimHarness| {
+        h.desktop
+            .0
+            .lock()
+            .unwrap()
+            .scenes
+            .last()
+            .unwrap()
+            .tiles
+            .iter()
+            .find(|t| t.0 == 102)
+            .map(|t| t.1)
+    };
+    mouse_hold(&mut h, 101, (b.x + b.w * 5 / 8, b.y + b.h / 2));
+    for _ in 0..4 {
+        h.engine.tick().unwrap();
+        h.settle_quiet();
+    }
+    assert!(matches!(
+        phase(&h),
+        Some(crate::daemon::DragPhase::MiddlePreview { .. })
+    ));
+    assert_eq!(zones(&h).len(), 1, "the drop box is showing");
+    assert_eq!(
+        drawn(&h),
+        Some(b),
+        "the window underneath is drawn where it was"
+    );
+    h.stop_clean();
+}
+
+/// Owner request: the drop box follows the window across monitors.
 #[test]
 fn drop_box_follows_the_window_to_the_other_monitor() {
     let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);

@@ -1861,26 +1861,9 @@ impl<B: WindowBackend> Engine<B> {
                 preview_strips.insert(d.key.clone(), cloned);
             }
             match d.phase {
-                DragPhase::MiddlePreview { target, after } => {
-                    if let Some(dest_s) = self.strips.get(&dest_key) {
-                        let mut cloned = dest_s.clone();
-                        if dest_key != d.key {
-                            let (min_w, min_h) = d.min_size;
-                            cloned.insert(
-                                d.id,
-                                if cloned.area.horizontal() {
-                                    min_w
-                                } else {
-                                    min_h
-                                },
-                            );
-                        }
-                        if cloned.locate(d.id).is_some() && cloned.locate(target).is_some() {
-                            cloned.reorder(d.id, target, after);
-                            preview_strips.insert(dest_key.clone(), cloned);
-                        }
-                    }
-                }
+                // Middle range: only the drop box shows; the window underneath stays exactly where it is
+                // (owner: dragging onto a window must not move it). The strip reorders on drop.
+                DragPhase::MiddlePreview { .. } => {}
                 DragPhase::MiddleGroup { target, .. } => {
                     if let Some(dest_s) = self.strips.get(&dest_key) {
                         let mut cloned = dest_s.clone();
