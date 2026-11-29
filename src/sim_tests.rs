@@ -11725,6 +11725,69 @@ fn arriving_over_a_zone_moves_every_group_member_against_the_arrows() {
         h.stop_clean();
     }
 }
+
+/// Owner request: entering group mode must not change the group's geometry; the strip only regroups on the drop.
+#[test]
+fn entering_group_mode_does_not_change_the_groups_geometry_until_the_drop() {
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    make_group(&mut h, "MON0", &[103, 102]); // 103 joins 102; 101 stays alone
+    focus(&mut h, 101);
+    let zero = Rect {
+        x: 0,
+        y: 0,
+        w: 0,
+        h: 0,
+    };
+    let b = visible_rect(&h, 102, zero);
+    let tiles = |h: &SimHarness| {
+        let mut t = h
+            .desktop
+            .0
+            .lock()
+            .unwrap()
+            .scenes
+            .last()
+            .unwrap()
+            .tiles
+            .clone();
+        t.sort_by_key(|x| x.0);
+        t
+    };
+    mouse_hold(&mut h, 101, (b.x + b.w * 5 / 8, b.y + b.h / 2));
+    for _ in 0..3 {
+        h.engine.tick().unwrap();
+        h.settle_quiet();
+    }
+    assert!(matches!(
+        phase(&h),
+        Some(crate::daemon::DragPhase::MiddlePreview { .. })
+    ));
+    let preview = tiles(&h);
+    // Press the group modifier: group mode, still nothing regrouped.
+    h.desktop.0.lock().unwrap().keys_down.insert(0x10);
+    for _ in 0..3 {
+        h.engine.tick().unwrap();
+        h.settle_quiet();
+    }
+    assert!(matches!(
+        phase(&h),
+        Some(crate::daemon::DragPhase::MiddleGroup { .. })
+    ));
+    assert_eq!(
+        tiles(&h),
+        preview,
+        "group mode leaves every tile where the preview had it"
+    );
+    let col = |h: &SimHarness, id| {
+        let s = &h.engine.strips[&(1, "MON0".to_string())];
+        s.columns[s.locate(id).unwrap().0].members.clone()
+    };
+    assert!(!col(&h, 102).contains(&101), "not grouped before the drop");
+    h.desktop.0.lock().unwrap().keys_down.remove(&0x01);
+    drop_now(&mut h, 101);
+    assert!(col(&h, 102).contains(&101), "the drop groups it");
+    h.stop_clean();
+}
 /// Owner request: the drop box follows the window across monitors.
 #[test]
 fn drop_box_follows_the_window_to_the_other_monitor() {

@@ -1874,30 +1874,10 @@ impl<B: WindowBackend> Engine<B> {
                 preview_strips.insert(d.key.clone(), cloned);
             }
             match d.phase {
-                // Middle range: only the drop box shows; the window underneath stays exactly where it is
+                // Middle range and group mode: no preview strip. The group keeps its geometry (no regrouping, no
+                // resizing, no new peeks) until the drop actually groups the window; only the gap below shows.
                 // (owner: dragging onto a window must not move it). The strip reorders on drop.
-                DragPhase::MiddlePreview { .. } => {}
-                DragPhase::MiddleGroup { target, .. } => {
-                    if let Some(dest_s) = self.strips.get(&dest_key) {
-                        let mut cloned = dest_s.clone();
-                        if dest_key != d.key {
-                            let (min_w, min_h) = d.min_size;
-                            cloned.insert(
-                                d.id,
-                                if cloned.area.horizontal() {
-                                    min_w
-                                } else {
-                                    min_h
-                                },
-                            );
-                        }
-                        if cloned.locate(d.id).is_some() && cloned.locate(target).is_some() {
-                            let leading = matches!(d.phase, DragPhase::MiddleGroup { direction, .. } if direction < 0);
-                            cloned.group_at(d.id, target, leading);
-                            preview_strips.insert(dest_key.clone(), cloned);
-                        }
-                    }
-                }
+                DragPhase::MiddlePreview { .. } | DragPhase::MiddleGroup { .. } => {}
                 _ => (),
             }
         }
@@ -1914,7 +1894,8 @@ impl<B: WindowBackend> Engine<B> {
                 if let Some(d) = self.drag.as_ref()
                     && d.moved
                     && !d.resizing
-                    && let DragPhase::MiddlePreview { target, .. } = d.phase
+                    && let DragPhase::MiddlePreview { target, .. }
+                    | DragPhase::MiddleGroup { target, .. } = d.phase
                     && strip
                         .locate(target)
                         .is_some_and(|(c, _)| Some(c) == strip.locate(id).map(|x| x.0))
