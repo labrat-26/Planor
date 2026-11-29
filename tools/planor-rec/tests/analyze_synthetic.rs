@@ -337,6 +337,60 @@ fn analyzes_a_synthetic_expect_recording_end_to_end() {
             .unwrap_or("")
             .contains("no visual-contract segment")
     }));
+
+    // ---- layers, overlays and predicates: z-order and "hidden under another layer" defects.
+    let write_segment = |extra: Value| {
+        let mut seg = serde_json::json!({
+            "background": [0, 0, 90],
+            "masks": [[38, 28, 124, 94], [58, 163, 44, 6]],
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            seg[k] = v.clone();
+        }
+        std::fs::write(
+            dir.join("contract.json"),
+            serde_json::json!({"monitors": {"0": [seg]}}).to_string(),
+        )
+        .unwrap();
+    };
+    let has_fail = |detail: &str| {
+        exact(&report_of(&dir))
+            .iter()
+            .any(|c| c["verdict"] == "fail" && c["detail"].as_str().unwrap_or("").contains(detail))
+    };
+    let free = [200, 100, 60, 40]; // pure wallpaper in the captured frames
+    // A translucent overlay the video does not contain: missing overlay fails.
+    write_segment(serde_json::json!({"layers": [
+        {"kind": "overlay", "rect": free, "rgb": [255, 0, 0], "alpha": 0.5}]}));
+    planor_rec::analyze::run(&dir, None).expect_err("missing overlay must fail");
+    assert!(has_fail("expected pixel(s) differ"));
+    // alpha 0 blends to the layer below: nothing visible is expected, so it passes.
+    write_segment(serde_json::json!({"layers": [
+        {"kind": "overlay", "rect": free, "rgb": [255, 0, 0], "alpha": 0.0}]}));
+    planor_rec::analyze::run(&dir, None).expect("alpha 0 overlay equals the layer below");
+    // A solid layer expected on top of the wallpaper strip, where the video shows the bare
+    // taskbar-edge pixels: an expected layer that is not on screen must fail.
+    // (drawn above it) contradicts the layer order.
+    write_segment(serde_json::json!({"masks": [[38, 28, 124, 94]], "layers": [
+        {"kind": "solid", "rect": [58, 163, 44, 6], "rgb": [255, 255, 255]}]}));
+    planor_rec::analyze::run(&dir, None).expect_err("a layer that is not on screen must fail");
+    // must_differ: the bare target colour must not remain visible in the zone region.
+    write_segment(serde_json::json!({"must_differ": [
+        {"rect": free, "rgb": [0, 0, 90], "tolerance": 0}]}));
+    planor_rec::analyze::run(&dir, None).expect_err("bare target colour must fail must_differ");
+    assert!(has_fail("must_differ"));
+    // must_contain: enough pixels of a colour in a region.
+    write_segment(serde_json::json!({"must_contain": [
+        {"rect": free, "rgb": [0, 0, 90], "tolerance": 0, "min_pixels": 2400}]}));
+    planor_rec::analyze::run(&dir, None).expect("2400 wallpaper pixels are present");
+    write_segment(serde_json::json!({"must_contain": [
+        {"rect": free, "rgb": [168, 85, 247], "tolerance": 12, "min_pixels": 1}]}));
+    planor_rec::analyze::run(&dir, None).expect_err("zone colour absent must fail must_contain");
+    assert!(has_fail("must_contain"));
+    // A hover interval is a real segment, and predicates run inside a mask_all segment too.
+    write_segment(serde_json::json!({"mask_all": true, "must_contain": [
+        {"rect": free, "rgb": [168, 85, 247], "tolerance": 12, "min_pixels": 1}]}));
+    planor_rec::analyze::run(&dir, None).expect_err("predicates run even when pixels are masked");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

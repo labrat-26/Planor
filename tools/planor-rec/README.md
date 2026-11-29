@@ -68,6 +68,32 @@ unknown marker, a skipped/dropped/lost frame, a misplaced element, a wrong colou
 pixel in the unmasked area fails. `masks` and `mask_all` are explicit exclusions (shadows, borders,
 animation frames) that the test author owns; everything unmasked is certified exactly.
 
+**Layers, z-order and overlays.** A segment is rendered bottom to top: `background`, `elements`, then
+`layers` (later = above). Expectations must come from Planor's own scene (the test's sentinel rects,
+`planor state --json`, the `SCENE`/cue rects), never from captured frames.
+
+```json
+{"from_mark": "hover-start", "to_mark": "hover-end", "background": [0,0,90],
+ "elements": [{"rect": [40,30,120,90], "rgb": [255,0,255]}],
+ "layers": [
+   {"kind": "overlay", "rect": [40,30,120,90], "rgb": [168,85,247], "alpha": 0.45, "tolerance": 3},
+   {"kind": "solid",   "rect": [300,30,120,90], "rgb": [0,255,255]}
+ ],
+ "must_contain": [{"rect": [40,30,120,90], "rgb": [168,85,247], "tolerance": 40, "min_pixels": 3000}],
+ "must_differ":  [{"rect": [40,30,120,90], "rgb": [255,0,255], "tolerance": 0}],
+ "masks": [[0,0,0,0]]}
+```
+
+- `kind: "overlay"` blends `rgb` with the layer expected below at `alpha` (0..1) and compares each
+  channel within `tolerance` (default 2). Where nothing is predicted below, it is not compared.
+- `kind: "solid"` (default) is an opaque layer compared exactly; a layer expected above another
+  must be visible, so a window composited over it fails.
+- `must_contain` needs at least `min_pixels` pixels within `tolerance` of `rgb` in `rect`
+  ("zone visible over the target"). `must_differ` fails if any pixel in `rect` is within
+  `tolerance` of `rgb` ("the bare target colour must not show").
+- `must_contain`/`must_differ` also run in `mask_all` segments, so a hover/drag interval is a real
+  segment, not an exclusion. Frame pacing is skipped with `strict_ignore_pacing = true`.
+
 ### Recording
 
 ```powershell
