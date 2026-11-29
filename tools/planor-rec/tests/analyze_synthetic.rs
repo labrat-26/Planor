@@ -69,13 +69,13 @@ fn analyzes_a_synthetic_expect_recording_end_to_end() {
             "pipe:0",
             "-an",
             "-c:v",
-            "libx264",
+            "libx264rgb",
             "-preset",
             "veryfast",
             "-crf",
-            "16",
+            "0",
             "-pix_fmt",
-            "yuv420p",
+            "rgb24",
             "-r",
             "60",
         ])
@@ -147,10 +147,12 @@ fn analyzes_a_synthetic_expect_recording_end_to_end() {
         }],
         taskbars: vec![Rect::new(0, 160, W, 20)],
         mic: false,
+        video_lossless: true,
         mic_device: None,
         qpc_end_us: Some(start_us + FRAMES as i64 * period_us),
         utc_end: Some(util::iso_utc(utc + 200)),
         frames: vec![FRAMES as u64],
+        stop_reason: Some("stop requested (pipe or hotkey)".into()),
         ..Meta::default()
     };
     util::write_json(&dir.join("meta.json"), &meta).unwrap();
@@ -214,6 +216,127 @@ fn analyzes_a_synthetic_expect_recording_end_to_end() {
         "{md}"
     );
 
+    // Strict mode needs an independent golden frame for each decoded frame.
+    let expected_dir = dir.join("expected/monitor-0");
+    std::fs::create_dir_all(&expected_dir).unwrap();
+    for frame in 0..FRAMES {
+        planor_rec::image::write_png(&expected_dir.join(format!("frame-{frame:06}.png")), &base)
+            .unwrap();
+    }
+    std::fs::write(
+        dir.join("planor-rec.toml"),
+        "strict_frames = true\nposition_tolerance_px = 0\n",
+    )
+    .unwrap();
+    planor_rec::analyze::run(&dir, None).expect("strict analysis with complete goldens");
+    let strict: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("report.json")).unwrap()).unwrap();
+    let exact = strict["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["kind"] == "exact_pixels")
+        .collect::<Vec<_>>();
+    assert_eq!(exact.len(), FRAMES, "one exact check per captured frame");
+    assert_eq!(
+        strict["summary"]["fail"], 0,
+        "exact full-frame match must supersede heuristic border findings"
+    );
+    assert!(exact.iter().all(|c| c["verdict"] == "pass"), "{exact:#?}");
+
+    // A complete pixel match is not enough when capture metadata omits a frame.
+    let mut incomplete_meta = meta.clone();
+    incomplete_meta.frames[0] -= 1;
+    util::write_json(&dir.join("meta.json"), &incomplete_meta).unwrap();
+    planor_rec::analyze::run(&dir, None)
+        .expect_err("inconsistent frame count must fail strict analysis");
+    let incomplete: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("report.json")).unwrap()).unwrap();
+    assert!(
+        incomplete["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["kind"] == "frame_coverage" && c["verdict"] == "fail")
+    );
+    util::write_json(&dir.join("meta.json"), &meta).unwrap();
+    let mut altered = base.clone();
+    altered.fill(Rect::new(1, 1, 1, 1), [1, 0, 90]);
+    planor_rec::image::write_png(&expected_dir.join("frame-000005.png"), &altered).unwrap();
+    planor_rec::analyze::run(&dir, None)
+        .expect_err("one mismatched pixel must fail strict analysis");
+    let mismatch: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("report.json")).unwrap()).unwrap();
+    assert!(
+        mismatch["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["kind"] == "exact_pixels"
+                && c["frame_index"] == 5
+                && c["verdict"] == "fail")
+    );
+
+    std::fs::remove_file(expected_dir.join("frame-000006.png")).unwrap();
+    let err = planor_rec::analyze::run(&dir, None)
+        .expect_err("a missing middle golden must fail before decoding");
+    assert!(err.to_string().contains("frame-000006.png"), "{err}");
+
+    std::fs::remove_file(expected_dir.join("frame-000000.png")).unwrap();
+    let err = planor_rec::analyze::run(&dir, None)
+        .expect_err("missing first golden must fail before decoding");
+    assert!(err.to_string().contains("frame-000000.png"), "{err}");
+
+    // ---- visual contract: no golden PNGs; element/placement/anomaly/coverage verdicts per frame.
+    let contract = |mask: [i32; 4], to_ms: Option<i64>| {
+        let mut seg = serde_json::json!({
+            "background": [0, 0, 90],
+            "masks": [mask, [58, 163, 44, 6]],
+        });
+        if let Some(ms) = to_ms {
+            seg["to_ms"] = serde_json::json!(ms);
+        }
+        std::fs::write(
+            dir.join("contract.json"),
+            serde_json::json!({"monitors": {"0": [seg]}}).to_string(),
+        )
+        .unwrap();
+    };
+    let report_of = |dir: &std::path::Path| -> Value {
+        serde_json::from_str(&std::fs::read_to_string(dir.join("report.json")).unwrap()).unwrap()
+    };
+    // Correct placement (window + 2 px border masked): every frame passes.
+    contract([38, 28, 124, 94], None);
+    planor_rec::analyze::run(&dir, None).expect("contract with correct placement passes");
+    let ok = report_of(&dir);
+    let exact = |r: &Value| {
+        r["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["kind"] == "exact_pixels")
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(exact(&ok).len(), FRAMES);
+    assert!(exact(&ok).iter().all(|c| c["verdict"] == "pass"));
+    // The program drew the window 5 px away from where the contract places it: placement anomaly.
+    contract([43, 28, 124, 94], None);
+    planor_rec::analyze::run(&dir, None).expect_err("misplaced window must fail");
+    assert!(
+        exact(&report_of(&dir))
+            .iter()
+            .any(|c| c["verdict"] == "fail")
+    );
+    // Frames outside every contract segment (a skipped/uncovered stretch) fail.
+    contract([38, 28, 124, 94], Some(100));
+    planor_rec::analyze::run(&dir, None).expect_err("uncovered frames must fail");
+    assert!(exact(&report_of(&dir)).iter().any(|c| {
+        c["detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("no visual-contract segment")
+    }));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

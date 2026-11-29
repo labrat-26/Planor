@@ -59,6 +59,11 @@ pub struct Config {
     pub settle_margin_ms: u64,
     /// Planor's inter-tile gap (`layout.gap_px`), used to recognise a gap strip between tiles.
     pub gap_px: i32,
+    /// Compare every captured frame against an independent, full-frame RGB PNG; fail on incomplete capture.
+    pub strict_frames: bool,
+    /// Optional directory containing monitor-N/frame-XXXXXX.png golden frames.
+    /// Relative paths are resolved from the recording directory.
+    pub expected_frames_dir: Option<std::path::PathBuf>,
 }
 
 impl Default for Config {
@@ -74,6 +79,8 @@ impl Default for Config {
             border_colour_tolerance: d_border_rgb(),
             settle_margin_ms: d_settle(),
             gap_px: d_gap(),
+            strict_frames: false,
+            expected_frames_dir: None,
         }
     }
 }
@@ -98,6 +105,25 @@ impl Config {
             }
         }
         (Config::default(), None)
+    }
+
+    /// Fail closed instead of silently falling back when an analyzer config is unreadable or invalid.
+    pub fn load_checked(dir: &Path) -> Result<(Self, Option<std::path::PathBuf>), String> {
+        for candidate in [
+            dir.join("planor-rec.toml"),
+            Path::new("planor-rec.toml").to_path_buf(),
+        ] {
+            let text = match std::fs::read_to_string(&candidate) {
+                Ok(text) => text,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(format!("reading {}: {err}", candidate.display())),
+            };
+            let mut cfg: Config = toml::from_str(&text)
+                .map_err(|err| format!("parsing {}: {err}", candidate.display()))?;
+            cfg.validate();
+            return Ok((cfg, Some(candidate)));
+        }
+        Ok((Config::default(), None))
     }
 
     fn validate(&mut self) {
@@ -136,6 +162,15 @@ mod tests {
         assert_eq!(c.frame_gap_ms, 100);
         assert_eq!(c.edge_search_px, 24);
         assert_eq!(c.gap_px, 6);
+    }
+    #[test]
+    fn invalid_analyzer_config_fails_instead_of_downgrading() {
+        let dir =
+            std::env::temp_dir().join(format!("planor-config-invalid-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("planor-rec.toml"), "strict_frames = nope\n").unwrap();
+        assert!(Config::load_checked(&dir).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

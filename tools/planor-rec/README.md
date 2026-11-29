@@ -27,7 +27,7 @@ recorder's dropout handling is tested with a fake duplicator, clock and encoder 
 
 ```text
 planor-rec record --out <dir> [--mic] [--mic-device <name>] [--monitors all|N] [--fps N]
-                  [--max-size-mb N] [--max-minutes M] [--preset ultrafast] [--encoder-threads 3]
+                  [--max-size-mb N] [--max-minutes M] [--preset ultrafast] [--encoder-threads 3] [--lossless]
                   [--trace <planor trace.log>] [--mark <text>] [--pipe <name>] [--no-hotkeys]
 planor-rec stop   [--pipe <name>]
 planor-rec mark   [--pipe <name>] [text]
@@ -36,6 +36,37 @@ planor-rec review-pack <dir> [--max-images 12] [--include-unmeasurable]
 planor-rec prune <dir-of-recordings> --keep N [--dry-run]
 planor-rec probe <dir> --monitor N --rect x,y,w,h --from-ms A --to-ms B [--row Y]
 ```
+
+Strict pixel verification (opt-in): record with `--lossless`, then put `strict_frames = true` in
+`<dir>/planor-rec.toml` before `analyze`. Supply a test-authored PNG for every captured frame
+on every monitor at `<dir>/expected/monitor-N/frame-000000.png` (zero-based frame index,
+recorder monitor index `N`). RGB PNGs compare the entire frame. RGBA PNGs compare every pixel
+with alpha 255 exactly; alpha 0 explicitly excludes a pixel outside the visual contract. Partial
+alpha and fully transparent frames fail. A masked pass certifies **only** opaque expected pixels,
+not the whole desktop. Missing goldens, lost/dropped frames, timeline gaps, topology changes, and
+incomplete or limit-stopped recordings fail closed. Goldens must be independent of the captured
+video: copying frames into `expected/` would only verify the copy, not the application.
+
+Set `expected_frames_dir = 'C:/path/to/goldens'` to use an external golden root; test guards
+accept the equivalent `PLANOR_EXPECTED_FRAMES_DIR` environment variable. The root contains
+`monitor-N/frame-000000.png` subpaths.
+
+**Visual contract (no PNGs needed).** Put `contract.json` in the recording directory; strict mode then renders
+each frame's expected image itself and compares every opaque pixel exactly:
+
+```json
+{"monitors": {"0": [
+  {"from_mark": "start", "to_mark": "step-1", "background": [0,0,90],
+   "elements": [{"rect": [40,30,120,90], "rgb": [255,0,255]}],
+   "masks": [[38,28,124,94]]},
+  {"from_ms": 3000, "to_ms": 3400, "mask_all": true}
+]}}
+```
+
+Rects are monitor-local. Segments must not overlap; any captured frame outside every segment, any
+unknown marker, a skipped/dropped/lost frame, a misplaced element, a wrong colour or an unexpected
+pixel in the unmasked area fails. `masks` and `mask_all` are explicit exclusions (shadows, borders,
+animation frames) that the test author owns; everything unmasked is certified exactly.
 
 ### Recording
 

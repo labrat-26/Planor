@@ -890,6 +890,10 @@ fn recording_enabled() -> bool {
     std::env::var("PLANOR_RECORD").as_deref() == Ok("1")
 }
 
+fn strict_recording_enabled() -> bool {
+    recording_enabled() && std::env::var("PLANOR_STRICT_FRAMES").as_deref() == Ok("1")
+}
+
 fn replace_section_flag(base: &str, section: &str, from: &str, to: &str) -> String {
     let header = format!("[{section}]");
     let Some(start) = base.find(&header) else {
@@ -1090,14 +1094,27 @@ impl Recording {
         let dir = std::env::temp_dir().join(format!("planor-rec-{safe}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
+        let strict = strict_recording_enabled();
+        if strict {
+            let mut config = String::from("strict_frames = true\nposition_tolerance_px = 0\n");
+            if let Some(expected) = std::env::var_os("PLANOR_EXPECTED_FRAMES_DIR") {
+                let quoted = toml::Value::String(PathBuf::from(expected).display().to_string()).to_string();
+                config.push_str(&format!("expected_frames_dir = {quoted}\n"));
+            }
+            fs::write(dir.join("planor-rec.toml"), config).unwrap();
+        }
         let pipe = format!("t{}-{safe}", std::process::id());
         let trace = daemon_trace_path(daemon_label);
         let log = fs::File::create(dir.join("recorder.log")).unwrap();
-        let child = Command::new(&exe)
-            .args(["record", "--out"])
+        let mut command = Command::new(&exe);
+        command.args(["record", "--out"])
             .arg(&dir)
             .args(["--pipe", &pipe, "--no-hotkeys", "--mark", &safe, "--max-minutes", "10", "--trace"])
-            .arg(&trace)
+            .arg(&trace);
+        if strict {
+            command.arg("--lossless");
+        }
+        let child = command
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
             .stderr(log)

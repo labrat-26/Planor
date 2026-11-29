@@ -57,6 +57,9 @@ enum Command {
         /// motion on this machine (it drops frames); veryfast makes files about half the size.
         #[arg(long, default_value = "ultrafast")]
         preset: String,
+        /// Use lossless RGB H.264 instead of lossy YUV for exact pixel checks.
+        #[arg(long)]
+        lossless: bool,
         /// Threads per FFmpeg encoder (0 = x264 decides: about one per core and much more memory).
         #[arg(long, default_value_t = 3)]
         encoder_threads: u32,
@@ -241,6 +244,7 @@ fn main() {
             max_size_mb,
             max_minutes,
             preset,
+            lossless,
             encoder_threads,
         } => record::run(record::RecordArgs {
             out,
@@ -255,6 +259,7 @@ fn main() {
             max_size_mb,
             max_minutes,
             preset,
+            lossless,
             encoder_threads,
         }),
         Command::Stop { pipe } => pipe::send("stop", pipe.as_deref())

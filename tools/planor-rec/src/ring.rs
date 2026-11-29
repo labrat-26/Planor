@@ -823,6 +823,7 @@ impl RingCoordinator {
             utc_start: util::iso_utc(unix_ms()),
             utc_start_unix_ms: unix_ms(),
             fps: self.fps,
+            video_lossless: false,
             monitors: self.all_monitors.clone(),
             taskbars: self.taskbars.clone(),
             mic: false,
