@@ -27,7 +27,7 @@ recorder's dropout handling is tested with a fake duplicator, clock and encoder 
 
 ```text
 planor-rec record --out <dir> [--mic] [--mic-device <name>] [--monitors all|N] [--fps N]
-                  [--max-size-mb N] [--max-minutes M] [--preset ultrafast] [--encoder-threads 3]
+                  [--max-size-mb N] [--max-minutes M] [--preset ultrafast] [--encoder-threads 3] [--lossless]
                   [--trace <planor trace.log>] [--mark <text>] [--pipe <name>] [--no-hotkeys]
 planor-rec stop   [--pipe <name>]
 planor-rec mark   [--pipe <name>] [text]
@@ -36,6 +36,20 @@ planor-rec review-pack <dir> [--max-images 12] [--include-unmeasurable]
 planor-rec prune <dir-of-recordings> --keep N [--dry-run]
 planor-rec probe <dir> --monitor N --rect x,y,w,h --from-ms A --to-ms B [--row Y]
 ```
+
+Strict pixel verification (opt-in): record with `--lossless`, then put `strict_frames = true` in
+`<dir>/planor-rec.toml` before `analyze`. Supply a test-authored **RGB PNG for every captured
+frame on every monitor** at `<dir>/expected/monitor-N/frame-000000.png` (zero-based frame index,
+recorder monitor index `N`). The analyzer compares every decoded pixel exactly, with no colour or
+position tolerance. Missing golden frames, lost captures, timeline gaps, incomplete or limit-stopped recordings,
+missing EXPECT rectangles, animation frames without per-frame geometry, and unmeasurable geometry
+all fail closed. Goldens must be produced independently from deterministic expected visuals;
+copying captured frames into `expected/` would only verify the copy, not the application. Normal
+outline/interior/border checks remain additional diagnostics.
+
+Set `expected_frames_dir = 'C:/path/to/goldens'` to use an external golden root; test guards
+accept the equivalent `PLANOR_EXPECTED_FRAMES_DIR` environment variable. The root contains
+`monitor-N/frame-000000.png` subpaths.
 
 ### Recording
 

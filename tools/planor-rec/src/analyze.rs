@@ -1174,7 +1174,7 @@ impl<'a> Runner<'a> {
 
     /// A position sample is due: run it now when the tile has arrived, otherwise hold it until it has.
     fn position_job(&mut self, img: &Image, exp_idx: usize, t_us: i64, frame: usize) {
-        if !self.arrived(exp_idx, t_us) {
+        if !self.cfg.strict_frames && !self.arrived(exp_idx, t_us) {
             if !self.deferred.contains(&exp_idx) {
                 self.deferred.push(exp_idx);
             }
@@ -1297,6 +1297,8 @@ impl<'a> Runner<'a> {
                 f.hwnd,
                 f.expected.map(|r| r.to_array())
             )
+        } else if f.kind == "exact_pixels" || f.kind == "frame_coverage" {
+            format!("{}|{:?}|{}", f.kind, f.frame, f.verdict.as_str())
         } else {
             format!(
                 "{}|{:?}|{}|{}",
@@ -1309,7 +1311,7 @@ impl<'a> Runner<'a> {
         if f.verdict != Verdict::Pass && self.dedupe.insert(key, ()).is_some() {
             return;
         }
-        if self.checks.len() >= 6000 {
+        if !self.cfg.strict_frames && self.checks.len() >= 6000 {
             return;
         }
         let id = *self.next_id;
@@ -1460,6 +1462,13 @@ impl<'a> Runner<'a> {
             self.cfg.position_tolerance_px,
             fit.score,
         );
+        if self.cfg.strict_frames && fit.sides.iter().any(|&measured| !measured) {
+            verdict = Verdict::Unmeasurable;
+            detail = format!(
+                "not all four rectangle sides were measured: {:?}",
+                fit.sides
+            );
+        }
         if parked {
             if verdict == Verdict::Fail {
                 // A parked window's stand-in may be occluded or drawn elsewhere; a mismatch is not
@@ -1517,7 +1526,7 @@ impl<'a> Runner<'a> {
         }
         // A window that has not been placed yet shows the desktop where its interior will be: that is the
         // lag (or startup latency) finding, not a window that "may not be painting".
-        if !self.arrived(exp_idx, t_us) {
+        if !self.cfg.strict_frames && !self.arrived(exp_idx, t_us) {
             self.interior_run.remove(&exp.hwnd);
             return;
         }
@@ -1612,7 +1621,7 @@ impl<'a> Runner<'a> {
             return;
         }
         // Nor is a window that has not arrived yet (the first scene after the daemon start) on its outline.
-        if !self.all_arrived(t_us) {
+        if !self.cfg.strict_frames && !self.all_arrived(t_us) {
             return;
         }
         self.sample_environment(img, t_us, frame);
@@ -1624,6 +1633,23 @@ impl<'a> Runner<'a> {
             24,
         );
         if boxes.is_empty() {
+            if self.cfg.strict_frames {
+                self.report(
+                    Finding {
+                        kind: "border_coverage",
+                        verdict: Verdict::Unmeasurable,
+                        hwnd: None,
+                        t_us,
+                        frame: Some(frame),
+                        expected: None,
+                        reported: None,
+                        measured: None,
+                        detail: "no border-colour pixels found for an expected settled tile".into(),
+                        crop: None,
+                    },
+                    Some(img),
+                );
+            }
             return;
         }
         let expected: Vec<Rect> = active_expectations(self.exps, t_us)
@@ -2045,43 +2071,64 @@ fn build_jobs(
     // The lag track that follows each expectation's arrival (None: it was already in place, nothing to wait for).
     let mut exp_track: Vec<Option<usize>> = vec![None; exps.len()];
 
-    for (ei, e) in exps.iter().enumerate() {
-        if e.settle_us >= end_us || e.hidden || e.kind == "parked" {
-            continue;
+    if cfg.strict_frames {
+        for (frame, &t) in times.iter().enumerate() {
+            let mut active = false;
+            for (ei, e) in exps.iter().enumerate() {
+                if e.hidden || e.kind == "parked" || t < e.settle_us || t >= e.end_us {
+                    continue;
+                }
+                active = true;
+                jobs.entry(frame)
+                    .or_default()
+                    .push(Job::Position { exp: ei, t_us: t });
+                jobs.entry(frame)
+                    .or_default()
+                    .push(Job::Interior { exp: ei, t_us: t });
+            }
+            if active {
+                jobs.entry(frame).or_default().push(Job::Border { t_us: t });
+            }
         }
-        // Three position samples after the animation has settled.
-        let mut t = e.settle_us + 80_000;
+    } else {
+        for (ei, e) in exps.iter().enumerate() {
+            if e.settle_us >= end_us || e.hidden || e.kind == "parked" {
+                continue;
+            }
+            // Three position samples after the animation has settled.
+            let mut t = e.settle_us + 80_000;
+            let mut n = 0;
+            while t < e.end_us && n < 3 {
+                push_job(&mut jobs, times, t, Job::Position { exp: ei, t_us: t });
+                t += 400_000;
+                n += 1;
+            }
+            // Interior sampling every 150 ms, capped, to catch black/flat for > 300 ms.
+            let mut t = e.settle_us;
+            // The startup scene may take up to STARTUP_LATENCY_MS to arrive; sample past that so the interior is
+            // still looked at after the window is in place.
+            let extra = if e.startup { STARTUP_WATCH_US } else { 0 };
+            let limit = e.end_us.min(e.t_us + 2_500_000 + extra);
+            let mut n = 0;
+            while t < limit && n < 18 + (extra / 150_000) as usize {
+                push_job(&mut jobs, times, t, Job::Interior { exp: ei, t_us: t });
+                t += 150_000;
+                n += 1;
+            }
+        }
+
+        // Border colour checks: a global scan every 400 ms while anything is expected.
+        let start = exps
+            .first()
+            .map(|e| e.settle_us)
+            .unwrap_or_else(|| times.first().copied().unwrap_or(0));
+        let mut t = start;
         let mut n = 0;
-        while t < e.end_us && n < 3 {
-            push_job(&mut jobs, times, t, Job::Position { exp: ei, t_us: t });
+        while t < end_us && n < 240 {
+            push_job(&mut jobs, times, t, Job::Border { t_us: t });
             t += 400_000;
             n += 1;
         }
-        // Interior sampling every 150 ms, capped, to catch black/flat for > 300 ms.
-        let mut t = e.settle_us;
-        // The startup scene may take up to STARTUP_LATENCY_MS to arrive; sample past that so the interior is
-        // still looked at after the window is in place.
-        let extra = if e.startup { STARTUP_WATCH_US } else { 0 };
-        let limit = e.end_us.min(e.t_us + 2_500_000 + extra);
-        let mut n = 0;
-        while t < limit && n < 18 + (extra / 150_000) as usize {
-            push_job(&mut jobs, times, t, Job::Interior { exp: ei, t_us: t });
-            t += 150_000;
-            n += 1;
-        }
-    }
-
-    // Border colour checks: a global scan every 400 ms while anything is expected.
-    let start = exps
-        .first()
-        .map(|e| e.settle_us)
-        .unwrap_or_else(|| times.first().copied().unwrap_or(0));
-    let mut t = start;
-    let mut n = 0;
-    while t < end_us && n < 240 {
-        push_job(&mut jobs, times, t, Job::Border { t_us: t });
-        t += 400_000;
-        n += 1;
     }
 
     // Lag from EXPECT changes: the window should be at the new rect after its animation.
@@ -2172,6 +2219,35 @@ fn build_jobs(
     (jobs, lag, exp_track)
 }
 
+/// Compare decoded RGB pixels with a test-authored expected frame. Alpha is not a screen pixel.
+fn exact_rgb_mismatch(
+    expected: &Image,
+    actual: &Image,
+) -> Result<(usize, Option<(i32, i32)>), String> {
+    if (expected.w, expected.h) != (actual.w, actual.h) {
+        return Err(format!(
+            "expected image is {}x{}, captured frame is {}x{}",
+            expected.w, expected.h, actual.w, actual.h
+        ));
+    }
+    let mut count = 0;
+    let mut first = None;
+    for (index, (want, got)) in expected
+        .bgra
+        .chunks_exact(4)
+        .zip(actual.bgra.chunks_exact(4))
+        .enumerate()
+    {
+        if want[..3] != got[..3] {
+            count += 1;
+            if first.is_none() {
+                first = Some(((index as i32) % actual.w, (index as i32) / actual.w));
+            }
+        }
+    }
+    Ok((count, first))
+}
+
 fn decode_frames(
     path: &Path,
     w: i32,
@@ -2215,6 +2291,12 @@ fn decode_frames(
     if count == 0 {
         return util::anyhow_lite::err(format!(
             "FFmpeg decoded no frames from {} ({status:?})",
+            path.display()
+        ));
+    }
+    if keep_going && !status.as_ref().is_ok_and(|exit| exit.success()) {
+        return util::anyhow_lite::err(format!(
+            "FFmpeg failed while decoding {}: {status:?}",
             path.display()
         ));
     }
@@ -2334,6 +2416,16 @@ fn analyze_monitor(
     let video = rec.dir.join(format!("video-{}.mp4", monitor.index));
     let width = monitor.rect.w.max(1);
     let height = monitor.rect.h.max(1);
+    let expected_root = rec.config.expected_frames_dir.as_ref().map_or_else(
+        || rec.dir.join("expected"),
+        |path| {
+            if path.is_absolute() {
+                path.clone()
+            } else {
+                rec.dir.join(path)
+            }
+        },
+    );
     let mut frame_no = 0usize;
     let decoded = decode_frames(&video, width, height, |img| {
         if frame_no >= times.len() {
@@ -2343,9 +2435,71 @@ fn analyze_monitor(
         // No live capture (or a monitor that is no longer where `meta.json` says): the picture
         // proves nothing, so no check runs on it.
         if rows[frame_no].state == FrameState::Lost || skip_from.is_some_and(|s| frame_no >= s) {
+            if rec.config.strict_frames {
+                runner.report(
+                    Finding {
+                        kind: "frame_coverage",
+                        verdict: Verdict::Fail,
+                        hwnd: None,
+                        t_us,
+                        frame: Some(frame_no),
+                        expected: None,
+                        reported: None,
+                        measured: None,
+                        detail:
+                            "capture lost or monitor geometry changed; frame cannot be verified"
+                                .into(),
+                        crop: None,
+                    },
+                    None,
+                );
+            }
             runner.on_lost_frame();
             frame_no += 1;
             return true;
+        }
+        if rec.config.strict_frames {
+            let expected_path =
+                expected_root.join(format!("monitor-{}/frame-{frame_no:06}.png", monitor.index));
+            let (verdict, detail, crop) = match image::read_png(&expected_path) {
+                Ok(expected) => match exact_rgb_mismatch(&expected, img) {
+                    Ok((0, _)) => (
+                        Verdict::Pass,
+                        "all RGB pixels match the expected frame".into(),
+                        None,
+                    ),
+                    Ok((count, first)) => (
+                        Verdict::Fail,
+                        format!("{count} RGB pixel(s) differ; first mismatch at {first:?}"),
+                        first.map(|(x, y)| Rect::new(x, y, 1, 1)),
+                    ),
+                    Err(detail) => (Verdict::Fail, detail, None),
+                },
+                Err(err) => (
+                    Verdict::Fail,
+                    format!(
+                        "expected frame {} is unavailable: {err}",
+                        expected_path.display()
+                    ),
+                    None,
+                ),
+            };
+            let capture_mismatch = crop.is_some();
+            runner.report(
+                Finding {
+                    kind: "exact_pixels",
+                    verdict,
+                    hwnd: None,
+                    t_us,
+                    frame: Some(frame_no),
+                    expected: None,
+                    reported: None,
+                    measured: None,
+                    detail,
+                    crop,
+                },
+                if capture_mismatch { Some(img) } else { None },
+            );
         }
         runner.observe_frame(img, t_us, frame_no);
         if let Some(list) = jobs.get(&frame_no) {
@@ -2364,6 +2518,110 @@ fn analyze_monitor(
         frame_no += 1;
         true
     })?;
+    if rec.config.strict_frames {
+        if decoded != times.len() {
+            runner.report(
+                Finding {
+                    kind: "frame_coverage",
+                    verdict: Verdict::Fail,
+                    hwnd: None,
+                    t_us: times.get(decoded).copied().unwrap_or(end_us),
+                    frame: Some(decoded),
+                    expected: None,
+                    reported: None,
+                    measured: None,
+                    detail: format!(
+                        "decoded {decoded} frames but the timeline contains {} rows",
+                        times.len()
+                    ),
+                    crop: None,
+                },
+                None,
+            );
+        }
+        let declared = rec.meta.frames.get(monitor_pos).copied().unwrap_or(0);
+        if declared != times.len() as u64 {
+            runner.report(
+                Finding {
+                    kind: "frame_coverage",
+                    verdict: Verdict::Fail,
+                    hwnd: None,
+                    t_us: start_us,
+                    frame: None,
+                    expected: None,
+                    reported: None,
+                    measured: None,
+                    detail: format!(
+                        "metadata declares {declared} frames but the timeline contains {} rows",
+                        times.len()
+                    ),
+                    crop: None,
+                },
+                None,
+            );
+        }
+        let nominal_us = 1_000_000 / rec.meta.fps.max(1) as i64;
+        let gaps = gap_stretches(&times, nominal_us * 3 / 2);
+        if !gaps.is_empty() {
+            runner.report(
+                Finding {
+                    kind: "frame_coverage",
+                    verdict: Verdict::Fail,
+                    hwnd: None,
+                    t_us: gaps[0].start_us,
+                    frame: Some(gaps[0].first_frame),
+                    expected: None,
+                    reported: None,
+                    measured: None,
+                    detail: format!(
+                        "{} capture timeline gap(s) exceed 1.5 frame periods",
+                        gaps.len()
+                    ),
+                    crop: None,
+                },
+                None,
+            );
+        }
+        if !has_planor_expectations && !trace_has_expect {
+            runner.report(Finding {
+                kind: "expectation_coverage", verdict: Verdict::Fail, hwnd: None,
+                t_us: start_us, frame: Some(0), expected: None, reported: None, measured: None,
+                detail: "no Planor EXPECT rectangles on this monitor; pixel-perfect placement cannot be certified".into(),
+                crop: None,
+            }, None);
+        }
+        let unverified = times
+            .iter()
+            .filter(|&&t| {
+                exps.iter().any(|e| {
+                    !e.hidden
+                        && e.kind != "parked"
+                        && e.t_us <= t
+                        && t < e.end_us
+                        && t < e.settle_us
+                })
+            })
+            .count();
+        if unverified > 0 {
+            runner.report(
+                Finding {
+                    kind: "animation_coverage",
+                    verdict: Verdict::Fail,
+                    hwnd: None,
+                    t_us: start_us,
+                    frame: None,
+                    expected: None,
+                    reported: None,
+                    measured: None,
+                    detail: format!(
+                        "{unverified} animation frame(s) lack a frame-specific expected rectangle"
+                    ),
+                    crop: None,
+                },
+                None,
+            );
+        }
+    }
 
     runner.finish_lag();
     runner.finish_black(end_us);
@@ -2499,6 +2757,20 @@ fn analyze_monitor(
         );
     }
 
+    if rec.config.strict_frames {
+        for check in &mut runner.checks {
+            if check.verdict == Verdict::Unmeasurable.as_str() {
+                check.verdict = Verdict::Fail.as_str().into();
+                check.severity = Verdict::Fail.severity();
+                check.detail = format!("strict coverage missing: {}", check.detail);
+            }
+        }
+        for suspect in &mut runner.suspects {
+            if suspect.verdict == Verdict::Unmeasurable.as_str() {
+                suspect.verdict = Verdict::Fail.as_str().into();
+            }
+        }
+    }
     println!(
         "planor-rec: analyzed monitor {} - {} frames decoded of {} timeline rows, {} checks, {} suspects{}",
         monitor.index,
@@ -2745,7 +3017,23 @@ pub fn run(dir: &Path, trace_override: Option<&Path>) -> util::anyhow_lite::Resu
     let dir = dir.to_path_buf();
     let dir = std::path::absolute(&dir).unwrap_or(dir);
     let meta = record::meta_from_dir(&dir)?;
-    let (config, config_path) = Config::load(&dir);
+    let (config, config_path) = Config::load_checked(&dir).map_err(util::fmt_err)?;
+    if config.strict_frames && !meta.video_lossless {
+        return util::anyhow_lite::err(
+            "strict_frames requires a recording made with record --lossless",
+        );
+    }
+    if config.strict_frames
+        && !matches!(
+            meta.stop_reason.as_deref(),
+            Some("Ctrl+C" | "stop requested (pipe or hotkey)")
+        )
+    {
+        return util::anyhow_lite::err(format!(
+            "strict_frames requires a complete recording stopped explicitly; stop reason: {:?}",
+            meta.stop_reason
+        ));
+    }
     let trace_file = match trace_override {
         Some(path) => match std::fs::read_to_string(path) {
             Ok(text) => Some((path.to_path_buf(), text)),
@@ -3031,6 +3319,18 @@ mod tests {
         Image::solid(240, 180, [0, 0, 90])
     }
 
+    #[test]
+    fn exact_rgb_compares_every_pixel_without_tolerance() {
+        let expected = Image::solid(3, 2, [0, 0, 90]);
+        let mut actual = expected.clone();
+        assert_eq!(exact_rgb_mismatch(&expected, &actual), Ok((0, None)));
+        actual.fill(Rect::new(2, 1, 1, 1), [0, 0, 91]);
+        assert_eq!(
+            exact_rgb_mismatch(&expected, &actual),
+            Ok((1, Some((2, 1))))
+        );
+        assert!(exact_rgb_mismatch(&expected, &Image::solid(2, 2, [0, 0, 90])).is_err());
+    }
     #[test]
     fn position_verdict_never_passes_without_measurement() {
         let e = Rect::new(20, 20, 100, 80);
@@ -3499,6 +3799,37 @@ mod tests {
         }
     }
 
+    #[test]
+    fn strict_jobs_cover_every_settled_frame() {
+        let mut cfg = Config::default();
+        cfg.strict_frames = true;
+        let times = vec![1_000_000, 1_016_667, 1_033_334, 1_050_001];
+        let mut e = exp_at(1, 1_000_000, 20, false);
+        e.animate_ms = 0;
+        e.settle_us = 1_000_000;
+        let (jobs, _, _) = build_jobs(
+            &[e],
+            &[],
+            &times,
+            2_000_000,
+            &cfg,
+            Rect::new(0, 0, 320, 180),
+        );
+        for frame in 0..times.len() {
+            let frame_jobs = jobs.get(&frame).expect("every frame scheduled");
+            assert!(
+                frame_jobs
+                    .iter()
+                    .any(|j| matches!(j, Job::Position { exp: 0, .. }))
+            );
+            assert!(
+                frame_jobs
+                    .iter()
+                    .any(|j| matches!(j, Job::Interior { exp: 0, .. }))
+            );
+            assert!(frame_jobs.iter().any(|j| matches!(j, Job::Border { .. })));
+        }
+    }
     #[test]
     fn a_tile_has_not_arrived_until_the_window_matched_or_the_watch_time_passed() {
         let cfg = Config::default();

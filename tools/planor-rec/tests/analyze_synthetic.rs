@@ -69,13 +69,13 @@ fn analyzes_a_synthetic_expect_recording_end_to_end() {
             "pipe:0",
             "-an",
             "-c:v",
-            "libx264",
+            "libx264rgb",
             "-preset",
             "veryfast",
             "-crf",
-            "16",
+            "0",
             "-pix_fmt",
-            "yuv420p",
+            "rgb24",
             "-r",
             "60",
         ])
@@ -147,10 +147,12 @@ fn analyzes_a_synthetic_expect_recording_end_to_end() {
         }],
         taskbars: vec![Rect::new(0, 160, W, 20)],
         mic: false,
+        video_lossless: true,
         mic_device: None,
         qpc_end_us: Some(start_us + FRAMES as i64 * period_us),
         utc_end: Some(util::iso_utc(utc + 200)),
         frames: vec![FRAMES as u64],
+        stop_reason: Some("stop requested (pipe or hotkey)".into()),
         ..Meta::default()
     };
     util::write_json(&dir.join("meta.json"), &meta).unwrap();
@@ -212,6 +214,60 @@ fn analyzes_a_synthetic_expect_recording_end_to_end() {
     assert!(
         md.contains("synthetic marker") || md.contains("synthetic note"),
         "{md}"
+    );
+
+    // Strict mode needs an independent golden frame for each decoded frame.
+    let expected_dir = dir.join("expected/monitor-0");
+    std::fs::create_dir_all(&expected_dir).unwrap();
+    for frame in 0..FRAMES {
+        planor_rec::image::write_png(&expected_dir.join(format!("frame-{frame:06}.png")), &base)
+            .unwrap();
+    }
+    std::fs::write(
+        dir.join("planor-rec.toml"),
+        "strict_frames = true\nposition_tolerance_px = 0\n",
+    )
+    .unwrap();
+    planor_rec::analyze::run(&dir, None).expect("strict analysis with complete goldens");
+    let strict: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("report.json")).unwrap()).unwrap();
+    let exact = strict["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["kind"] == "exact_pixels")
+        .collect::<Vec<_>>();
+    assert_eq!(exact.len(), FRAMES, "one exact check per captured frame");
+    assert!(exact.iter().all(|c| c["verdict"] == "pass"), "{exact:#?}");
+
+    let mut altered = base.clone();
+    altered.fill(Rect::new(1, 1, 1, 1), [1, 0, 90]);
+    planor_rec::image::write_png(&expected_dir.join("frame-000005.png"), &altered).unwrap();
+    planor_rec::analyze::run(&dir, None).expect("strict analysis with a mismatched pixel");
+    let mismatch: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("report.json")).unwrap()).unwrap();
+    assert!(
+        mismatch["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["kind"] == "exact_pixels"
+                && c["frame_index"] == 5
+                && c["verdict"] == "fail")
+    );
+
+    std::fs::remove_file(expected_dir.join("frame-000006.png")).unwrap();
+    planor_rec::analyze::run(&dir, None).expect("strict analysis with a missing golden");
+    let missing: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("report.json")).unwrap()).unwrap();
+    assert!(
+        missing["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["kind"] == "exact_pixels"
+                && c["frame_index"] == 6
+                && c["verdict"] == "fail")
     );
 
     let _ = std::fs::remove_dir_all(&dir);

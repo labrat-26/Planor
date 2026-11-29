@@ -171,6 +171,15 @@ The recorded screen is the ground truth for where windows really are; `tools/pla
 records every monitor and checks Planor's claims against the pixels. Scenarios can opt in; **it is off unless
 `PLANOR_RECORD=1`**, and then only for scenarios that call it, so normal runs are unchanged.
 
+For fail-closed exact-pixel verification, set `PLANOR_STRICT_FRAMES=1` and supply independent,
+test-authored expected PNGs for **every** frame and monitor at
+`<recording>/expected/monitor-N/frame-000000.png`. Alternatively, set
+`PLANOR_EXPECTED_FRAMES_DIR` to an existing golden root. The guard records lossless RGB H.264, sets
+`strict_frames=true`, and requires zero-pixel position tolerance. Missing expected frames, lost
+captures, timeline gaps, missing EXPECT rectangles, animation frames without per-frame geometry,
+and unmeasurable checks fail. Without the golden PNGs, strict mode fails rather than claiming a
+picture-perfect result. See `tools/planor-rec/README.md` for the exact visual contract.
+
 ```rust
 let rec = Recording::start("my_test_name", "s6-work");   // 2nd arg: the label given to Daemon::new
 // ... the scenario ...

@@ -94,6 +94,9 @@ pub struct Meta {
     pub utc_start: String,
     pub utc_start_unix_ms: i64,
     pub fps: u32,
+    /// True only when the recorded RGB video used a lossless encoder.
+    #[serde(default)]
+    pub video_lossless: bool,
     pub monitors: Vec<MonitorInfo>,
     pub taskbars: Vec<Rect>,
     pub mic: bool,
@@ -136,6 +139,8 @@ pub struct RecordArgs {
     pub max_minutes: Option<f64>,
     /// x264 preset (`ultrafast` by default; `veryfast` makes smaller files but drops frames under motion).
     pub preset: String,
+    /// Encode losslessly with x264rgb. Required for exact pixel comparisons.
+    pub lossless: bool,
     /// Threads per FFmpeg encoder; 0 lets x264 pick (about one per core, and a lot of memory).
     pub encoder_threads: u32,
 }
@@ -601,6 +606,7 @@ fn record_monitor(
     fps: u32,
     preset: String,
     encoder_threads: u32,
+    lossless: bool,
     stop: Arc<AtomicBool>,
     writer: Arc<EventWriter>,
     epoch: Arc<AtomicU64>,
@@ -608,6 +614,9 @@ fn record_monitor(
     let index = monitor.index;
     let size = (monitor.rect.w as u32, monitor.rect.h as u32);
     let ffmpeg_path = util::find_ffmpeg().ok_or_else(|| util::fmt_err("FFmpeg not found"))?;
+    let codec = if lossless { "libx264rgb" } else { "libx264" };
+    let crf = if lossless { "0" } else { "16" };
+    let pixel_format = if lossless { "rgb24" } else { "yuv420p" };
     let mut child = Command::new(ffmpeg_path)
         .args([
             "-hide_banner",
@@ -626,15 +635,15 @@ fn record_monitor(
             "pipe:0",
             "-an",
             "-c:v",
-            "libx264",
+            codec,
             "-preset",
             &preset,
             "-threads",
             &encoder_threads.to_string(),
             "-crf",
-            "16",
+            crf,
             "-pix_fmt",
-            "yuv420p",
+            pixel_format,
             "-r",
             &fps.to_string(),
             "-movflags",
@@ -874,6 +883,7 @@ pub fn run(args: RecordArgs) -> util::anyhow_lite::Result<()> {
         utc_start: util::iso_utc(utc_start_unix_ms),
         utc_start_unix_ms,
         fps,
+        video_lossless: args.lossless,
         monitors: monitors.clone(),
         taskbars: taskbars.clone(),
         mic: args.mic,
@@ -969,6 +979,7 @@ pub fn run(args: RecordArgs) -> util::anyhow_lite::Result<()> {
         let epoch = epoch.clone();
         let preset = args.preset.clone();
         let encoder_threads = args.encoder_threads;
+        let lossless = args.lossless;
         let handle = thread::spawn(move || {
             record_monitor(
                 monitor,
@@ -976,6 +987,7 @@ pub fn run(args: RecordArgs) -> util::anyhow_lite::Result<()> {
                 fps,
                 preset,
                 encoder_threads,
+                lossless,
                 stop,
                 writer,
                 epoch,
