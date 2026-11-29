@@ -4150,7 +4150,7 @@ fn repro_225940320_pad_drag_zones_match_drawn_tiles_and_left_drop_groups() {
         tile_rect(1376768),
         Rect {
             x: -1455,
-            y: 0,
+            y: -28, // makes room against the arrows by the stack peek on arrival
             w: 1920,
             h: 1140
         }
@@ -11569,8 +11569,8 @@ fn hovering_the_middle_slides_the_window_underneath_by_the_stack_peek() {
     assert_eq!(zones(&h).len(), 1, "the drop box is showing");
     assert_eq!(
         drawn(&h),
-        Some(b),
-        "the window underneath is drawn where it was"
+        Some(Rect { y: b.y - 96, ..b }), // pointer exactly mid-height counts as the far half: room is made against the arrows
+        "the window underneath makes room by the stack peek"
     );
     h.stop_clean();
 }
@@ -11694,6 +11694,71 @@ fn drop_zone_lands_on_the_carried_side_and_moves_nothing_else() {
             );
             h.stop_clean();
         }
+    }
+}
+
+/// Owner request: on arrival over a zone (before any dwell) the existing window, or every member of a group,
+/// moves by the stack peek against the arrows to make room; nothing else moves.
+#[test]
+fn arriving_over_a_zone_moves_every_group_member_against_the_arrows() {
+    for after in [false, true] {
+        let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+        make_group(&mut h, "MON0", &[103, 102]); // 103 joins 102; 101 stays alone
+        focus(&mut h, 101);
+        let zero = Rect {
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+        };
+        let b = visible_rect(&h, 102, zero);
+        let drawn = |h: &SimHarness, id: isize| {
+            h.desktop
+                .0
+                .lock()
+                .unwrap()
+                .scenes
+                .last()
+                .unwrap()
+                .tiles
+                .iter()
+                .find(|t| t.0 == id)
+                .map(|t| t.1)
+        };
+        let before: Vec<_> = [102, 103].iter().map(|&i| drawn(&h, i).unwrap()).collect();
+        let frac = if after { 0.62 } else { 0.38 };
+        // The default dwell is still running: the move must not wait for it.
+        mouse_hold(
+            &mut h,
+            101,
+            (b.x + b.w * 5 / 8, b.y + (b.h as f64 * frac) as i32),
+        );
+        for _ in 0..2 {
+            h.engine.tick().unwrap();
+            h.settle_quiet();
+        }
+        eprintln!(
+            "DBG after={after} b={b:?} phase={:?} zones={} before={before:?} now={:?} {:?}",
+            phase(&h),
+            zones(&h).len(),
+            drawn(&h, 102),
+            drawn(&h, 103)
+        );
+        let step = if after { -96 } else { 96 };
+        for (i, &id) in [102, 103].iter().enumerate() {
+            let now = drawn(&h, id).unwrap();
+            assert_eq!(
+                now.y,
+                before[i].y + step,
+                "{id}: makes room against the arrows (after={after})"
+            );
+            assert_eq!(
+                (now.x, now.w, now.h),
+                (before[i].x, before[i].w, before[i].h)
+            );
+        }
+        h.desktop.0.lock().unwrap().keys_down.remove(&0x01);
+        h.stop_clean();
     }
 }
 /// Owner request: the drop box follows the window across monitors.

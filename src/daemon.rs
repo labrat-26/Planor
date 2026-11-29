@@ -1109,28 +1109,6 @@ impl<B: WindowBackend> Engine<B> {
                 let Some((ci, member_idx)) = strip.locate(id) else {
                     continue;
                 };
-                // Middle-range hover: the window underneath slides by the stack-peek amount toward the side the
-                // pointer entered from (the same way the preview window travels), hinting at the group peek.
-                if let Some(d) = self.drag.as_ref()
-                    && d.moved
-                    && !d.resizing
-                    && let DragPhase::MiddlePreview { target, .. } = d.phase
-                    && target == id
-                    && d.destination
-                        .as_ref()
-                        .is_some_and(|dest| dest.0 == *desk && dest.1 == *name)
-                {
-                    let step = if d.cue_first_end {
-                        stack_peek
-                    } else {
-                        -stack_peek
-                    };
-                    if strip.area.horizontal() {
-                        rect.y += step;
-                    } else {
-                        rect.x += step;
-                    }
-                }
                 let fullscreen = strip.fullscreen_id() == Some(id);
                 if fullscreen {
                     if strip.area.horizontal() {
@@ -1858,16 +1836,6 @@ impl<B: WindowBackend> Engine<B> {
                         modifier: hot.drag_stack_modifier_name,
                     }
                 };
-                // Live drop side: where the window is carried within the zone is where it lands (above / below
-                // the target on landscape, left / right on portrait).
-                {
-                    let (px, py) = self.backend.cursor_pos();
-                    d.drop_after = if dest_strip.area.horizontal() {
-                        py >= target_rect.y + target_rect.h / 2
-                    } else {
-                        px >= target_rect.x + target_rect.w / 2
-                    };
-                }
                 // Pin the loop to the moment the box appeared; the first leg heads toward the edge the
                 // pointer is closest to (nearer the far end: down / right).
                 let started = match prev_cue_start {
@@ -1884,6 +1852,9 @@ impl<B: WindowBackend> Engine<B> {
                     }
                 };
                 d.cue_started_at = Some(started);
+                // The arrows point where the window will go: that is the side a drop lands on (last when they point
+                // down / right, first otherwise), frozen on arrival like the arrows.
+                d.drop_after = d.cue_first_end;
                 cue = Some(crate::cue::GestureCue {
                     monitor: dest_key.1.clone(),
                     monitor_area: dest_strip.area,
@@ -1948,6 +1919,32 @@ impl<B: WindowBackend> Engine<B> {
             }
             let strip = preview_strips.get(key).unwrap_or(base_strip);
             for (id, mut rect) in strip.rects(stack_peek) {
+                // As soon as the pointer is over a zone, the target's column (the existing window, or every
+                // member of a group) moves by the stack-peek amount AGAINST the arrows, making room on the side
+                // the arrows point to; a drop lands there (first or last, see `drop_after`). Nothing else moves.
+                if let Some(d) = self.drag.as_ref()
+                    && d.moved
+                    && !d.resizing
+                    && let DragPhase::MiddleWaiting { target, .. }
+                    | DragPhase::MiddlePreview { target, .. } = d.phase
+                    && strip
+                        .locate(target)
+                        .is_some_and(|(c, _)| Some(c) == strip.locate(id).map(|x| x.0))
+                    && d.destination
+                        .as_ref()
+                        .is_some_and(|dest| dest.0 == *desk && dest.1 == *name)
+                {
+                    let step = if d.cue_first_end {
+                        -stack_peek
+                    } else {
+                        stack_peek
+                    };
+                    if strip.area.horizontal() {
+                        rect.y += step;
+                    } else {
+                        rect.x += step;
+                    }
+                }
                 if let Some(saved) = self.journal.entries.get(&id) {
                     let (i, _) = strip.locate(id).unwrap();
                     if self.drag.as_ref().is_some_and(|d| d.id == id) {
