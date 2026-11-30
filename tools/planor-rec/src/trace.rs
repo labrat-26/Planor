@@ -27,6 +27,8 @@ pub struct Expectation {
     /// `live=1`: a scene driven by the fingers (no animation, replaced every few ms); its rectangles are not
     /// lag-tracked, the scene that ends the gesture is.
     pub live: bool,
+    /// `cover=1`: the tile shows Planor's placeholder cover (dark tile, blue outline) until its content lands.
+    pub cover: bool,
 }
 
 /// A `CUE` line: the translucent drop cue of a drag (`box`, `exit`, `group`), in screen coordinates.
@@ -59,6 +61,8 @@ pub struct Trace {
     pub notes: Vec<Note>,
     /// Times of `DRAG phase` lines (a drag with a drop cue / the held window's drag border is on screen).
     pub drags: Vec<i64>,
+    /// Times of `FG` lines (the foreground window changed: the focus border moves, a window is raised).
+    pub fg_changes: Vec<i64>,
     pub cues: Vec<CueLine>,
     pub drag_borders: Vec<DragBorderLine>,
     pub lines: usize,
@@ -149,6 +153,7 @@ pub fn parse(text: &str, qpc_start_us: i64, utc_start_unix_ms: i64) -> Trace {
                     .map(|v| v == "1" || v == "true")
                     .unwrap_or(false);
                 let live = body.split_whitespace().any(|t| t == "live=1");
+                let cover = body.split_whitespace().any(|t| t == "cover=1");
                 let animate_ms = body
                     .split_whitespace()
                     .find_map(|t| t.strip_prefix("animate_ms="))
@@ -173,6 +178,7 @@ pub fn parse(text: &str, qpc_start_us: i64, utc_start_unix_ms: i64) -> Trace {
                         startup: false,
                         scene: 0,
                         live,
+                        cover,
                     });
                     pending.push(trace.expectations.len() - 1);
                 }
@@ -217,6 +223,7 @@ pub fn parse(text: &str, qpc_start_us: i64, utc_start_unix_ms: i64) -> Trace {
                         startup: false,
                         scene: 0,
                         live: false,
+                        cover: false,
                     });
                 }
             }
@@ -257,6 +264,7 @@ pub fn parse(text: &str, qpc_start_us: i64, utc_start_unix_ms: i64) -> Trace {
                 }
             }
             "DRAG" if body.starts_with("phase ") => trace.drags.push(t_us),
+            "FG" => trace.fg_changes.push(t_us),
             "NOTE" | "MARK" => trace.notes.push(Note {
                 t_us,
                 text: body.to_string(),
