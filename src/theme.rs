@@ -81,6 +81,21 @@ pub fn apply_window(hwnd: HWND, dark: bool) {
         );
     }
 }
+/// Windows 11 rounded corners and a hairline border in "border" (a COLORREF) for a popup window.
+pub fn round_popup(hwnd: HWND, border: u32) {
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWA_BORDER_COLOR: u32 = 34;
+    const DWMWCP_ROUND: i32 = 2;
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&DWMWCP_ROUND as *const i32).cast(),
+            4,
+        );
+        DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, (&border as *const u32).cast(), 4);
+    }
+}
 /// Give a classic control (button, edit, combo, list, scroll bar, tooltip) the dark or light Explorer theme.
 pub fn apply_control(hwnd: HWND, dark: bool) {
     let theme = wide(if dark {

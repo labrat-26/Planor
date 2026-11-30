@@ -12,6 +12,177 @@ static OPEN: AtomicBool = AtomicBool::new(false);
 const SUBMIT: u32 = WM_APP + 1;
 static OLD_EDIT: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static NOTE: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+/// Dark or light, and the brush the edit field paints with.
+static DARK: AtomicBool = AtomicBool::new(true);
+static FIELD_BRUSH: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// Logical size (96 dpi) of the box.
+const BOX_W: i32 = 560;
+const BOX_H: i32 = 168;
+
+fn dpi_scale(v: i32) -> i32 {
+    v * unsafe { GetDpiForSystem() }.max(96) as i32 / 96
+}
+unsafe fn make_font(face: &str, dp: i32, weight: i32) -> HFONT {
+    unsafe {
+        CreateFontW(
+            -dpi_scale(dp),
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            0,
+            0,
+            CLEARTYPE_QUALITY as u32,
+            0,
+            wide(face).as_ptr(),
+        )
+    }
+}
+unsafe fn text_at(dc: HDC, f: HFONT, color: u32, text: &str, r: RECT, flags: u32) {
+    unsafe {
+        let old = SelectObject(dc, f as _);
+        SetTextColor(dc, color);
+        SetBkMode(dc, TRANSPARENT as _);
+        let mut rc = r;
+        let w = wide(text);
+        DrawTextW(
+            dc,
+            w.as_ptr(),
+            -1,
+            &mut rc,
+            flags | DT_NOPREFIX | DT_SINGLELINE,
+        );
+        SelectObject(dc, old);
+    }
+}
+unsafe fn round_box(dc: HDC, r: RECT, radius: i32, fill: u32, line: u32) {
+    unsafe {
+        let brush = CreateSolidBrush(fill);
+        let pen = CreatePen(PS_SOLID as _, 1, line);
+        let (ob, op) = (SelectObject(dc, brush as _), SelectObject(dc, pen as _));
+        RoundRect(dc, r.left, r.top, r.right, r.bottom, radius * 2, radius * 2);
+        SelectObject(dc, ob);
+        SelectObject(dc, op);
+        DeleteObject(brush as _);
+        DeleteObject(pen as _);
+    }
+}
+unsafe fn paint(h: HWND) {
+    unsafe {
+        let pal = crate::theme::palette(DARK.load(Relaxed));
+        let accent = crate::theme::accent_color();
+        let mut ps = std::mem::zeroed::<PAINTSTRUCT>();
+        let dc = BeginPaint(h, &mut ps);
+        let mut rc = RECT::default();
+        GetClientRect(h, &mut rc);
+        let bg = CreateSolidBrush(pal.bg);
+        FillRect(dc, &rc, bg);
+        DeleteObject(bg as _);
+        let s = dpi_scale;
+        let title = make_font("Segoe UI Variable Display", 17, 600);
+        let body = make_font("Segoe UI Variable Text", 13, 400);
+        let small = make_font("Segoe UI Variable Text", 12, 400);
+        let icons = make_font("Segoe Fluent Icons", 12, 400);
+        text_at(
+            dc,
+            title,
+            pal.text,
+            "Add a note",
+            RECT {
+                left: s(24),
+                top: s(16),
+                right: rc.right - s(60),
+                bottom: s(44),
+            },
+            DT_LEFT | DT_VCENTER,
+        );
+        text_at(
+            dc,
+            small,
+            pal.subtext,
+            "Saved with a screenshot, the layout and the recent trace",
+            RECT {
+                left: s(24),
+                top: s(42),
+                right: rc.right - s(24),
+                bottom: s(62),
+            },
+            DT_LEFT | DT_VCENTER,
+        );
+        text_at(
+            dc,
+            icons,
+            pal.subtext,
+            "\u{E8BB}",
+            RECT {
+                left: rc.right - s(48),
+                top: s(14),
+                right: rc.right - s(8),
+                bottom: s(46),
+            },
+            DT_CENTER | DT_VCENTER,
+        );
+        // The field: a rounded card with an accent line under it (it always has the focus).
+        let field = RECT {
+            left: s(20),
+            top: s(72),
+            right: rc.right - s(20),
+            bottom: s(72) + s(42),
+        };
+        round_box(dc, field, s(6), pal.field, pal.border);
+        let line = CreateSolidBrush(accent);
+        FillRect(
+            dc,
+            &RECT {
+                left: field.left + s(6),
+                top: field.bottom - s(2),
+                right: field.right - s(6),
+                bottom: field.bottom,
+            },
+            line,
+        );
+        DeleteObject(line as _);
+        // Key hints.
+        let mut x = s(24);
+        let y = s(126);
+        for (key, what) in [("Enter", "save"), ("Esc", "cancel")] {
+            let kw = s(8 + 8 * key.len() as i32);
+            let cap = RECT {
+                left: x,
+                top: y,
+                right: x + kw,
+                bottom: y + s(24),
+            };
+            round_box(dc, cap, s(5), pal.card, pal.border);
+            text_at(dc, body, pal.text, key, cap, DT_CENTER | DT_VCENTER);
+            x += kw + s(8);
+            let ww = s(10 + 7 * what.len() as i32);
+            text_at(
+                dc,
+                body,
+                pal.subtext,
+                what,
+                RECT {
+                    left: x,
+                    top: y,
+                    right: x + ww,
+                    bottom: y + s(24),
+                },
+                DT_LEFT | DT_VCENTER,
+            );
+            x += ww + s(14);
+        }
+        for f in [title, body, small, icons] {
+            DeleteObject(f as _);
+        }
+        EndPaint(h, &ps);
+    }
+}
 /// Show the box where the cursor is, on top, and give it focus.
 unsafe fn present(h: HWND) {
     unsafe {
@@ -109,11 +280,51 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
                 SetFocus(GetDlgItem(h, 1));
                 0
             }
+            WM_ERASEBKGND => 1,
+            WM_PAINT => {
+                paint(h);
+                0
+            }
+            WM_CTLCOLOREDIT => {
+                let pal = crate::theme::palette(DARK.load(Relaxed));
+                SetTextColor(w as HDC, pal.text);
+                SetBkColor(w as HDC, pal.field);
+                FIELD_BRUSH.load(Acquire)
+            }
+            // Drag the box by its heading; the field and the hints are not handles.
+            WM_NCHITTEST => {
+                let hit = DefWindowProcW(h, m, w, l);
+                if hit == HTCLIENT as isize {
+                    let mut p = POINT {
+                        x: (l & 0xFFFF) as i16 as i32,
+                        y: ((l >> 16) & 0xFFFF) as i16 as i32,
+                    };
+                    ScreenToClient(h, &mut p);
+                    let mut rc = RECT::default();
+                    GetClientRect(h, &mut rc);
+                    if p.y < dpi_scale(64) && p.x < rc.right - dpi_scale(48) {
+                        return HTCAPTION as isize;
+                    }
+                }
+                hit
+            }
+            WM_LBUTTONUP => {
+                let mut rc = RECT::default();
+                GetClientRect(h, &mut rc);
+                let (x, y) = (
+                    (l & 0xFFFF) as i16 as i32,
+                    ((l >> 16) & 0xFFFF) as i16 as i32,
+                );
+                if x > rc.right - dpi_scale(48) && y < dpi_scale(48) {
+                    DestroyWindow(h);
+                }
+                0
+            }
             _ => DefWindowProcW(h, m, w, l),
         }
     }
 }
-unsafe fn run() {
+pub(crate) unsafe fn run() {
     unsafe {
         let inst = GetModuleHandleW(null());
         let class = wide("Planor.Note");
@@ -121,7 +332,7 @@ unsafe fn run() {
             lpfnWndProc: Some(proc),
             hInstance: inst,
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
-            hbrBackground: (COLOR_WINDOW + 1) as _,
+            hbrBackground: null_mut(),
             lpszClassName: class.as_ptr(),
             ..Default::default()
         });
@@ -133,9 +344,11 @@ unsafe fn run() {
             ..Default::default()
         };
         GetMonitorInfoW(monitor, &mut info);
-        let dpi = GetDpiForSystem().max(96) as i32;
-        let s = |v: i32| v * dpi / 96;
-        let (w, hgt) = (s(560), s(112));
+        let dark = crate::theme::system_is_dark();
+        DARK.store(dark, Relaxed);
+        let pal = crate::theme::palette(dark);
+        let s = dpi_scale;
+        let (w, hgt) = (s(BOX_W), s(BOX_H));
         let x = info.rcMonitor.left + (info.rcMonitor.right - info.rcMonitor.left - w) / 2;
         let y = info.rcMonitor.top + (info.rcMonitor.bottom - info.rcMonitor.top - hgt) / 3;
         let title = wide("Planor note");
@@ -143,7 +356,7 @@ unsafe fn run() {
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             class.as_ptr(),
             title.as_ptr(),
-            WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+            WS_POPUP | WS_VISIBLE,
             x,
             y,
             w,
@@ -156,41 +369,27 @@ unsafe fn run() {
         if h.is_null() {
             return;
         }
-        let font = GetStockObject(DEFAULT_GUI_FONT);
+        let font = make_font("Segoe UI Variable Text", 14, 400);
+        FIELD_BRUSH.store(CreateSolidBrush(pal.field) as isize, Release);
+        crate::theme::apply_window(h, dark);
+        crate::theme::round_popup(h, pal.border);
         let edit_class = wide("EDIT");
         let empty = wide("");
         let edit = CreateWindowExW(
-            WS_EX_CLIENTEDGE,
+            0,
             edit_class.as_ptr(),
             empty.as_ptr(),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL as u32,
-            s(12),
-            s(12),
-            w - s(12) * 2 - s(16),
-            s(26),
+            s(32),
+            s(72) + s(10),
+            w - s(64),
+            s(22),
             h,
             1 as _,
             inst,
             null(),
         );
-        let hint_class = wide("STATIC");
-        let hint = wide("What did you see?   Enter = save to the trace log,  Esc = cancel");
-        let label = CreateWindowExW(
-            0,
-            hint_class.as_ptr(),
-            hint.as_ptr(),
-            WS_CHILD | WS_VISIBLE,
-            s(12),
-            s(46),
-            w - s(40),
-            s(20),
-            h,
-            2 as _,
-            inst,
-            null(),
-        );
         SendMessageW(edit, WM_SETFONT, font as usize, 1);
-        SendMessageW(label, WM_SETFONT, font as usize, 1);
         OLD_EDIT.store(
             SetWindowLongPtrW(edit, GWLP_WNDPROC, edit_proc as *const () as isize),
             Release,

@@ -169,6 +169,9 @@ struct Cli {
 #[derive(Subcommand, Serialize, Deserialize, Debug)]
 enum Command {
     Start,
+    /// Open the Win+W note box in the foreground (for screenshots and checks).
+    #[command(hide = true)]
+    Note,
     Stop,
     Reload,
     Pause,
@@ -648,6 +651,10 @@ fn main() -> Result<()> {
                 Ok(())
             }
         },
+        Command::Note => {
+            unsafe { note::run() };
+            Ok(())
+        }
         Command::Settings | Command::Config => {
             settings_ui::run(&folder("APPDATA")?.join("planor.toml"))
         }
