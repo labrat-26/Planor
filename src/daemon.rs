@@ -499,6 +499,8 @@ pub(crate) struct Engine<B: WindowBackend> {
     pub started: Instant,
     pub config_version: u64,
     pub zoomed: HashSet<isize>,
+    /// Fullscreen windows whose column this daemon maximized first (undone when they leave fullscreen).
+    pub fs_maximized: HashSet<isize>,
     pub drag: Option<DragSession>,
     pub last_scan: Instant,
     pub placed: HashMap<isize, (u64, Rect)>,
@@ -581,6 +583,7 @@ impl<B: WindowBackend> Engine<B> {
             started: Instant::now(),
             config_version: 1,
             zoomed: Default::default(),
+            fs_maximized: Default::default(),
             drag: None,
             last_scan: Instant::now(),
             placed: Default::default(),
@@ -1347,6 +1350,36 @@ impl<B: WindowBackend> Engine<B> {
             }
         }
         out
+    }
+    /// Rule: no window sits behind a tiled one. Unmanaged windows and PiP (topmost or not) stay in front of every
+    /// tile: any such window found below a managed tile in z-order is raised, without taking focus.
+    pub(crate) fn keep_unmanaged_in_front(&mut self) {
+        if self.drag.is_some() || self.pad.is_some() {
+            return;
+        }
+        let mut seen_tile = false;
+        let mut behind: Vec<isize> = Vec::new();
+        for w in self.backend.windows() {
+            let managed = self.owning(w).is_some_and(|k| Some(k.0) == self.desktop)
+                || (self.pinned.contains(&w) && self.backend.on_current_desktop(w));
+            if managed {
+                if self.backend.is_visible(w) && !self.backend.is_iconic(w) {
+                    seen_tile = true;
+                }
+                continue;
+            }
+            if seen_tile
+                && self.owning(w).is_none()
+                && !self.pinned.contains(&w)
+                && self.backend.overlay_occluder(w)
+            {
+                behind.push(w);
+            }
+        }
+        // Bottom first, so their relative order is kept.
+        for w in behind.into_iter().rev() {
+            self.backend.raise_no_activate(w);
+        }
     }
     pub(crate) fn tick(&mut self) -> Result<()> {
         if self.locked {
@@ -2234,6 +2267,7 @@ impl<B: WindowBackend> Engine<B> {
                 ));
             }
         }
+        self.keep_unmanaged_in_front();
         let tiles_len = tiles.len();
         render::EPOCH.store(self.seq, std::sync::atomic::Ordering::Release);
         self.renderer.send(render::Message::Scene(render::Scene {
@@ -4176,7 +4210,27 @@ impl<B: WindowBackend> Engine<B> {
         let existing = s.fullscreen_id() == Some(id);
         if full != existing && (full || self.backend.has_caption(id)) {
             s.select(id);
+            if full {
+                // Maximize the window's column first, then fullscreen it; leaving fullscreen undoes the maximize.
+                let wide = s
+                    .locate(id)
+                    .is_some_and(|(c, _)| s.columns[c].length >= s.area.length());
+                if !wide {
+                    s.maximize();
+                    self.fs_maximized.insert(id);
+                }
+            }
             s.fullscreen(full, *bounds);
+            if full {
+                // Fullscreen sits above everything, topmost.
+                self.backend.set_topmost(id, true);
+            } else {
+                self.backend.set_topmost(id, false);
+                if self.fs_maximized.remove(&id) {
+                    s.select(id);
+                    s.maximize();
+                }
+            }
             // The app resizes itself to full screen at the same moment; animating the strip as well
             // made the two fight and the transition lag.
             self.instant = true;
@@ -4833,6 +4887,7 @@ pub fn run() -> Result<()> {
         started: Instant::now(),
         config_version: 1,
         zoomed: Default::default(),
+        fs_maximized: Default::default(),
         drag: None,
         last_scan: Instant::now(),
         placed: Default::default(),

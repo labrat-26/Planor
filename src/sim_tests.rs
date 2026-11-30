@@ -5359,11 +5359,8 @@ fn issue_52_task_manager_behind_managed_windows_does_not_erase_highlight() {
     h.engine.tick().unwrap();
     h.settle_quiet();
 
-    // Managed windows 101 and 102 sit above Task Manager and tile the monitor -> Task Manager
-    // is completely behind them (except the 6px gap between 101 and 102), so neither
-    // 101 nor 102's area is punched out of the overlay!
-    let r101 = h.rect(101);
-    let r102 = h.rect(102);
+    // Rule: no window sits behind a tiled one. Task Manager started behind both tiles, so the daemon raised it
+    // in front of them (without focusing it): it is now carved out of the overlay as a whole.
     let holes_behind = h
         .desktop
         .0
@@ -5374,18 +5371,19 @@ fn issue_52_task_manager_behind_managed_windows_does_not_erase_highlight() {
         .unwrap()
         .holes
         .clone();
-    for hole in &holes_behind {
-        let ov1 = (hole.x + hole.w).min(r101.x + r101.w) - hole.x.max(r101.x);
-        let ov2 = (hole.x + hole.w).min(r102.x + r102.w) - hole.x.max(r102.x);
+    {
+        let g = h.desktop.0.lock().unwrap();
+        let pos = |id: isize| g.z_order.iter().position(|&x| x == id).unwrap();
         assert!(
-            ov1 <= 0,
-            "Task Manager behind 101 must not punch a hole over 101: hole={hole:?} r101={r101:?}"
-        );
-        assert!(
-            ov2 <= 0,
-            "Task Manager behind 102 must not punch a hole over 102: hole={hole:?} r102={r102:?}"
+            pos(901) < pos(101) && pos(901) < pos(102),
+            "Task Manager is in front of the tiles"
         );
     }
+    assert_eq!(
+        holes_behind,
+        vec![tm_rect],
+        "the raised Task Manager is cut out whole"
+    );
     assert_eq!(
         tile_color(&h, 101),
         Some(0x3B82F6),
@@ -11829,4 +11827,80 @@ fn the_active_window_keeps_its_border_while_it_is_carried() {
         let scene = h.desktop.0.lock().unwrap().scenes.last().cloned().unwrap();
         assert!(scene.drag_border.is_none(), "{mon}: gone after the drop");
     }
+}
+
+#[test]
+fn an_unmanaged_window_found_behind_a_tile_is_raised_above_every_tile() {
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), |sim| {
+        three_per_monitor(sim);
+        let mut ext = SimWindow::new(
+            901,
+            Rect {
+                x: 200,
+                y: 200,
+                w: 300,
+                h: 300,
+            },
+        );
+        ext.elevated = true;
+        sim.add_window(ext);
+    });
+    // A tile is activated after the unmanaged window: it now sits in front of it.
+    focus(&mut h, 101);
+    h.desktop.0.lock().unwrap().z_order.retain(|&x| x != 901);
+    h.desktop.0.lock().unwrap().z_order.push(901);
+    h.engine.dirty = true;
+    h.engine.force_place = true;
+    h.engine.layout().unwrap();
+    let g = h.desktop.0.lock().unwrap();
+    let pos = |id: isize| g.z_order.iter().position(|&x| x == id).unwrap();
+    for t in [101, 102, 103, 201, 202, 203, 301, 302, 303] {
+        if g.z_order.contains(&t) {
+            assert!(
+                pos(901) < pos(t),
+                "unmanaged window is in front of tile {t}"
+            );
+        }
+    }
+}
+
+#[test]
+fn fullscreen_maximizes_the_column_first_and_is_topmost_then_undoes_both() {
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    to_start(&mut h, "MON0");
+    focus(&mut h, 102);
+    h.settle();
+    let key = (1, "MON0".to_string());
+    let bounds = h.engine.displays.iter().find(|m| m.0 == "MON0").unwrap().2;
+    let before = h.engine.strips[&key].columns[h.engine.strips[&key].locate(102).unwrap().0].length;
+    assert!(before < h.engine.strips[&key].area.length());
+    {
+        let mut g = h.desktop.0.lock().unwrap();
+        let w = g.windows.get_mut(&102).unwrap();
+        w.rect = bounds;
+        w.caption = false;
+    }
+    h.engine
+        .event(Event::Window(EVENT_OBJECT_LOCATIONCHANGE, 102));
+    h.settle();
+    assert_eq!(h.engine.strips[&key].fullscreen_id(), Some(102));
+    assert!(h.engine.fs_maximized.contains(&102), "maximized first");
+    assert!(
+        h.desktop.0.lock().unwrap().windows[&102].topmost,
+        "fullscreen is topmost"
+    );
+    {
+        let mut g = h.desktop.0.lock().unwrap();
+        let w = g.windows.get_mut(&102).unwrap();
+        w.caption = true;
+        w.rect = Rect {
+            w: before,
+            ..bounds
+        };
+    }
+    h.engine
+        .event(Event::Window(EVENT_OBJECT_LOCATIONCHANGE, 102));
+    h.settle();
+    assert_eq!(h.engine.strips[&key].fullscreen_id(), None);
+    assert!(!h.desktop.0.lock().unwrap().windows[&102].topmost);
 }

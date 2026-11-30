@@ -66,6 +66,8 @@ pub(crate) trait WindowBackend {
     fn minimize_no_activate(&self, id: isize);
     fn restore_window(&self, id: isize);
     fn set_topmost(&self, id: isize, topmost: bool);
+    /// Raise to the top of its z band without activating it (an unmanaged window must sit above the tiles).
+    fn raise_no_activate(&self, id: isize);
     fn move_window_async(&self, id: isize, x: i32, y: i32);
 
     fn cursor_pos(&self) -> (i32, i32);
@@ -323,6 +325,20 @@ impl WindowBackend for Win32Backend {
 
     fn restore_window(&self, id: isize) {
         unsafe { ShowWindow(id as _, SW_RESTORE) };
+    }
+
+    fn raise_no_activate(&self, id: isize) {
+        unsafe {
+            SetWindowPos(
+                id as _,
+                HWND_TOP,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
     }
 
     fn set_topmost(&self, id: isize, topmost: bool) {
@@ -1042,6 +1058,23 @@ pub(crate) mod sim {
             if let Some(w) = self.0.lock().unwrap().windows.get_mut(&id) {
                 w.iconic = false;
                 w.zoomed = false;
+            }
+        }
+
+        fn raise_no_activate(&self, id: isize) {
+            let mut g = self.0.lock().unwrap();
+            if g.windows.contains_key(&id) {
+                let topmost = g.windows[&id].topmost;
+                g.z_order.retain(|&x| x != id);
+                let at = if topmost {
+                    0
+                } else {
+                    g.z_order
+                        .iter()
+                        .position(|x| !g.windows.get(x).is_some_and(|w| w.topmost))
+                        .unwrap_or(g.z_order.len())
+                };
+                g.z_order.insert(at, id);
             }
         }
 
