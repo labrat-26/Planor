@@ -3190,12 +3190,13 @@ impl RenderState {
                     let dpi = GetDpiForWindow(host.h) as f32 / 96.;
                     let strip = crate::cue::drop_box_rect(&cd.cue, dpi);
                     let landscape = cd.cue.monitor_area.w >= cd.cue.monitor_area.h;
-                    let cells = crate::cue::strip_cells(
+                    let cells = crate::cue::strip_cells_at(
+                        &cd.cue,
                         strip.w,
                         strip.h,
-                        cd.cue.previews.len(),
                         landscape,
                         dpi,
+                        cd.phase_ms,
                     );
                     for (pv, cell) in cd.cue.previews.iter().zip(cells) {
                         let Some(source) = host.pictures.get_mut(&(pv.id, pv.cookie)) else {

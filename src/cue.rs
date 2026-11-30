@@ -399,6 +399,69 @@ pub fn strip_cells(w: i32, h: i32, n: usize, landscape: bool, dpi: f32) -> Vec<R
         .collect()
 }
 
+/// Length of one strip animation loop and of the glide inside it.
+pub const STRIP_LOOP_MS: u64 = 2600;
+const STRIP_GLIDE_MS: u64 = 750;
+
+/// The strip's cells at `phase_ms`: the incoming window glides in from the entry side to its slot while the
+/// group's members reflow from filling the strip to making room for it; then it rests, and the loop restarts.
+/// Stateless, so the outlines (`evaluate_cue`) and the live pictures (renderer) always agree.
+pub fn strip_cells_at(
+    cue: &GestureCue,
+    w: i32,
+    h: i32,
+    landscape: bool,
+    dpi: f32,
+    phase_ms: u64,
+) -> Vec<Rect> {
+    let n = cue.previews.len();
+    let fin = strip_cells(w, h, n, landscape, dpi);
+    let Some(inc) = cue.previews.iter().position(|p| p.incoming) else {
+        return fin;
+    };
+    if n < 2 {
+        return fin;
+    }
+    let t = ((phase_ms % STRIP_LOOP_MS) as f32 / STRIP_GLIDE_MS as f32).min(1.0);
+    let e = t * t * (3.0 - 2.0 * t);
+    if e >= 1.0 {
+        return fin;
+    }
+    // Start layout: members alone fill the strip, in order.
+    let alone = strip_cells(w, h, n - 1, landscape, dpi);
+    let lerp = |a: i32, b: i32| (a as f32 + (b - a) as f32 * e).round() as i32;
+    let sign = if cue.zone_trailing { 1 } else { -1 };
+    let mut k = 0;
+    (0..n)
+        .map(|i| {
+            let to = fin[i];
+            if i == inc {
+                // From beside the strip on the entry side (across the strip axis), growing into the slot.
+                let (dx, dy) = if landscape {
+                    (sign * w / 2, 0)
+                } else {
+                    (0, sign * h / 2)
+                };
+                Rect {
+                    x: lerp(to.x + dx, to.x),
+                    y: lerp(to.y + dy, to.y),
+                    w: to.w,
+                    h: to.h,
+                }
+            } else {
+                let from = alone[k.min(alone.len() - 1)];
+                k += 1;
+                Rect {
+                    x: lerp(from.x, to.x),
+                    y: lerp(from.y, to.y),
+                    w: lerp(from.w, to.w),
+                    h: lerp(from.h, to.h),
+                }
+            }
+        })
+        .collect()
+}
+
 pub fn evaluate_cue(
     cue: &GestureCue,
     phase_ms: u64,
@@ -424,7 +487,7 @@ pub fn evaluate_cue(
         if !cue.previews.is_empty() {
             // The strip holds live pictures of the group and the incoming window (drawn by the renderer in the
             // cells below); the incoming cell is outlined bright, the others faintly.
-            let cells = strip_cells(w, h, cue.previews.len(), landscape, dpi);
+            let cells = strip_cells_at(cue, w, h, landscape, dpi, phase_ms);
             let mut elements = vec![SvgElem::RoundedRect {
                 x: 0.0,
                 y: 0.0,
@@ -1551,6 +1614,90 @@ mod zone_side_tests {
                     "trailing zone is the bottom three quarters: {trail:?}"
                 );
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod strip_glide_tests {
+    use super::*;
+    fn cue(landscape: bool, trailing: bool) -> GestureCue {
+        let area = if landscape {
+            Rect {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1040,
+            }
+        } else {
+            Rect {
+                x: 0,
+                y: 0,
+                w: 1080,
+                h: 1880,
+            }
+        };
+        GestureCue {
+            previews: vec![
+                CuePreview {
+                    id: 1,
+                    cookie: 0,
+                    incoming: false,
+                },
+                CuePreview {
+                    id: 2,
+                    cookie: 0,
+                    incoming: true,
+                },
+                CuePreview {
+                    id: 3,
+                    cookie: 0,
+                    incoming: false,
+                },
+            ],
+            zone_trailing: trailing,
+            incoming_rgb: 0x3B82F6,
+            monitor: "M".into(),
+            monitor_area: area,
+            held_rect: Rect {
+                x: 0,
+                y: 0,
+                w: 10,
+                h: 10,
+            },
+            target_rect: Some(Rect {
+                x: 0,
+                y: 0,
+                w: 800,
+                h: 600,
+            }),
+            horizontal: landscape,
+            first_toward_end: false,
+            input: CueInput::Trackpad,
+            kind: CueKind::DropBox { rgb: 0xA855F7 },
+            started_at: std::time::Instant::now(),
+        }
+    }
+    #[test]
+    fn the_incoming_cell_glides_to_its_slot_and_the_members_reflow_with_it() {
+        for (landscape, trailing) in [(true, false), (true, true), (false, false)] {
+            let c = cue(landscape, trailing);
+            let (w, h) = (600, 500);
+            let fin = strip_cells(w, h, 3, landscape, 1.0);
+            let t0 = strip_cells_at(&c, w, h, landscape, 1.0, 0);
+            let mid = strip_cells_at(&c, w, h, landscape, 1.0, 300);
+            let end = strip_cells_at(&c, w, h, landscape, 1.0, 1500);
+            assert_eq!(end, fin, "rests in the final layout");
+            assert_ne!(t0, fin, "starts away from it");
+            assert_ne!(mid, t0);
+            assert_ne!(mid, fin);
+            // The members are in their final order along the axis at every moment.
+            for cells in [&t0, &mid, &end] {
+                let key = |r: &Rect| if landscape { r.y } else { r.x };
+                assert!(key(&cells[0]) < key(&cells[2]));
+            }
+            // It loops.
+            assert_eq!(strip_cells_at(&c, w, h, landscape, 1.0, STRIP_LOOP_MS), t0);
         }
     }
 }
