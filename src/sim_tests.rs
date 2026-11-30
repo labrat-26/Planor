@@ -1798,15 +1798,15 @@ fn n012_drop_across_monitors_goes_beside_and_the_zones_follow_the_cursor() {
     assert!(
         matches!(
             h.engine.drag.as_ref().map(|d| d.phase),
-            Some(crate::daemon::DragPhase::BeforeQuarter { .. })
+            Some(crate::daemon::DragPhase::MiddleGroup { .. })
         ),
-        "from another monitor: still before 1/4, no swap, no stack"
+        "from another monitor: the entry-side half is the drop zone"
     );
     drop_now(&mut h, 101);
     assert_eq!(
         h.engine.strips[&port].locate(101),
         Some((0, 0)),
-        "101 went in before the target on the portrait monitor"
+        "101 paired with the target on the portrait monitor"
     );
     assert!(
         h.engine.strips[&port].locate(target).is_some(),
@@ -3914,8 +3914,10 @@ fn drag_to_group_with_left_and_bottom_windows_while_scrolled_syncs_drop_zones() 
             h.rect(101),
             h.engine.strips[&key].offset
         );
-        h.desktop.0.lock().unwrap().cursor =
-            (left_zone.x + left_zone.w / 2, left_zone.y + left_zone.h / 2);
+        h.desktop.0.lock().unwrap().cursor = (
+            left_zone.x + left_zone.w * 3 / 4,
+            left_zone.y + left_zone.h / 2,
+        );
         h.engine.tick().unwrap();
         h.engine.event(Event::Window(EVENT_SYSTEM_MOVESIZEEND, 103));
         h.settle();
@@ -3964,7 +3966,7 @@ fn drag_to_group_with_left_and_bottom_windows_while_scrolled_syncs_drop_zones() 
             };
             d.cursor = (
                 bottom_zone.x + bottom_zone.w / 2,
-                bottom_zone.y + bottom_zone.h / 2,
+                bottom_zone.y + bottom_zone.h / 4,
             );
         }
         h.engine.tick().unwrap();
@@ -4082,9 +4084,9 @@ fn repro_225940320_pad_drag_zones_match_drawn_tiles_and_left_drop_groups() {
     );
 
     // Move cursor over left window 1376768's visible drop zone (x in 116..348) and update.
-    h.desktop.0.lock().unwrap().cursor = (232, 570);
+    h.desktop.0.lock().unwrap().cursor = (330, 570);
     if let Some(p) = h.engine.pad.as_mut() {
-        p.cursor = (232.0, 570.0);
+        p.cursor = (330.0, 570.0);
     }
     h.engine.tick().unwrap();
     h.settle_quiet();
@@ -4131,9 +4133,9 @@ fn repro_225940320_pad_drag_zones_match_drawn_tiles_and_left_drop_groups() {
     );
 
     // 1. Exact recorded drop from bundle 225940320: cursor near (1401, 633) over 11339466 (471..1920).
-    h.desktop.0.lock().unwrap().cursor = (1401, 633);
+    h.desktop.0.lock().unwrap().cursor = (1775, 633);
     if let Some(p) = h.engine.pad.as_mut() {
-        p.cursor = (1401.0, 633.0);
+        p.cursor = (1775.0, 633.0);
     }
     h.engine.event(Event::Contacts(vec![]));
     h.settle();
@@ -4141,13 +4143,13 @@ fn repro_225940320_pad_drag_zones_match_drawn_tiles_and_left_drop_groups() {
         let s = &h.engine.strips[&key];
         assert_eq!(
             s.locate(26216776).unwrap().0,
-            1,
-            "recorded drop at (1401,633): the middle band pairs with 11339466"
+            2,
+            "recorded drop at (1401,633): past the halfway line it tiles after 11339466, never pairs"
         );
         assert_eq!(s.locate(11339466).unwrap().0, 1);
         assert_eq!(
-            s.offset, 1926,
-            "the paired column (col 1) is revealed at offset 1926"
+            s.offset, 3852,
+            "tiled full-width 1920px window at col 2 is revealed at offset 3852"
         );
         assert_eq!(
             s.locate(1376768).unwrap().0,
@@ -5264,7 +5266,7 @@ fn snapped_drag_restore_and_cross_dpi_and_back_do_not_resize() {
             w: r1.w + 240,
             h: r1.h + 100,
         };
-        d.cursor = (r2.x + r2.w * 19 / 20, r2.y + r2.h / 2);
+        d.cursor = (r2.x + r2.w / 20, r2.y + r2.h / 2);
     }
     h.engine.event(Event::Window(EVENT_SYSTEM_MOVESIZEEND, 101));
     h.settle();
@@ -10065,14 +10067,14 @@ fn drag_hover_never_draws_the_stack_border_before_group_mode() {
             y: r1.y + 20,
             ..r1
         };
-        g.cursor = (r2.x + 20, r2.y + r2.h / 2);
+        g.cursor = (r2.x + r2.w * 7 / 8, r2.y + r2.h / 2);
     }
     h.engine.tick().unwrap();
     h.settle_quiet();
     assert_eq!(
         h.engine.drag.as_ref().map(|d| (d.target, d.mode)),
-        Some((Some(102), planor::Drag::None)),
-        "outer edge hover is before 1/4: no tile mode yet"
+        Some((Some(102), planor::Drag::After)),
+        "the far half tiles beside the target, not in the zone"
     );
     assert_ne!(
         tile_color(&h, 102),
@@ -10083,7 +10085,7 @@ fn drag_hover_never_draws_the_stack_border_before_group_mode() {
     assert!(scene.cue.is_none(), "no cue card exists any more");
 
     // 2. Hover in Stack (merge) region (centre of target 102)
-    h.desktop.0.lock().unwrap().cursor = (r2.x + r2.w / 2, r2.y + r2.h / 2);
+    h.desktop.0.lock().unwrap().cursor = (r2.x + r2.w / 4, r2.y + r2.h / 2);
     h.engine.tick().unwrap();
     h.settle_quiet();
     assert_eq!(
@@ -10158,17 +10160,17 @@ fn dwell_in_the_middle_range_previews_then_modifier_groups_both_orientations() {
                 (rb.x + rb.w / 2, rb.y + (rb.h as f64 * f) as i32)
             }
         };
-        mouse_hold(&mut h, a, at(0.05));
+        mouse_hold(&mut h, a, at(0.9));
         assert!(
             matches!(
                 phase(&h),
-                Some(crate::daemon::DragPhase::BeforeQuarter { .. })
+                Some(crate::daemon::DragPhase::PastThreeQuarters { .. })
             ),
-            "{mon}: before 1/4: {:?}",
+            "{mon}: far half tiles beside: {:?}",
             phase(&h)
         );
         assert!(zones(&h).is_empty(), "{mon}: no cue before 1/4");
-        h.desktop.0.lock().unwrap().cursor = at(0.375);
+        h.desktop.0.lock().unwrap().cursor = at(0.25);
         h.engine.tick().unwrap();
         h.settle_quiet();
         assert!(
@@ -10276,7 +10278,7 @@ fn middle_range_previews_on_the_first_sample() {
         s.area,
     )
     .unwrap();
-    mouse_hold(&mut h, 101, (rb.x + rb.w * 5 / 8, rb.y + rb.h / 2));
+    mouse_hold(&mut h, 101, (rb.x + rb.w * 3 / 8, rb.y + rb.h / 2));
     assert!(matches!(
         phase(&h),
         Some(crate::daemon::DragPhase::MiddleGroup { .. })
@@ -10427,10 +10429,14 @@ fn release_before_a_quarter_returns_home_and_mouse_still_crosses_monitors() {
         s.area,
     )
     .unwrap();
-    mouse_hold(&mut h, 101, (rb.x + rb.w / 10, rb.y + rb.h / 2));
+    mouse_hold(&mut h, 101, (rb.x + rb.w / 2, 1190)); // below every tile: no target
     h.desktop.0.lock().unwrap().keys_down.remove(&0x01);
     drop_now(&mut h, 101);
-    assert_eq!(before, layout(&h), "release before 1/4: layout unchanged");
+    assert_eq!(
+        before,
+        layout(&h),
+        "release over no target: layout unchanged"
+    );
     // Mouse drag onto MON1 and release: transferred.
     focus(&mut h, 101);
     to_start(&mut h, "MON1");
@@ -11424,12 +11430,12 @@ fn drop_box_shows_only_in_the_middle_range_and_clears_on_drop() {
     );
     let at = |frac: f64| (b.x + (b.w as f64 * frac) as i32, b.y + b.h / 2);
     // Before a quarter: no box.
-    mouse_hold(&mut h, 101, at(0.1));
+    mouse_hold(&mut h, 101, at(0.9));
     h.engine.tick().unwrap();
     h.settle_quiet();
     assert!(zones(&h).is_empty(), "no drop box before 1/4");
     // Middle range: the box fills the target (inset slightly).
-    h.desktop.0.lock().unwrap().cursor = at(0.5);
+    h.desktop.0.lock().unwrap().cursor = at(0.25);
     h.engine.tick().unwrap();
     h.settle_quiet();
     let boxes = zones(&h);
@@ -11440,11 +11446,11 @@ fn drop_box_shows_only_in_the_middle_range_and_clears_on_drop() {
         crate::cue::evaluate_cue(c, 0, crate::cue::CuePalette::from_system(true, 0), &[], 1.0);
     assert!(
         // Landscape monitor: a vertical strip, half the target wide and (nearly) its full height.
-        svg.rect.w * 10 >= b.w * 4
-            && svg.rect.w * 10 <= b.w * 5
+        svg.rect.w * 10 >= b.w * 7
+            && svg.rect.w * 10 <= b.w * 8
             && svg.rect.h * 10 >= b.h * 9
             && svg.rect.h <= b.h,
-        "the box is 2/4 of the target, vertical on landscape: {:?} vs {b:?}",
+        "the box is 3/4 of the target, vertical on landscape: {:?} vs {b:?}",
         svg.rect
     );
     // Drop: no box left behind.
@@ -11484,7 +11490,7 @@ fn hovering_the_middle_slides_the_window_underneath_by_the_stack_peek() {
             .find(|t| t.0 == 102)
             .map(|t| t.1)
     };
-    mouse_hold(&mut h, 101, (b.x + b.w * 5 / 8, b.y + b.h / 2));
+    mouse_hold(&mut h, 101, (b.x + b.w * 3 / 8, b.y + b.h / 2));
     for _ in 0..4 {
         h.engine.tick().unwrap();
         h.settle_quiet();
@@ -11519,7 +11525,7 @@ fn drop_box_first_slide_heads_toward_the_nearest_edge_and_keeps_its_start() {
             h: 0,
         };
         let b = visible_rect(&h, 102, zero);
-        let at = (b.x + b.w * 5 / 8, b.y + (b.h as f64 * frac_y) as i32);
+        let at = (b.x + b.w * 3 / 8, b.y + (b.h as f64 * frac_y) as i32);
         mouse_hold(&mut h, 101, at);
         for _ in 0..3 {
             h.engine.tick().unwrap();
@@ -11532,7 +11538,7 @@ fn drop_box_first_slide_heads_toward_the_nearest_edge_and_keeps_its_start() {
         );
         // Moving the pointer to the other half while still hovering must not flip or restart the loop.
         let other = (
-            b.x + b.w * 5 / 8,
+            b.x + b.w * 3 / 8,
             b.y + (b.h as f64 * (1.0 - frac_y)) as i32,
         );
         h.desktop.0.lock().unwrap().cursor = other;
@@ -11584,9 +11590,9 @@ fn drop_zone_lands_on_the_carried_side_and_moves_nothing_else() {
             let others_before: Vec<_> = ids[2..].iter().map(|&i| drawn(&h, i)).collect();
             let frac = if after { 0.62 } else { 0.38 };
             let at = if horizontal {
-                (b.x + b.w * 5 / 8, b.y + (b.h as f64 * frac) as i32)
+                (b.x + b.w * 3 / 8, b.y + (b.h as f64 * frac) as i32)
             } else {
-                (b.x + (b.w as f64 * frac) as i32, b.y + b.h * 5 / 8)
+                (b.x + (b.w as f64 * frac) as i32, b.y + b.h * 3 / 8)
             };
             mouse_hold(&mut h, ids[0], at);
             for _ in 0..4 {
@@ -11657,7 +11663,7 @@ fn arriving_over_a_zone_moves_every_group_member_against_the_arrows() {
         mouse_hold(
             &mut h,
             101,
-            (b.x + b.w * 5 / 8, b.y + (b.h as f64 * frac) as i32),
+            (b.x + b.w * 3 / 8, b.y + (b.h as f64 * frac) as i32),
         );
         for _ in 0..2 {
             h.engine.tick().unwrap();
@@ -11716,7 +11722,7 @@ fn entering_group_mode_does_not_change_the_groups_geometry_until_the_drop() {
         t.sort_by_key(|x| x.0);
         t
     };
-    mouse_hold(&mut h, 101, (b.x + b.w * 5 / 8, b.y + b.h / 2));
+    mouse_hold(&mut h, 101, (b.x + b.w * 3 / 8, b.y + b.h / 2));
     for _ in 0..3 {
         h.engine.tick().unwrap();
         h.settle_quiet();

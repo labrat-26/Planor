@@ -54,6 +54,8 @@ pub struct CuePreview {
 pub struct GestureCue {
     /// Drop strip only: the group's members in order with the incoming window at its slot, drawn as live pictures.
     pub previews: Vec<CuePreview>,
+    /// Drop strip: the window comes from the trailing side (right / bottom), so the zone is the target's trailing half.
+    pub zone_trailing: bool,
     /// Outline colour of the incoming window's cell: the focus border colour.
     pub incoming_rgb: u32,
     pub monitor: String,
@@ -345,16 +347,27 @@ pub fn drop_box_rect(cue: &GestureCue, dpi: f32) -> Rect {
     let inset = (4.0 * dpi).round() as i32;
     let landscape = cue.monitor_area.w >= cue.monitor_area.h;
     let (w, h) = if landscape {
-        ((t.w / 2 - 2 * inset).max(1), (t.h - 2 * inset).max(1))
+        ((t.w * 3 / 4 - 2 * inset).max(1), (t.h - 2 * inset).max(1))
     } else {
-        ((t.w - 2 * inset).max(1), (t.h / 2 - 2 * inset).max(1))
+        ((t.w - 2 * inset).max(1), (t.h * 3 / 4 - 2 * inset).max(1))
     };
-    Rect {
-        x: t.x + (t.w - w) / 2,
-        y: t.y + (t.h - h) / 2,
-        w,
-        h,
-    }
+    // The half of the target on the side the window comes from.
+    let (x, y) = if landscape {
+        let x = if cue.zone_trailing {
+            t.x + t.w - t.w * 3 / 4 + inset
+        } else {
+            t.x + inset
+        };
+        (x, t.y + (t.h - h) / 2)
+    } else {
+        let y = if cue.zone_trailing {
+            t.y + t.h - t.h * 3 / 4 + inset
+        } else {
+            t.y + inset
+        };
+        (t.x + (t.w - w) / 2, y)
+    };
+    Rect { x, y, w, h }
 }
 
 /// `n` equal cells inside a strip of `w` x `h` (origin 0,0), stacked along the strip axis: top to bottom on a
@@ -403,16 +416,11 @@ pub fn evaluate_cue(
         let inset = (4.0 * dpi).round() as i32;
         let landscape = cue.monitor_area.w >= cue.monitor_area.h;
         let (w, h) = if landscape {
-            ((t.w / 2 - 2 * inset).max(1), (t.h - 2 * inset).max(1))
+            ((t.w * 3 / 4 - 2 * inset).max(1), (t.h - 2 * inset).max(1))
         } else {
-            ((t.w - 2 * inset).max(1), (t.h / 2 - 2 * inset).max(1))
+            ((t.w - 2 * inset).max(1), (t.h * 3 / 4 - 2 * inset).max(1))
         };
-        let rect = Rect {
-            x: t.x + (t.w - w) / 2,
-            y: t.y + (t.h - h) / 2,
-            w,
-            h,
-        };
+        let rect = drop_box_rect(cue, dpi);
         if !cue.previews.is_empty() {
             // The strip holds live pictures of the group and the incoming window (drawn by the renderer in the
             // cells below); the incoming cell is outlined bright, the others faintly.
@@ -1216,7 +1224,7 @@ mod tests {
         assert!(DROP_BOX_CYCLE_MS >= 3 * CUE_CYCLE_MS);
     }
     #[test]
-    fn drop_box_is_half_the_target_vertical_on_landscape_lateral_on_portrait() {
+    fn drop_box_is_three_quarters_of_the_target_vertical_on_landscape_lateral_on_portrait() {
         let kind = CueKind::DropBox { rgb: 0xA855F7 };
         let pal = CuePalette::from_system(true, 0);
         let land = evaluate_cue(
@@ -1226,7 +1234,7 @@ mod tests {
             &[],
             1.0,
         );
-        assert_eq!((land.rect.w, land.rect.h), (700 / 2 - 8, 600 - 8));
+        assert_eq!((land.rect.w, land.rect.h), (700 * 3 / 4 - 8, 600 - 8));
         let port = evaluate_cue(
             &sample_cue(false, CueInput::Trackpad, kind),
             0,
@@ -1234,7 +1242,7 @@ mod tests {
             &[],
             1.0,
         );
-        assert_eq!((port.rect.w, port.rect.h), (700 - 8, 600 / 2 - 8));
+        assert_eq!((port.rect.w, port.rect.h), (700 - 8, 600 * 3 / 4 - 8));
     }
 
     fn sample_cue(horizontal: bool, input: CueInput, kind: CueKind) -> GestureCue {
@@ -1255,6 +1263,7 @@ mod tests {
         };
         GestureCue {
             previews: Vec::new(),
+            zone_trailing: false,
             incoming_rgb: 0x3B82F6,
             monitor: "MON0".into(),
             monitor_area,
@@ -1467,6 +1476,80 @@ mod strip_tests {
                         "left to right, no overlap"
                     );
                 }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod zone_side_tests {
+    use super::*;
+    #[test]
+    fn the_zone_is_three_quarters_of_the_target_on_the_side_the_window_comes_from() {
+        let kind = CueKind::DropBox { rgb: 0xA855F7 };
+        for landscape in [true, false] {
+            let area = if landscape {
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: 1920,
+                    h: 1000,
+                }
+            } else {
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: 1000,
+                    h: 1920,
+                }
+            };
+            let t = Rect {
+                x: 100,
+                y: 100,
+                w: 800,
+                h: 800,
+            };
+            let rect = |trailing: bool| {
+                let c = GestureCue {
+                    previews: Vec::new(),
+                    zone_trailing: trailing,
+                    incoming_rgb: 0x3B82F6,
+                    monitor: "M".into(),
+                    monitor_area: area,
+                    held_rect: t,
+                    target_rect: Some(t),
+                    horizontal: landscape,
+                    first_toward_end: false,
+                    input: CueInput::Trackpad,
+                    kind,
+                    started_at: std::time::Instant::now(),
+                };
+                drop_box_rect(&c, 1.0)
+            };
+            let (lead, trail) = (rect(false), rect(true));
+            let (lead_end, trail_start) = if landscape {
+                (t.x + t.w * 3 / 4, t.x + t.w / 4)
+            } else {
+                (t.y + t.h * 3 / 4, t.y + t.h / 4)
+            };
+            if landscape {
+                assert!(
+                    lead.x + lead.w <= lead_end,
+                    "leading zone is the left three quarters: {lead:?}"
+                );
+                assert!(
+                    trail.x >= trail_start,
+                    "trailing zone is the right three quarters: {trail:?}"
+                );
+            } else {
+                assert!(
+                    lead.y + lead.h <= lead_end,
+                    "leading zone is the top three quarters: {lead:?}"
+                );
+                assert!(
+                    trail.y >= trail_start,
+                    "trailing zone is the bottom three quarters: {trail:?}"
+                );
             }
         }
     }

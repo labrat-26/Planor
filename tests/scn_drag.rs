@@ -37,6 +37,10 @@ fn height(r: [i32; 4]) -> i32 {
 fn centre(r: [i32; 4]) -> (i32, i32) {
     ((r[0] + r[2]) / 2, (r[1] + r[3]) / 2)
 }
+/// A point inside the drop zone of a tile entered from its trailing (right) side: three quarters of the way in.
+fn zone_point(r: [i32; 4]) -> (i32, i32) {
+    (r[0] + (r[2] - r[0]) * 3 / 4, (r[1] + r[3]) / 2)
+}
 fn inside(p: (i32, i32), r: &RECT) -> bool {
     p.0 >= r.left && p.0 < r.right && p.1 >= r.top && p.1 < r.bottom
 }
@@ -449,7 +453,7 @@ fn monitor_roundtrip(mon: usize, vertical: bool, label: &str) {
     let to = if vertical {
         ((wr.left + wr.right) / 2, wr.top + 5)
     } else {
-        (wr.left + 5, (wr.top + wr.bottom) / 2)
+        (wr.right - 5, (wr.top + wr.bottom) / 2)
     };
     assert!(
         on_any_monitor(to),
@@ -485,7 +489,12 @@ fn monitor_roundtrip(mon: usize, vertical: bool, label: &str) {
             vis(&mover)
         )
     });
-    let to = (pw.left + 5, (pw.top + pw.bottom) / 2);
+    // The zone is the first 3/4 of the target on the side the window enters from. The landscape monitor sits to the
+    // right (enters from the right: tile beside in the left quarter); the portrait one sits to the left (enters from
+    // the left: tile beside in the right quarter).
+    let ov = vis(&other);
+    let frac = if vertical { 7 } else { 1 };
+    let to = (ov[0] + (ov[2] - ov[0]) * frac / 8, (pw.top + pw.bottom) / 2);
     m.drag(from, to);
     thread::sleep(SETTLE);
     let back = eventually(4, || monitor_of(&mover) == Some(0));
@@ -614,7 +623,7 @@ fn drop_on_center_stacks() {
         )
     });
     // Centre of window 0 is the middle 50% of its width: hover there for HOVER, then drop.
-    let to = centre(vis(&ws[0]));
+    let to = zone_point(vis(&ws[0]));
     // The target tile before the drag (its real window is parked while the pointer hovers it): the drop zone is the
     // middle half of its width, full height, on a landscape monitor.
     let tile = vis(&ws[0]);
@@ -758,7 +767,7 @@ fn drag_out_of_stack() {
         )
     });
     // Setup (#113): drag window 1 onto the middle of window 0, dwell, then press the group modifier (Shift).
-    let to_centre = centre(vis(&ws[0]));
+    let to_centre = zone_point(vis(&ws[0]));
     m.down(from);
     m.glide(from, to_centre);
     thread::sleep(HOVER);
@@ -1122,7 +1131,7 @@ fn drag_out_of_vertical_group_by_pulling_down() {
     }
     // Group windows 0 and 1 with the modifier, as in drag_out_of_stack.
     let from = grab_raised(&ws[1]).expect("window 1 caption");
-    let to_centre = centre(vis(&ws[0]));
+    let to_centre = zone_point(vis(&ws[0]));
     m.down(from);
     m.glide(from, to_centre);
     thread::sleep(HOVER);
@@ -1288,7 +1297,7 @@ fn drop_box_is_drawn_while_hovering_the_middle_of_a_neighbour() {
             describe(&ws)
         )
     });
-    let to = centre(vis(&ws[0]));
+    let to = zone_point(vis(&ws[0]));
     let mut seen_after_dwell = false;
     let mut best_px = 0usize;
     assert_eq!(
@@ -1483,7 +1492,7 @@ fn drop_over_the_strip_pairs_without_a_modifier() {
             describe(&ws)
         )
     });
-    let to = centre(vis(&ws[0]));
+    let to = zone_point(vis(&ws[0]));
     m.down(from);
     m.glide(from, to);
     for i in 0..8u64 {
@@ -1542,7 +1551,7 @@ fn the_strip_shows_live_previews_of_the_target_and_the_incoming_window() {
         tile[0] + (tile[2] - tile[0]) * 3 / 4,
         tile[3],
     ];
-    let to = centre(tile);
+    let to = zone_point(tile);
     let rgb = |i: usize| {
         let c = sentinel_rgb(i);
         (c[0] as u32) << 16 | (c[1] as u32) << 8 | c[2] as u32
@@ -1606,7 +1615,7 @@ fn the_incoming_cell_is_blue_and_the_bottom_slot_is_reachable() {
     ];
     let lower = [upper[0], mid_y, upper[2], tile[3]];
     let strip = [upper[0], tile[1], upper[2], tile[3]];
-    let to = centre(tile);
+    let to = zone_point(tile);
     let rgb = |i: usize| {
         let c = sentinel_rgb(i);
         (c[0] as u32) << 16 | (c[1] as u32) << 8 | c[2] as u32

@@ -1886,6 +1886,7 @@ impl<B: WindowBackend> Engine<B> {
                 }
                 cue = Some(crate::cue::GestureCue {
                     previews,
+                    zone_trailing: d.entry_edge == Some(planor::EntryEdge::Trailing),
                     incoming_rgb: hot.focused_color.unwrap_or(0x3B82F6),
                     monitor: dest_key.1.clone(),
                     monitor_area: dest_strip.area,
@@ -3615,7 +3616,7 @@ impl<B: WindowBackend> Engine<B> {
                     e
                 } else {
                     let origin_col_on_k = if k == d.key { own_col } else { None };
-                    let inferred = planor::infer_entry_edge(
+                    let mut inferred = planor::infer_entry_edge(
                         Some(prev_along),
                         lo,
                         span,
@@ -3623,6 +3624,33 @@ impl<B: WindowBackend> Engine<B> {
                         t_col,
                         cur_along,
                     );
+                    // Arriving from another monitor: the side is where that monitor sits relative to this one along
+                    // the strip axis; when it is level with it (stacked), the pointer's travel direction decides.
+                    if k != d.key
+                        && let (Some(home_s), Some(dest_s)) =
+                            (self.strips.get(&d.key), self.strips.get(&k))
+                    {
+                        let h = dest_s.area.horizontal();
+                        let centre = |r: Rect| if h { r.x + r.w / 2 } else { r.y + r.h / 2 };
+                        let by_monitor = centre(home_s.area) - centre(dest_s.area);
+                        let travel = if h {
+                            p.0 - prev_point.0
+                        } else {
+                            p.1 - prev_point.1
+                        };
+                        let toward = if by_monitor.abs() > 8 {
+                            -by_monitor
+                        } else {
+                            travel
+                        };
+                        if toward != 0 {
+                            inferred = if toward > 0 {
+                                planor::EntryEdge::Leading
+                            } else {
+                                planor::EntryEdge::Trailing
+                            };
+                        }
+                    }
                     d.entry_edge = Some(inferred);
                     d.dwell_anchor = p;
                     d.dwell_since = None;
@@ -3663,16 +3691,22 @@ impl<B: WindowBackend> Engine<B> {
                             _ => 0,
                         };
                         let _ = (tile_mode, already_preview_or_group);
-                        // Dropping over the purple strip pairs the window: the middle band is group mode at once.
                         d.dwell_since = None;
-                        (
-                            Some(tid),
-                            DragPhase::MiddleGroup {
-                                target: tid,
-                                direction: prev_dir,
-                            },
-                            planor::Drag::Stack,
-                        )
+                        if let Some(trailing) = stack_exit_dir {
+                            // Pulling a member out of its group exits it first: the exit threshold wins over the zone.
+                            d.pad_perp_accum = 0.0;
+                            (None, DragPhase::StackExit { trailing }, planor::Drag::None)
+                        } else {
+                            // The first half of the target, on the side the window comes from, is the drop zone: it pairs.
+                            (
+                                Some(tid),
+                                DragPhase::MiddleGroup {
+                                    target: tid,
+                                    direction: prev_dir,
+                                },
+                                planor::Drag::Stack,
+                            )
+                        }
                     }
                     planor::NeighbourBand::PastThreeQuarters { after } => {
                         d.dwell_since = None;
