@@ -97,6 +97,33 @@ enum Command {
         #[arg(long)]
         include_unmeasurable: bool,
     },
+    /// Frame-exact visual verification: pattern windows tiled by Planor, every frame of every monitor checked on
+    /// the GPU against the pattern and Planor's placements (docs/VISUAL_VERIFICATION_PLAN.md).
+    Verify {
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 15)]
+        seconds: u64,
+        /// Pattern windows to open (1-6).
+        #[arg(long, default_value_t = 3)]
+        windows: u32,
+        /// planor.exe of the instance under test (enables the observation stream and plan checks).
+        #[arg(long)]
+        planor: Option<PathBuf>,
+        /// Send Alt+Left/Right through Planor every 400 ms.
+        #[arg(long)]
+        drive: bool,
+        #[arg(long, default_value_t = 2)]
+        border_px: i32,
+        #[arg(long, default_value_t = 8)]
+        radius_px: i32,
+        /// Check the pointer's pixels too (default: masked).
+        #[arg(long)]
+        include_pointer: bool,
+        /// Check the taskbars too (default: masked).
+        #[arg(long)]
+        include_taskbar: bool,
+    },
     /// Print where the outline fit finds a rectangle in each frame between two times (a diagnostic).
     Probe {
         dir: PathBuf,
@@ -271,6 +298,7 @@ fn main() {
                 .map(|reply| println!("{reply}"))
                 .map_err(|e| unreachable_recorder(&pipe, e))
         }
+        Command::Verify { out, seconds, windows, planor, drive, border_px, radius_px, include_pointer, include_taskbar } => planor_rec::verify::run(planor_rec::verify::Options { out, seconds, windows, planor, drive, border_px, radius_px, include_pointer, include_taskbar }).map_err(|e| util::fmt_err(e.to_string())),
         Command::Analyze { dir, trace } => analyze::run(&dir, trace.as_deref()),
         Command::ReviewPack {
             dir,

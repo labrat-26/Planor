@@ -12,6 +12,7 @@ pub mod events;
 pub mod image;
 pub mod pattern;
 pub mod pipe;
+pub mod verify;
 pub mod prune;
 pub mod record;
 pub mod review;
