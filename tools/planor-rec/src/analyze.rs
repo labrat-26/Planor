@@ -1463,6 +1463,24 @@ impl<'a> Runner<'a> {
         let mut allowed = self.stray_allowed(t_us);
         // taskbar icons (Start, Chrome, ...) are in the border colours; the taskbar itself is judged by `border`
         allowed.extend(self.taskbars.iter().copied());
+        // Tile outlines follow the scene with a paint delay of up to ~100 ms either way (measured: an outline still up
+        // 3 ms after the trace replaced the scene). The drag border and cue are NOT given this slack: a stale one is a
+        // real defect.
+        for dt in [-100_000, 100_000] {
+            for e in active_expectations(self.exps, t_us + dt)
+                .filter(|e| !e.hidden && e.kind != "parked")
+            {
+                let r = self.local(e.rect);
+                for q in [
+                    Rect::new(r.x - 12, r.y - 12, r.w + 24, 24),
+                    Rect::new(r.x - 12, r.bottom() - 12, r.w + 24, 24),
+                    Rect::new(r.x - 12, r.y - 12, 24, r.h + 24),
+                    Rect::new(r.right() - 12, r.y - 12, 24, r.h + 24),
+                ] {
+                    allowed.push(q);
+                }
+            }
+        }
         let Some((count, bbox)) = stray_paint(
             img,
             &allowed,
@@ -1657,6 +1675,34 @@ impl<'a> Runner<'a> {
             .saturating_sub(1);
         let hi = self.os.partition_point(|snap| snap.t_us <= t_us + 70_000);
         let now = state_at(self.os, t_us);
+        // A window dragged between two snapshots was also at the points in between (~170 px apart).
+        for pair in self.os[lo..hi].windows(2) {
+            for w in pair[1]
+                .windows
+                .iter()
+                .filter(|w| !w.minimized && !w.cloaked)
+            {
+                if !self.managed.contains(&w.hwnd) {
+                    continue;
+                }
+                let Some(a) = pair[0].windows.iter().find(|o| o.hwnd == w.hwnd) else {
+                    continue;
+                };
+                if a.rect == w.rect {
+                    continue;
+                }
+                for k in 1..8 {
+                    let l = |p: i32, q: i32| p + (q - p) * k / 8;
+                    let r = Rect::new(
+                        l(a.rect.x, w.rect.x),
+                        l(a.rect.y, w.rect.y),
+                        l(a.rect.w, w.rect.w),
+                        l(a.rect.h, w.rect.h),
+                    );
+                    out.push(self.local(r).expand(12));
+                }
+            }
+        }
         for snap in &self.os[lo..hi] {
             for w in snap.windows.iter().filter(|w| !w.minimized && !w.cloaked) {
                 if !self.managed.contains(&w.hwnd) {
