@@ -312,11 +312,6 @@ pub(crate) enum DragPhase {
     BeforeQuarter {
         target: isize,
     },
-    /// Inside the neighbour middle range [1/4, 3/4): the space opens and the drop box shows at once.
-    MiddlePreview {
-        target: isize,
-        after: bool,
-    },
     /// Group mode active (mouse modifier pressed or trackpad perpendicular swipe committed).
     MiddleGroup {
         target: isize,
@@ -338,8 +333,6 @@ pub(crate) enum DragPhase {
 }
 
 pub(crate) struct DragSession {
-    /// Minimum size of the held window, read once at pick-up (a `WM_GETMINMAXINFO` round trip can block).
-    pub min_size: (i32, i32),
     pub id: isize,
     pub key: Key,
     pub original: Rect,
@@ -351,8 +344,6 @@ pub(crate) struct DragSession {
     /// overlay, so the preview never moves the thresholds under the pointer.
     pub target_rect: Option<(isize, Rect)>,
     pub dwell_anchor: (i32, i32),
-    /// The group key was already held when the preview began: it must be released and pressed again.
-    pub modifier_held_at_preview: bool,
     pub dwell_since: Option<Instant>,
     pub phase: DragPhase,
     pub mode: planor::Drag,
@@ -1904,8 +1895,7 @@ impl<B: WindowBackend> Engine<B> {
             let prev_cue_start = d.cue_started_at.take();
             // The drop box: a small filled box in the target while the pointer is between 1/4 and 3/4 of it,
             // on the monitor the window is over (it moves to the next monitor when the window crosses).
-            if let DragPhase::MiddlePreview { target, .. } | DragPhase::MiddleGroup { target, .. } =
-                d.phase
+            if let DragPhase::MiddleGroup { target, .. } = d.phase
                 && Some(dest_key.0) == self.desktop
                 && let Some(dest_strip) = self.strips.get(&dest_key)
                 && let Some(target_rect) = dest_strip
@@ -1995,10 +1985,7 @@ impl<B: WindowBackend> Engine<B> {
             }
 
             // Compute non-mutating preview strips without touching authoritative `self.strips`.
-            let preview_active = matches!(
-                d.phase,
-                DragPhase::MiddlePreview { .. } | DragPhase::MiddleGroup { .. }
-            );
+            let preview_active = matches!(d.phase, DragPhase::MiddleGroup { .. });
             // Only a stack (group mode) closes the vacated home slot; merely hovering the zone moves nothing else.
             // Only once the strip has opened after its rest: a pointer merely passing through the zone moves nothing,
             // so a fast drag across monitors no longer reflows the home strip (and re-places every tile) twice.
@@ -2018,7 +2005,7 @@ impl<B: WindowBackend> Engine<B> {
                 // Middle range and group mode: no preview strip. The group keeps its geometry (no regrouping, no
                 // resizing, no new peeks) until the drop actually groups the window; only the gap below shows.
                 // (owner: dragging onto a window must not move it). The strip reorders on drop.
-                DragPhase::MiddlePreview { .. } | DragPhase::MiddleGroup { .. } => {}
+                DragPhase::MiddleGroup { .. } => {}
                 _ => (),
             }
         }
@@ -2663,7 +2650,6 @@ impl<B: WindowBackend> Engine<B> {
             let saw_lbutton_down = !pad_drag && self.backend.primary_button_down();
             self.drag_gen = self.drag_gen.wrapping_add(1);
             self.drag = Some(DragSession {
-                min_size: self.backend.minimum_size(id),
                 id,
                 key,
                 original,
@@ -2673,7 +2659,6 @@ impl<B: WindowBackend> Engine<B> {
                 entry_edge: None,
                 target_rect: None,
                 dwell_anchor: point,
-                modifier_held_at_preview: false,
                 dwell_since: None,
                 phase: DragPhase::None,
                 mode: planor::Drag::None,
@@ -3491,38 +3476,6 @@ impl<B: WindowBackend> Engine<B> {
         {
             let raw_perp = if home_horizontal { raw_dy } else { raw_dx };
             match d.phase {
-                DragPhase::MiddlePreview { target, .. } => {
-                    // A swipe across the strip is mostly perpendicular but the fingers drift along it; letting
-                    // that drift carry the window moves it out of the preview range before the swipe commits
-                    // (Win+W "cant pair"). While the cross travel leads, the along-axis carry is held.
-                    let raw_along = if home_horizontal { raw_dx } else { raw_dy };
-                    if raw_perp.abs() >= raw_along.abs() {
-                        if home_horizontal {
-                            dx = 0.;
-                        } else {
-                            dy = 0.;
-                        }
-                    }
-                    d.pad_perp_accum += raw_perp;
-                    if d.pad_perp_accum.abs() >= perp_thresh {
-                        let dir = if d.pad_perp_accum < 0.0 { -1 } else { 1 };
-                        d.phase = DragPhase::MiddleGroup {
-                            target,
-                            direction: dir,
-                        };
-                        d.mode = planor::Drag::Stack;
-                        d.pad_perp_accum = 0.0;
-                        d.edge_scroll_at = None;
-                        d.edge_scroll_frac = 0.0;
-                        d.edge_scroll_dir = 0;
-                        d.edge_scroll_since = None;
-                        d.edge_scroll_vel = 0.0;
-                        perp_triggered = true;
-                        // Keep the cursor anchored while committing the perpendicular push.
-                        dx = 0.;
-                        dy = 0.;
-                    }
-                }
                 DragPhase::MiddleGroup { target, .. } => {
                     // Swiping along the group axis rolls the carousel: each step moves the drop slot to the next /
                     // previous member (up / left = previous). The slot stops at the first / last member.
@@ -4086,12 +4039,7 @@ impl<B: WindowBackend> Engine<B> {
                     inferred
                 };
                 let was_zone = match prev_phase {
-                    DragPhase::MiddleGroup { target, .. }
-                    | DragPhase::MiddlePreview { target, .. }
-                        if target == tid =>
-                    {
-                        Some(true)
-                    }
+                    DragPhase::MiddleGroup { target, .. } if target == tid => Some(true),
                     DragPhase::PastThreeQuarters { target, .. } if target == tid => Some(false),
                     _ => None,
                 };
@@ -4111,25 +4059,13 @@ impl<B: WindowBackend> Engine<B> {
                             )
                         }
                     }
-                    planor::NeighbourBand::Middle { after } => {
-                        let already_preview_or_group = matches!(
-                            prev_phase,
-                            DragPhase::MiddlePreview { target, .. }
-                                | DragPhase::MiddleGroup { target, .. }
-                                if target == tid
-                        );
-                        let tile_mode = if after {
-                            planor::Drag::After
-                        } else {
-                            planor::Drag::Before
-                        };
+                    planor::NeighbourBand::Middle { .. } => {
                         let prev_dir = match prev_phase {
                             DragPhase::MiddleGroup { target, direction } if target == tid => {
                                 direction
                             }
                             _ => 0,
                         };
-                        let _ = (tile_mode, already_preview_or_group);
                         d.dwell_since = None;
                         if let Some(trailing) = stack_exit_dir {
                             // Pulling a member out of its group exits it first: the exit threshold wins over the zone.
@@ -4266,18 +4202,11 @@ impl<B: WindowBackend> Engine<B> {
             d.edge_scroll_vel = 0.0;
         }
 
-        let is_preview_or_group = |ph: DragPhase| {
-            matches!(
-                ph,
-                DragPhase::MiddlePreview { .. } | DragPhase::MiddleGroup { .. }
-            )
-        };
+        let is_preview_or_group = |ph: DragPhase| matches!(ph, DragPhase::MiddleGroup { .. });
         let has_cue = |ph: DragPhase| {
             matches!(
                 ph,
-                DragPhase::MiddlePreview { .. }
-                    | DragPhase::MiddleGroup { .. }
-                    | DragPhase::StackExit { .. }
+                DragPhase::MiddleGroup { .. } | DragPhase::StackExit { .. }
             )
         };
 
@@ -4471,11 +4400,6 @@ impl<B: WindowBackend> Engine<B> {
                     .unwrap_or_default();
                 let slot = d.group_slot_in(&others, target, direction);
                 s.group_insert(id, target, slot);
-            }
-            DragPhase::MiddlePreview { target, .. } => {
-                // Dropped in the zone: it lands on the side it was carried to (above / below on landscape,
-                // left / right on portrait), like any normal drop.
-                s.reorder(id, target, d.drop_after);
             }
             DragPhase::PastThreeQuarters { target, after } => {
                 s.reorder(id, target, after);
@@ -5074,31 +4998,6 @@ impl DragSession {
         self.group_slot
             .unwrap_or(at + usize::from(!above))
             .min(members.len())
-    }
-    fn point_after_mid_fallback(&self, strip: Option<&Strip>, target: isize, peek: i32) -> bool {
-        // Prefer the frozen target rect (review #14): the strip may have shifted since the preview began.
-        let frozen = self
-            .target_rect
-            .filter(|(tid, _)| *tid == target)
-            .map(|(_, r)| r);
-        let (v, horizontal) = match (frozen, strip) {
-            (Some(v), Some(s)) => (v, s.area.horizontal()),
-            (None, Some(s)) => {
-                let Some((_, r)) = s.rects(peek).into_iter().find(|(w, _)| *w == target) else {
-                    return false;
-                };
-                let Some(v) = clip(r, s.area) else {
-                    return false;
-                };
-                (v, s.area.horizontal())
-            }
-            _ => return false,
-        };
-        if horizontal {
-            (self.point.0 - v.x) as i64 * 2 >= v.w.max(1) as i64
-        } else {
-            (self.point.1 - v.y) as i64 * 2 >= v.h.max(1) as i64
-        }
     }
 }
 /// Log any step of the daemon loop that blocks for noticeable time (finds UI stalls).

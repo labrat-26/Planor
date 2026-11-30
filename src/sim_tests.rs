@@ -4762,7 +4762,6 @@ fn round2_blocking_regressions_half_roll_settle_group_flings() {
     cfg["touchpad"]["swipe_natural_direction"] = toml::Value::Boolean(true);
     let mut h = SimHarness::with_setup(three_monitor_rig(), cfg, three_per_monitor);
     let k0 = (h.engine.desktop.unwrap(), "MON0".to_string());
-    let k1 = (h.engine.desktop.unwrap(), "MON1".to_string());
     focus(&mut h, 101);
     h.cmd(Command::Key {
         name: "stack_toggle".into(),
