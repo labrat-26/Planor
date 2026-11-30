@@ -419,6 +419,23 @@ fn merge_expectations(
 /// add it when a test stops its daemon). Every expectation ends at the first such marker.
 pub const DAEMON_STOP_MARK: &str = "daemon-stopped";
 
+/// Drag intervals from the trace: each `DRAG phase` line until the first placement more than 100 ms after it (the
+/// drop), plus 300 ms for the cue to fade; the end of the recording when there is none.
+fn drag_spans(trace: &trace::Trace, end_us: i64) -> Vec<(i64, i64)> {
+    trace
+        .drags
+        .iter()
+        .map(|&t| {
+            let drop = trace
+                .expectations
+                .iter()
+                .find(|e| e.kind == "place" && e.t_us > t + 100_000)
+                .map_or(end_us, |e| e.t_us);
+            (t, drop + 300_000)
+        })
+        .collect()
+}
+
 fn daemon_stop_us(marks: &[(i64, String)]) -> Option<i64> {
     marks
         .iter()
@@ -1054,6 +1071,8 @@ struct Runner<'a> {
     frozen_reported: bool,
     /// End of the startup window (first scene after a daemon start): a monitor is not frozen while Planor's cover is up.
     startup_end_us: i64,
+    /// Intervals where a drag cue (translucent drop zone) and the held window's own drag border are on screen.
+    drag_spans: Vec<(i64, i64)>,
     /// `daemon-stopped` mark: border checks stop here.
     stop_us: Option<i64>,
     lag: Vec<LagTrack>,
@@ -1330,7 +1349,23 @@ impl<'a> Runner<'a> {
         best.map(|(_, s)| s)
     }
 
-    fn report(&mut self, f: Finding, img: Option<&Image>) {
+    fn report(&mut self, mut f: Finding, img: Option<&Image>) {
+        // A drag shows a translucent drop cue (blue/emerald/purple, drawn over the work area and the taskbar) and a
+        // drag border around the held window (held rect + border width): neither is a tile outline. Their expected
+        // rectangles are not in the trace, so a border finding inside a drag is not judged.
+        if f.kind == "border"
+            && f.verdict == Verdict::Fail
+            && self
+                .drag_spans
+                .iter()
+                .any(|(a, b)| f.t_us >= *a && f.t_us <= *b)
+        {
+            f.verdict = Verdict::Unmeasurable;
+            f.detail = format!(
+                "drag in progress (drop cue / held-window drag border are not tile outlines; not judged): {}",
+                f.detail
+            );
+        }
         if matches!(f.kind, "border" | "border_missing")
             && self.stop_us.is_some_and(|s| f.t_us >= s)
         {
@@ -2771,6 +2806,7 @@ fn analyze_monitor(
             .max()
             .unwrap_or(i64::MIN),
         stop_us: daemon_stop_us(&rec.marks),
+        drag_spans: drag_spans(&rec.trace, end_us),
         lag,
         exp_track,
         deferred: Vec::new(),
