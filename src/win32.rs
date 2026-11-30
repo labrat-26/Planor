@@ -1200,6 +1200,22 @@ pub fn max_monitor_refresh_hz() -> f64 {
     }
 }
 
+/// DWM composition counters for the observation stream: (frame, refresh, last compose QPC µs, frames missed,
+/// frames dropped). `None` when DWM refuses the query.
+pub fn dwm_frame_counters() -> Option<(u64, u64, i64, u64, u64)> {
+    unsafe {
+        let mut t = DWM_TIMING_INFO {
+            cbSize: size_of::<DWM_TIMING_INFO>() as u32,
+            ..Default::default()
+        };
+        if DwmGetCompositionTimingInfo(null_mut(), &mut t) < 0 {
+            return None;
+        }
+        let f = crate::perf::qpc_frequency().max(1) as i128;
+        let compose_us = (t.qpcCompose as i128 * 1_000_000 / f) as i64;
+        Some((t.cFrame, t.cRefresh, compose_us, t.cFramesMissed, t.cFramesDropped))
+    }
+}
 pub fn dwm_refresh_period_us() -> Option<f64> {
     unsafe {
         let mut t = DWM_TIMING_INFO {

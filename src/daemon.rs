@@ -800,7 +800,7 @@ impl<B: WindowBackend> Engine<B> {
             && (off(r.x, want.x) || off(r.y, want.y) || off(r.w, want.w) || off(r.h, want.h))
         {
             *n += 1;
-            if self.diag.enabled {
+            if (self.diag.enabled || crate::obs::active()) {
                 diag::trace(format!(
                     "NEWBORN {id} moved itself to {r:?}, back to {want:?} (#{n})"
                 ));
@@ -1043,6 +1043,13 @@ impl<B: WindowBackend> Engine<B> {
                     Ok(serde_json::to_string_pretty(&report)?)
                 } else {
                     Ok(perf::format_summary(&report))
+                };
+            }
+            Command::Obs { action } => {
+                return match action {
+                    crate::ObsAction::Start { dir } => Ok(crate::obs::start(&dir)?),
+                    crate::ObsAction::Stop => Ok(crate::obs::stop()?),
+                    crate::ObsAction::Status => Ok(crate::obs::status()),
                 };
             }
             Command::Diag { action } => return self.diag.command(action),
@@ -1489,7 +1496,7 @@ impl<B: WindowBackend> Engine<B> {
         }
         if self.deadline.is_some_and(|t| Instant::now() >= t) {
             self.deadline = None;
-            if self.diag.enabled {
+            if (self.diag.enabled || crate::obs::active()) {
                 diag::trace("TOPOLOGY rescan (work areas or monitors changed)");
             }
             self.topology();
@@ -1499,7 +1506,7 @@ impl<B: WindowBackend> Engine<B> {
             self.desktop_checked = Instant::now();
             let d = self.backend.current_desktop();
             if d != self.desktop {
-                if self.diag.enabled {
+                if (self.diag.enabled || crate::obs::active()) {
                     // #56: a virtual-desktop switch (or a failed desktop query, `None`) clears every visual.
                     diag::trace(format!(
                         "CLEAR reason=desktop from={:?} to={d:?}",
@@ -1556,7 +1563,7 @@ impl<B: WindowBackend> Engine<B> {
             text += &format!("{e}\n");
         }
         let result = std::fs::write(&rec.out, text);
-        if self.diag.enabled {
+        if (self.diag.enabled || crate::obs::active()) {
             diag::trace(format!(
                 "GESTURES recorded {} events to {} ({result:?})",
                 rec.events.len(),
@@ -1864,7 +1871,7 @@ impl<B: WindowBackend> Engine<B> {
                 }
                 for v in planor::check_strip_invariants(strip, stack_peek) {
                     perf::record_instant("INVARIANT", "invariant", v.trace_line());
-                    if self.diag.enabled {
+                    if (self.diag.enabled || crate::obs::active()) {
                         diag::trace(v.trace_line());
                     }
                     if std::env::var_os("PLANOR_NO_INVARIANT_PANIC").is_none() {
@@ -2248,7 +2255,7 @@ impl<B: WindowBackend> Engine<B> {
             && !self.last_tile_geometry.is_empty()
             && self.last_tile_geometry == geom;
         // Every border position the overlay is asked to paint, including overlay-only refreshes.
-        if self.diag.enabled
+        if (self.diag.enabled || crate::obs::active())
             && let Some((r, color)) = &drag_border
             && self.last_drag_border != Some((*r, *color))
         {
@@ -2257,7 +2264,7 @@ impl<B: WindowBackend> Engine<B> {
                 r.x, r.y, r.w, r.h
             ));
         }
-        if self.diag.enabled && drag_border.is_none() && self.last_drag_border.is_some() {
+        if (self.diag.enabled || crate::obs::active()) && drag_border.is_none() && self.last_drag_border.is_some() {
             let why = self.drag.as_ref().map(|d| {
                 format!(
                     "moved={} resizing={} cleared={} focused={} active_ok={}",
@@ -2313,7 +2320,7 @@ impl<B: WindowBackend> Engine<B> {
             self.quick = false;
             0
         };
-        if self.diag.enabled {
+        if (self.diag.enabled || crate::obs::active()) {
             // What the overlay is asked to paint besides tiles, so the recorder can verify it by position and layer.
             if let Some(c) = &cue {
                 let kind = match c.kind {
@@ -2387,7 +2394,7 @@ impl<B: WindowBackend> Engine<B> {
                 .input_qpc_us
                 .take()
                 .filter(|&t| perf::qpc_us() - t < 250_000),
-            diagnostics: self.diag.enabled,
+            diagnostics: (self.diag.enabled || crate::obs::active()),
             tiles,
             monitors: Arc::clone(&self.displays_arc),
             duration,
@@ -2396,6 +2403,7 @@ impl<B: WindowBackend> Engine<B> {
             width: hot.border_width_px,
             radius: hot.border_radius_px,
             holes: Arc::clone(&self.last_holes_arc),
+            holes_age_us: self.holes_checked.elapsed().as_micros() as i64,
             cue,
             drag_border,
             action,
@@ -2403,7 +2411,7 @@ impl<B: WindowBackend> Engine<B> {
             force_place,
         }))?;
         self.last_scene_live = live;
-        if self.diag.enabled {
+        if (self.diag.enabled || crate::obs::active()) {
             diag::trace(format!(
                 "SCENE seq={} tiles={} holes={}",
                 self.seq,
@@ -2429,7 +2437,7 @@ impl<B: WindowBackend> Engine<B> {
         // 1 or 2 fingers only arrive while recording; to the gestures they are a lift. Five or more are
         // passed on: they veto the gesture.
         let p = if p.len() >= 3 { p } else { vec![] };
-        if self.diag.enabled
+        if (self.diag.enabled || crate::obs::active())
             && (p.len() == 3 || p.len() == 4 || self.pad.is_some() || self.pad_scrolling)
         {
             let pts = if p.is_empty() {
@@ -2488,7 +2496,7 @@ impl<B: WindowBackend> Engine<B> {
         // Three fingers move the focus, four fingers move the focused window. With the
         // natural direction the content follows the fingers (swipe right = focus left).
         // Gesture trace (diagnostics): what was recognised and when, for lining up with a note.
-        if self.diag.enabled
+        if (self.diag.enabled || crate::obs::active())
             && !matches!(
                 swipe,
                 Swipe::None | Swipe::DragMove(..) | Swipe::Scroll(_) | Swipe::ScrollV(_)
@@ -2498,7 +2506,7 @@ impl<B: WindowBackend> Engine<B> {
         }
         match swipe {
             Swipe::DragStart => {
-                if self.diag.enabled {
+                if (self.diag.enabled || crate::obs::active()) {
                     diag::trace(format!(
                         "PAD drag start, window {:?}",
                         self.key()
@@ -2845,7 +2853,7 @@ impl<B: WindowBackend> Engine<B> {
         // 70 ms ease every step restarted the curve each time, the stutter in "scroll is not smooth".
         let _ = live;
         self.instant = true;
-        if self.diag.enabled {
+        if (self.diag.enabled || crate::obs::active()) {
             let frac = s.columns.get(s.focus).map(|c| c.frac).unwrap_or(0.0);
             diag::trace(format!(
                 "PAD scroll live={live} axis={} d={d:.2} offset={} focus={} frac={frac:.4}",
@@ -2956,7 +2964,7 @@ impl<B: WindowBackend> Engine<B> {
         let _ = (tilt, shift);
         s.scroll((notches * step).round() as i32);
         s.focus_nearest_center();
-        if self.diag.enabled {
+        if (self.diag.enabled || crate::obs::active()) {
             diag::trace(format!(
                 "WHEEL delta={delta} tilt={tilt} offset={} focus={}",
                 s.offset, s.focus
@@ -3878,7 +3886,7 @@ impl<B: WindowBackend> Engine<B> {
                             s.scroll(px);
                             if s.offset != before {
                                 edge_scrolled = true;
-                                if self.diag.enabled {
+                                if (self.diag.enabled || crate::obs::active()) {
                                     diag::trace(format!(
                                         "EDGE step px={px} dt_ms={:.1} speed={speed:.0} offset={}",
                                         elapsed_s * 1000.0,
@@ -4255,7 +4263,7 @@ impl<B: WindowBackend> Engine<B> {
         };
 
         if new_phase != prev_phase {
-            if self.diag.enabled {
+            if (self.diag.enabled || crate::obs::active()) {
                 diag::trace(format!(
                     "DRAG phase {prev_phase:?} -> {new_phase:?} at {p:?}"
                 ));
@@ -4560,7 +4568,7 @@ impl<B: WindowBackend> Engine<B> {
                 }
             }
             Event::Frame(f) => {
-                if self.diag.enabled {
+                if (self.diag.enabled || crate::obs::active()) {
                     self.diag.record(f);
                     if let Some(dir) = self.backend.frames_log_dir() {
                         let _ = diag::append(
@@ -4573,7 +4581,7 @@ impl<B: WindowBackend> Engine<B> {
                 }
             }
             Event::Suspend(v) => {
-                if self.diag.enabled {
+                if (self.diag.enabled || crate::obs::active()) {
                     diag::trace(format!("CLEAR reason=suspend locked={v}"));
                 }
                 self.clear_scroll_state();
@@ -4584,7 +4592,7 @@ impl<B: WindowBackend> Engine<B> {
                 }
             }
             Event::Topology => {
-                if self.diag.enabled {
+                if (self.diag.enabled || crate::obs::active()) {
                     // #56: display change or TaskbarCreated (explorer restart): the overlay is cleared.
                     diag::trace("CLEAR reason=topology");
                 }
@@ -4639,7 +4647,7 @@ impl<B: WindowBackend> Engine<B> {
                     let was_self = self.self_activated.take().is_some_and(|(a, at)| {
                         at.elapsed() <= Duration::from_millis(250) && (a == id || target == Some(a))
                     });
-                    if self.diag.enabled {
+                    if (self.diag.enabled || crate::obs::active()) {
                         // #56: name unmanaged foreground windows (Shell_TrayWnd = a taskbar click, Progman/WorkerW =
                         // show desktop) so a bundle shows what took focus before tiles went away.
                         let class = if target.is_none() && id != 0 {
@@ -4702,7 +4710,7 @@ impl<B: WindowBackend> Engine<B> {
                         || self.owning(id).is_none()
                         || self.is_parked_by_planor(id) =>
                 {
-                    if self.diag.enabled && self.owning(id).is_some() {
+                    if (self.diag.enabled || crate::obs::active()) && self.owning(id).is_some() {
                         let why = if self.backend.is_visible(id) {
                             "visible"
                         } else if self.backend.is_iconic(id) {
@@ -4730,7 +4738,7 @@ impl<B: WindowBackend> Engine<B> {
                                     == Some(id);
                             self.strips.get_mut(&k).unwrap().remove(id);
                             self.strips.get_mut(&k).unwrap().fill();
-                            if self.diag.enabled {
+                            if (self.diag.enabled || crate::obs::active()) {
                                 // #56: why a tile left the layout, and what held focus at that moment.
                                 let why = match e {
                                     EVENT_OBJECT_DESTROY => "destroy",
@@ -5239,7 +5247,7 @@ pub fn run() -> Result<()> {
             } else {
                 _hi_res = None;
             }
-            crossbeam_channel::select! {recv(events)->e=>match e?{Event::Stop=>break,Event::Key(k) if k=="panic_exit"=>break,e if !server.closing=>{let t=Instant::now();let name=e.name();if engine.diag.enabled&&!matches!(name,"frame"|"contacts"){let detail=match &e{Event::Window(k,id)=>format!(" {k:#x} {id}"),Event::Rejected(s,v)=>format!(" seq={s} n={} first={:?}",v.len(),v.first()),Event::Peek(id)=>format!(" {id}"),_=>String::new()};diag::trace(format!("EV {name}{detail}"))}let _span=perf::SpanGuard::new(perf::SpanKind::DaemonEvent);engine.event(e);slow(name,t)},_=>()},recv(tick)->_=>{if !server.closing{let t=Instant::now();let _span=perf::SpanGuard::new(perf::SpanKind::DaemonTick);engine.tick()?;slow("tick",t)}},recv(if engine.wants_fast_tick(){&fast}else{&never})->_=>{if !server.closing{engine.fast_tick()}}}
+            crossbeam_channel::select! {recv(events)->e=>match e?{Event::Stop=>break,Event::Key(k) if k=="panic_exit"=>break,e if !server.closing=>{let t=Instant::now();let name=e.name();if (engine.diag.enabled||crate::obs::active())&&!matches!(name,"frame"|"contacts"){let detail=match &e{Event::Window(k,id)=>format!(" {k:#x} {id}"),Event::Rejected(s,v)=>format!(" seq={s} n={} first={:?}",v.len(),v.first()),Event::Peek(id)=>format!(" {id}"),_=>String::new()};diag::trace(format!("EV {name}{detail}"))}let _span=perf::SpanGuard::new(perf::SpanKind::DaemonEvent);engine.event(e);slow(name,t)},_=>()},recv(tick)->_=>{if !server.closing{let t=Instant::now();let _span=perf::SpanGuard::new(perf::SpanKind::DaemonTick);engine.tick()?;slow("tick",t)}},recv(if engine.wants_fast_tick(){&fast}else{&never})->_=>{if !server.closing{engine.fast_tick()}}}
         }
         Ok(())
     })();

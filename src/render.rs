@@ -52,6 +52,8 @@ pub struct Scene {
     pub radius: f32,
     /// Rectangles of unmanaged app windows (desktop coordinates): cut out of the overlay.
     pub holes: std::sync::Arc<[Rect]>,
+    /// How long ago `holes` was computed, µs (holes refresh at most every 150 ms during live scrolls).
+    pub holes_age_us: i64,
     /// Non-interactive animated SVG guidance cue shown during drag gestures (#112, #113, #115).
     pub cue: Option<crate::cue::GestureCue>,
     /// Border of the window being carried (screen rect of its live frame, colour): it is a real window with a hole
@@ -2231,6 +2233,8 @@ struct RenderState {
     cover_sent: HashSet<(u64, isize)>,
     cover_timed_out_ids: HashSet<isize>,
     live_refresh_us: f64,
+    /// QPC µs when the current render frame started (obs frame records).
+    obs_frame_start: i64,
     refresh_checked: Instant,
     last_thumb_refresh: Instant,
     device_health_checked: Instant,
@@ -2281,6 +2285,7 @@ impl RenderState {
             cover_sent: HashSet::new(),
             cover_timed_out_ids: HashSet::new(),
             live_refresh_us: win32::dwm_refresh_period_us().unwrap_or(16_666.7),
+            obs_frame_start: 0,
             refresh_checked: begin,
             last_thumb_refresh: begin,
             device_health_checked: begin,
@@ -3733,6 +3738,32 @@ impl RenderState {
                 let _fspan = crate::perf::SpanGuard::new(crate::perf::SpanKind::RenderDwmFlush);
                 DwmFlush();
             }
+            if crate::obs::active() {
+                let (dwm_frame, dwm_refresh, dwm_compose_qpc_us, dwm_missed, dwm_dropped) =
+                    win32::dwm_frame_counters().unwrap_or_default();
+                crate::obs::emit(crate::obs::Record::Frame(crate::obs::FrameRecord {
+                    t: crate::perf::qpc_us(),
+                    frame: crate::obs::frame_id(),
+                    scene_epoch: s.epoch,
+                    start: self.obs_frame_start,
+                    flushed: crate::perf::qpc_us(),
+                    dwm_frame,
+                    dwm_refresh,
+                    dwm_compose_qpc_us,
+                    dwm_missed,
+                    dwm_dropped,
+                    placed: self
+                        .scratch
+                        .placements
+                        .iter()
+                        .chain(self.scratch.cover_placements.iter())
+                        .map(|&(id, r)| (id, r.x, r.y, r.w, r.h))
+                        .collect(),
+                    holes: s.holes.iter().map(|r| (r.x, r.y, r.w, r.h)).collect(),
+                    holes_age_us: s.holes_age_us,
+                    retries,
+                }));
+            }
             if s.diagnostics {
                 win32::emit(win32::Event::Frame(diag::Frame {
                     input_to_present_us: s.input.map(|v| v.elapsed().as_micros() as u64),
@@ -4040,6 +4071,8 @@ pub fn start() -> crossbeam_channel::Sender<Message> {
                     planor::pacing::effective_refresh_us(win32::dwm_refresh_period_us(), None);
             }
             let time = Instant::now();
+            crate::obs::next_frame();
+            state.obs_frame_start = crate::perf::qpc_us();
             let t = if s.duration == 0 {
                 1.
             } else {
@@ -5792,6 +5825,7 @@ mod tests {
             width: 2.0,
             radius: 8.0,
             holes: std::sync::Arc::from([]),
+            holes_age_us: 0,
             cue: None,
             drag_border: None,
             action: "open_close",
@@ -5872,6 +5906,7 @@ mod tests {
             width: 2.0,
             radius: 8.0,
             holes: std::sync::Arc::from([]),
+            holes_age_us: 0,
             cue: Some(crate::cue::GestureCue {
                 slot: None,
                 zone_trailing: false,
@@ -5942,6 +5977,7 @@ mod tests {
             width: 2.0,
             radius: 8.0,
             holes: std::sync::Arc::from([]),
+            holes_age_us: 0,
             cue: None,
             drag_border: None,
             action: "scroll",

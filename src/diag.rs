@@ -131,6 +131,7 @@ pub fn trace(line: impl AsRef<str>) {
         });
         std::sync::Mutex::new(file)
     });
+    crate::obs::trace(line.as_ref());
     if let Ok(mut guard) = slot.lock()
         && let Some(f) = guard.as_mut()
     {
