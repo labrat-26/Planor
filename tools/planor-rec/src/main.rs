@@ -61,7 +61,7 @@ enum Command {
         #[arg(long)]
         lossless: bool,
         /// Threads per FFmpeg encoder (0 = x264 decides: about one per core and much more memory).
-        #[arg(long, default_value_t = 3)]
+        #[arg(long, default_value_t = 4)]
         encoder_threads: u32,
     },
     /// Stop a running recorder.

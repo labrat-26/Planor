@@ -205,6 +205,8 @@ pub struct Duplicator {
     /// Recorder time after `AcquireNextFrame` returned the last frame, when that frame was rotated (GPU copy,
     /// CPU copy and rotation); zero for an unrotated frame and for a call that returned no frame.
     rotate_us: i64,
+    /// Hand frames over in the panel's own orientation (FFmpeg turns them with `transpose`).
+    native_out: bool,
 }
 
 struct PointerShape {
@@ -218,6 +220,7 @@ struct PointerShape {
 
 /// Composite the duplicated mouse pointer into a tightly packed BGRA frame. Separate from the
 /// device so the blending rules are unit-testable.
+#[cfg(test)]
 fn composite_pointer(
     out: &mut [u8],
     w: usize,
@@ -226,6 +229,22 @@ fn composite_pointer(
     pos: (i32, i32),
     visible: bool,
     pointer: Option<&PointerShape>,
+) {
+    composite_pointer_mapped(out, w, h, origin, pos, visible, pointer, 0);
+}
+
+/// `composite_pointer` into a buffer in the panel's own orientation (`native_rotation` 2 or 4): `w` x `h` is the
+/// desktop size, `out` is `h` x `w` pixels, and FFmpeg turns it with `transpose`.
+#[allow(clippy::too_many_arguments)]
+fn composite_pointer_mapped(
+    out: &mut [u8],
+    w: usize,
+    h: usize,
+    origin: (i32, i32),
+    pos: (i32, i32),
+    visible: bool,
+    pointer: Option<&PointerShape>,
+    native_rotation: i32,
 ) {
     if !visible {
         return;
@@ -261,7 +280,12 @@ fn composite_pointer(
             if dx < 0 || dx >= w as i32 {
                 continue;
             }
-            let di = ((dy as usize) * w + dx as usize) * 4;
+            let di = match native_rotation {
+                // desktop (dx, dy) -> panel-native index (native rows are `h` pixels wide)
+                4 => ((dx as usize) * h + (h - 1 - dy as usize)) * 4,
+                2 => ((w - 1 - dx as usize) * h + dy as usize) * 4,
+                _ => ((dy as usize) * w + dx as usize) * 4,
+            };
             let kind = pointer.kind;
             if kind == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR.0 as u32
                 || kind == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR.0 as u32
@@ -329,6 +353,25 @@ fn composite_pointer(
 }
 
 impl Duplicator {
+    /// Deliver a rotated monitor's frames unrotated (`h` x `w` pixels). Returns the FFmpeg `transpose` filter
+    /// that turns them into the desktop orientation, `None` for an unrotated monitor.
+    pub fn use_native_output(&mut self) -> Option<&'static str> {
+        if self.width == self.height {
+            return None;
+        }
+        match self.rotation {
+            4 => {
+                self.native_out = true;
+                Some("transpose=2")
+            }
+            2 => {
+                self.native_out = true;
+                Some("transpose=1")
+            }
+            _ => None,
+        }
+    }
+
     pub fn open(index: u32) -> windows::core::Result<Self> {
         Self::open_by_device(None, index)
     }
@@ -384,6 +427,7 @@ impl Duplicator {
                 rotation: desc.Rotation.0,
                 phases_us: [0; 4],
                 native: Vec::new(),
+                native_out: false,
                 rotate_us: 0,
             })
         }
@@ -484,7 +528,7 @@ impl Duplicator {
                 let w = desc.Width as usize;
                 let h = desc.Height as usize;
                 out.resize(w * h * 4, 0);
-                if swapped {
+                if swapped && !self.native_out {
                     // A rotated monitor: duplication hands over the panel's own orientation; turn it into the
                     // orientation of the desktop (width and height swap).
                     // Read the mapped GPU memory once, row by row (a sequential copy, like the unrotated path),
@@ -529,7 +573,7 @@ impl Duplicator {
             if result.is_ok() {
                 let position = info.PointerPosition.Position;
                 let visible = info.PointerPosition.Visible.as_bool();
-                composite_pointer(
+                composite_pointer_mapped(
                     out,
                     self.width as usize,
                     self.height as usize,
@@ -537,6 +581,7 @@ impl Duplicator {
                     (position.x, position.y),
                     visible,
                     self.pointer.as_ref(),
+                    if self.native_out { self.rotation } else { 0 },
                 );
             }
             result
@@ -571,16 +616,54 @@ impl crate::timeline::FrameSource for Duplicator {
     }
 }
 
+/// FFmpeg `transpose` filter that turns a rotated panel's native frames into the desktop orientation, for the
+/// output named `device` (`None` when it is not rotated by a quarter turn). Reads the output description only.
+pub fn native_transpose_filter(device: &str, index: u32) -> Option<&'static str> {
+    unsafe {
+        let (dev, _ctx) = create_device().ok()?;
+        let dx: IDXGIDevice = dev.cast().ok()?;
+        let adapter = dx.GetAdapter().ok()?;
+        let mut i = 0u32;
+        let mut by_index = None;
+        while let Ok(o) = adapter.EnumOutputs(i) {
+            if let Ok(desc) = o.GetDesc() {
+                if wide_string(&desc.DeviceName) == device {
+                    return transpose_for(desc.Rotation.0);
+                }
+                if i == index {
+                    by_index = Some(desc.Rotation.0);
+                }
+            }
+            i += 1;
+        }
+        by_index.and_then(transpose_for)
+    }
+}
+
+fn transpose_for(rotation: i32) -> Option<&'static str> {
+    match rotation {
+        4 => Some("transpose=2"),
+        2 => Some("transpose=1"),
+        _ => None,
+    }
+}
+
 /// Reopens one monitor's duplication, by device name first.
 pub struct DxgiOpener {
     pub device: String,
     pub index: u32,
+    pub native: bool,
 }
 
 impl crate::timeline::Opener for DxgiOpener {
     fn open(&mut self) -> Result<Box<dyn crate::timeline::FrameSource>, String> {
         Duplicator::open_by_device(Some(&self.device), self.index)
-            .map(|d| Box::new(d) as Box<dyn crate::timeline::FrameSource>)
+            .map(|mut d| {
+                if self.native {
+                    d.use_native_output();
+                }
+                Box::new(d) as Box<dyn crate::timeline::FrameSource>
+            })
             .map_err(|e| format!("{e} [0x{:08X}]", e.code().0 as u32))
     }
 }
@@ -814,6 +897,41 @@ mod rotation_tests {
                 let s = (y * w + x) * 4;
                 out[d..d + 4].copy_from_slice(&src[s..s + 4]);
             }
+        }
+    }
+
+    #[test]
+    fn a_pointer_composited_in_native_orientation_matches_rotate_then_composite() {
+        let (w, h) = (40usize, 70usize); // desktop size; native frames are h x w
+        for rotation in [2, 4] {
+            let mut native = vec![0u8; w * h * 4];
+            for (i, px) in native.chunks_exact_mut(4).enumerate() {
+                px.copy_from_slice(&[(i % 251) as u8, (i % 241) as u8, (i % 239) as u8, 255]);
+            }
+            let mut desktop = vec![0u8; w * h * 4];
+            rotate_into(&native, h, w, rotation, &mut desktop);
+            let shape = PointerShape {
+                kind: DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR.0 as u32,
+                width: 3,
+                height: 3,
+                pitch: 12,
+                hotspot: (0, 0),
+                data: [10u8, 20, 30, 255].repeat(9),
+            };
+            composite_pointer(&mut desktop, w, h, (0, 0), (5, 6), true, Some(&shape));
+            composite_pointer_mapped(
+                &mut native,
+                w,
+                h,
+                (0, 0),
+                (5, 6),
+                true,
+                Some(&shape),
+                rotation,
+            );
+            let mut turned = vec![0u8; w * h * 4];
+            rotate_into(&native, h, w, rotation, &mut turned);
+            assert_eq!(turned, desktop, "rotation {rotation}");
         }
     }
 

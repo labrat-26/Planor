@@ -37,7 +37,7 @@ use windows_sys::Win32::{
 pub const MIC_DEVICE: &str = "Microphone Array (AMD Audio Device)";
 
 /// Frames the encoder queue of one monitor may hold before frames are dropped on purpose.
-pub const ENCODER_QUEUE_FRAMES: usize = 4;
+pub const ENCODER_QUEUE_FRAMES: usize = 12;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct HotkeyStatus {
@@ -614,6 +614,24 @@ fn record_monitor(
     let index = monitor.index;
     let size = (monitor.rect.w as u32, monitor.rect.h as u32);
     let ffmpeg_path = util::find_ffmpeg().ok_or_else(|| util::fmt_err("FFmpeg not found"))?;
+    // A rotated panel: hand FFmpeg the native frames and let it transpose (the CPU rotation cost 35-111 ms).
+    let transpose =
+        capture::native_transpose_filter(&monitor.device, index).filter(|_| size.0 != size.1);
+    // Multi-threaded, cheap RGB->YUV conversion (the conversion, not x264, is the bottleneck with 3 monitors).
+    let convert = if lossless {
+        String::from("null")
+    } else {
+        String::from("scale=flags=fast_bilinear:threads=4,format=yuv420p")
+    };
+    let vf = match transpose {
+        Some(t) => format!("{t},{convert}"),
+        None => convert,
+    };
+    let input_size = if transpose.is_some() {
+        (size.1, size.0)
+    } else {
+        size
+    };
     let codec = if lossless { "libx264rgb" } else { "libx264" };
     let crf = if lossless { "0" } else { "16" };
     let pixel_format = if lossless { "rgb24" } else { "yuv420p" };
@@ -628,12 +646,17 @@ fn record_monitor(
             "-pixel_format",
             "bgra",
             "-video_size",
-            &format!("{}x{}", size.0, size.1),
+            &format!("{}x{}", input_size.0, input_size.1),
             "-framerate",
             &fps.to_string(),
             "-i",
             "pipe:0",
             "-an",
+            "-vf",
+            &vf,
+            // Cheaper RGB->YUV conversion and no encoder look-ahead: three monitors must encode at 60 fps.
+            "-tune",
+            "zerolatency",
             "-c:v",
             codec,
             "-preset",
@@ -664,7 +687,12 @@ fn record_monitor(
         .ok_or_else(|| util::fmt_err("ffmpeg stdin"))?;
 
     let capture = match Duplicator::open_by_device(Some(&monitor.device), index) {
-        Ok(c) => c,
+        Ok(mut c) => {
+            if transpose.is_some() {
+                c.use_native_output();
+            }
+            c
+        }
         Err(e) => {
             drop(stdin);
             let _ = child.wait();
@@ -691,6 +719,7 @@ fn record_monitor(
     let mut opener = DxgiOpener {
         device: monitor.device.clone(),
         index,
+        native: transpose.is_some(),
     };
     // The tick loop must not be starved by whatever else is busy (Planor building its overlay, the encoders):
     // a 100 ms stall is a gap in the recorded timeline.
