@@ -553,7 +553,14 @@ struct LagTrack {
     /// First scene after a daemon start: judged by `startup_latency` (arrival after EXPECT, limit
     /// `STARTUP_LATENCY_MS`), not by the strict lag-against-animation threshold.
     startup: bool,
+    /// The window was just transferred from another monitor: Planor shows a cover (dark tile with a blue outline) for up
+    /// to `COVER_MAX_MS` while it settles, so the content may arrive that late without being a lag.
+    covered: bool,
 }
+
+/// Planor's cover for a window transferred to another monitor lasts at most this long after its EXPECT line
+/// (`CoverConfig`: min hold 40 ms, settle 48 ms, max 320 ms, plus one frame).
+pub const COVER_MAX_MS: i64 = 340;
 
 /// The first scene after the daemon starts builds the GPU overlay and the window capture sources before it
 /// can place anything (the trace logs "SLOW render scene handling: hosts X ms, sources Y ms"); that latency
@@ -578,6 +585,7 @@ impl LagTrack {
             done: false,
             reported: false,
             startup: false,
+            covered: false,
         }
     }
 
@@ -1437,6 +1445,15 @@ impl<'a> Runner<'a> {
             let i = self.drag_borders.partition_point(|l| l.t_us <= t_us);
             if let Some(d) = i.checked_sub(1).map(|i| &self.drag_borders[i]) {
                 ring(self.local(d.rect), 10, &mut out);
+            }
+            // A line that was replaced a moment ago is still painted for a few frames (measured: 28 ms after its
+            // successor was written, with 3 lines written in 100 ms), so every line replaced in the last 100 ms
+            // still explains an outline.
+            for k in (0..i.saturating_sub(1)).rev() {
+                if t_us - self.drag_borders[k + 1].t_us > OVERLAY_PAINT_US {
+                    break;
+                }
+                ring(self.local(self.drag_borders[k].rect), 10, &mut out);
             }
             let j = self.cues.partition_point(|l| l.t_us <= t_us);
             if let Some(last) = j.checked_sub(1) {
@@ -2775,15 +2792,28 @@ impl<'a> Runner<'a> {
             }
             // The rotated-monitor allowance is the recorder's own stall on the arrival frame (zero when unrotated).
             let stall_us = self.lag[i].arrival_stall_us;
-            let limit_us = lag_limit_us(self.cfg.lag_ms, stall_us);
+            let lag_ms = if self.lag[i].covered {
+                self.cfg.lag_ms.max(COVER_MAX_MS)
+            } else {
+                self.cfg.lag_ms
+            };
+            let limit_us = lag_limit_us(lag_ms, stall_us);
             let limit_detail = if stall_us > 0 {
                 format!(
                     "threshold {} ms + {} ms recorder stall on the arrival frame (rotated monitor)",
-                    self.cfg.lag_ms,
+                    lag_ms,
                     stall_us / 1000
                 )
             } else {
-                format!("threshold {} ms", self.cfg.lag_ms)
+                format!(
+                    "threshold {} ms{}",
+                    lag_ms,
+                    if self.lag[i].covered {
+                        " (window transferred from another monitor: Planor shows its cover for up to 340 ms)"
+                    } else {
+                        ""
+                    }
+                )
             };
             let verdict = match self.lag[i].latency_us {
                 Some(latency) if latency <= limit_us => Verdict::Pass,
@@ -3502,8 +3532,35 @@ fn analyze_monitor(
         .map(|t| Rect::new(t.x - origin.0, t.y - origin.1, t.w, t.h))
         .collect();
     let layout = image::LayoutContext::new(work_local, taskbars_local, rec.config.gap_px);
-    let (jobs, lag, exp_track) =
+    let (jobs, mut lag, exp_track) =
         build_jobs(&exps, &rec.os, &times, end_us, &rec.config, monitor.rect);
+    // A window that arrives from another monitor is shown under Planor's cover first: its arrival is judged against
+    // `COVER_MAX_MS` instead of the normal lag limit.
+    {
+        let mut all = merge_expectations(
+            &rec.trace.expectations,
+            &rec.meta.monitors,
+            start_us,
+            end_us,
+            &rec.config,
+        );
+        all.sort_by_key(|e| e.t_us);
+        for (ei, track) in exp_track.iter().enumerate() {
+            let (Some(track), Some(e)) = (track, exps.get(ei)) else {
+                continue;
+            };
+            let prev = all
+                .iter()
+                .filter(|p| p.hwnd == e.hwnd && p.t_us < e.t_us && !p.hidden && p.kind != "parked")
+                .max_by_key(|p| p.t_us);
+            if let Some(prev) = prev {
+                let from = monitor_index_of(&rec.meta.monitors, prev.rect);
+                if from.is_some() && from != Some(monitor_pos) {
+                    lag[*track].covered = true;
+                }
+            }
+        }
+    }
     // With Planor's own trace, the moments when pixels are due to change are its EXPECT changes on this monitor
     // (a visible tile's rectangle changed), not OS window rectangles: Planor draws stand-ins in an overlay, so the
     // real windows move underneath pictures that are already final, and the overlay window itself covers a whole
