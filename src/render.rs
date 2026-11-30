@@ -1317,6 +1317,29 @@ impl Host {
             else {
                 return false;
             };
+            crate::diag::trace(format!(
+                "THUMB id={id} tile={},{},{},{} clip={},{},{},{} source={}x{} insets={},{} src={},{},{},{} dst={},{},{},{}",
+                r.x,
+                r.y,
+                r.w,
+                r.h,
+                clip.x,
+                clip.y,
+                clip.w,
+                clip.h,
+                size.cx,
+                size.cy,
+                insets.0,
+                insets.1,
+                src.x,
+                src.y,
+                src.w,
+                src.h,
+                dst.x,
+                dst.y,
+                dst.w,
+                dst.h
+            ));
             let props = DWM_THUMBNAIL_PROPERTIES {
                 dwFlags: DWM_TNP_RECTDESTINATION
                     | DWM_TNP_RECTSOURCE
