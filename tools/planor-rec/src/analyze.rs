@@ -2689,10 +2689,13 @@ fn analyze_monitor(
         prev_t: end_us,
         frozen_start: None,
         frozen_reported: false,
-        startup_end_us: exps
+        // Planor's startup cover is up on every monitor, so use the startup EXPECTs of all of them.
+        startup_end_us: rec
+            .trace
+            .expectations
             .iter()
             .filter(|e| e.startup)
-            .map(|e| e.settle_us.max(e.t_us))
+            .map(|e| e.t_us + (STARTUP_LATENCY_MS + 500) * 1000)
             .max()
             .unwrap_or(i64::MIN),
         stop_us: daemon_stop_us(&rec.marks),

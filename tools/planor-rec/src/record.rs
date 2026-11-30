@@ -598,6 +598,71 @@ fn stop_audio(mut proc: AudioProc, out: &Path, qpc_start_us: i64) -> Option<Audi
     })
 }
 
+/// Writes each frame (one `write_all`) as a `u32` length and an lz4 block.
+struct SpoolWriter {
+    file: BufWriter<File>,
+    packed: Vec<u8>,
+}
+
+impl SpoolWriter {
+    fn create(path: &Path) -> std::io::Result<Self> {
+        Ok(Self {
+            file: BufWriter::with_capacity(1 << 20, File::create(path)?),
+            packed: Vec::new(),
+        })
+    }
+}
+
+impl Write for SpoolWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.packed.clear();
+        self.packed
+            .resize(lz4_flex::block::get_maximum_output_size(buf.len()), 0);
+        let n = lz4_flex::block::compress_into(buf, &mut self.packed)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        self.file.write_all(&(n as u32).to_le_bytes())?;
+        self.file.write_all(&self.packed[..n])?;
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+/// Feed a spool file to a fresh FFmpeg and wait for it.
+fn encode_spool(
+    spool: &Path,
+    input_size: (u32, u32),
+    spawn: &dyn Fn() -> util::anyhow_lite::Result<(std::process::Child, std::process::ChildStdin)>,
+) -> Result<std::process::ExitStatus, String> {
+    use std::io::Read;
+    let (mut child, mut stdin) = spawn().map_err(|e| e.to_string())?;
+    let mut file =
+        std::io::BufReader::with_capacity(1 << 20, File::open(spool).map_err(|e| e.to_string())?);
+    let frame_bytes = input_size.0 as usize * input_size.1 as usize * 4;
+    let mut packed = Vec::new();
+    let mut frame = vec![0u8; frame_bytes];
+    loop {
+        let mut len = [0u8; 4];
+        match file.read_exact(&mut len) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(e.to_string()),
+        }
+        packed.resize(u32::from_le_bytes(len) as usize, 0);
+        file.read_exact(&mut packed).map_err(|e| e.to_string())?;
+        let n = lz4_flex::block::decompress_into(&packed, &mut frame).map_err(|e| e.to_string())?;
+        if n != frame_bytes {
+            return Err(format!("spool frame is {n} bytes, expected {frame_bytes}"));
+        }
+        stdin
+            .write_all(&frame)
+            .map_err(|e| format!("FFmpeg pipe closed: {e}"))?;
+    }
+    drop(stdin);
+    child.wait().map_err(|e| e.to_string())
+}
+
 // ---- One monitor -------------------------------------------------------------------------------
 
 fn record_monitor(
@@ -635,56 +700,60 @@ fn record_monitor(
     let codec = if lossless { "libx264rgb" } else { "libx264" };
     let crf = if lossless { "0" } else { "16" };
     let pixel_format = if lossless { "rgb24" } else { "yuv420p" };
-    let mut child = Command::new(ffmpeg_path)
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-y",
-            "-f",
-            "rawvideo",
-            "-pixel_format",
-            "bgra",
-            "-video_size",
-            &format!("{}x{}", input_size.0, input_size.1),
-            "-framerate",
-            &fps.to_string(),
-            "-i",
-            "pipe:0",
-            "-an",
-            "-vf",
-            &vf,
-            // Cheaper RGB->YUV conversion and no encoder look-ahead: three monitors must encode at 60 fps.
-            "-tune",
-            "zerolatency",
-            "-c:v",
-            codec,
-            "-preset",
-            &preset,
-            "-threads",
-            &encoder_threads.to_string(),
-            "-crf",
-            crf,
-            "-pix_fmt",
-            pixel_format,
-            "-r",
-            &fps.to_string(),
-            "-movflags",
-            "+faststart",
-        ])
-        .arg(out.join(format!("video-{index}.mp4")))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::from(
-            File::create(out.join(format!("ffmpeg-{index}.log")))
-                .map_err(|e| util::fmt_err(format!("ffmpeg log: {e}")))?,
-        ))
-        .spawn()
-        .map_err(|e| util::fmt_err(format!("starting FFmpeg: {e}")))?;
-    let stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| util::fmt_err("ffmpeg stdin"))?;
+    let spawn_encoder =
+        || -> util::anyhow_lite::Result<(std::process::Child, std::process::ChildStdin)> {
+            let mut child = Command::new(&ffmpeg_path)
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-f",
+                    "rawvideo",
+                    "-pixel_format",
+                    "bgra",
+                    "-video_size",
+                    &format!("{}x{}", input_size.0, input_size.1),
+                    "-framerate",
+                    &fps.to_string(),
+                    "-i",
+                    "pipe:0",
+                    "-an",
+                    "-vf",
+                    &vf,
+                    // Cheaper RGB->YUV conversion and no encoder look-ahead: three monitors must encode at 60 fps.
+                    "-tune",
+                    "zerolatency",
+                    "-c:v",
+                    codec,
+                    "-preset",
+                    &preset,
+                    "-threads",
+                    &encoder_threads.to_string(),
+                    "-crf",
+                    crf,
+                    "-pix_fmt",
+                    pixel_format,
+                    "-r",
+                    &fps.to_string(),
+                    "-movflags",
+                    "+faststart",
+                ])
+                .arg(out.join(format!("video-{index}.mp4")))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::from(
+                    File::create(out.join(format!("ffmpeg-{index}.log")))
+                        .map_err(|e| util::fmt_err(format!("ffmpeg log: {e}")))?,
+                ))
+                .spawn()
+                .map_err(|e| util::fmt_err(format!("starting FFmpeg: {e}")))?;
+            let stdin = child
+                .stdin
+                .take()
+                .ok_or_else(|| util::fmt_err("ffmpeg stdin"))?;
+            Ok((child, stdin))
+        };
 
     let capture = match Duplicator::open_by_device(Some(&monitor.device), index) {
         Ok(mut c) => {
@@ -694,14 +763,10 @@ fn record_monitor(
             c
         }
         Err(e) => {
-            drop(stdin);
-            let _ = child.wait();
             return util::anyhow_lite::err(format!("opening monitor {index} for capture: {e}"));
         }
     };
     if (capture.width, capture.height) != size {
-        drop(stdin);
-        let _ = child.wait();
         return util::anyhow_lite::err(format!(
             "monitor {index}: capture is {}x{} but meta says {}x{}; refusing to write a mismatched video",
             capture.width, capture.height, size.0, size.1
@@ -709,8 +774,13 @@ fn record_monitor(
     }
     let csv_file = File::create(out.join(format!("frames-{index}.csv")))
         .map_err(|e| util::fmt_err(format!("frames csv: {e}")))?;
+    // Deferred encode: frames are lz4-compressed to a spool file at full rate and FFmpeg runs after capture, so
+    // encoding never costs a frame (three 1440p x264 streams top out at 60-78 fps with the CPU shared).
+    let spool_path = out.join(format!("spool-{index}.lz4"));
+    let spool =
+        SpoolWriter::create(&spool_path).map_err(|e| util::fmt_err(format!("spool file: {e}")))?;
     let mut sink = QueueSink::new(
-        Box::new(stdin),
+        Box::new(spool),
         Box::new(BufWriter::new(csv_file)),
         ENCODER_QUEUE_FRAMES,
     );
@@ -734,16 +804,24 @@ fn record_monitor(
         &stop,
     );
     let writer_stats = sink.finish();
-    let status = child.wait();
+    let encode_started = std::time::Instant::now();
+    let status = encode_spool(&spool_path, input_size, &spawn_encoder);
+    let _ = std::fs::remove_file(&spool_path);
+    eprintln!(
+        "planor-rec: monitor {index}: deferred encode took {} ms",
+        encode_started.elapsed().as_millis()
+    );
     if let Some(e) = &writer_stats.error {
         eprintln!("planor-rec: monitor {index}: {e}");
         stop.store(true, Ordering::SeqCst);
     }
     if writer_stats.error.is_none() {
-        if let Ok(status) = status {
-            if !status.success() {
+        match status {
+            Ok(status) if !status.success() => {
                 eprintln!("planor-rec: monitor {index}: FFmpeg exited with {status}");
             }
+            Err(e) => eprintln!("planor-rec: monitor {index}: deferred encode failed: {e}"),
+            _ => {}
         }
     }
     let stats = result.map_err(util::fmt_err)?;
