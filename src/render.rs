@@ -54,6 +54,9 @@ pub struct Scene {
     pub holes: std::sync::Arc<[Rect]>,
     /// Non-interactive animated SVG guidance cue shown during drag gestures (#112, #113, #115).
     pub cue: Option<crate::cue::GestureCue>,
+    /// Border of the window being carried (screen rect of its live frame, colour): it is a real window with a hole
+    /// in the overlay, so it has no tile; its border is drawn just outside the frame so the hole does not cut it.
+    pub drag_border: Option<(Rect, u32)>,
     /// What caused this scene (scroll, drag_reflow, open_close, stack_switch, resize, ...): animation frame
     /// timings are reported per action.
     pub action: &'static str,
@@ -76,6 +79,7 @@ pub enum Message {
         holes: std::sync::Arc<[Rect]>,
         colors: Vec<(isize, Option<u32>)>,
         cue: Option<crate::cue::GestureCue>,
+        drag_border: Option<(Rect, u32)>,
     },
     /// Monitors (name, bounds) to build overlay hosts for ahead of the first scene.
     Warm(Vec<(String, Rect)>),
@@ -3119,6 +3123,18 @@ impl RenderState {
                         }
                     }
                 }
+                if let Some((r, c)) = s.drag_border {
+                    let o = (s.width.ceil() as i32).max(1);
+                    let out = Rect {
+                        x: r.x - o,
+                        y: r.y - o,
+                        w: r.w + 2 * o,
+                        h: r.h + 2 * o,
+                    };
+                    if out.intersect(host.b).is_some() {
+                        scratch.lines.push(border_line(out, c, host.b, host.b));
+                    }
+                }
                 host.thumbs.retain(|id, t| {
                     if scratch.keep.contains(id) {
                         true
@@ -3827,16 +3843,19 @@ pub fn start() -> crossbeam_channel::Sender<Message> {
                     holes,
                     colors,
                     cue,
+                    drag_border,
                     ..
                 }) => {
                     if seq != EPOCH.load(std::sync::atomic::Ordering::Acquire) {
                         continue;
                     }
                     if let Some(active) = state.scene.as_mut().filter(|s| s.epoch == seq) {
+                        active.drag_border = drag_border;
                         apply_overlay_update(active, holes, &colors, cue);
                     } else if let Some(mut settled) =
                         state.last_settled_scene.take().filter(|s| s.epoch == seq)
                     {
+                        settled.drag_border = drag_border;
                         apply_overlay_update(&mut settled, holes, &colors, cue);
                         state.scene = Some(overlay_patched_settled_scene(settled));
                     }
@@ -3854,9 +3873,11 @@ pub fn start() -> crossbeam_channel::Sender<Message> {
                                 holes,
                                 colors,
                                 cue,
+                                drag_border,
                                 ..
                             } => {
                                 if s.epoch == seq {
+                                    s.drag_border = drag_border;
                                     apply_overlay_update(&mut s, holes, &colors, cue);
                                 }
                             }
@@ -5677,6 +5698,7 @@ mod tests {
             radius: 8.0,
             holes: std::sync::Arc::from([]),
             cue: None,
+            drag_border: None,
             action: "open_close",
             live: false,
             force_place: false,
@@ -5707,6 +5729,7 @@ mod tests {
     fn recovery_rearms_the_settled_scene_as_a_static_idle_frame() {
         let settled = Scene {
             epoch: 77,
+            drag_border: None,
             input: None,
             input_qpc_us: None,
             diagnostics: false,
@@ -5825,6 +5848,7 @@ mod tests {
             radius: 8.0,
             holes: std::sync::Arc::from([]),
             cue: None,
+            drag_border: None,
             action: "scroll",
             live,
             force_place: true,

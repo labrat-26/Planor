@@ -144,6 +144,7 @@ impl SimHarness {
                         holes,
                         colors,
                         cue,
+                        drag_border,
                         ..
                     } => {
                         let mut g = desktop_render.0.lock().unwrap();
@@ -152,6 +153,7 @@ impl SimHarness {
                             last.holes = holes.to_vec();
                             last.tile_colors = colors;
                             last.cue = cue;
+                            last.drag_border = drag_border;
                         }
                         drop(g);
                         overlay_render.store(update_id, Ordering::Release);
@@ -11805,5 +11807,26 @@ fn inside_the_group_column_the_carry_follows_one_track() {
         );
         h.engine.event(Event::Contacts(vec![]));
         h.settle();
+    }
+}
+
+#[test]
+fn the_active_window_keeps_its_border_while_it_is_carried() {
+    for (mon, id) in [("MON0", 101), ("MON2", 301)] {
+        let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+        to_start(&mut h, mon);
+        focus(&mut h, id);
+        h.settle();
+        let r = h.rect(id);
+        mouse_hold(&mut h, id, (r.x + r.w / 2 + 40, r.y + 60));
+        h.settle_quiet();
+        let scene = h.desktop.0.lock().unwrap().scenes.last().cloned().unwrap();
+        let (b, _) = scene
+            .drag_border
+            .unwrap_or_else(|| panic!("{mon}: the carried window has a border in the scene"));
+        assert_eq!(b, h.rect(id), "{mon}: it follows the live frame");
+        drop_now(&mut h, id);
+        let scene = h.desktop.0.lock().unwrap().scenes.last().cloned().unwrap();
+        assert!(scene.drag_border.is_none(), "{mon}: gone after the drop");
     }
 }

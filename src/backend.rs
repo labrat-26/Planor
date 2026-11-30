@@ -486,6 +486,7 @@ pub(crate) mod sim {
         pub live: bool,
         pub holes: Vec<Rect>,
         pub cue: Option<crate::cue::GestureCue>,
+        pub drag_border: Option<(Rect, u32)>,
         pub covered: Vec<isize>,
         pub tile_colors: Vec<(isize, Option<u32>)>,
         /// `(id, os_frame)` for fullscreen tiles: the backend-sampled frame the renderer preserves (#80).
@@ -625,6 +626,7 @@ pub(crate) mod sim {
                 live: scene.live,
                 holes: scene.holes.to_vec(),
                 cue: scene.cue.clone(),
+                drag_border: scene.drag_border,
                 covered: scene
                     .tiles
                     .iter()

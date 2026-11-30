@@ -2139,6 +2139,26 @@ impl<B: WindowBackend> Engine<B> {
             })
             .collect();
         self.last_cue = cue.clone();
+        // The carried window has no tile (it is real, with a hole over it): hand its border to the overlay.
+        let drag_border = self.drag.as_ref().and_then(|d| {
+            if !(d.moved && !d.resizing && !d.visuals_cleared)
+                || focused_id != Some(d.id)
+                || self.active != d.key.1
+            {
+                return None;
+            }
+            let grouped = self
+                .strips
+                .get(&d.key)
+                .and_then(|s| s.locate(d.id).map(|(c, _)| s.columns[c].members.len() > 1))
+                .unwrap_or(false);
+            let color = if grouped {
+                hot.stacked_color
+            } else {
+                hot.focused_color
+            }?;
+            Some((self.backend.frame(d.id)?, color))
+        });
         // A holes/colour/cue-only refresh with unchanged tile geometry must NEVER supersede an active
         // animation or open/close handoff with a new scene epoch; patch directly on the renderer instead.
         let overlay_only = action == "idle"
@@ -2158,6 +2178,7 @@ impl<B: WindowBackend> Engine<B> {
                 holes: Arc::clone(&self.last_holes_arc),
                 colors,
                 cue,
+                drag_border,
             })?;
             slow("layout", t);
             return Ok(());
@@ -2238,6 +2259,7 @@ impl<B: WindowBackend> Engine<B> {
             radius: hot.border_radius_px,
             holes: Arc::clone(&self.last_holes_arc),
             cue,
+            drag_border,
             action,
             live,
             force_place,
