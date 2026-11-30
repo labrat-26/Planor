@@ -17,6 +17,7 @@ pub mod review;
 pub mod ring;
 pub mod timeline;
 pub mod trace;
+pub mod unexpected;
 pub mod util;
 
 pub use util::Rect;

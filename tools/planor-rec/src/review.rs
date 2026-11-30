@@ -216,11 +216,11 @@ pub fn run_with(
         if let Some(rel) = s.get("monitor_png").and_then(|p| p.as_str()) {
             let src = dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
             let name = format!("{id:02}-overview-m{monitor}.png");
-            if bytes < MAX_PACK_BYTES {
-                if let Ok(b) = write_scaled(&src, &review_dir.join(&name), OVERVIEW_WIDTH) {
-                    bytes += b;
-                    overview_name = Some(name);
-                }
+            if bytes < MAX_PACK_BYTES
+                && let Ok(b) = write_scaled(&src, &review_dir.join(&name), OVERVIEW_WIDTH)
+            {
+                bytes += b;
+                overview_name = Some(name);
             }
         }
         let check = s.get("check_id").and_then(|c| c.as_u64()).and_then(|cid| {

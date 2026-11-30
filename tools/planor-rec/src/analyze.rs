@@ -201,10 +201,10 @@ fn load_events(path: &Path) -> util::anyhow_lite::Result<Vec<Value>> {
         if line.is_empty() {
             continue;
         }
-        if let Ok(v) = serde_json::from_str::<Value>(line) {
-            if v.get("t").and_then(|t| t.as_i64()).is_some() {
-                out.push(v);
-            }
+        if let Ok(v) = serde_json::from_str::<Value>(line)
+            && v.get("t").and_then(|t| t.as_i64()).is_some()
+        {
+            out.push(v);
         }
     }
     out.sort_by_key(|v| v["t"].as_i64().unwrap_or(0));
@@ -710,10 +710,10 @@ fn monitor_activity_times(monitor: &MonitorInfo, events: &[Value], os: &[OsSnaps
         {
             let x = e.get("x").and_then(|v| v.as_i64()).unwrap_or(i64::MIN) as i32;
             let y = e.get("y").and_then(|v| v.as_i64()).unwrap_or(i64::MIN) as i32;
-            if monitor.rect.contains(x, y) {
-                if let Some(t) = e.get("t").and_then(|t| t.as_i64()) {
-                    out.push(t);
-                }
+            if monitor.rect.contains(x, y)
+                && let Some(t) = e.get("t").and_then(|t| t.as_i64())
+            {
+                out.push(t);
             }
         }
     }
@@ -774,10 +774,10 @@ pub fn position_verdict(
         None => bad.push("no OS-reported rectangle for this window".into()),
         _ => {}
     }
-    if let Some(d) = rd {
-        if d > tolerance {
-            bad.push(format!("OS vs measured differ by {d} px"));
-        }
+    if let Some(d) = rd
+        && d > tolerance
+    {
+        bad.push(format!("OS vs measured differ by {d} px"));
     }
     if reported.is_none() {
         (
@@ -978,10 +978,10 @@ pub fn rect_change(events: &[Value], monitor: &MonitorInfo) -> Option<(i64, Rect
                 if e.get("monitor").and_then(|m| m.as_u64()) == Some(monitor.index as u64) =>
             {
                 let rect = e.get("rect").or_else(|| e.get("new_rect")).and_then(arr);
-                if let Some(r) = rect {
-                    if r != monitor.rect {
-                        return Some((t, r));
-                    }
+                if let Some(r) = rect
+                    && r != monitor.rect
+                {
+                    return Some((t, r));
                 }
             }
             Some("topology") => {
@@ -989,12 +989,11 @@ pub fn rect_change(events: &[Value], monitor: &MonitorInfo) -> Option<(i64, Rect
                     for m in list {
                         let same = m.get("device").and_then(|d| d.as_str())
                             == Some(monitor.device.as_str());
-                        if same {
-                            if let Some(r) = m.get("rect").and_then(arr) {
-                                if r != monitor.rect {
-                                    return Some((t, r));
-                                }
-                            }
+                        if same
+                            && let Some(r) = m.get("rect").and_then(arr)
+                            && r != monitor.rect
+                        {
+                            return Some((t, r));
                         }
                     }
                 }
@@ -1077,6 +1076,18 @@ struct Runner<'a> {
     lag_run: (u32, usize, i64, i64, bool),
     /// Painted-minus-OS offset of the drag border, calibrated on the first judged frame of a drag.
     held_calib: Option<(i32, i32)>,
+    /// `unexpected_pixels` / `flicker` / `unexpected_change` state.
+    unexp: crate::unexpected::Tracker,
+    prev_means: Option<Vec<[u8; 3]>>,
+    /// Times of trace / OS events that explain a change of picture (sorted).
+    event_times: Vec<i64>,
+    /// Mouse pointer samples (time, screen x, y), sorted.
+    pointer: Vec<(i64, i32, i32)>,
+    /// Every window the trace has ever listed (on any monitor).
+    managed: std::collections::HashSet<i64>,
+    /// The expectations of every monitor: a stack peek of a tile whose strip lies on another monitor reaches onto this
+    /// one.
+    all_exps: Vec<Exp>,
     /// End of the startup window (first scene after a daemon start): a monitor is not frozen while Planor's cover is up.
     startup_end_us: i64,
     /// Intervals where a drag cue (translucent drop zone) and the held window's own drag border are on screen.
@@ -1254,10 +1265,10 @@ impl<'a> Runner<'a> {
             .filter(|e| !e.hidden && e.kind != "parked")
             .map(|e| (e.hwnd, e.rect))
             .collect();
-        if let Some(windows) = state_at(self.os, t_us) {
-            if occluding_foreign_window(windows, &tiles).is_some() {
-                fraction = Some(1.0);
-            }
+        if let Some(windows) = state_at(self.os, t_us)
+            && occluding_foreign_window(windows, &tiles).is_some()
+        {
+            fraction = Some(1.0);
         }
         // The gap strip between two neighbouring tiles must show the wallpaper too (the tiles' own exclusion
         // margin hides it): another program's window showing through the gap makes edge measurements snap to
@@ -1587,6 +1598,261 @@ impl<'a> Runner<'a> {
         } else {
             self.lag_run = (0, 0, 0, 0, false);
         }
+    }
+
+    /// Monitor-local rectangles the trace and OS state explain at `t_us`: visible tiles with their border ring (and the
+    /// previous rectangle while a tile still animates), the drag border, drop-cue regions and the windows held in a
+    /// drag, the taskbar (clock / tray) and the mouse pointer.
+    fn explained_rects(&self, t_us: i64) -> Vec<Rect> {
+        let mut out: Vec<Rect> = self.taskbars.clone();
+        // A parked tile that reaches onto this monitor is a peek (the strip of a stack member): its on-screen part
+        // is expected. A parked tile entirely off the monitor explains nothing.
+        let mon_local = Rect::new(0, 0, self.monitor.rect.w, self.monitor.rect.h);
+        for e in active_expectations(&self.all_exps, t_us) {
+            if e.hidden || e.kind == "parked" {
+                let r = self.local(e.rect);
+                if r.overlap_area(mon_local) > 0 {
+                    out.push(r.expand(12));
+                }
+            }
+            // a tile that is still moving also shows where it came from
+            if t_us < e.settle_us + 40_000 {
+                if let Some(prev) = self
+                    .all_exps
+                    .iter()
+                    .filter(|p| p.hwnd == e.hwnd && p.t_us < e.t_us)
+                    .max_by_key(|p| p.t_us)
+                {
+                    let r = self.local(prev.rect);
+                    if r.overlap_area(mon_local) > 0 {
+                        out.push(r.expand(12));
+                    }
+                }
+            }
+        }
+        for e in active_expectations(self.exps, t_us).filter(|e| !e.hidden && e.kind != "parked") {
+            out.push(self.local(e.rect).expand(12));
+            if t_us < e.settle_us + 40_000 {
+                if let Some(prev) = self
+                    .exps
+                    .iter()
+                    .filter(|p| {
+                        p.hwnd == e.hwnd && p.t_us < e.t_us && !p.hidden && p.kind != "parked"
+                    })
+                    .max_by_key(|p| p.t_us)
+                {
+                    out.push(self.local(prev.rect).expand(12));
+                }
+            }
+        }
+        // A managed window the scene does not list (held by a drag, being moved), or one that moved in the last 200 ms
+        // (a drag starts moving it before the trace says so), is shown where the OS says it is.
+        // OS snapshots are polled every ~35 ms and a dragged window moves ~170 px between two of them, so every
+        // snapshot within 70 ms of the frame explains where the window can be in it.
+        let before = state_at(self.os, t_us - 200_000);
+        // (the snapshot before that range still describes a window that has not moved since)
+        let lo = self
+            .os
+            .partition_point(|snap| snap.t_us < t_us - 70_000)
+            .saturating_sub(1);
+        let hi = self.os.partition_point(|snap| snap.t_us <= t_us + 70_000);
+        let now = state_at(self.os, t_us);
+        for snap in &self.os[lo..hi] {
+            for w in snap.windows.iter().filter(|w| !w.minimized && !w.cloaked) {
+                if !self.managed.contains(&w.hwnd) {
+                    continue;
+                }
+                let unlisted = !active_expectations(self.exps, t_us).any(|e| e.hwnd == w.hwnd);
+                let moved = before
+                    .and_then(|b| b.iter().find(|o| o.hwnd == w.hwnd))
+                    .is_some_and(|o| o.rect != w.rect)
+                    || now
+                        .and_then(|n| n.iter().find(|o| o.hwnd == w.hwnd))
+                        .is_some_and(|o| o.rect != w.rect);
+                if unlisted || moved {
+                    out.push(self.local(w.rect).expand(12));
+                }
+            }
+        }
+        if self
+            .drag_spans
+            .iter()
+            .any(|(a, b)| t_us >= *a && t_us <= *b)
+        {
+            let i = self.drag_borders.partition_point(|l| l.t_us <= t_us);
+            if let Some(d) = i.checked_sub(1).map(|i| &self.drag_borders[i]) {
+                out.push(self.local(d.rect).expand(10));
+            }
+            let j = self.cues.partition_point(|l| l.t_us <= t_us);
+            if let Some(last) = j.checked_sub(1) {
+                let t0 = self.cues[last].t_us;
+                for c in self.cues[..j].iter().rev().take_while(|c| c.t_us == t0) {
+                    for r in [c.held, c.target, c.slot].into_iter().flatten() {
+                        out.push(self.local(r).expand(24));
+                    }
+                }
+            }
+        }
+        let k = self.pointer.partition_point(|p| p.0 <= t_us);
+        if let Some(&(_, x, y)) = k.checked_sub(1).map(|k| &self.pointer[k]) {
+            let (x, y) = (x - self.origin.0, y - self.origin.1);
+            out.push(Rect::new(x - 24, y - 24, 72, 72));
+        }
+        out
+    }
+
+    /// Is some trace event close enough before `t_us` to explain a change of picture?
+    fn change_explained(&self, t_us: i64, period_us: i64) -> bool {
+        let slack = 100_000 + 2 * period_us;
+        let i = self.event_times.partition_point(|&e| e <= t_us);
+        if i > 0 && t_us - self.event_times[i - 1] <= slack {
+            return true;
+        }
+        active_expectations(self.exps, t_us)
+            .any(|e| t_us <= e.settle_us + 2 * period_us && t_us >= e.t_us)
+    }
+
+    fn nearest_trace(&self, t_us: i64) -> String {
+        let db = self
+            .drag_borders
+            .iter()
+            .min_by_key(|d| (d.t_us - t_us).abs())
+            .map(|d| {
+                format!(
+                    "DRAGBORDER {:?} at {} ms",
+                    d.rect.to_array(),
+                    (d.t_us - self.base_us) / 1000
+                )
+            });
+        let ex = self
+            .exps
+            .iter()
+            .min_by_key(|e| (e.t_us - t_us).abs())
+            .map(|e| {
+                format!(
+                    "EXPECT {} {:?} {} at {} ms",
+                    e.hwnd,
+                    e.rect.to_array(),
+                    e.kind,
+                    (e.t_us - self.base_us) / 1000
+                )
+            });
+        let cue = self
+            .cues
+            .iter()
+            .min_by_key(|c| (c.t_us - t_us).abs())
+            .map(|c| format!("CUE {} at {} ms", c.kind, (c.t_us - self.base_us) / 1000));
+        [db, ex, cue]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+
+    fn report_tracked(&mut self, t: crate::unexpected::Tracked) {
+        let flicker = t.frames <= crate::unexpected::FLICKER_MAX_FRAMES;
+        let kind = if flicker {
+            "flicker"
+        } else {
+            "unexpected_pixels"
+        };
+        let screen = self.screen(t.bbox);
+        let detail = format!(
+            "{} frame(s) ({}..{}), up to {} block(s) = {} px, dominant colour #{:02X}{:02X}{:02X}, bbox screen {:?}; nearest trace: {}",
+            t.frames,
+            t.first_frame,
+            t.last_frame,
+            t.max_blocks,
+            t.max_blocks * 64,
+            t.colour[0],
+            t.colour[1],
+            t.colour[2],
+            screen.to_array(),
+            self.nearest_trace(t.first_t_us)
+        );
+        let f = Finding {
+            kind,
+            verdict: Verdict::Fail,
+            hwnd: None,
+            t_us: t.first_t_us,
+            frame: Some(t.first_frame),
+            expected: None,
+            reported: None,
+            measured: Some(screen),
+            detail,
+            crop: Some(t.bbox),
+        };
+        let img = t.image;
+        self.report(f, img.as_ref());
+    }
+
+    /// The general check: the frame minus everything the trace explains must be wallpaper; regions are followed over
+    /// frames (a region of 3 frames or fewer is a flicker); a changed picture needs a trace event.
+    fn check_unexpected(&mut self, img: &Image, t_us: i64, frame: usize, period_us: i64) {
+        if !self.has_planor_expectations
+            || self.stop_us.is_some_and(|s| t_us >= s)
+            || active_expectations(self.exps, t_us).next().is_none()
+        {
+            self.prev_means = None;
+            return;
+        }
+        let (gw, gh) = (
+            (img.w + crate::unexpected::BLOCK - 1) / crate::unexpected::BLOCK,
+            (img.h + crate::unexpected::BLOCK - 1) / crate::unexpected::BLOCK,
+        );
+        // Planor writes its EXPECT / CUE / DRAGBORDER lines a little after the overlay paints (measured: up to ~60 ms),
+        // so a picture is also explained by the scene that the trace announces within the next 100 ms.
+        let mut rects = self.explained_rects(t_us);
+        rects.extend(self.explained_rects(t_us + 100_000));
+        // ... and the picture can still show the scene the trace has already replaced (measured: ~70 ms).
+        rects.extend(self.explained_rects(t_us - 100_000));
+        let mut explained = vec![false; (gw * gh) as usize];
+        crate::unexpected::mark_blocks(&mut explained, gw, gh, &rects);
+        let regions = crate::unexpected::unexplained_regions(img, &explained);
+        let ended = self.unexp.observe(frame, t_us, &regions, img);
+        for t in ended {
+            self.report_tracked(t);
+        }
+        // temporal rule: blocks that changed inside explained areas need a trace event close before this frame
+        let means = crate::unexpected::block_means(img);
+        if let Some(prev) = self.prev_means.take() {
+            // pointer and taskbar are masked through `explained_rects`; judge only unexplained-by-event changes
+            if !self.change_explained(t_us, period_us) {
+                let mut masked = vec![false; (gw * gh) as usize];
+                let mut skip = self.taskbars.clone();
+                let k = self.pointer.partition_point(|p| p.0 <= t_us);
+                for kk in [k.checked_sub(1), k.checked_sub(2)].into_iter().flatten() {
+                    let (_, x, y) = self.pointer[kk];
+                    let (x, y) = (x - self.origin.0, y - self.origin.1);
+                    skip.push(Rect::new(x - 48, y - 48, 120, 120));
+                }
+                crate::unexpected::mark_blocks(&mut masked, gw, gh, &skip);
+                for r in crate::unexpected::changed_regions(&prev, &means, &masked, img) {
+                    let screen = self.screen(r.bbox);
+                    let f = Finding {
+                        kind: "unexpected_change",
+                        verdict: Verdict::Fail,
+                        hwnd: None,
+                        t_us,
+                        frame: Some(frame),
+                        expected: None,
+                        reported: None,
+                        measured: Some(screen),
+                        detail: format!(
+                            "{} block(s) = {} px changed with no trace event in the last {} ms, bbox screen {:?}; nearest trace: {}",
+                            r.blocks,
+                            r.area(),
+                            (100_000 + 2 * period_us) / 1000,
+                            screen.to_array(),
+                            self.nearest_trace(t_us)
+                        ),
+                        crop: Some(r.bbox),
+                    };
+                    self.report(f, Some(img));
+                }
+            }
+        }
+        self.prev_means = Some(means);
     }
 
     /// Verify Planor's drag overlay against the trace: the DRAGBORDER colour must be painted as an outline 1 to 3 px
@@ -2278,49 +2544,48 @@ impl<'a> Runner<'a> {
         // Missing border (only once Planor has been seen painting borders at all, so a config with
         // borders disabled is not reported as broken): the foreground managed tile should carry a
         // border in one of Planor's colours on its outline.
-        if self.saw_border {
-            if let Some(fg_hwnd) = state_at(self.os, t_us)
+        if self.saw_border
+            && let Some(fg_hwnd) = state_at(self.os, t_us)
                 .and_then(|w| w.iter().find(|w| w.foreground))
                 .map(|w| w.hwnd)
-            {
-                if let Some(exp) = active_expectations(self.exps, t_us).find(|e| {
-                    e.hwnd == fg_hwnd
-                        && !e.hidden
-                        && e.kind == "tile"
-                        && e.rect.w >= 64
-                        && e.rect.h >= 64
-                        && t_us >= e.settle_us
-                }) {
-                    let local = self.local(exp.rect);
-                    let covered = boxes.iter().any(|b| {
-                        image::outline_coverage(
-                            img,
-                            b.rect,
-                            BORDER_COLOURS[b.colour].1,
-                            self.cfg.border_colour_tolerance,
-                            &[local],
-                            self.cfg.border_tolerance_px,
-                        ) >= 0.9
-                    });
-                    if !covered {
-                        self.report(
-                            Finding {
-                                kind: "border_missing",
-                                verdict: Verdict::Fail,
-                                hwnd: Some(exp.hwnd),
-                                t_us,
-                                frame: Some(frame),
-                                expected: Some(exp.rect),
-                                reported: None,
-                                measured: None,
-                                detail: "the focused tile has no Planor border colour on its expected outline"
-                                    .into(),
-                                crop: Some(local),
-                            },
-                            Some(img),
-                        );
-                    }
-                }
+            && let Some(exp) = active_expectations(self.exps, t_us).find(|e| {
+                e.hwnd == fg_hwnd
+                    && !e.hidden
+                    && e.kind == "tile"
+                    && e.rect.w >= 64
+                    && e.rect.h >= 64
+                    && t_us >= e.settle_us
+            })
+        {
+            let local = self.local(exp.rect);
+            let covered = boxes.iter().any(|b| {
+                image::outline_coverage(
+                    img,
+                    b.rect,
+                    BORDER_COLOURS[b.colour].1,
+                    self.cfg.border_colour_tolerance,
+                    &[local],
+                    self.cfg.border_tolerance_px,
+                ) >= 0.9
+            });
+            if !covered {
+                self.report(
+                    Finding {
+                        kind: "border_missing",
+                        verdict: Verdict::Fail,
+                        hwnd: Some(exp.hwnd),
+                        t_us,
+                        frame: Some(frame),
+                        expected: Some(exp.rect),
+                        reported: None,
+                        measured: None,
+                        detail:
+                            "the focused tile has no Planor border colour on its expected outline"
+                                .into(),
+                        crop: Some(local),
+                    },
+                    Some(img),
+                );
             }
         }
     }
@@ -2533,30 +2798,29 @@ impl<'a> Runner<'a> {
         if self.black.reported {
             return;
         }
-        if let Some(start) = self.black.start_us {
-            if end_us - start >= (self.cfg.black_flat_ms as i64) * 1000
-                && active_expectations(self.exps, start).next().is_some()
-            {
-                self.black.reported = true;
-                self.report(
-                    Finding {
-                        kind: "monitor_black",
-                        verdict: Verdict::Fail,
-                        hwnd: None,
-                        t_us: start,
-                        frame: None,
-                        expected: None,
-                        reported: None,
-                        measured: None,
-                        detail: format!(
-                            "monitor was black for at least {} ms while windows should be visible",
-                            self.cfg.black_flat_ms
-                        ),
-                        crop: None,
-                    },
-                    None,
-                );
-            }
+        if let Some(start) = self.black.start_us
+            && end_us - start >= (self.cfg.black_flat_ms as i64) * 1000
+            && active_expectations(self.exps, start).next().is_some()
+        {
+            self.black.reported = true;
+            self.report(
+                Finding {
+                    kind: "monitor_black",
+                    verdict: Verdict::Fail,
+                    hwnd: None,
+                    t_us: start,
+                    frame: None,
+                    expected: None,
+                    reported: None,
+                    measured: None,
+                    detail: format!(
+                        "monitor was black for at least {} ms while windows should be visible",
+                        self.cfg.black_flat_ms
+                    ),
+                    crop: None,
+                },
+                None,
+            );
         }
     }
 
@@ -2564,17 +2828,18 @@ impl<'a> Runner<'a> {
         if self.frozen_reported {
             return;
         }
-        if let Some(start) = self.frozen_start {
-            if end_us - start >= (self.cfg.black_flat_ms as i64) * 1000 {
-                let frozen = frozen_since(
-                    self.activity,
-                    start,
-                    end_us,
-                    (self.cfg.black_flat_ms as i64) * 1000,
-                );
-                if let Some(start) = frozen.filter(|s| *s >= self.startup_end_us) {
-                    self.frozen_reported = true;
-                    self.report(
+        if let Some(start) = self.frozen_start
+            && end_us - start >= (self.cfg.black_flat_ms as i64) * 1000
+        {
+            let frozen = frozen_since(
+                self.activity,
+                start,
+                end_us,
+                (self.cfg.black_flat_ms as i64) * 1000,
+            );
+            if let Some(start) = frozen.filter(|s| *s >= self.startup_end_us) {
+                self.frozen_reported = true;
+                self.report(
                         Finding {
                             kind: "monitor_frozen",
                             verdict: Verdict::Fail,
@@ -2592,7 +2857,6 @@ impl<'a> Runner<'a> {
                         },
                         None,
                     );
-                }
             }
         }
     }
@@ -2796,7 +3060,9 @@ fn exact_rgb_mismatch_tol(
     let mut covered = 0usize;
     for (index, (want, got)) in expected
         .bgra
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .zip(actual.bgra.chunks_exact(4))
         .enumerate()
     {
@@ -3246,6 +3512,24 @@ fn analyze_monitor(
         frozen_reported: false,
         lag_run: (0, 0, 0, 0, false),
         held_calib: None,
+        unexp: Default::default(),
+        prev_means: None,
+        event_times: unexpected_event_times(rec, &exps),
+        pointer: pointer_samples(&rec.events),
+        managed: rec.trace.expectations.iter().map(|e| e.hwnd).collect(),
+        all_exps: {
+            let mut all = merge_expectations(
+                &rec.trace.expectations,
+                &rec.meta.monitors,
+                start_us,
+                end_us,
+                &rec.config,
+            );
+            if let Some(stop_us) = daemon_stop_us(&rec.marks) {
+                end_expectations_at(&mut all, stop_us);
+            }
+            all
+        },
         // Planor's startup cover is up on every monitor, so use the startup EXPECTs of all of them.
         startup_end_us: rec
             .trace
@@ -3369,6 +3653,7 @@ fn analyze_monitor(
             frame_no += 1;
             return true;
         }
+        runner.check_unexpected(img, t_us, frame_no, 1_000_000 / rec.meta.fps.max(1) as i64);
         if rec.config.strict_frames {
             let expected_path =
                 expected_root.join(format!("monitor-{}/frame-{frame_no:06}.png", monitor.index));
@@ -3441,7 +3726,7 @@ fn analyze_monitor(
             return true; // Exact full-frame oracle supersedes sampled geometry/colour heuristics.
         }
         runner.observe_frame(img, t_us, frame_no);
-        if frame_no % 3 == 0 {
+        if frame_no.is_multiple_of(3) {
             runner.check_overlay(img, t_us, frame_no);
         }
         runner.check_stray_paint(img, t_us, frame_no);
@@ -3462,6 +3747,9 @@ fn analyze_monitor(
         frame_no += 1;
         true
     })?;
+    for t in runner.unexp.finish() {
+        runner.report_tracked(t);
+    }
     if rec.config.strict_frames {
         if decoded != times.len() {
             runner.report(
@@ -4388,6 +4676,54 @@ fn stray_paint(
         }
     }
     (count >= min_pixels).then(|| (count, Rect::new(x0, y0, x1 - x0 + 1, y1 - y0 + 1)))
+}
+
+/// Mouse pointer samples (time, x, y) from the event stream.
+fn pointer_samples(events: &[Value]) -> Vec<(i64, i32, i32)> {
+    let mut out: Vec<(i64, i32, i32)> = events
+        .iter()
+        .filter(|e| {
+            e.get("kind").and_then(|k| k.as_str()) == Some("input")
+                && e.get("input").and_then(|i| i.as_str()) == Some("mouse")
+        })
+        .filter_map(|e| {
+            Some((
+                e.get("t")?.as_i64()?,
+                e.get("x")?.as_i64()? as i32,
+                e.get("y")?.as_i64()? as i32,
+            ))
+        })
+        .collect();
+    out.sort_by_key(|p| p.0);
+    out
+}
+
+/// Times of everything that can legitimately change the picture: trace scene / drag / cue lines, window rectangles
+/// moving in the OS snapshots, and the pointer moving (a drag follows it).
+fn unexpected_event_times(rec: &Recording, exps: &[Exp]) -> Vec<i64> {
+    let mut out: Vec<i64> = exps.iter().map(|e| e.t_us).collect();
+    out.extend(rec.trace.drags.iter().copied());
+    out.extend(rec.trace.cues.iter().map(|c| c.t_us));
+    out.extend(rec.trace.drag_borders.iter().map(|d| d.t_us));
+    out.extend(pointer_samples(&rec.events).into_iter().map(|p| p.0));
+    let mut prev: Option<&OsSnapshot> = None;
+    for s in &rec.os {
+        let changed = prev.is_none_or(|p| {
+            p.windows.len() != s.windows.len()
+                || s.windows.iter().any(|w| {
+                    p.windows.iter().find(|o| o.hwnd == w.hwnd).is_none_or(|o| {
+                        o.rect != w.rect || o.z != w.z || o.minimized != w.minimized
+                    })
+                })
+        });
+        if changed {
+            out.push(s.t_us);
+        }
+        prev = Some(s);
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 #[cfg(test)]

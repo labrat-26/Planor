@@ -395,7 +395,7 @@ pub fn run_timeline(
                     Err(e) => {
                         backoff_ms = (backoff_ms * 2).min(BACKOFF_MAX_MS);
                         next_open_us = now + backoff_ms * 1000;
-                        if attempts == 1 || attempts % 5 == 0 {
+                        if attempts == 1 || attempts.is_multiple_of(5) {
                             events.event(capture_event(
                                 cfg.monitor,
                                 "reopen_failed",
@@ -554,7 +554,7 @@ impl QueueSink {
                 }
                 let _ = csv.write_all(item.row.csv_line().as_bytes());
                 stats.written += 1;
-                if stats.written % 30 == 0 {
+                if stats.written.is_multiple_of(30) {
                     let _ = csv.flush();
                 }
                 let _ = pool_tx.send(item.buf);

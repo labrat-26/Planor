@@ -159,12 +159,11 @@ pub fn taskbar_rects() -> Vec<Rect> {
             return 1;
         }
         let class = class_name(hwnd);
-        if class == "Shell_TrayWnd" || class == "Shell_SecondaryTrayWnd" {
-            if let Some(r) = window_rect(hwnd) {
-                if !r.is_empty() {
-                    state.out.push(r);
-                }
-            }
+        if (class == "Shell_TrayWnd" || class == "Shell_SecondaryTrayWnd")
+            && let Some(r) = window_rect(hwnd)
+            && !r.is_empty()
+        {
+            state.out.push(r);
         }
         1
     }
@@ -388,11 +387,11 @@ impl Duplicator {
             if let Some(name) = device {
                 let mut i = 0u32;
                 while let Ok(o) = adapter.EnumOutputs(i) {
-                    if let Ok(desc) = o.GetDesc() {
-                        if wide_string(&desc.DeviceName) == name {
-                            chosen = Some(o);
-                            break;
-                        }
+                    if let Ok(desc) = o.GetDesc()
+                        && wide_string(&desc.DeviceName) == name
+                    {
+                        chosen = Some(o);
+                        break;
                     }
                     i += 1;
                 }

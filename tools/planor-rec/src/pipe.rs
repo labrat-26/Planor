@@ -179,36 +179,34 @@ pub fn spawn_server_with(
             }
             let connected = unsafe { ConnectNamedPipe(handle, std::ptr::null_mut()) } != 0
                 || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
-            if connected {
-                if let Some(command) = read_command(handle) {
-                    let mut words = command.splitn(2, char::is_whitespace);
-                    let verb = words.next().unwrap_or("");
-                    let rest = words.next().unwrap_or("").trim();
-                    match verb {
-                        "stop" => {
-                            reply(handle, "ok: stopping");
-                            stop.store(true, Ordering::Relaxed);
-                        }
-                        "mark" => {
-                            let text = if rest.is_empty() {
-                                "mark".to_string()
-                            } else {
-                                rest.to_string()
-                            };
-                            writer.write(json!({"kind": "mark", "text": text, "source": "pipe"}));
-                            reply(handle, "ok: marked");
-                        }
-                        "ping" => reply(handle, "ok: recording"),
-                        other => {
-                            if let Some(h) = &handler {
-                                if let Some(resp) = h(other, rest) {
-                                    reply(handle, &resp);
-                                } else {
-                                    reply(handle, &format!("error: unknown command `{other}`"));
-                                }
+            if connected && let Some(command) = read_command(handle) {
+                let mut words = command.splitn(2, char::is_whitespace);
+                let verb = words.next().unwrap_or("");
+                let rest = words.next().unwrap_or("").trim();
+                match verb {
+                    "stop" => {
+                        reply(handle, "ok: stopping");
+                        stop.store(true, Ordering::Relaxed);
+                    }
+                    "mark" => {
+                        let text = if rest.is_empty() {
+                            "mark".to_string()
+                        } else {
+                            rest.to_string()
+                        };
+                        writer.write(json!({"kind": "mark", "text": text, "source": "pipe"}));
+                        reply(handle, "ok: marked");
+                    }
+                    "ping" => reply(handle, "ok: recording"),
+                    other => {
+                        if let Some(h) = &handler {
+                            if let Some(resp) = h(other, rest) {
+                                reply(handle, &resp);
                             } else {
                                 reply(handle, &format!("error: unknown command `{other}`"));
                             }
+                        } else {
+                            reply(handle, &format!("error: unknown command `{other}`"));
                         }
                     }
                 }
