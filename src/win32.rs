@@ -31,8 +31,8 @@ pub enum Event {
     Window(u32, isize),
     Key(String),
     Contacts(Vec<(f64, f64)>),
-    /// Mouse wheel turned with the Windows key held (`delta` in notches of 120; `tilt`: the horizontal
-    /// wheel; `shift`: Shift held too), at screen point `x`, `y`.
+    /// Mouse wheel turned over a taskbar (`delta` in 120ths of a notch; `tilt`: the horizontal wheel), at screen
+    /// point `x`, `y`.
     Wheel {
         delta: i32,
         tilt: bool,
@@ -61,6 +61,14 @@ pub fn emit(e: Event) {
 /// one reveals. Published by the render thread, read by the low-level mouse hook.
 static PEEKS: std::sync::Mutex<Vec<(Rect, isize)>> = std::sync::Mutex::new(Vec::new());
 static SWALLOW_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Screen rectangles of the taskbars (monitor bounds minus work area). A mouse wheel turned over one scrolls the
+/// strip of that monitor. Published by the daemon, read by the low-level mouse hook.
+static TASKBARS: std::sync::Mutex<Vec<Rect>> = std::sync::Mutex::new(Vec::new());
+pub fn set_taskbars(bars: Vec<Rect>) {
+    if let Ok(mut b) = TASKBARS.lock() {
+        *b = bars
+    }
+}
 pub fn set_peeks(peeks: Vec<(Rect, isize)>) {
     if let Ok(mut p) = PEEKS.lock() {
         *p = peeks
@@ -125,26 +133,24 @@ unsafe extern "system" fn mouse(code: i32, w: usize, l: isize) -> isize {
         } else if w == WM_LBUTTONUP as usize && SWALLOW_UP.swap(false, AcqRel) {
             return 1;
         } else if w == WM_MOUSEWHEEL as usize || w == WM_MOUSEHWHEEL as usize {
-            // Win + MOUSE wheel scrolls the strip under the cursor (Win + Shift + wheel rolls its group). Only the
-            // mouse (owner's choice): a precision touchpad scrolls in fine steps (-3, -7, ... in the owner's
-            // recording) and a mouse wheel in whole notches of 120, so fine steps pass through to the app.
-            let down = |vk| unsafe { KeyboardAndMouse::GetAsyncKeyState(vk) < 0 };
+            // A wheel (vertical or tilt, mouse or precision touchpad) turned over a taskbar scrolls the strip of
+            // that monitor along its axis. The taskbar itself gets nothing.
             let info = unsafe { &*(l as *const MSLLHOOKSTRUCT) };
             let delta = (info.mouseData >> 16) as u16 as i16 as i32;
-            if (down(0x5B) || down(0x5C)) && delta != 0 && delta % 120 == 0 {
+            let (px, py) = (info.pt.x, info.pt.y);
+            let over_taskbar = delta != 0
+                && TASKBARS.try_lock().ok().is_some_and(|v| {
+                    v.iter()
+                        .any(|r| px >= r.x && py >= r.y && px < r.x + r.w && py < r.y + r.h)
+                });
+            if over_taskbar {
                 emit(Event::Wheel {
                     delta,
                     tilt: w == WM_MOUSEHWHEEL as usize,
-                    shift: down(0x10),
-                    x: info.pt.x,
-                    y: info.pt.y,
+                    shift: false,
+                    x: px,
+                    y: py,
                 });
-                // Releasing Win with nothing else pressed would open the Start menu; a keystroke that maps
-                // to nothing in between cancels that (same as Win+W).
-                unsafe {
-                    KeyboardAndMouse::keybd_event(0xE8, 0, 0, 0);
-                    KeyboardAndMouse::keybd_event(0xE8, 0, KeyboardAndMouse::KEYEVENTF_KEYUP, 0);
-                }
                 return 1;
             }
         }

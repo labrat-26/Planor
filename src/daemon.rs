@@ -1656,6 +1656,12 @@ impl<B: WindowBackend> Engine<B> {
         self.max_refresh_hz = self.backend.max_refresh_hz();
         let old = std::mem::replace(&mut self.displays, self.backend.monitors());
         if old != self.displays {
+            crate::win32::set_taskbars(
+                self.displays
+                    .iter()
+                    .flat_map(|(_, work, bounds)| subtract_rects(*bounds, &[*work]))
+                    .collect(),
+            );
             self.topology_gen = self.topology_gen.wrapping_add(1);
             // #114, #116: a topology change cancels any in-flight drag and invalidates its timers.
             if self.drag.take().is_some() | self.pad.take().is_some() {
@@ -2689,10 +2695,9 @@ impl<B: WindowBackend> Engine<B> {
         self.dirty = true;
         (true, false)
     }
-    /// Win + mouse wheel: scroll the strip of the monitor under the cursor along its own axis (sideways on
-    /// a landscape monitor, up and down on a portrait one); wheel down / tilt right moves forward. With
-    /// Shift (or on a portrait monitor, the tilt wheel) it rolls the focused group instead. Focus follows
-    /// the window nearest the centre and settles shortly after the wheel stops, like a touchpad scroll.
+    /// A wheel over a taskbar: scroll the strip of that monitor along its own axis (sideways on a landscape
+    /// monitor, up and down on a portrait one); wheel down / tilt right moves forward, whichever wheel is used.
+    /// Focus follows the window nearest the centre and settles shortly after the wheel stops.
     fn wheel(&mut self, delta: i32, tilt: bool, shift: bool, at: (i32, i32)) {
         if let Some(rec) = self.gesture_rec.as_mut() {
             rec.push(serde_json::json!({ "kind": "wheel", "delta": delta, "tilt": tilt, "shift": shift, "x": at.0, "y": at.1 }));
@@ -2715,12 +2720,8 @@ impl<B: WindowBackend> Engine<B> {
             self.active = name;
         }
         let step = self.hot.win_wheel_step_px;
-        // Wheel down is a negative delta; the tilt wheel is positive to the right. Mouse only: fine touchpad
-        // steps (not whole notches of 120) are left alone (the hook already lets them through). A fast spin can
-        // pack several notches into one event: at most two per event.
-        if delta % 120 != 0 {
-            return;
-        }
+        // Wheel down is a negative delta; the tilt wheel is positive to the right. Fine touchpad steps scroll by
+        // their fraction of a notch; a fast spin can pack several notches into one event: at most two per event.
         let delta = delta.clamp(-240, 240);
         let notches = if tilt { delta } else { -delta } as f64 / 120.;
         if !self.pad_scrolling && (self.inertia.is_some() || self.settle.is_some()) {
@@ -2731,49 +2732,17 @@ impl<B: WindowBackend> Engine<B> {
         self.inertia = None;
         let now = Instant::now();
         let Some(key) = self.key() else { return };
+        // Marks the coming settle as the wheel's, so focus follows the window the scroll brought in.
+        self.wheel_mode = Some((key.clone(), now, false, false));
         let Some(s) = self.strips.get_mut(&key) else {
             return;
         };
-        let focused_is_group = s.columns.get(s.focus).is_some_and(|c| c.members.len() > 1);
-        let roll = if tilt {
-            !s.area.horizontal()
-        } else if let Some((prev_key, prev_at, prev_shift, prev_roll)) = &self.wheel_mode
-            && *prev_key == key
-            && now.duration_since(*prev_at) <= Duration::from_millis(260)
-            && *prev_shift == shift
-        {
-            let r = *prev_roll;
-            if r && !focused_is_group {
-                self.wheel_mode = None;
-                false
-            } else {
-                self.wheel_mode = Some((key.clone(), now, shift, r));
-                r
-            }
-        } else {
-            let r = focused_is_group ^ shift;
-            if r && !focused_is_group {
-                self.wheel_mode = None;
-                return;
-            }
-            self.wheel_mode = Some((key.clone(), now, shift, r));
-            r
-        };
-        if roll {
-            // One member per notch: a wheel has no lift to settle on, so it never leaves the deck half rolled.
-            let prev = s.columns.get(s.focus).map(|c| (c.active, c.frac));
-            if !s.roll(notches.signum() * notches.abs().round().max(1.))
-                || s.columns.get(s.focus).map(|c| (c.active, c.frac)) == prev
-            {
-                return;
-            }
-        } else {
-            s.scroll((notches * step).round() as i32);
-            s.focus_nearest_center();
-        }
+        let _ = (tilt, shift);
+        s.scroll((notches * step).round() as i32);
+        s.focus_nearest_center();
         if self.diag.enabled {
             diag::trace(format!(
-                "WHEEL delta={delta} tilt={tilt} shift={shift} offset={} focus={}",
+                "WHEEL delta={delta} tilt={tilt} offset={} focus={}",
                 s.offset, s.focus
             ));
         }

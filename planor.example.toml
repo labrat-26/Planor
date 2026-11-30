@@ -74,8 +74,8 @@ swipe_fling_enabled = true
 swipe_fling_speed = 900
 
 [mouse]
-# Win + MOUSE wheel (not the touchpad) scrolls the strip under the cursor along its axis (sideways on landscape, up and down on
-# portrait), or rolls the focused group when a group is focused; Win + Shift + wheel does the opposite. Strip travel per wheel notch:
+# A mouse wheel (vertical or tilt, or a touchpad scroll) turned over the taskbar scrolls the strip of that monitor along its axis (sideways on
+# landscape, up and down on portrait). Strip travel per wheel notch:
 win_wheel_step_px = 240
 
 [diagnostics]

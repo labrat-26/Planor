@@ -1580,7 +1580,7 @@ fn a_holes_change_between_a_slow_lift_and_its_settle_is_an_overlay_patch_on_the_
     h.stop_clean();
 }
 #[test]
-fn n023_win_wheel_scrolls_the_strip_under_the_cursor_on_both_orientations() {
+fn n023_taskbar_wheel_scrolls_the_strip_of_that_monitor_on_both_orientations() {
     let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
     let (land, port) = ((1, "MON0".to_string()), (1, "MON2".to_string()));
     let wheel = |h: &mut SimHarness, delta: i32, tilt: bool, shift: bool, x: i32, y: i32| {
@@ -1626,19 +1626,6 @@ fn n023_win_wheel_scrolls_the_strip_under_the_cursor_on_both_orientations() {
         s.active().unwrap(),
         "focus settles on the window the wheel brought in"
     );
-    // Win + wheel rolls the focused group (#35); Win + Shift + wheel scrolls the strip instead.
-    focus(&mut h, 101);
-    h.cmd(Command::Key {
-        name: "stack_toggle".into(),
-    });
-    h.settle();
-    let s = &h.engine.strips[&land];
-    assert!(s.columns[s.focus].members.len() >= 2);
-    let active = s.active();
-    wheel(&mut h, 120, false, false, 900, 500);
-    settle_now(&mut h);
-    let s = &h.engine.strips[&land];
-    assert_ne!(s.active(), active, "Win+wheel rolled the focused group");
     h.stop_clean();
 }
 
@@ -2350,27 +2337,28 @@ fn recorded_gestures_replay_on_landscape_and_portrait() {
 }
 
 #[test]
-fn win_wheel_is_for_the_mouse_and_capped_per_event() {
+fn taskbar_wheel_handles_fine_steps_and_is_capped_per_event() {
     // Owner's choice: Win + scroll is for the mouse, not the touchpad. The touchpad's fine steps (-3, -7, ...
     // and -5355 in its momentum, owner top-up recording) are ignored; mouse notches (multiples of 120) scroll,
     // at most two notches per event.
     let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
     let land = (1, "MON0".to_string());
     to_start(&mut h, "MON0");
-    for delta in [-3, -7, -12, -5355] {
-        h.engine.event(Event::Wheel {
-            delta,
-            tilt: false,
-            shift: false,
-            x: 900,
-            y: 500,
-        });
-        h.settle();
-    }
-    assert_eq!(
-        h.engine.strips[&land].offset, 0,
-        "touchpad scroll steps are not Win+wheel"
+    // Fine precision-touchpad steps scroll by their fraction of a notch.
+    h.engine.event(Event::Wheel {
+        delta: -12,
+        tilt: false,
+        shift: false,
+        x: 900,
+        y: 500,
+    });
+    h.settle();
+    let fine = h.engine.strips[&land].offset;
+    assert!(
+        fine > 0 && fine < 120,
+        "a fine step scrolls a little: {fine}"
     );
+    to_start(&mut h, "MON0");
     let step = h.engine.cfg["mouse"]["win_wheel_step_px"]
         .as_integer()
         .unwrap() as i32;
@@ -4296,190 +4284,6 @@ fn fast_tick_drives_smooth_refresh_paced_edge_scroll() {
 }
 
 #[test]
-fn win_wheel_cycles_group_members_and_burst_never_traps_on_both_orientations() {
-    // Repro of #35 (bundle 000625060) + Finding #5:
-    // - Focused group: plain Win+wheel cycles members (clamping cleanly at pair ends, wrapping on 3+);
-    //   Win+Shift+wheel does the opposite (scrolls the strip away from the group).
-    // - Focused ungrouped column: plain Win+wheel scrolls the strip, and a burst that scrolls across
-    //   a group keeps scrolling the strip without getting trapped.
-    for (mon, w1, _w2, w3, cursor) in [
-        ("MON0", 101, 102, 103, (500, 500)),
-        ("MON2", 301, 302, 303, (-700, 500)),
-    ] {
-        let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), |sim| {
-            three_per_monitor(sim);
-            // Add a 4th window on each monitor so the strip has scrollable overflow even with a 2-window group.
-            sim.add_window(SimWindow::new(
-                104,
-                Rect {
-                    x: 1000,
-                    y: 100,
-                    w: 600,
-                    h: 400,
-                },
-            ));
-            sim.add_window(SimWindow::new(
-                304,
-                Rect {
-                    x: -1300,
-                    y: 1600,
-                    w: 900,
-                    h: 400,
-                },
-            ));
-        });
-        let key = (h.engine.desktop.unwrap(), mon.to_string());
-        focus(&mut h, w1);
-        h.cmd(Command::Key {
-            name: "stack_toggle".into(),
-        });
-        h.settle();
-        let s = &h.engine.strips[&key];
-        assert_eq!(
-            s.columns[s.focus].members.len(),
-            2,
-            "{mon}: col 0 is a 2-window pair"
-        );
-        let first_active = s.active().unwrap();
-        let first_idx = s.columns[s.focus].active;
-        let step_delta = if first_idx == 0 { -120 } else { 120 };
-
-        // 1. Plain Win+wheel on focused 2-window pair cycles to the other member.
-        h.engine.event(Event::Wheel {
-            delta: step_delta,
-            tilt: false,
-            shift: false,
-            x: cursor.0,
-            y: cursor.1,
-        });
-        h.settle();
-        let second_active = h.engine.strips[&key].active().unwrap();
-        assert_ne!(
-            second_active, first_active,
-            "{mon}: Win+Scroll cycles pair member"
-        );
-
-        // 2. Another notch in the same direction hits the pair end: no wrap, no dead scene.
-        let scenes_at_end = h.desktop.0.lock().unwrap().scenes.len();
-        h.engine.event(Event::Wheel {
-            delta: step_delta,
-            tilt: false,
-            shift: false,
-            x: cursor.0,
-            y: cursor.1,
-        });
-        h.settle();
-        assert_eq!(
-            h.engine.strips[&key].active().unwrap(),
-            second_active,
-            "{mon}: pair clamps at end"
-        );
-        assert_eq!(
-            h.desktop.0.lock().unwrap().scenes.len(),
-            scenes_at_end,
-            "{mon}: clamped pair end emits no dead scene"
-        );
-
-        // 3. Opposite notch returns to first member.
-        h.engine.event(Event::Wheel {
-            delta: -step_delta,
-            tilt: false,
-            shift: false,
-            x: cursor.0,
-            y: cursor.1,
-        });
-        h.settle();
-        assert_eq!(
-            h.engine.strips[&key].active().unwrap(),
-            first_active,
-            "{mon}: opposite Win+Scroll returns"
-        );
-
-        // 4. Win+Shift+wheel on a focused group does the opposite: scrolls the strip!
-        let off_before = h.engine.strips[&key].offset;
-        h.engine.event(Event::Wheel {
-            delta: -120,
-            tilt: false,
-            shift: true,
-            x: cursor.0,
-            y: cursor.1,
-        });
-        h.settle();
-        assert!(
-            h.engine.strips[&key].offset > off_before,
-            "{mon}: Win+Shift+wheel scrolls strip away from focused group"
-        );
-        settle_now(&mut h);
-
-        // 5. Focused ungrouped column (w3): plain Win+wheel scrolls the strip, and a burst scrolling back
-        //    across the group at col 0 keeps scrolling the strip without getting trapped rolling the group.
-        focus(&mut h, w3);
-        let group_active_before = h.engine.strips[&key].columns[0].active;
-        let off_start = h.engine.strips[&key].offset;
-        // Scroll back toward col 0 in a multi-notch burst (without settling between notches).
-        for _ in 0..6 {
-            h.engine.event(Event::Wheel {
-                delta: 120,
-                tilt: false,
-                shift: false,
-                x: cursor.0,
-                y: cursor.1,
-            });
-        }
-        h.settle();
-        assert!(
-            h.engine.strips[&key].offset < off_start,
-            "{mon}: ungrouped Win+wheel scrolls strip"
-        );
-        assert_eq!(
-            h.engine.strips[&key].columns[0].active, group_active_before,
-            "{mon}: strip-scroll burst across group must not get trapped rolling the group"
-        );
-        settle_now(&mut h);
-
-        // 6. 3-member group: plain Win+wheel wraps around all 3 members.
-        focus(&mut h, w3);
-        h.cmd(Command::Key {
-            name: "stack_toggle".into(),
-        });
-        h.settle();
-        let group_col = h.engine.strips[&key].focus;
-        assert_eq!(
-            h.engine.strips[&key].columns[group_col].members.len(),
-            3,
-            "{mon}: 3-member group"
-        );
-        let start_id = h.engine.strips[&key].active().unwrap();
-        let mut seen = vec![start_id];
-        for _ in 0..3 {
-            h.engine.event(Event::Wheel {
-                delta: -120,
-                tilt: false,
-                shift: false,
-                x: cursor.0,
-                y: cursor.1,
-            });
-            h.settle();
-            seen.push(h.engine.strips[&key].active().unwrap());
-        }
-        assert_eq!(
-            seen.last().copied(),
-            Some(start_id),
-            "{mon}: 3-member group wraps back to start after 3 notches"
-        );
-        assert_eq!(
-            seen[0..3]
-                .iter()
-                .collect::<std::collections::HashSet<_>>()
-                .len(),
-            3,
-            "{mon}: visits all 3 members"
-        );
-        h.stop_clean();
-    }
-}
-
-#[test]
 fn touchpad_fling_velocity_edges_shipped_inertia_one_motion_and_wrapping() {
     // Covers #16, #45, and Findings #1, #2, #3, #4, #8, #9.
     use crate::daemon::{fling_advance_direction, scroll_fling_velocity};
@@ -4949,7 +4753,7 @@ fn touchpad_scroll_matches_external_reference_across_dpis_and_preserves_drag() {
 }
 
 #[test]
-fn round2_blocking_regressions_half_roll_settle_group_flings_and_wheel_mode_expiry() {
+fn round2_blocking_regressions_half_roll_settle_group_flings() {
     // Round 2 Finding #1: cancelling a pending scroll (focus key, inertia, or wheel) must settle half-rolled frac to 0.
     let mut cfg = test_cfg();
     cfg["touchpad"]["swipe_inertia"] = toml::Value::Boolean(true);
@@ -5121,90 +4925,6 @@ fn round2_blocking_regressions_half_roll_settle_group_flings_and_wheel_mode_expi
         "pair 1->0 over 50% lands on 0"
     );
 
-    // Round 2 Finding #3: wheel_mode must not go stale across monitors, after pair ends, or on Shift+wheel ungrouped.
-    // 3a. Hit pair end on MON0, then immediately wheel over MON1 (ungrouped): MON1 must scroll!
-    focus(&mut h, p0);
-    h.engine.event(Event::Wheel {
-        delta: 120,
-        tilt: false,
-        shift: false,
-        x: 500,
-        y: 500,
-    }); // clamped at pair start 0
-    to_start(&mut h, "MON1");
-    let mon1_before = h.engine.strips[&k1].offset;
-    h.engine.event(Event::Wheel {
-        delta: -120,
-        tilt: false,
-        shift: false,
-        x: 2500,
-        y: 500,
-    });
-    h.settle();
-    assert!(
-        h.engine.strips[&k1].offset > mon1_before,
-        "wheel over MON1 after hitting pair end on MON0 must scroll MON1 strip, not stay stuck in roll mode"
-    );
-    settle_now(&mut h);
-
-    // 3b. Shift+wheel on an ungrouped column must not leave a stale roll mode behind.
-    to_start(&mut h, "MON1");
-    let mon1_before2 = h.engine.strips[&k1].offset;
-    h.engine.event(Event::Wheel {
-        delta: -120,
-        tilt: false,
-        shift: true,
-        x: 2500,
-        y: 500,
-    }); // ungrouped Shift+wheel
-    assert!(
-        h.engine.wheel_mode.is_none(),
-        "inapplicable roll mode must not be stored"
-    );
-    h.engine.event(Event::Wheel {
-        delta: -120,
-        tilt: false,
-        shift: false,
-        x: 2500,
-        y: 500,
-    });
-    h.settle();
-    assert!(
-        h.engine.strips[&k1].offset > mon1_before2,
-        "subsequent plain wheel scrolls MON1"
-    );
-    settle_now(&mut h);
-
-    // 3c. Pair end on MON0, wait past 260ms window, switch focus to ungrouped col without FOREGROUND -> plain wheel scrolls.
-    focus(&mut h, p0);
-    h.engine.event(Event::Wheel {
-        delta: 120,
-        tilt: false,
-        shift: false,
-        x: 500,
-        y: 500,
-    });
-    if let Some((_, ref mut at, _, _)) = h.engine.wheel_mode {
-        *at = Instant::now() - Duration::from_millis(300);
-    }
-    let ungrouped_col = h.engine.strips[&k0]
-        .columns
-        .iter()
-        .position(|c| c.members.len() == 1)
-        .unwrap();
-    h.engine.strips.get_mut(&k0).unwrap().focus = ungrouped_col;
-    h.engine.event(Event::Wheel {
-        delta: -120,
-        tilt: false,
-        shift: false,
-        x: 500,
-        y: 500,
-    });
-    assert_eq!(
-        h.engine.wheel_mode.as_ref().map(|m| m.3),
-        Some(false),
-        "after 260ms window expires, wheel starts fresh burst in strip-scroll mode"
-    );
     h.stop_clean();
 }
 
