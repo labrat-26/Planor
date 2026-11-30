@@ -4,7 +4,7 @@
 //! skipped frame (counter), or torn frame (two counters in one window).
 //!
 //! Layout (window-local, top-left origin):
-//! - counter column, `x < COUNTER_COLUMN`: `R = c & 0xFF`, `G = (c >> 8) & 0xFF`, `B = COUNTER_MARK`
+//! - counter column, `x < COUNTER_COLUMN`: `R = c & 0xFF`, `G = (c >> 8) & 0xFF`, `B = COUNTER_MARK | id`
 //! - pattern, `x >= COUNTER_COLUMN`: `R = x & 0xFF`, `G = y & 0xFF`,
 //!   `B = 0x80 | id << 4 | (x >> 8 & 3) << 2 | (y >> 8 & 3)`
 //!
@@ -16,7 +16,9 @@
 //! (docs/FEASIBILITY.md, P3).
 
 pub const COUNTER_COLUMN: i32 = 8;
-pub const COUNTER_MARK: u8 = 0x55;
+/// Counter-column blue is `COUNTER_MARK | id` (0x41..=0x46): never a pattern blue (>= 0x80) and never the
+/// wallpaper's 0x5A.
+pub const COUNTER_MARK: u8 = 0x40;
 pub const MAX_ID: u32 = 7;
 /// Window ids a pattern window may use. Ids 0 and 7 are reserved: Planor's border colours (#10B981 / #3B82F6,
 /// #A855F7, #93C5FD) have blue >= 0x80 and decode as pattern pixels of id 0 or 7, so the verifier treats those
@@ -29,7 +31,7 @@ pub const MAX_SIZE: i32 = 4096;
 pub fn expected(id: u32, x: i32, y: i32, counter: u32) -> [u8; 3] {
     debug_assert!(id <= MAX_ID && (0..MAX_SIZE).contains(&x) && (0..MAX_SIZE).contains(&y));
     if x < COUNTER_COLUMN {
-        [(counter & 0xFF) as u8, ((counter >> 8) & 0xFF) as u8, COUNTER_MARK]
+        [(counter & 0xFF) as u8, ((counter >> 8) & 0xFF) as u8, COUNTER_MARK | id as u8]
     } else {
         [
             (x & 0xFF) as u8,
@@ -42,8 +44,8 @@ pub fn expected(id: u32, x: i32, y: i32, counter: u32) -> [u8; 3] {
 /// What a captured pixel says about itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decoded {
-    /// A counter-column pixel carrying the low 16 bits of the frame counter.
-    Counter(u16),
+    /// A counter-column pixel of window `id` carrying the low 16 bits of the frame counter.
+    Counter { id: u32, counter: u16 },
     /// A pattern pixel of window `id` at window-local `(x, y)` modulo `PERIOD`.
     Pattern { id: u32, x: i32, y: i32 },
     /// Not a pattern colour at all (wallpaper, another window, a border, a cursor).
@@ -53,8 +55,8 @@ pub enum Decoded {
 /// Decode one captured pixel. `x`/`y` come back exactly when the pixel is an untouched pattern pixel.
 pub fn decode(rgb: [u8; 3]) -> Decoded {
     let [r, g, b] = rgb;
-    if b == COUNTER_MARK {
-        return Decoded::Counter(r as u16 | (g as u16) << 8);
+    if b & 0xF8 == COUNTER_MARK && IDS.contains(&((b & 7) as u32)) {
+        return Decoded::Counter { id: (b & 7) as u32, counter: r as u16 | (g as u16) << 8 };
     }
     if b & 0x80 == 0 {
         return Decoded::Foreign;
@@ -90,8 +92,8 @@ pub fn fill_bgra(id: u32, width: i32, height: i32, counter: u32, out: &mut [u8])
 }
 
 /// Fill only the counter column (BGRA, `COUNTER_COLUMN * height * 4`) for `counter`.
-pub fn fill_counter_bgra(height: i32, counter: u32, out: &mut [u8]) {
-    let [r, g, b] = expected(0, 0, 0, counter);
+pub fn fill_counter_bgra(id: u32, height: i32, counter: u32, out: &mut [u8]) {
+    let [r, g, b] = expected(id, 0, 0, counter);
     for p in out[..(COUNTER_COLUMN * height * 4) as usize].chunks_exact_mut(4) {
         p.copy_from_slice(&[b, g, r, 255]);
     }
@@ -125,7 +127,7 @@ pub fn check_window(
 ) -> WindowCheck {
     let mut out = WindowCheck::default();
     let read_counter = |y: i32| match (!masked(0, y)).then(|| decode(at(0, y))) {
-        Some(Decoded::Counter(c)) => Some(c),
+        Some(Decoded::Counter { id: i, counter }) if i == id => Some(counter),
         _ => None,
     };
     let top = read_counter(0);
@@ -144,7 +146,7 @@ pub fn check_window(
             if got == want || (x < COUNTER_COLUMN && out.counter.is_none()) {
                 continue;
             }
-            if x < COUNTER_COLUMN && got[2] == COUNTER_MARK && out.torn {
+            if x < COUNTER_COLUMN && got[2] == COUNTER_MARK | id as u8 && out.torn {
                 // A counter pixel of the other present in a torn frame: counted once as `torn`, not per pixel.
                 continue;
             }
@@ -196,7 +198,7 @@ mod tests {
     #[test]
     fn counter_column_decodes_low_16_bits() {
         for c in [0u32, 1, 255, 256, 65535, 65536, 70_000] {
-            assert_eq!(decode(expected(3, 2, 9, c)), Decoded::Counter(c as u16));
+            assert_eq!(decode(expected(3, 2, 9, c)), Decoded::Counter { id: 3, counter: c as u16 });
         }
     }
 
@@ -205,7 +207,7 @@ mod tests {
         // Planor's wallpaper and border colours must never be mistaken for pattern pixels.
         for rgb in [[0, 0, 90], [0x3B, 0x82, 0xF6], [0xA8, 0x55, 0xF7], [0xF5, 0x9E, 0x0B], [0x10, 0xB9, 0x81], [0x93, 0xC5, 0xFD]] {
             assert!(
-                !matches!(decode(rgb), Decoded::Counter(_)),
+                !matches!(decode(rgb), Decoded::Counter { .. }),
                 "{rgb:?} decodes as a counter pixel"
             );
             assert_eq!(decode(rgb), Decoded::Foreign, "{rgb:?} must not decode as a pattern window");
@@ -288,8 +290,8 @@ mod tests {
         let e = expected(5, 12, 3, 300);
         assert_eq!(&buf[i..i + 4], &[e[2], e[1], e[0], 255]);
         let mut col = vec![0u8; (COUNTER_COLUMN * h * 4) as usize];
-        fill_counter_bgra(h, 300, &mut col);
-        let e = expected(0, 0, 0, 300);
+        fill_counter_bgra(5, h, 300, &mut col);
+        let e = expected(5, 0, 0, 300);
         assert_eq!(&col[0..4], &[e[2], e[1], e[0], 255]);
     }
 }
