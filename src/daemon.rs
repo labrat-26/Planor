@@ -501,6 +501,12 @@ pub(crate) struct Engine<B: WindowBackend> {
     pub zoomed: HashSet<isize>,
     /// Fullscreen windows whose column this daemon maximized first (undone when they leave fullscreen).
     pub fs_maximized: HashSet<isize>,
+    /// Wheel-click mode: 0 off, 3 or 4 = the wheel acts like that many fingers on the trackpad. Entered by 2 / 3
+    /// quick wheel clicks; ends when the wheel burst that followed pauses (or nothing was scrolled for a while).
+    pub wheel_fingers: u8,
+    pub wheel_mode_at: Instant,
+    pub wheel_mode_scrolled: bool,
+    pub wheel_acc: f64,
     pub drag: Option<DragSession>,
     pub last_scan: Instant,
     pub placed: HashMap<isize, (u64, Rect)>,
@@ -584,6 +590,10 @@ impl<B: WindowBackend> Engine<B> {
             config_version: 1,
             zoomed: Default::default(),
             fs_maximized: Default::default(),
+            wheel_fingers: 0,
+            wheel_mode_at: Instant::now(),
+            wheel_mode_scrolled: false,
+            wheel_acc: 0.,
             drag: None,
             last_scan: Instant::now(),
             placed: Default::default(),
@@ -1382,6 +1392,16 @@ impl<B: WindowBackend> Engine<B> {
         }
     }
     pub(crate) fn tick(&mut self) -> Result<()> {
+        if self.wheel_fingers != 0 {
+            let idle = self.wheel_mode_at.elapsed();
+            // The sequence is the scroll burst that follows the clicks: it ends when the wheel pauses (or when nothing
+            // was scrolled at all for a couple of seconds).
+            if (self.wheel_mode_scrolled && idle > Duration::from_millis(600))
+                || idle > Duration::from_millis(2500)
+            {
+                self.end_wheel_mode();
+            }
+        }
         if self.locked {
             return Ok(());
         }
@@ -2268,6 +2288,7 @@ impl<B: WindowBackend> Engine<B> {
             }
         }
         self.keep_unmanaged_in_front();
+        crate::win32::set_edge_zones(self.edge_zones().into_iter().map(|z| z.0).collect());
         let tiles_len = tiles.len();
         render::EPOCH.store(self.seq, std::sync::atomic::Ordering::Release);
         self.renderer.send(render::Message::Scene(render::Scene {
@@ -2780,6 +2801,46 @@ impl<B: WindowBackend> Engine<B> {
         {
             self.active = name;
         }
+        // Wheel-click modes: the wheel acts like three or four fingers (see `middle_clicks`).
+        if self.wheel_fingers != 0 {
+            self.wheel_mode_at = Instant::now();
+            self.wheel_mode_scrolled = true;
+            let horizontal = self
+                .key()
+                .and_then(|k| self.strips.get(&k))
+                .is_none_or(|s| s.area.horizontal());
+            let notches = delta.clamp(-240, 240) as f64 / 120.;
+            if self.wheel_fingers == 4 || tilt {
+                // Four fingers move the window along the strip; three fingers' sideways travel (the tilt wheel) rolls
+                // the focused group.
+                let forward_if_positive = tilt;
+                self.wheel_acc += if forward_if_positive {
+                    notches
+                } else {
+                    -notches
+                };
+                while self.wheel_acc.abs() >= 1. {
+                    let fwd = self.wheel_acc > 0.;
+                    self.wheel_acc -= self.wheel_acc.signum();
+                    let key = match (self.wheel_fingers, horizontal, fwd) {
+                        (4, _, false) => "move_left",
+                        (4, _, true) => "move_right",
+                        (_, true, false) => "focus_up",
+                        (_, true, true) => "focus_down",
+                        (_, false, false) => "focus_left",
+                        (_, false, true) => "focus_right",
+                    };
+                    self.quick = true;
+                    self.keypress(key);
+                }
+                return;
+            }
+        } else if let Some((_, key, col, leading)) =
+            self.edge_zones().into_iter().find(|z| contains(z.0, at))
+        {
+            self.wheel_resize(delta, tilt, &key, col, leading);
+            return;
+        }
         let step = self.hot.win_wheel_step_px;
         // Wheel down is a negative delta; the tilt wheel is positive to the right. Fine touchpad steps scroll by
         // their fraction of a notch; a fast spin can pack several notches into one event: at most two per event.
@@ -2811,6 +2872,130 @@ impl<B: WindowBackend> Engine<B> {
         self.quick = true;
         self.dirty = true;
         self.settle = Some(Instant::now() + Duration::from_millis(260));
+    }
+    /// The resizable borders of every strip's active window: a thin band along each outer edge that is a real window
+    /// edge (not cut by the work area). `(band, strip, column, leading)`; a wheel turned over a band resizes it.
+    pub(crate) fn edge_zones(&self) -> Vec<(Rect, Key, usize, bool)> {
+        const BAND: i32 = 12;
+        let stack_peek = self.hot.stack_peek_px.unwrap_or(DEFAULT_STACK_PEEK);
+        let mut out = Vec::new();
+        if self.blocked() || self.drag.is_some() || self.pad.is_some() {
+            return out;
+        }
+        for (key, s) in &self.strips {
+            if Some(key.0) != self.desktop
+                || s.fullscreen_id().is_some()
+                || s.focus >= s.columns.len()
+            {
+                continue;
+            }
+            let Some(id) = s.active() else { continue };
+            let Some(r) = s
+                .rects(stack_peek)
+                .into_iter()
+                .find(|(w, _)| *w == id)
+                .map(|(_, r)| r)
+            else {
+                continue;
+            };
+            let Some(c) = clip(r, s.area) else { continue };
+            if s.area.horizontal() {
+                if c.x == r.x && s.focus > 0 {
+                    out.push((
+                        Rect {
+                            w: BAND.min(c.w),
+                            ..c
+                        },
+                        key.clone(),
+                        s.focus,
+                        true,
+                    ));
+                }
+                if c.x + c.w == r.x + r.w {
+                    let w = BAND.min(c.w);
+                    out.push((
+                        Rect {
+                            x: c.x + c.w - w,
+                            w,
+                            ..c
+                        },
+                        key.clone(),
+                        s.focus,
+                        false,
+                    ));
+                }
+            } else {
+                if c.y == r.y && s.focus > 0 {
+                    out.push((
+                        Rect {
+                            h: BAND.min(c.h),
+                            ..c
+                        },
+                        key.clone(),
+                        s.focus,
+                        true,
+                    ));
+                }
+                if c.y + c.h == r.y + r.h {
+                    let h = BAND.min(c.h);
+                    out.push((
+                        Rect {
+                            y: c.y + c.h - h,
+                            h,
+                            ..c
+                        },
+                        key.clone(),
+                        s.focus,
+                        false,
+                    ));
+                }
+            }
+        }
+        out
+    }
+    /// A wheel turned over a resizable border resizes it: along the strip axis the border follows the scroll (a
+    /// trackpad two-finger swipe across it); the other axis, and any mouse wheel in landscape, grows on up and
+    /// shrinks on down. 30 px per notch.
+    fn wheel_resize(&mut self, delta: i32, tilt: bool, key: &Key, col: usize, leading: bool) {
+        let Some(s) = self.strips.get_mut(key) else {
+            return;
+        };
+        let n = delta.clamp(-240, 240) as f64 / 120.;
+        let growth = if s.area.horizontal() {
+            if tilt {
+                if leading { -n } else { n }
+            } else {
+                n
+            }
+        } else if tilt {
+            n
+        } else {
+            let moved = -n;
+            if leading { -moved } else { moved }
+        };
+        let px = (growth * 30.).round() as i32;
+        if px == 0 || col >= s.columns.len() {
+            return;
+        }
+        let len = s.columns[col].length + px;
+        s.resize(col, len, leading);
+        self.active = key.1.clone();
+        self.action = "resize";
+        self.instant = true;
+        self.reveal();
+    }
+    /// The wheel button pressed 2 times (three fingers) or 3+ times (four fingers) in quick succession.
+    fn middle_clicks(&mut self, n: u32) {
+        self.wheel_fingers = if n >= 3 { 4 } else { 3 };
+        self.wheel_mode_at = Instant::now();
+        self.wheel_mode_scrolled = false;
+        self.wheel_acc = 0.;
+        crate::win32::WHEEL_CAPTURE.store(true, std::sync::atomic::Ordering::Release);
+    }
+    fn end_wheel_mode(&mut self) {
+        self.wheel_fingers = 0;
+        self.wheel_acc = 0.;
+        crate::win32::WHEEL_CAPTURE.store(false, std::sync::atomic::Ordering::Release);
     }
     fn pad_scroll_end(&mut self) {
         if !std::mem::take(&mut self.pad_scrolling) {
@@ -4493,6 +4678,7 @@ impl<B: WindowBackend> Engine<B> {
                 x,
                 y,
             } => self.wheel(delta, tilt, shift, (x, y)),
+            Event::MiddleClicks(n) if !self.blocked() => self.middle_clicks(n),
             Event::Button { button, down, x, y } => {
                 if let Some(rec) = self.gesture_rec.as_mut() {
                     rec.push(serde_json::json!({ "kind": "button", "button": button, "down": down, "x": x, "y": y }));
@@ -4888,6 +5074,10 @@ pub fn run() -> Result<()> {
         config_version: 1,
         zoomed: Default::default(),
         fs_maximized: Default::default(),
+        wheel_fingers: 0,
+        wheel_mode_at: Instant::now(),
+        wheel_mode_scrolled: false,
+        wheel_acc: 0.,
         drag: None,
         last_scan: Instant::now(),
         placed: Default::default(),

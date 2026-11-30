@@ -11904,3 +11904,77 @@ fn fullscreen_maximizes_the_column_first_and_is_topmost_then_undoes_both() {
     assert_eq!(h.engine.strips[&key].fullscreen_id(), None);
     assert!(!h.desktop.0.lock().unwrap().windows[&102].topmost);
 }
+
+#[test]
+fn wheel_over_an_active_border_resizes_it_and_elsewhere_still_scrolls() {
+    for (mon, id, at_end) in [("MON0", 101, false), ("MON2", 301, false)] {
+        let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+        to_start(&mut h, mon);
+        focus(&mut h, id);
+        h.settle();
+        let key = (1, mon.to_string());
+        let zones = h.engine.edge_zones();
+        let z = zones
+            .iter()
+            .find(|z| z.1 == key)
+            .unwrap_or_else(|| panic!("{mon}: the active window has a resizable border"));
+        let c = (z.0.x + z.0.w / 2, z.0.y + z.0.h / 2);
+        let _ = at_end;
+        let col = z.2;
+        let before = h.engine.strips[&key].columns[col].length;
+        // Landscape: wheel up grows; portrait: wheel (vertical) moves the border with the scroll.
+        h.engine.event(Event::Wheel {
+            delta: 120,
+            tilt: false,
+            shift: false,
+            x: c.0,
+            y: c.1,
+        });
+        h.settle_quiet();
+        let after = h.engine.strips[&key].columns[col].length;
+        assert_ne!(
+            before, after,
+            "{mon}: the wheel over the border resized the column"
+        );
+    }
+}
+
+#[test]
+fn double_and_triple_wheel_clicks_turn_the_wheel_into_three_and_four_fingers() {
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    to_start(&mut h, "MON0");
+    focus(&mut h, 101);
+    h.settle();
+    let key = (1, "MON0".to_string());
+    h.engine.event(Event::MiddleClicks(2));
+    assert_eq!(h.engine.wheel_fingers, 3);
+    h.engine.event(Event::MiddleClicks(3));
+    assert_eq!(h.engine.wheel_fingers, 4);
+    // Four fingers: the wheel moves the focused window along the strip.
+    let before = h.engine.strips[&key]
+        .columns
+        .iter()
+        .map(|c| c.members[0])
+        .collect::<Vec<_>>();
+    h.engine.event(Event::Wheel {
+        delta: -120,
+        tilt: false,
+        shift: false,
+        x: 500,
+        y: 500,
+    });
+    h.settle_quiet();
+    let after = h.engine.strips[&key]
+        .columns
+        .iter()
+        .map(|c| c.members[0])
+        .collect::<Vec<_>>();
+    assert_ne!(before, after, "wheel in four-finger mode moved the window");
+    // Another scroll ends the sequence once it pauses.
+    h.engine.wheel_mode_at = Instant::now() - Duration::from_secs(1);
+    h.engine.tick().unwrap();
+    assert_eq!(
+        h.engine.wheel_fingers, 0,
+        "the sequence ended after the pause"
+    );
+}

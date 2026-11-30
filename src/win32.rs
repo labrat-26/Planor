@@ -17,6 +17,7 @@ impl Event {
             Event::Key(_) => "key",
             Event::Contacts(_) => "contacts",
             Event::Wheel { .. } => "wheel",
+            Event::MiddleClicks(_) => "middle_clicks",
             Event::Button { .. } => "button",
             Event::Suspend(_) => "suspend",
             Event::Topology => "topology",
@@ -40,6 +41,8 @@ pub enum Event {
         x: i32,
         y: i32,
     },
+    /// The wheel button was pressed 2 (three-finger wheel mode) or 3+ times (four-finger mode) in quick succession.
+    MiddleClicks(u32),
     /// A mouse button went down or up (only reported while a gesture recording runs). `button`: left, right, middle.
     Button {
         button: &'static str,
@@ -64,6 +67,21 @@ static SWALLOW_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 /// Screen rectangles of the taskbars (monitor bounds minus work area). A mouse wheel turned over one scrolls the
 /// strip of that monitor. Published by the daemon, read by the low-level mouse hook.
 static TASKBARS: std::sync::Mutex<Vec<Rect>> = std::sync::Mutex::new(Vec::new());
+/// Resizable borders (a strip of pixels around each outer edge) of every strip's active window: a wheel turned over
+/// one resizes that border. Published by the daemon, read by the low-level mouse hook.
+static EDGE_ZONES: std::sync::Mutex<Vec<Rect>> = std::sync::Mutex::new(Vec::new());
+pub fn set_edge_zones(zones: Vec<Rect>) {
+    if let Ok(mut z) = EDGE_ZONES.lock() {
+        *z = zones
+    }
+}
+/// While a double / triple wheel click mode is active every wheel event is the daemon's, wherever it is.
+pub static WHEEL_CAPTURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MID_LAST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static MID_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static SWALLOW_MID_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Longest gap between wheel clicks that still counts as "in succession".
+const MID_CLICK_GAP_MS: u32 = 400;
 pub fn set_taskbars(bars: Vec<Rect>) {
     if let Ok(mut b) = TASKBARS.lock() {
         *b = bars
@@ -118,6 +136,24 @@ unsafe extern "system" fn mouse(code: i32, w: usize, l: isize) -> isize {
                 });
             }
         }
+        if w == WM_MBUTTONDOWN as usize {
+            let t = unsafe { (*(l as *const MSLLHOOKSTRUCT)).time };
+            let last = MID_LAST.swap(t, AcqRel);
+            let n = if t.wrapping_sub(last) <= MID_CLICK_GAP_MS {
+                MID_COUNT.fetch_add(1, AcqRel) + 1
+            } else {
+                MID_COUNT.store(1, Release);
+                1
+            };
+            // The first click is the app's (close a tab, autoscroll); the repeats belong to the mode.
+            if n >= 2 {
+                SWALLOW_MID_UP.store(true, Release);
+                emit(Event::MiddleClicks(n));
+                return 1;
+            }
+        } else if w == WM_MBUTTONUP as usize && SWALLOW_MID_UP.swap(false, AcqRel) {
+            return 1;
+        }
         if w == WM_LBUTTONDOWN as usize {
             let p = unsafe { (*(l as *const MSLLHOOKSTRUCT)).pt };
             let hit = PEEKS.try_lock().ok().and_then(|v| {
@@ -143,7 +179,13 @@ unsafe extern "system" fn mouse(code: i32, w: usize, l: isize) -> isize {
                     v.iter()
                         .any(|r| px >= r.x && py >= r.y && px < r.x + r.w && py < r.y + r.h)
                 });
-            if over_taskbar {
+            let captured = delta != 0
+                && (WHEEL_CAPTURE.load(Relaxed)
+                    || EDGE_ZONES.try_lock().ok().is_some_and(|v| {
+                        v.iter()
+                            .any(|r| px >= r.x && py >= r.y && px < r.x + r.w && py < r.y + r.h)
+                    }));
+            if over_taskbar || captured {
                 emit(Event::Wheel {
                     delta,
                     tilt: w == WM_MOUSEHWHEEL as usize,
