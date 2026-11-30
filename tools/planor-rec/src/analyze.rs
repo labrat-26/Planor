@@ -435,7 +435,7 @@ fn drag_spans(trace: &trace::Trace, end_us: i64) -> Vec<(i64, i64)> {
                 .iter()
                 .find(|e| e.kind == "place" && e.t_us > t + 100_000)
                 .map_or(end_us, |e| e.t_us);
-            (t, drop + 300_000)
+            (t - OVERLAY_PAINT_US, drop + 300_000)
         })
         .collect()
 }
@@ -1336,6 +1336,15 @@ impl<'a> Runner<'a> {
         else {
             return (None, Vec::new());
         };
+        // Nothing is written when the drag ends, so a frame near the drop shows the next state.
+        let end = self
+            .drag_spans
+            .iter()
+            .find(|(a, b)| t_us >= *a && t_us <= *b)
+            .map_or(i64::MAX, |(_, b)| b - 300_000 - 60_000);
+        if t_us >= end {
+            return (None, Vec::new());
+        }
         let mon = self.monitor.rect;
         // The daemon writes these lines on scene changes only, while the held window (and with it the drag
         // border) keeps following the pointer: a DRAGBORDER line is current only while a window really sits at
@@ -1567,8 +1576,22 @@ impl<'a> Runner<'a> {
             .drag_spans
             .iter()
             .any(|(a, b)| f.t_us >= *a && f.t_us <= *b);
-        let exempt = if self.cues.is_empty() && self.drag_borders.is_empty() {
-            in_drag
+        let span_start = self
+            .drag_spans
+            .iter()
+            .find(|(a, b)| f.t_us >= *a && f.t_us <= *b)
+            .map(|(a, _)| *a);
+        let span_has_lines = span_start.is_some_and(|start| {
+            self.cues
+                .iter()
+                .any(|c| c.t_us >= start && c.t_us <= f.t_us)
+                || self
+                    .drag_borders
+                    .iter()
+                    .any(|d| d.t_us >= start && d.t_us <= f.t_us)
+        });
+        let exempt = if !span_has_lines {
+            in_drag // this drag declares no overlay in the trace (e.g. StackExit): not judged
         } else {
             in_drag
                 && f.measured.is_some_and(|m| {
@@ -1744,7 +1767,20 @@ impl<'a> Runner<'a> {
             return;
         }
         let expected = exp.rect;
-        let reported = os_rect_at(self.os, exp.hwnd, t_us);
+        let mut reported = os_rect_at(self.os, exp.hwnd, t_us);
+        // The OS snapshot is polled every ~35 ms: a window that moved just before this frame can still show its old
+        // rectangle. When the next snapshot (within 100 ms) already reports the expected one, use that.
+        if reported.is_some_and(|r| r != exp.rect) {
+            let later = self
+                .os
+                .iter()
+                .find(|snap| snap.t_us > t_us && snap.t_us <= t_us + 100_000)
+                .and_then(|snap| snap.windows.iter().find(|w| w.hwnd == exp.hwnd))
+                .map(|w| w.rect);
+            if later == Some(exp.rect) {
+                reported = later;
+            }
+        }
         // Planor parks the real window off every monitor and shows a stand-in image of it (screen-edge peeks,
         // group previews). The OS rectangle is then the parking spot by design; only the picture can be
         // compared with the expected rectangle.
