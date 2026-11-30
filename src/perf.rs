@@ -1001,7 +1001,11 @@ pub fn build_report(frame_telemetry: Option<serde_json::Value>) -> PerfReport {
 
     let startup_ok = first_place_ms.is_none_or(|v| v < 600.0);
     let render_scene_ok = render_scene_warm_p99_ms.is_none_or(|v| v < frame_budget);
-    let gesture_ok = gesture_to_place_p99_ms.is_none_or(|v| v < frame_budget);
+    // Input to presented frame includes waiting for the next vsync (one refresh period) plus the work itself, so its
+    // budget is two real refresh periods: 33 ms on a 60 Hz screen, 16.6 ms at 120 Hz. The work spans stay under one
+    // 120 Hz frame regardless.
+    let gesture_budget = (planor::pacing::frame_budget_ms(refresh_us()) * 2.0).max(frame_budget);
+    let gesture_ok = gesture_to_place_p99_ms.is_none_or(|v| v < gesture_budget);
     let hook_ok = hook_callbacks_max_ms.is_none_or(|v| v < 5.0);
     let draw_ok = draw_p99_ms.is_none_or(|v| v < frame_budget);
     let tick_ok = tick_p99_ms.is_none_or(|v| v < frame_budget);
@@ -1014,7 +1018,7 @@ pub fn build_report(frame_telemetry: Option<serde_json::Value>) -> PerfReport {
         render_scene_budget_ms: frame_budget,
         render_scene_ok,
         gesture_to_place_p99_ms,
-        gesture_budget_ms: frame_budget,
+        gesture_budget_ms: gesture_budget,
         gesture_ok,
         draw_p99_ms,
         draw_budget_ms: frame_budget,
