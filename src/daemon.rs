@@ -1566,11 +1566,8 @@ impl<B: WindowBackend> Engine<B> {
     pub(crate) fn wants_fast_tick(&self) -> bool {
         self.inertia.is_some()
             || self.drag.as_ref().is_some_and(|d| {
-                !d.resizing
-                    && d.moved
-                    && (d.edge_scroll_at.is_some()
-                        || d.dwell_since.is_some()
-                        || d.zone_since.is_some())
+                // Any carried window: its border and hole follow the real window every frame, not every slow tick.
+                !d.resizing && d.moved
             })
     }
     /// One frame-rate step (about 8 ms): momentum after a swipe, drag edge-scrolling, or dwell check.
@@ -1581,16 +1578,26 @@ impl<B: WindowBackend> Engine<B> {
         if self.inertia.is_some() {
             self.pad_inertia()
         }
-        if !self.blocked()
-            && self.drag.as_ref().is_some_and(|d| {
+        if self.blocked() {
+            return;
+        }
+        let Some((scrolling, carried)) = self.drag.as_ref().map(|d| {
+            (
                 !d.resizing
                     && d.moved
                     && (d.edge_scroll_at.is_some()
                         || d.dwell_since.is_some()
-                        || d.zone_since.is_some())
-            })
-        {
+                        || d.zone_since.is_some()),
+                !d.resizing && d.moved,
+            )
+        }) else {
+            return;
+        };
+        if scrolling {
             self.drag_update();
+        } else if carried {
+            // Nothing scrolls or dwells, but the carried window's border and hole must still follow it every frame.
+            self.drag_update_inner(false, false);
         }
     }
     fn refresh(&mut self) {
