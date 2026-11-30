@@ -18,6 +18,10 @@
 pub const COUNTER_COLUMN: i32 = 8;
 pub const COUNTER_MARK: u8 = 0x55;
 pub const MAX_ID: u32 = 7;
+/// Window ids a pattern window may use. Ids 0 and 7 are reserved: Planor's border colours (#10B981 / #3B82F6,
+/// #A855F7, #93C5FD) have blue >= 0x80 and decode as pattern pixels of id 0 or 7, so the verifier treats those
+/// ids as non-pattern.
+pub const IDS: std::ops::RangeInclusive<u32> = 1..=6;
 pub const PERIOD: i32 = 1024;
 pub const MAX_SIZE: i32 = 4096;
 
@@ -58,6 +62,9 @@ pub fn decode(rgb: [u8; 3]) -> Decoded {
     let id = ((b >> 4) & 7) as u32;
     let x = (((b >> 2) & 3) as i32) << 8 | r as i32;
     let y = ((b & 3) as i32) << 8 | g as i32;
+    if !IDS.contains(&id) {
+        return Decoded::Foreign;
+    }
     Decoded::Pattern { id, x, y }
 }
 
@@ -163,7 +170,7 @@ mod tests {
 
     #[test]
     fn every_pattern_pixel_decodes_to_itself() {
-        for id in 0..=MAX_ID {
+        for id in IDS {
             for y in (0..MAX_SIZE).step_by(7) {
                 for x in (COUNTER_COLUMN..MAX_SIZE).step_by(5) {
                     assert_eq!(decode(expected(id, x, y, 123)), Decoded::Pattern { id, x: x % PERIOD, y: y % PERIOD });
@@ -201,11 +208,7 @@ mod tests {
                 !matches!(decode(rgb), Decoded::Counter(_)),
                 "{rgb:?} decodes as a counter pixel"
             );
-            if let Decoded::Pattern { x, .. } = decode(rgb) {
-                // High-blue border colours alias pattern pixels; the verifier relies on position, not decode, for
-                // them. They must at least never decode to a counter.
-                assert!(x >= COUNTER_COLUMN);
-            }
+            assert_eq!(decode(rgb), Decoded::Foreign, "{rgb:?} must not decode as a pattern window");
         }
         assert_eq!(decode([0, 0, 90]), Decoded::Foreign);
     }
@@ -252,9 +255,9 @@ mod tests {
     #[test]
     fn torn_frame_is_flagged_once() {
         let (w, h) = (32, 32);
-        let a = render(0, w, h, 10);
-        let b = render(0, w, h, 11);
-        let r = check_window(0, w, h, |x, y| if y >= 16 { b[(y * w + x) as usize] } else { a[(y * w + x) as usize] }, |_, _| false);
+        let a = render(1, w, h, 10);
+        let b = render(1, w, h, 11);
+        let r = check_window(1, w, h, |x, y| if y >= 16 { b[(y * w + x) as usize] } else { a[(y * w + x) as usize] }, |_, _| false);
         assert!(r.torn);
         assert_eq!(r.mismatched, 0, "only the counter differs between the two presents");
     }
@@ -263,8 +266,8 @@ mod tests {
     fn stale_counter_is_caught_by_the_caller_not_pixels() {
         // A stale frame is a correct picture of an old counter: the check passes and the caller compares counters.
         let (w, h) = (16, 16);
-        let img = render(0, w, h, 7);
-        let r = check_window(0, w, h, |x, y| img[(y * w + x) as usize], |_, _| false);
+        let img = render(1, w, h, 7);
+        let r = check_window(1, w, h, |x, y| img[(y * w + x) as usize], |_, _| false);
         assert_eq!(r.counter, Some(7));
         assert_eq!(r.mismatched, 0);
     }
