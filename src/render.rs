@@ -565,6 +565,13 @@ pub(crate) struct BorderLine {
 }
 /// #36: host-local border for `drawn` (screen) clipped to `bound` (screen): the rectangle is kept whole so the
 /// rounded corners stay where they are, and only the part inside `bound` is painted.
+/// The carried window's border is drawn on ONE monitor: the one holding the window's centre. A window straddling
+/// monitors (or one whose frame grows when it crosses a DPI boundary) must not leave outline fragments on a
+/// neighbouring screen.
+pub(crate) fn drag_border_belongs_here(frame: Rect, monitor: Rect) -> bool {
+    let (cx, cy) = (frame.x + frame.w / 2, frame.y + frame.h / 2);
+    cx >= monitor.x && cx < monitor.x + monitor.w && cy >= monitor.y && cy < monitor.y + monitor.h
+}
 pub(crate) fn border_line(drawn: Rect, color: u32, bound: Rect, host: Rect) -> BorderLine {
     let local = |r: Rect| Rect {
         x: r.x - host.x,
@@ -3161,7 +3168,10 @@ impl RenderState {
                         }
                     }
                 }
-                if let Some((r, c)) = s.drag_border {
+                if let Some((r, c)) = s
+                    .drag_border
+                    .filter(|(r, _)| drag_border_belongs_here(*r, host.b))
+                {
                     let o = (s.width.ceil() as i32).max(1);
                     let out = Rect {
                         x: r.x - o,
@@ -6249,5 +6259,53 @@ mod peek_border_tests {
         };
         let (src, _) = proxy_blit_rects(tile, clip, (973, 1148), (8, 0), (0, 0)).unwrap();
         assert_eq!(src.y + src.h, 1140, "and the visible bottom edge");
+    }
+}
+
+#[cfg(test)]
+mod drag_border_monitor_tests {
+    use super::*;
+
+    #[test]
+    fn the_carried_border_is_drawn_only_on_the_monitor_holding_the_window_centre() {
+        let laptop = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1200,
+        };
+        let portrait = Rect {
+            x: -1440,
+            y: -1859,
+            w: 1440,
+            h: 2560,
+        };
+        let above = Rect {
+            x: 0,
+            y: -1440,
+            w: 2560,
+            h: 1440,
+        };
+        // The DPI-grown frame seen live: 1598x1741 at (-137,55) pokes 137 px into the portrait monitor.
+        let frame = Rect {
+            x: -137,
+            y: 55,
+            w: 1598,
+            h: 1741,
+        };
+        assert!(drag_border_belongs_here(frame, laptop));
+        assert!(
+            !drag_border_belongs_here(frame, portrait),
+            "no fragment on the neighbour"
+        );
+        assert!(!drag_border_belongs_here(frame, above));
+        let normal = Rect {
+            x: 695,
+            y: -741,
+            w: 1277,
+            h: 1392,
+        };
+        assert!(drag_border_belongs_here(normal, above));
+        assert!(!drag_border_belongs_here(normal, laptop));
     }
 }
