@@ -318,6 +318,8 @@ struct Exp {
     startup: bool,
     /// Finger-driven scene (`trace::Expectation::live`): never lag-tracked.
     live: bool,
+    /// Planor traced `cover=1`: a placeholder cover is up (see `trace::Expectation::cover`).
+    cover: bool,
 }
 
 fn monitor_index_of(monitors: &[MonitorInfo], rect: Rect) -> Option<usize> {
@@ -392,6 +394,7 @@ fn merge_expectations(
             clamped: false,
             startup: e.startup,
             live: e.live,
+            cover: e.cover,
         });
         last.insert(e.hwnd, out.len() - 1);
     }
@@ -435,7 +438,17 @@ fn drag_spans(trace: &trace::Trace, end_us: i64) -> Vec<(i64, i64)> {
                 .iter()
                 .find(|e| e.kind == "place" && e.t_us > t + 100_000)
                 .map_or(end_us, |e| e.t_us);
-            (t - OVERLAY_PAINT_US, drop + 300_000)
+            // Planor paints the drag border from the grab, before it writes the `DRAG phase` line (a stack exit: the
+            // first DRAGBORDER line is ~160 ms earlier): a run of DRAGBORDER lines (gaps of at most 300 ms) that ends
+            // at the phase line belongs to the drag.
+            let mut start = t;
+            for d in trace.drag_borders.iter().rev().filter(|d| d.t_us <= t) {
+                if start - d.t_us > 300_000 {
+                    break;
+                }
+                start = d.t_us;
+            }
+            (start - OVERLAY_PAINT_US, drop + 300_000)
         })
         .collect()
 }
@@ -511,6 +524,7 @@ fn synth_expectations_from_os(
                 clamped: false,
                 startup: false,
                 live: false,
+                cover: false,
             });
             last.insert(w.hwnd, out.len() - 1);
         }
@@ -1480,6 +1494,16 @@ impl<'a> Runner<'a> {
         let mut allowed = self.stray_allowed(t_us);
         // taskbar icons (Start, Chrome, ...) are in the border colours; the taskbar itself is judged by `border`
         allowed.extend(self.taskbars.iter().copied());
+        // the mouse pointer is a blue ring in the border colours (the cursor drawn by the OS, not Planor)
+        let k = self.pointer.partition_point(|p| p.0 <= t_us);
+        if let Some(&(_, x, y)) = k.checked_sub(1).map(|k| &self.pointer[k]) {
+            allowed.push(Rect::new(
+                x - self.origin.0 - 24,
+                y - self.origin.1 - 24,
+                72,
+                72,
+            ));
+        }
         // Tile outlines follow the scene with a paint delay of up to ~100 ms either way (measured: an outline still up
         // 3 ms after the trace replaced the scene). The drag border and cue are NOT given this slack: a stale one is a
         // real defect.
@@ -1540,10 +1564,16 @@ impl<'a> Runner<'a> {
     fn check_drag_border_lag(&mut self, img: &Image, t_us: i64, frame: usize) {
         let i = self.drag_borders.partition_point(|l| l.t_us <= t_us);
         let line = i.checked_sub(1).map(|i| self.drag_borders[i].clone());
-        let in_span = self
-            .drag_spans
-            .iter()
-            .any(|(a, b)| t_us >= *a && t_us <= *b);
+        // Calibration needs the border to follow the window, so the lag is judged only from the `DRAG phase` line
+        // on (the span itself starts at the first DRAGBORDER line before it).
+        let in_span = self.drag_spans.iter().any(|(a, b)| {
+            t_us >= *a
+                && t_us <= *b
+                && self
+                    .drag_phases
+                    .iter()
+                    .any(|&p| p - OVERLAY_PAINT_US <= t_us && p >= *a && p <= *b)
+        });
         let Some(line) = line.filter(|l| in_span && t_us - l.t_us < 3_000_000) else {
             self.lag_run = (0, 0, 0, 0, false);
             self.held_calib = None;
@@ -3054,9 +3084,10 @@ fn build_jobs(
         changes += 1;
         let event_us = e.t_us + e.animate_ms as i64 * 1000;
         let track = lag.len();
-        let tr = LagTrack::new(e.rect, event_us)
+        let mut tr = LagTrack::new(e.rect, event_us)
             .with_expect(e.t_us, e.animate_ms)
             .with_startup(e.startup);
+        tr.covered = e.cover;
         let watch = tr.watch_us();
         lag.push(tr);
         exp_track[ei] = Some(track);
@@ -4806,6 +4837,7 @@ fn pointer_samples(events: &[Value]) -> Vec<(i64, i32, i32)> {
 fn unexpected_event_times(rec: &Recording, exps: &[Exp]) -> Vec<i64> {
     let mut out: Vec<i64> = exps.iter().map(|e| e.t_us).collect();
     out.extend(rec.trace.drags.iter().copied());
+    out.extend(rec.trace.fg_changes.iter().copied());
     out.extend(rec.trace.cues.iter().map(|c| c.t_us));
     out.extend(rec.trace.drag_borders.iter().map(|d| d.t_us));
     out.extend(pointer_samples(&rec.events).into_iter().map(|p| p.0));
@@ -5032,6 +5064,7 @@ mod tests {
             animate_ms: 180,
             startup: false,
             live: false,
+            cover: false,
             scene: 0,
         };
         let exps = merge_expectations(
@@ -5069,6 +5102,7 @@ mod tests {
             animate_ms: 180,
             startup: false,
             live: false,
+            cover: false,
             scene,
         }
     }
@@ -5188,6 +5222,7 @@ mod tests {
             animate_ms: 180,
             startup: false,
             live: false,
+            cover: false,
             scene: 0,
         };
         // Trace history from before the recording; only the layout live at the start survives.
@@ -5318,6 +5353,7 @@ mod tests {
             clamped: false,
             startup: false,
             live: false,
+            cover: false,
         };
         let exps = vec![e(1_260_000), e(500)];
         assert!(!all_settled(&exps, 1_200_000));
@@ -5340,6 +5376,7 @@ mod tests {
             clamped: false,
             startup,
             live: false,
+            cover: false,
         }
     }
 
