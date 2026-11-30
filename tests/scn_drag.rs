@@ -1342,9 +1342,14 @@ fn drop_box_is_drawn_while_hovering_the_middle_of_a_neighbour() {
         describe(&ws)
     );
     println!("drop_box: best outline pixel count {best_px}");
+    // The drop pairs the windows, so the group's own mauve border (the same #A855F7) stays on screen at the tile
+    // edges. The drop box is gone when no exact box colour remains inside the tile, away from its border.
+    let tile = vis(&ws[1]);
+    let inner = [tile[0] + 160, tile[1] + 160, tile[2] - 160, tile[3] - 160];
     assert!(
-        eventually(4, || count_rgb(&cap, DROP_BOX_RGB_PX) == 0),
-        "drop box left behind after the drop"
+        eventually(4, || count_rgb_in(&cap, DROP_BOX_RGB_PX, inner) == 0),
+        "drop box left behind after the drop; windows {}",
+        describe(&ws)
     );
     d.stop();
 }
@@ -1564,6 +1569,75 @@ fn the_strip_shows_live_previews_of_the_target_and_the_incoming_window() {
     assert!(
         incoming_px > 500,
         "the incoming window's live preview must show inside the strip ({incoming_px} px of its colour); {}",
+        describe(&ws)
+    );
+    d.stop();
+}
+
+/// Owner: the window about to be dropped is outlined in the focus blue inside the strip, and moving down in the
+/// strip reaches the last position at the bottom (the incoming picture sits below the target's).
+#[test]
+#[ignore]
+fn the_incoming_cell_is_blue_and_the_bottom_slot_is_reachable() {
+    aware();
+    let ws: Vec<Sentinel> = (0..2).map(|i| Sentinel::new(i, 0)).collect();
+    let cap = Capture::open(0).expect("desktop duplication for the strip check");
+    let mut d = Daemon::new("s4-strip-bottom");
+    let mut m = Mouse::begin();
+    d.start();
+    assert!(
+        wait_settled(&d, 1, Duration::from_millis(2500)),
+        "drag daemon did not settle within 2.5 s"
+    );
+    thread::sleep(Duration::from_millis(120));
+    let from = grab_raised(&ws[1]).unwrap_or_else(|| {
+        panic!(
+            "window 1 has no on-screen caption to grab; {}",
+            describe(&ws)
+        )
+    });
+    let tile = vis(&ws[0]);
+    let mid_y = (tile[1] + tile[3]) / 2;
+    let upper = [
+        tile[0] + (tile[2] - tile[0]) / 4,
+        tile[1],
+        tile[0] + (tile[2] - tile[0]) * 3 / 4,
+        mid_y,
+    ];
+    let lower = [upper[0], mid_y, upper[2], tile[3]];
+    let strip = [upper[0], tile[1], upper[2], tile[3]];
+    let to = centre(tile);
+    let rgb = |i: usize| {
+        let c = sentinel_rgb(i);
+        (c[0] as u32) << 16 | (c[1] as u32) << 8 | c[2] as u32
+    };
+    m.down(from);
+    m.glide(from, to);
+    // Roll the slot down: keep moving down in small steps inside the strip.
+    let mut y = to.1;
+    for _ in 0..12 {
+        y += 20;
+        m.put((to.0, y.min(tile[3] - 10)));
+        thread::sleep(Duration::from_millis(60));
+    }
+    let (mut blue, mut inc_low, mut inc_up) = (0usize, 0usize, 0usize);
+    for _ in 0..10 {
+        m.put((to.0, (y).min(tile[3] - 10)));
+        thread::sleep(Duration::from_millis(50));
+        blue = blue.max(count_rgb_in(&cap, 0x3B82F6, strip));
+        inc_low = inc_low.max(count_rgb_in(&cap, rgb(1), lower));
+        inc_up = inc_up.max(count_rgb_in(&cap, rgb(1), upper));
+    }
+    m.up();
+    thread::sleep(SETTLE);
+    assert!(
+        blue > 200,
+        "the incoming cell is outlined in the focus blue #3B82F6 ({blue} px); {}",
+        describe(&ws)
+    );
+    assert!(
+        inc_low > inc_up,
+        "the incoming picture reaches the bottom slot (lower half {inc_low} px vs upper {inc_up} px); {}",
         describe(&ws)
     );
     d.stop();

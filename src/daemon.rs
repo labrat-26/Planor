@@ -360,7 +360,7 @@ pub(crate) struct DragSession {
     pub cue_first_end: bool,
     /// Group mode: the member of the target's group the drop is relative to (the carousel slot). `None` = the target
     /// itself. A pad swipe along the group axis steps it through the members; a drop lands above / below it.
-    pub group_member: Option<isize>,
+    pub group_slot: Option<usize>,
     /// Middle range: the pointer is on the far (lower / right) half of the target, so a drop lands after it.
     pub drop_after: bool,
     pub cue_sig: Option<(crate::cue::CueInput, crate::cue::CueKind, String)>,
@@ -1860,16 +1860,10 @@ impl<B: WindowBackend> Engine<B> {
                     let held = d.id;
                     let members: Vec<isize> =
                         st.members.iter().copied().filter(|m| *m != held).collect();
-                    let slot = d.group_member.unwrap_or(gt);
-                    let above = if direction != 0 {
-                        direction < 0
-                    } else {
-                        !d.drop_after
-                    };
-                    let at = members.iter().position(|m| *m == slot).unwrap_or(0);
+                    let slot = d.group_slot_in(&members, gt, direction);
                     let cookie = |id: isize| self.journal.entries.get(&id).map_or(0, |e| e.cookie);
                     for (i, m) in members.iter().enumerate() {
-                        if i == at && above {
+                        if i == slot {
                             previews.push(crate::cue::CuePreview {
                                 id: held,
                                 cookie: cookie(held),
@@ -1881,17 +1875,18 @@ impl<B: WindowBackend> Engine<B> {
                             cookie: cookie(*m),
                             incoming: false,
                         });
-                        if i == at && !above {
-                            previews.push(crate::cue::CuePreview {
-                                id: held,
-                                cookie: cookie(held),
-                                incoming: true,
-                            });
-                        }
+                    }
+                    if slot >= members.len() {
+                        previews.push(crate::cue::CuePreview {
+                            id: held,
+                            cookie: cookie(held),
+                            incoming: true,
+                        });
                     }
                 }
                 cue = Some(crate::cue::GestureCue {
                     previews,
+                    incoming_rgb: hot.focused_color.unwrap_or(0x3B82F6),
                     monitor: dest_key.1.clone(),
                     monitor_area: dest_strip.area,
                     held_rect: _held_rect,
@@ -1924,17 +1919,6 @@ impl<B: WindowBackend> Engine<B> {
                 // Middle range and group mode: no preview strip. The group keeps its geometry (no regrouping, no
                 // resizing, no new peeks) until the drop actually groups the window; only the gap below shows.
                 // (owner: dragging onto a window must not move it). The strip reorders on drop.
-                DragPhase::MiddleGroup { target, .. }
-                    if d.group_member.is_some_and(|m| m != target) =>
-                {
-                    // The carousel rolled to another member: show that member on top of its group.
-                    if let (Some(member), Some(base)) = (d.group_member, self.strips.get(&dest_key))
-                    {
-                        let mut rolled = base.clone();
-                        rolled.select(member);
-                        preview_strips.insert(dest_key.clone(), rolled);
-                    }
-                }
                 DragPhase::MiddlePreview { .. } | DragPhase::MiddleGroup { .. } => {}
                 _ => (),
             }
@@ -2518,7 +2502,7 @@ impl<B: WindowBackend> Engine<B> {
                 mode: planor::Drag::None,
                 cue_started_at: None,
                 cue_first_end: false,
-                group_member: None,
+                group_slot: None,
                 drop_after: false,
                 cue_sig: None,
                 pad_perp_accum: 0.0,
@@ -3128,15 +3112,15 @@ impl<B: WindowBackend> Engine<B> {
                         let held = d.id;
                         let members: Vec<isize> =
                             members.into_iter().filter(|m| *m != held).collect();
-                        let cur = d.group_member.unwrap_or(target);
-                        let at = members.iter().position(|m| *m == cur).map(|i| i as i64);
-                        let next = at.map(|i| i + step);
-                        match next {
-                            Some(n) if n >= 0 && (n as usize) < members.len() => {
-                                d.group_member = Some(members[n as usize]);
-                                perp_triggered = true;
-                            }
-                            _ => {}
+                        let direction = match d.phase {
+                            DragPhase::MiddleGroup { direction, .. } => direction,
+                            _ => 0,
+                        };
+                        let cur = d.group_slot_in(&members, target, direction) as i64;
+                        let n = cur + step;
+                        if n >= 0 && n as usize <= members.len() {
+                            d.group_slot = Some(n as usize);
+                            perp_triggered = true;
                         }
                     }
                 }
@@ -3217,7 +3201,7 @@ impl<B: WindowBackend> Engine<B> {
         let committed = self.drag.as_ref().is_some_and(|d| {
             matches!(
                 d.phase,
-                DragPhase::MiddleGroup { direction, .. } if direction != 0 || d.group_member.is_some()
+                DragPhase::MiddleGroup { direction, .. } if direction != 0 || d.group_slot.is_some()
             ) || matches!(d.phase, DragPhase::StackExit { .. })
         });
         if self.hot.swipe_fling_enabled && !committed && vx.hypot(vy) >= threshold {
@@ -3724,7 +3708,7 @@ impl<B: WindowBackend> Engine<B> {
             (DragPhase::MiddleGroup { target: a, .. }, DragPhase::MiddleGroup { target: b, .. }) if a == b
         );
         if !keep_slot {
-            d.group_member = None;
+            d.group_slot = None;
         }
         // Mouse: moving along the group axis (up / down on a landscape strip) rolls the drop slot through the members,
         // like the pad swipe does.
@@ -3750,15 +3734,17 @@ impl<B: WindowBackend> Engine<B> {
                     .into_iter()
                     .filter(|m| *m != held)
                     .collect();
-                let cur = d.group_member.unwrap_or(target);
-                if let Some(at) = members.iter().position(|m| *m == cur) {
-                    let n = at as i64 + step;
-                    if n >= 0 && (n as usize) < members.len() {
-                        d.group_member = Some(members[n as usize]);
-                        self.action = "drag_reflow";
-                        self.instant = false;
-                        self.dirty = true;
-                    }
+                let direction = match d.phase {
+                    DragPhase::MiddleGroup { direction, .. } => direction,
+                    _ => 0,
+                };
+                let cur = d.group_slot_in(&members, target, direction) as i64;
+                let n = cur + step;
+                if n >= 0 && n as usize <= members.len() {
+                    d.group_slot = Some(n as usize);
+                    self.action = "drag_reflow";
+                    self.instant = false;
+                    self.dirty = true;
                 }
             }
         } else if !d.pad_drag && !keep_slot {
@@ -3890,7 +3876,9 @@ impl<B: WindowBackend> Engine<B> {
             self.reveal();
             return;
         }
-        let Some(dest) = d.destination else { return };
+        let Some(dest) = d.destination.clone() else {
+            return;
+        };
         if self.displays != self.backend.monitors() {
             self.deadline = Some(Instant::now() + Duration::from_millis(1500));
             return;
@@ -3967,24 +3955,20 @@ impl<B: WindowBackend> Engine<B> {
                 );
             }
             DragPhase::MiddleGroup { target, direction } => {
-                // Above / below the hovered member: the direction the group was entered with (arrows for the
-                // mouse); a pad swipe may have rolled the carousel to another member first.
-                let member = d.group_member.unwrap_or(target);
-                let above = if direction != 0 {
-                    direction < 0
-                } else {
-                    !d.drop_after
-                };
-                let pos = s
-                    .locate(member)
-                    .map(|(c, j)| {
-                        s.columns[c].members[..j]
+                // The insertion slot among the group's other members (see `group_slot_in`).
+                let others: Vec<isize> = s
+                    .locate(target)
+                    .map(|(c, _)| {
+                        s.columns[c]
+                            .members
                             .iter()
-                            .filter(|m| **m != id)
-                            .count()
+                            .copied()
+                            .filter(|m| *m != id)
+                            .collect()
                     })
-                    .unwrap_or(0);
-                s.group_insert(id, member, pos + usize::from(!above));
+                    .unwrap_or_default();
+                let slot = d.group_slot_in(&others, target, direction);
+                s.group_insert(id, target, slot);
             }
             DragPhase::MiddlePreview { target, .. } => {
                 // Dropped in the zone: it lands on the side it was carried to (above / below on landscape,
@@ -4555,6 +4539,19 @@ pub(crate) fn group_column_rect(s: &Strip, id: isize, peek: i32) -> Rect {
         .unwrap_or(s.area)
 }
 impl DragSession {
+    /// Group mode: the insertion index (0..=members) of the dragged window among the target group's other members.
+    /// Until rolled it is directly above / below the target, by the entry direction (arrows for the mouse).
+    fn group_slot_in(&self, members: &[isize], target: isize, direction: i8) -> usize {
+        let above = if direction != 0 {
+            direction < 0
+        } else {
+            !self.drop_after
+        };
+        let at = members.iter().position(|m| *m == target).unwrap_or(0);
+        self.group_slot
+            .unwrap_or(at + usize::from(!above))
+            .min(members.len())
+    }
     fn point_after_mid_fallback(&self, strip: Option<&Strip>, target: isize, peek: i32) -> bool {
         // Prefer the frozen target rect (review #14): the strip may have shifted since the preview began.
         let frozen = self

@@ -11839,43 +11839,31 @@ fn group_mode_pad_swipe_rolls_the_carousel_and_the_drop_lands_at_that_slot() {
         panic!("the middle band is group mode: {:?}", phase(&h));
     };
     let leading = !h.engine.drag.as_ref().unwrap().drop_after;
-    let slot0 = h.engine.drag.as_ref().and_then(|d| d.group_member);
-    assert!(slot0.is_none(), "slot starts on the target: {slot0:?}");
-    // Another upward swipe rolls the carousel to the previous member (the target is the last one).
-    let others: Vec<isize> = group.iter().copied().filter(|m| *m != 103).collect();
-    let at = others.iter().position(|m| *m == target).unwrap();
-    let want_slot = at.checked_sub(1).and_then(|i| others.get(i).copied());
-    assert!(
-        want_slot.is_some(),
-        "the target has a previous member: {others:?}"
-    );
+    let slot0 = h.engine.drag.as_ref().and_then(|d| d.group_slot);
+    assert!(slot0.is_none(), "slot starts at the entry side: {slot0:?}");
+    let _ = (target, leading);
+    // Another upward swipe rolls the insertion slot up by one.
     for _ in 0..6 {
         y -= 8.;
         h.engine.event(Event::Contacts(four(x, y)));
-        if h.engine
-            .drag
-            .as_ref()
-            .and_then(|d| d.group_member)
-            .is_some()
-        {
+        if h.engine.drag.as_ref().and_then(|d| d.group_slot).is_some() {
             break;
         }
     }
-    if let Some(next) = want_slot {
-        assert_eq!(
-            h.engine.drag.as_ref().and_then(|d| d.group_member),
-            Some(next),
-            "swipe rolled to the next member"
-        );
-        assert!(
-            matches!(
-                phase(&h),
-                Some(crate::daemon::DragPhase::MiddleGroup { .. })
-            ),
-            "still in group mode after rolling: {:?}",
-            phase(&h)
-        );
-    }
+    let slot = h
+        .engine
+        .drag
+        .as_ref()
+        .and_then(|d| d.group_slot)
+        .expect("the swipe rolled the slot");
+    assert!(
+        matches!(
+            phase(&h),
+            Some(crate::daemon::DragPhase::MiddleGroup { .. })
+        ),
+        "still in group mode after rolling: {:?}",
+        phase(&h)
+    );
     h.engine.event(Event::Contacts(vec![]));
     h.settle();
     let after = members(&h);
@@ -11883,15 +11871,10 @@ fn group_mode_pad_swipe_rolls_the_carousel_and_the_drop_lands_at_that_slot() {
         after.contains(&103) && after.len() == group.len() + 1,
         "dropped into the group: {after:?}"
     );
-    let pos = after.iter().position(|m| *m == 103).unwrap();
-    let slot = want_slot.unwrap_or(target);
-    let sp = after.iter().position(|m| *m == slot).unwrap();
-    let expect = if leading { sp.wrapping_sub(1) } else { sp + 1 };
     assert_eq!(
-        pos,
-        expect,
-        "the window sits directly {} member {slot}: {after:?}",
-        if leading { "above" } else { "below" }
+        after.iter().position(|m| *m == 103),
+        Some(slot),
+        "the window lands at the rolled slot: {after:?}"
     );
 }
 
@@ -11921,22 +11904,35 @@ fn mouse_over_the_strip_pairs_and_moving_along_the_group_scrolls_the_slot() {
         phase(&h),
         Some(crate::daemon::DragPhase::MiddleGroup { .. })
     ));
-    assert!(h.engine.drag.as_ref().unwrap().group_member.is_none());
-    // Move down 30 px (landscape strip: the group axis is vertical): the slot steps to the next member.
-    {
+    assert!(h.engine.drag.as_ref().unwrap().group_slot.is_none());
+    // Move down in 30 px steps (landscape strip: the group axis is vertical) until the slot reaches the bottom,
+    // below the last member.
+    let mut yy = y;
+    for _ in 0..6 {
+        yy += 30;
         let mut g = h.desktop.0.lock().unwrap();
-        g.cursor = (x, y + 30);
+        g.cursor = (x, yy);
         let w = g.windows.get_mut(&103).unwrap();
         w.rect.y += 30;
+        drop(g);
+        h.engine.tick().unwrap();
     }
-    h.engine.tick().unwrap();
-    let slot = h.engine.drag.as_ref().unwrap().group_member;
-    assert!(slot.is_some(), "moving down rolled the slot: {slot:?}");
+    let slot = h.engine.drag.as_ref().unwrap().group_slot;
+    assert_eq!(
+        slot,
+        Some(group.len()),
+        "the slot reaches the bottom: {slot:?}"
+    );
     h.desktop.0.lock().unwrap().keys_down.remove(&0x01);
     drop_now(&mut h, 103);
     let st = &h.engine.strips[&key];
     let col = &st.columns[st.locate(103).unwrap().0].members;
     assert_eq!(col.len(), 3, "paired without any modifier: {col:?}");
+    assert_eq!(
+        col.last(),
+        Some(&103),
+        "dropped into the last position at the bottom: {col:?}"
+    );
     h.stop_clean();
 }
 
@@ -11981,27 +11977,25 @@ fn the_strip_previews_the_group_and_the_incoming_window_at_its_slot() {
     );
     let members_only: Vec<isize> = first.iter().filter(|p| !p.1).map(|p| p.0).collect();
     assert_eq!(members_only, group, "the group keeps its order");
-    let at_first = first.iter().position(|p| p.1).unwrap();
-    // Roll the slot to the other member: the incoming preview moves next to it.
-    let other = group
-        .iter()
-        .copied()
-        .find(|m| {
-            Some(*m)
-                != h.engine.drag.as_ref().and_then(|d| d.group_member).or(h
-                    .engine
-                    .drag
-                    .as_ref()
-                    .and_then(|d| d.target))
-        })
-        .unwrap();
-    h.engine.drag.as_mut().unwrap().group_member = Some(other);
-    h.engine.tick().unwrap();
-    h.settle_quiet();
-    h.engine.drag.as_mut().unwrap().pad_perp_accum = 0.0;
+    // Roll down past the last member: the incoming preview is the last cell.
+    let mut yy = y;
+    for _ in 0..6 {
+        yy += 30;
+        let mut g = h.desktop.0.lock().unwrap();
+        g.cursor = (x, yy);
+        let w = g.windows.get_mut(&103).unwrap();
+        w.rect.y += 30;
+        drop(g);
+        h.engine.tick().unwrap();
+        h.settle_quiet();
+    }
     let second = order(&h);
     assert_eq!(second.len(), 3);
-    let _ = at_first;
+    assert_eq!(
+        second.last().map(|p| (p.0, p.1)),
+        Some((103, true)),
+        "the incoming window's preview reaches the bottom cell: {second:?}"
+    );
     h.desktop.0.lock().unwrap().keys_down.remove(&0x01);
     drop_now(&mut h, 103);
     h.stop_clean();

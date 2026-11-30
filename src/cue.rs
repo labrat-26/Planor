@@ -54,6 +54,8 @@ pub struct CuePreview {
 pub struct GestureCue {
     /// Drop strip only: the group's members in order with the incoming window at its slot, drawn as live pictures.
     pub previews: Vec<CuePreview>,
+    /// Outline colour of the incoming window's cell: the focus border colour.
+    pub incoming_rgb: u32,
     pub monitor: String,
     pub monitor_area: Rect,
     pub held_rect: Rect,
@@ -433,7 +435,11 @@ pub fn evaluate_cue(
                     rx: 5.0 * dpi,
                     fill: None,
                     stroke: Some((
-                        0xFFFFFF,
+                        if pv.incoming {
+                            cue.incoming_rgb
+                        } else {
+                            0xFFFFFF
+                        },
                         if pv.incoming { 1.0 } else { 0.3 },
                         if pv.incoming {
                             (3.0 * dpi).max(2.0)
@@ -1249,6 +1255,7 @@ mod tests {
         };
         GestureCue {
             previews: Vec::new(),
+            incoming_rgb: 0x3B82F6,
             monitor: "MON0".into(),
             monitor_area,
             held_rect: Rect {

@@ -5845,6 +5845,7 @@ mod tests {
             holes: std::sync::Arc::from([]),
             cue: Some(crate::cue::GestureCue {
                 previews: Vec::new(),
+                incoming_rgb: 0x3B82F6,
                 monitor: "MON0".into(),
                 monitor_area: Rect {
                     x: 0,
