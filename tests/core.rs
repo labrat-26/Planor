@@ -1780,6 +1780,10 @@ fn pacing_supports_low_hz_vrr_through_240hz() {
     assert_eq!(pacing::frame_budget_ms(pacing::period_us(60.0)), 16.0);
     assert_eq!(pacing::frame_budget_ms(pacing::period_us(120.0)), 8.3);
     assert_eq!(pacing::frame_budget_ms(pacing::period_us(240.0)), 4.2);
+    // The per-frame budget is never looser than one 120 Hz frame, even on a 60 Hz rig.
+    assert_eq!(pacing::frame_budget_120_ms(pacing::period_us(60.0)), 8.3);
+    assert_eq!(pacing::frame_budget_120_ms(pacing::period_us(120.0)), 8.3);
+    assert_eq!(pacing::frame_budget_120_ms(pacing::period_us(240.0)), 4.2);
 }
 
 #[test]

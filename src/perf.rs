@@ -797,6 +797,13 @@ pub struct PerfBudgets {
     pub gesture_to_place_p99_ms: Option<f64>,
     pub gesture_budget_ms: f64,
     pub gesture_ok: bool,
+    /// Overlay draw (one host, one frame) and the daemon's per-tick work, p99, against the 120 Hz frame.
+    pub draw_p99_ms: Option<f64>,
+    pub draw_budget_ms: f64,
+    pub draw_ok: bool,
+    pub tick_p99_ms: Option<f64>,
+    pub tick_budget_ms: f64,
+    pub tick_ok: bool,
     pub hook_callbacks_max_ms: Option<f64>,
     pub hook_budget_ms: f64,
     pub hook_ok: bool,
@@ -980,12 +987,24 @@ pub fn build_report(frame_telemetry: Option<serde_json::Value>) -> PerfReport {
 
     let first_place_raw = FIRST_PLACE_US.load(Ordering::Relaxed);
     let first_place_ms = (first_place_raw >= 0).then_some(first_place_raw as f64 / 1000.0);
-    let frame_budget = planor::pacing::frame_budget_ms(refresh_us());
+    // 120 Hz is the target on every screen: the budget is never looser than one 120 Hz frame (8.3 ms), even on a
+    // 60 Hz rig, so a pass here means there is headroom for several high-refresh monitors.
+    let frame_budget = planor::pacing::frame_budget_120_ms(refresh_us());
+    let span_p99 = |name: &str| {
+        spans
+            .iter()
+            .find(|s| s.name == name)
+            .map(|s| s.p99_us as f64 / 1000.0)
+    };
+    let draw_p99_ms = span_p99("render.draw");
+    let tick_p99_ms = span_p99("daemon.tick");
 
     let startup_ok = first_place_ms.is_none_or(|v| v < 600.0);
     let render_scene_ok = render_scene_warm_p99_ms.is_none_or(|v| v < frame_budget);
     let gesture_ok = gesture_to_place_p99_ms.is_none_or(|v| v < frame_budget);
     let hook_ok = hook_callbacks_max_ms.is_none_or(|v| v < 5.0);
+    let draw_ok = draw_p99_ms.is_none_or(|v| v < frame_budget);
+    let tick_ok = tick_p99_ms.is_none_or(|v| v < frame_budget);
 
     let budgets = PerfBudgets {
         startup_first_place_ms: first_place_ms,
@@ -997,10 +1016,16 @@ pub fn build_report(frame_telemetry: Option<serde_json::Value>) -> PerfReport {
         gesture_to_place_p99_ms,
         gesture_budget_ms: frame_budget,
         gesture_ok,
+        draw_p99_ms,
+        draw_budget_ms: frame_budget,
+        draw_ok,
+        tick_p99_ms,
+        tick_budget_ms: frame_budget,
+        tick_ok,
         hook_callbacks_max_ms,
         hook_budget_ms: 5.0,
         hook_ok,
-        all_pass: startup_ok && render_scene_ok && gesture_ok && hook_ok,
+        all_pass: startup_ok && render_scene_ok && gesture_ok && draw_ok && tick_ok && hook_ok,
     };
 
     PerfReport {
@@ -1098,12 +1123,16 @@ pub fn format_summary(report: &PerfReport) -> String {
         ));
     }
     out.push(format!(
-        "Budgets: startup={} (<600ms) scene_warm={} (<{:.1}ms) gesture={} (<{:.1}ms) hooks={} (<5ms) -> {}",
+        "Budgets: startup={} (<600ms) scene_warm={} (<{:.1}ms) gesture={} (<{:.1}ms) draw={} (<{:.1}ms) tick={} (<{:.1}ms) hooks={} (<5ms) -> {}",
         if report.budgets.startup_ok { "PASS" } else { "FAIL" },
         if report.budgets.render_scene_ok { "PASS" } else { "FAIL" },
         report.budgets.render_scene_budget_ms,
         if report.budgets.gesture_ok { "PASS" } else { "FAIL" },
         report.budgets.gesture_budget_ms,
+        if report.budgets.draw_ok { "PASS" } else { "FAIL" },
+        report.budgets.draw_budget_ms,
+        if report.budgets.tick_ok { "PASS" } else { "FAIL" },
+        report.budgets.tick_budget_ms,
         if report.budgets.hook_ok { "PASS" } else { "FAIL" },
         if report.budgets.all_pass { "ALL PASS" } else { "BREACH" },
     ));

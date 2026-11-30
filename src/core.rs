@@ -1696,6 +1696,15 @@ pub mod pacing {
         ((refresh_us * 3.5) / 1000.0).ceil().clamp(120.0, 400.0) as u64
     }
 
+    /// One frame at 120 Hz: the budget every per-frame span must stay under whatever the monitors run at now, so a
+    /// 60 Hz rig still proves the headroom for 120 Hz screens (several of them draw in the same loop).
+    pub const TARGET_120HZ_BUDGET_MS: f64 = 8.3;
+
+    /// The per-frame budget: the current frame time, but never looser than one 120 Hz frame.
+    pub fn frame_budget_120_ms(refresh_us: f64) -> f64 {
+        frame_budget_ms(refresh_us).min(TARGET_120HZ_BUDGET_MS)
+    }
+
     pub fn frame_budget_ms(refresh_us: f64) -> f64 {
         ((refresh_us / 1000.0).clamp(4.0, 16.0) * 10.0).round() / 10.0
     }
