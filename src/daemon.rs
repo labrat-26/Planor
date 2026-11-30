@@ -1608,6 +1608,16 @@ impl<B: WindowBackend> Engine<B> {
                 self.dirty = true;
             }
         }
+        // The border is painted from the real frame: when the window's last movement left it somewhere other
+        // than the painted border (no further event arrives once it rests), repaint at the resting position.
+        if carried
+            && let Some((painted, _)) = self.last_drag_border
+            && let Some(id) = self.drag.as_ref().map(|d| d.id)
+            && let Some(frame) = self.backend.frame(id)
+            && frame != painted
+        {
+            self.dirty = true;
+        }
     }
     fn refresh(&mut self) {
         if self.blocked() {

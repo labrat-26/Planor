@@ -12163,3 +12163,40 @@ fn a_fast_tick_alone_moves_the_carried_windows_border_and_hole() {
         "the border sits on the window's real frame"
     );
 }
+
+#[test]
+fn a_resting_carried_window_gets_its_border_repainted_at_the_final_position() {
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    focus(&mut h, 103);
+    let r = h.rect(103);
+    mouse_hold(&mut h, 103, (r.x + r.w / 2, r.y + 20));
+    mouse_drag(&mut h, 103, (r.x + r.w / 2 + 60, r.y + 80));
+    h.engine.tick().unwrap();
+    h.settle_quiet();
+    // The window lands 29 px further on while the pointer no longer moves (no more input arrives).
+    {
+        let mut g = h.desktop.0.lock().unwrap();
+        g.windows.get_mut(&103).unwrap().rect.x += 29;
+    }
+    let frame = h.desktop.0.lock().unwrap().windows[&103].rect;
+    h.engine.fast_tick();
+    h.engine.layout().unwrap();
+    h.settle_quiet();
+    let until = Instant::now() + Duration::from_secs(2);
+    loop {
+        let g = h.desktop.0.lock().unwrap();
+        if g.scenes.last().and_then(|s| s.drag_border.map(|b| b.0)) == Some(frame)
+            || Instant::now() > until
+        {
+            break;
+        }
+        drop(g);
+        thread::sleep(Duration::from_millis(5));
+    }
+    let g = h.desktop.0.lock().unwrap();
+    assert_eq!(
+        g.scenes.last().and_then(|s| s.drag_border.map(|b| b.0)),
+        Some(frame),
+        "the border settles on the resting window's final frame"
+    );
+}
