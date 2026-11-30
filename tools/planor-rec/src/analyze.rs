@@ -419,6 +419,10 @@ fn merge_expectations(
 /// add it when a test stops its daemon). Every expectation ends at the first such marker.
 pub const DAEMON_STOP_MARK: &str = "daemon-stopped";
 
+/// The overlay paints a moment after the daemon writes its `CUE` / `DRAGBORDER` line: frames younger than this are
+/// not judged.
+const OVERLAY_PAINT_US: i64 = 100_000;
+
 /// Drag intervals from the trace: each `DRAG phase` line until the first placement more than 100 ms after it (the
 /// drop), plus 300 ms for the cue to fade; the end of the recording when there is none.
 fn drag_spans(trace: &trace::Trace, end_us: i64) -> Vec<(i64, i64)> {
@@ -431,7 +435,7 @@ fn drag_spans(trace: &trace::Trace, end_us: i64) -> Vec<(i64, i64)> {
                 .iter()
                 .find(|e| e.kind == "place" && e.t_us > t + 100_000)
                 .map_or(end_us, |e| e.t_us);
-            (t, drop + 300_000)
+            (t - OVERLAY_PAINT_US, drop + 300_000)
         })
         .collect()
 }
@@ -1073,6 +1077,9 @@ struct Runner<'a> {
     startup_end_us: i64,
     /// Intervals where a drag cue (translucent drop zone) and the held window's own drag border are on screen.
     drag_spans: Vec<(i64, i64)>,
+    drag_phases: &'a [i64],
+    cues: &'a [trace::CueLine],
+    drag_borders: &'a [trace::DragBorderLine],
     /// `daemon-stopped` mark: border checks stop here.
     stop_us: Option<i64>,
     lag: Vec<LagTrack>,
@@ -1318,6 +1325,217 @@ impl<'a> Runner<'a> {
             .any(|l| l.start_us < to_us && l.end_us > from_us)
     }
 
+    /// The drag border and the cues (of this monitor) active at `t_us`: the last lines written at or before it,
+    /// while inside a drag. Lines are only written while active.
+    fn active_overlay(&self, t_us: i64) -> (Option<&trace::DragBorderLine>, Vec<&trace::CueLine>) {
+        let Some(start) = self
+            .drag_spans
+            .iter()
+            .find(|(a, b)| t_us >= *a && t_us <= *b)
+            .map(|(a, _)| *a)
+        else {
+            return (None, Vec::new());
+        };
+        // Nothing is written when the drag ends, so a frame near the drop shows the next state.
+        let end = self
+            .drag_spans
+            .iter()
+            .find(|(a, b)| t_us >= *a && t_us <= *b)
+            .map_or(i64::MAX, |(_, b)| b - 300_000 - 60_000);
+        if t_us >= end {
+            return (None, Vec::new());
+        }
+        let mon = self.monitor.rect;
+        // The daemon writes these lines on scene changes only, while the held window (and with it the drag
+        // border) keeps following the pointer: a DRAGBORDER line is current only while a window really sits at
+        // its rectangle in the OS snapshot of that moment.
+        let i = self.drag_borders.partition_point(|l| l.t_us <= t_us);
+        let db = i
+            .checked_sub(1)
+            .map(|i| &self.drag_borders[i])
+            .filter(|d| {
+                d.t_us >= start && t_us - d.t_us >= OVERLAY_PAINT_US && d.rect.overlap_area(mon) > 0
+            })
+            .filter(|d| {
+                state_at(self.os, t_us).is_some_and(|ws| ws.iter().any(|w| w.rect == d.rect))
+            });
+        // A cue stays up until the drag ends: the last group of CUE lines written in this drag.
+        let j = self.cues.partition_point(|l| l.t_us <= t_us);
+        let cues = match j.checked_sub(1) {
+            Some(last)
+                if self.cues[last].t_us >= start
+                    && t_us - self.cues[last].t_us >= OVERLAY_PAINT_US
+                    // a cue lives until the next phase change of the drag
+                    && !self
+                        .drag_phases
+                        .iter()
+                        .any(|&p| p > self.cues[last].t_us && p <= t_us) =>
+            {
+                let t0 = self.cues[last].t_us;
+                self.cues[..j]
+                    .iter()
+                    .rev()
+                    .take_while(|c| c.t_us == t0)
+                    .filter(|c| {
+                        [c.target, c.slot]
+                            .into_iter()
+                            .flatten()
+                            .any(|r| r.overlap_area(mon) > 0)
+                    })
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+        (db, cues)
+    }
+
+    /// Verify Planor's drag overlay against the trace: the DRAGBORDER colour must be painted as an outline 1 to 3 px
+    /// outside its rectangle (inside the work area, never over the taskbar), and a cue must be painted inside its
+    /// target / slot region.
+    fn check_overlay(&mut self, img: &Image, t_us: i64, frame: usize) {
+        let (db, cues) = self.active_overlay(t_us);
+        if db.is_none() && cues.is_empty() {
+            return;
+        }
+        let work = self.local(self.monitor.work);
+        let frame_rect = Rect::new(0, 0, img.w, img.h);
+        let near = |x: i32, y: i32, rgb: [u8; 3]| {
+            img.in_bounds(x, y) && {
+                let p = img.rgb(x, y);
+                (0..3).all(|k| (p[k] as i32 - rgb[k] as i32).abs() <= 40)
+            }
+        };
+        let mut findings: Vec<Finding> = Vec::new();
+        if let Some(d) = db {
+            let r = self.local(d.rect);
+            let (mut total, mut hit, mut on_taskbar) = (0usize, 0usize, 0usize);
+            for side in 0..4 {
+                let (lo, hi) = if side < 2 {
+                    (r.y, r.bottom())
+                } else {
+                    (r.x, r.right())
+                };
+                let (lo, hi) = (lo + 16, hi - 16);
+                let mut along = lo;
+                while along < hi {
+                    let (mut counted, mut matched) = (false, false);
+                    for o in 1..=3 {
+                        let (x, y) = match side {
+                            0 => (r.x - o, along),
+                            1 => (r.right() - 1 + o, along),
+                            2 => (along, r.y - o),
+                            _ => (along, r.bottom() - 1 + o),
+                        };
+                        if self.taskbars.iter().any(|t| t.contains(x, y)) {
+                            if near(x, y, d.rgb) {
+                                on_taskbar += 1;
+                            }
+                            continue;
+                        }
+                        if !work.contains(x, y) || !frame_rect.contains(x, y) {
+                            continue;
+                        }
+                        counted = true;
+                        matched |= near(x, y, d.rgb);
+                    }
+                    if counted {
+                        total += 1;
+                        hit += usize::from(matched);
+                    }
+                    along += 8;
+                }
+            }
+            let hex_rgb = format!("{:02X}{:02X}{:02X}", d.rgb[0], d.rgb[1], d.rgb[2]);
+            if total >= 20 && (hit as f32) < 0.6 * total as f32 {
+                findings.push(self.overlay_finding(
+                    "drag_border",
+                    t_us,
+                    frame,
+                    d.rect,
+                    format!(
+                        "DRAGBORDER {hex_rgb} is painted on only {hit} of {total} samples 1-3 px outside its rectangle"
+                    ),
+                    r,
+                ));
+            }
+            if on_taskbar >= 6 {
+                findings.push(self.overlay_finding(
+                    "drag_border",
+                    t_us,
+                    frame,
+                    d.rect,
+                    format!(
+                        "DRAGBORDER {hex_rgb} is painted over the taskbar ({on_taskbar} samples)"
+                    ),
+                    r,
+                ));
+            }
+        }
+        for c in cues {
+            let Some(region) = c.slot.or(c.target) else {
+                continue;
+            };
+            let local = self
+                .local(region)
+                .intersection(work)
+                .intersection(frame_rect);
+            if local.w < 40 || local.h < 40 {
+                continue;
+            }
+            let mut count = 0usize;
+            let mut y = local.y;
+            while y < local.bottom() {
+                let mut x = local.x;
+                while x < local.right() {
+                    if BORDER_COLOURS.iter().any(|(_, rgb)| near(x, y, *rgb)) {
+                        count += 1;
+                    }
+                    x += 2;
+                }
+                y += 2;
+            }
+            if count < 60 {
+                findings.push(self.overlay_finding(
+                    "cue_painted",
+                    t_us,
+                    frame,
+                    region,
+                    format!(
+                        "CUE kind={} region {},{} {}x{}: no cue-coloured pixels painted inside it ({count} samples)",
+                        c.kind, region.x, region.y, region.w, region.h
+                    ),
+                    local,
+                ));
+            }
+        }
+        for f in findings {
+            self.report(f, Some(img));
+        }
+    }
+
+    fn overlay_finding(
+        &self,
+        kind: &'static str,
+        t_us: i64,
+        frame: usize,
+        expected: Rect,
+        detail: String,
+        crop: Rect,
+    ) -> Finding {
+        Finding {
+            kind,
+            verdict: Verdict::Fail,
+            hwnd: None,
+            t_us,
+            frame: Some(frame),
+            expected: Some(expected),
+            reported: None,
+            measured: None,
+            detail,
+            crop: Some(crop),
+        }
+    }
+
     fn local(&self, r: Rect) -> Rect {
         Rect::new(r.x - self.origin.0, r.y - self.origin.1, r.w, r.h)
     }
@@ -1350,16 +1568,56 @@ impl<'a> Runner<'a> {
     }
 
     fn report(&mut self, mut f: Finding, img: Option<&Image>) {
-        // A drag shows a translucent drop cue (blue/emerald/purple, drawn over the work area and the taskbar) and a
-        // drag border around the held window (held rect + border width): neither is a tile outline. Their expected
-        // rectangles are not in the trace, so a border finding inside a drag is not judged.
-        if f.kind == "border"
-            && f.verdict == Verdict::Fail
-            && self
-                .drag_spans
+        // A drag shows a translucent drop cue (drawn over the work area and the taskbar) and a drag border around the
+        // held window (held rect + border width); neither is a tile outline. With CUE / DRAGBORDER trace lines only
+        // findings inside those regions are exempt (the overlay itself is verified by `check_overlay`); an older
+        // trace without those lines exempts the whole drag.
+        let in_drag = self
+            .drag_spans
+            .iter()
+            .any(|(a, b)| f.t_us >= *a && f.t_us <= *b);
+        let span_start = self
+            .drag_spans
+            .iter()
+            .find(|(a, b)| f.t_us >= *a && f.t_us <= *b)
+            .map(|(a, _)| *a);
+        let span_has_lines = span_start.is_some_and(|start| {
+            self.cues
                 .iter()
-                .any(|(a, b)| f.t_us >= *a && f.t_us <= *b)
-        {
+                .any(|c| c.t_us >= start && c.t_us <= f.t_us)
+                || self
+                    .drag_borders
+                    .iter()
+                    .any(|d| d.t_us >= start && d.t_us <= f.t_us)
+        });
+        let exempt = if !span_has_lines {
+            in_drag // this drag declares no overlay in the trace (e.g. StackExit): not judged
+        } else {
+            in_drag
+                && f.measured.is_some_and(|m| {
+                    let m = self.local(m);
+                    let start = self
+                        .drag_spans
+                        .iter()
+                        .find(|(a, b)| f.t_us >= *a && f.t_us <= *b)
+                        .map_or(f.t_us, |(a, _)| *a);
+                    self.drag_borders
+                        .iter()
+                        .filter(|d| d.t_us >= start && d.t_us <= f.t_us)
+                        .any(|d| m.overlap_area(self.local(d.rect).expand(8)) > 0)
+                        || self
+                            .cues
+                            .iter()
+                            .filter(|c| c.t_us >= start && c.t_us <= f.t_us)
+                            .any(|c| {
+                                [c.target, c.slot, c.held]
+                                    .into_iter()
+                                    .flatten()
+                                    .any(|r| m.overlap_area(self.local(r).expand(24)) > 0)
+                            })
+                })
+        };
+        if f.kind == "border" && f.verdict == Verdict::Fail && exempt {
             f.verdict = Verdict::Unmeasurable;
             f.detail = format!(
                 "drag in progress (drop cue / held-window drag border are not tile outlines; not judged): {}",
@@ -1509,7 +1767,20 @@ impl<'a> Runner<'a> {
             return;
         }
         let expected = exp.rect;
-        let reported = os_rect_at(self.os, exp.hwnd, t_us);
+        let mut reported = os_rect_at(self.os, exp.hwnd, t_us);
+        // The OS snapshot is polled every ~35 ms: a window that moved just before this frame can still show its old
+        // rectangle. When the next snapshot (within 100 ms) already reports the expected one, use that.
+        if reported.is_some_and(|r| r != exp.rect) {
+            let later = self
+                .os
+                .iter()
+                .find(|snap| snap.t_us > t_us && snap.t_us <= t_us + 100_000)
+                .and_then(|snap| snap.windows.iter().find(|w| w.hwnd == exp.hwnd))
+                .map(|w| w.rect);
+            if later == Some(exp.rect) {
+                reported = later;
+            }
+        }
         // Planor parks the real window off every monitor and shows a stand-in image of it (screen-edge peeks,
         // group previews). The OS rectangle is then the parking spot by design; only the picture can be
         // compared with the expected rectangle.
@@ -2807,6 +3078,9 @@ fn analyze_monitor(
             .unwrap_or(i64::MIN),
         stop_us: daemon_stop_us(&rec.marks),
         drag_spans: drag_spans(&rec.trace, end_us),
+        drag_phases: &rec.trace.drags,
+        cues: &rec.trace.cues,
+        drag_borders: &rec.trace.drag_borders,
         lag,
         exp_track,
         deferred: Vec::new(),
@@ -2988,6 +3262,9 @@ fn analyze_monitor(
             return true; // Exact full-frame oracle supersedes sampled geometry/colour heuristics.
         }
         runner.observe_frame(img, t_us, frame_no);
+        if frame_no % 3 == 0 {
+            runner.check_overlay(img, t_us, frame_no);
+        }
         if let Some(list) = jobs.get(&frame_no) {
             for job in list {
                 match *job {

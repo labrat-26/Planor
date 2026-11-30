@@ -29,6 +29,24 @@ pub struct Expectation {
     pub live: bool,
 }
 
+/// A `CUE` line: the translucent drop cue of a drag (`box`, `exit`, `group`), in screen coordinates.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CueLine {
+    pub t_us: i64,
+    pub kind: String,
+    pub held: Option<Rect>,
+    pub target: Option<Rect>,
+    pub slot: Option<Rect>,
+}
+
+/// A `DRAGBORDER` line: the outline Planor draws around the held window (colour `rgb`), screen coordinates.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DragBorderLine {
+    pub t_us: i64,
+    pub rect: Rect,
+    pub rgb: [u8; 3],
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Note {
     pub t_us: i64,
@@ -41,6 +59,8 @@ pub struct Trace {
     pub notes: Vec<Note>,
     /// Times of `DRAG phase` lines (a drag with a drop cue / the held window's drag border is on screen).
     pub drags: Vec<i64>,
+    pub cues: Vec<CueLine>,
+    pub drag_borders: Vec<DragBorderLine>,
     pub lines: usize,
 }
 
@@ -200,6 +220,42 @@ pub fn parse(text: &str, qpc_start_us: i64, utc_start_unix_ms: i64) -> Trace {
                     });
                 }
             }
+            "CUE" => {
+                let field = |key: &str| {
+                    body.split_whitespace()
+                        .find_map(|t| t.strip_prefix(key))
+                        .and_then(parse_rect)
+                };
+                let kind = body
+                    .split_whitespace()
+                    .find_map(|t| t.strip_prefix("kind="))
+                    .unwrap_or("")
+                    .to_string();
+                trace.cues.push(CueLine {
+                    t_us,
+                    kind,
+                    held: field("held="),
+                    target: field("target="),
+                    slot: field("slot="),
+                });
+            }
+            "DRAGBORDER" => {
+                let rect = body
+                    .split_whitespace()
+                    .find_map(|t| t.strip_prefix("rect="))
+                    .and_then(parse_rect);
+                let rgb = body
+                    .split_whitespace()
+                    .find_map(|t| t.strip_prefix("rgb="))
+                    .and_then(|h| u32::from_str_radix(h, 16).ok());
+                if let (Some(rect), Some(v)) = (rect, rgb) {
+                    trace.drag_borders.push(DragBorderLine {
+                        t_us,
+                        rect,
+                        rgb: [(v >> 16) as u8, (v >> 8) as u8, v as u8],
+                    });
+                }
+            }
             "DRAG" if body.starts_with("phase ") => trace.drags.push(t_us),
             "NOTE" | "MARK" => trace.notes.push(Note {
                 t_us,
@@ -211,6 +267,8 @@ pub fn parse(text: &str, qpc_start_us: i64, utc_start_unix_ms: i64) -> Trace {
     trace.expectations.sort_by_key(|e| e.t_us);
     trace.notes.sort_by_key(|n| n.t_us);
     trace.drags.sort_unstable();
+    trace.cues.sort_by_key(|c| c.t_us);
+    trace.drag_borders.sort_by_key(|b| b.t_us);
     trace
 }
 
