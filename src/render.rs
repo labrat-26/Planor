@@ -3807,6 +3807,31 @@ impl RenderState {
     }
 }
 
+impl RenderState {
+    /// Patch holes, colours, cue and the carried window's border into the live scene (or the settled one, which
+    /// is re-armed to paint it). A stale epoch is ignored.
+    fn apply_overlay(
+        &mut self,
+        seq: u64,
+        holes: std::sync::Arc<[Rect]>,
+        colors: &[(isize, Option<u32>)],
+        cue: Option<crate::cue::GestureCue>,
+        drag_border: Option<(Rect, u32)>,
+    ) {
+        if seq != EPOCH.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        if let Some(active) = self.scene.as_mut().filter(|s| s.epoch == seq) {
+            active.drag_border = drag_border;
+            apply_overlay_update(active, holes, colors, cue);
+        } else if let Some(mut settled) = self.last_settled_scene.take().filter(|s| s.epoch == seq)
+        {
+            settled.drag_border = drag_border;
+            apply_overlay_update(&mut settled, holes, colors, cue);
+            self.scene = Some(overlay_patched_settled_scene(settled));
+        }
+    }
+}
 pub static EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub fn start() -> crossbeam_channel::Sender<Message> {
     let (tx, rx) = crossbeam_channel::unbounded();
@@ -3847,6 +3872,8 @@ pub fn start() -> crossbeam_channel::Sender<Message> {
         // When the live stand-ins were last polled: the next poll is one refresh period after it, so the
         // present + DWM flush of a live redraw counts toward the period instead of adding a second one.
         let mut live_polled = Instant::now();
+        // A message read ahead while coalescing overlay updates; handled first on the next turn.
+        let mut pending: Option<Message> = None;
         loop {
             crate::perf::heartbeat_render();
             state.poll_background_work();
@@ -3879,7 +3906,11 @@ pub fn start() -> crossbeam_channel::Sender<Message> {
             } else {
                 Duration::from_millis(50)
             };
-            match rx.recv_timeout(timeout) {
+            let received = match pending.take() {
+                Some(m) => Ok(m),
+                None => rx.recv_timeout(timeout),
+            };
+            match received {
                 Ok(Message::Stop(ack)) => {
                     win32::set_peeks(Vec::new());
                     state.last_peeks = None;
@@ -3904,18 +3935,24 @@ pub fn start() -> crossbeam_channel::Sender<Message> {
                     drag_border,
                     ..
                 }) => {
-                    if seq != EPOCH.load(std::sync::atomic::Ordering::Acquire) {
-                        continue;
-                    }
-                    if let Some(active) = state.scene.as_mut().filter(|s| s.epoch == seq) {
-                        active.drag_border = drag_border;
-                        apply_overlay_update(active, holes, &colors, cue);
-                    } else if let Some(mut settled) =
-                        state.last_settled_scene.take().filter(|s| s.epoch == seq)
-                    {
-                        settled.drag_border = drag_border;
-                        apply_overlay_update(&mut settled, holes, &colors, cue);
-                        state.scene = Some(overlay_patched_settled_scene(settled));
+                    state.apply_overlay(seq, holes, &colors, cue, drag_border);
+                    // Every update paints a full frame (a DWM flush each), and they arrive faster than that: queued
+                    // ones are folded into the newest so the border/cue never trails the window by a growing backlog.
+                    while let Ok(next) = rx.try_recv() {
+                        match next {
+                            Message::OverlayUpdate {
+                                seq,
+                                holes,
+                                colors,
+                                cue,
+                                drag_border,
+                                ..
+                            } => state.apply_overlay(seq, holes, &colors, cue, drag_border),
+                            other => {
+                                pending = Some(other);
+                                break;
+                            }
+                        }
                     }
                 }
                 Ok(Message::Scene(mut s)) => {
