@@ -507,6 +507,10 @@ pub(crate) struct Engine<B: WindowBackend> {
     pub wheel_mode_at: Instant,
     pub wheel_mode_scrolled: bool,
     pub wheel_acc: f64,
+    /// The border a wheel started resizing: `(strip, column, leading, cursor)`. Every wheel event resizes it until the
+    /// mouse moves, wherever the border has gone meanwhile.
+    pub edge_latch: Option<(Key, usize, bool, (i32, i32))>,
+    pub edge_frac: f64,
     pub drag: Option<DragSession>,
     pub last_scan: Instant,
     pub placed: HashMap<isize, (u64, Rect)>,
@@ -594,6 +598,8 @@ impl<B: WindowBackend> Engine<B> {
             wheel_mode_at: Instant::now(),
             wheel_mode_scrolled: false,
             wheel_acc: 0.,
+            edge_latch: None,
+            edge_frac: 0.,
             drag: None,
             last_scan: Instant::now(),
             placed: Default::default(),
@@ -1392,6 +1398,12 @@ impl<B: WindowBackend> Engine<B> {
         }
     }
     pub(crate) fn tick(&mut self) -> Result<()> {
+        if let Some((_, _, _, at0)) = self.edge_latch {
+            let now = self.backend.cursor_pos();
+            if (now.0 - at0.0).abs() + (now.1 - at0.1).abs() > 4 {
+                self.release_edge_latch();
+            }
+        }
         if self.wheel_fingers != 0 {
             let idle = self.wheel_mode_at.elapsed();
             // The sequence is the scroll burst that follows the clicks: it ends when the wheel pauses (or when nothing
@@ -2801,6 +2813,16 @@ impl<B: WindowBackend> Engine<B> {
         {
             self.active = name;
         }
+        // A latched border keeps resizing until the mouse moves.
+        if let Some((key, col, leading, at0)) = self.edge_latch.clone() {
+            let now = self.backend.cursor_pos();
+            if (now.0 - at0.0).abs() + (now.1 - at0.1).abs() > 4 {
+                self.release_edge_latch();
+            } else {
+                self.wheel_resize(delta, tilt, &key, col, leading);
+                return;
+            }
+        }
         // Wheel-click modes: the wheel acts like three or four fingers (see `middle_clicks`).
         if self.wheel_fingers != 0 {
             self.wheel_mode_at = Instant::now();
@@ -2838,6 +2860,9 @@ impl<B: WindowBackend> Engine<B> {
         } else if let Some((_, key, col, leading)) =
             self.edge_zones().into_iter().find(|z| contains(z.0, at))
         {
+            self.edge_latch = Some((key.clone(), col, leading, self.backend.cursor_pos()));
+            self.edge_frac = 0.;
+            self.update_wheel_capture();
             self.wheel_resize(delta, tilt, &key, col, leading);
             return;
         }
@@ -2973,7 +2998,12 @@ impl<B: WindowBackend> Engine<B> {
             let moved = -n;
             if leading { -moved } else { moved }
         };
-        let px = (growth * 30.).round() as i32;
+        self.edge_frac += growth * 30.;
+        let px = self.edge_frac.trunc() as i32;
+        self.edge_frac -= px as f64;
+        let Some(s) = self.strips.get_mut(key) else {
+            return;
+        };
         if px == 0 || col >= s.columns.len() {
             return;
         }
@@ -2990,12 +3020,23 @@ impl<B: WindowBackend> Engine<B> {
         self.wheel_mode_at = Instant::now();
         self.wheel_mode_scrolled = false;
         self.wheel_acc = 0.;
-        crate::win32::WHEEL_CAPTURE.store(true, std::sync::atomic::Ordering::Release);
+        self.update_wheel_capture();
+    }
+    fn update_wheel_capture(&self) {
+        crate::win32::WHEEL_CAPTURE.store(
+            self.wheel_fingers != 0 || self.edge_latch.is_some(),
+            std::sync::atomic::Ordering::Release,
+        );
+    }
+    fn release_edge_latch(&mut self) {
+        self.edge_latch = None;
+        self.edge_frac = 0.;
+        self.update_wheel_capture();
     }
     fn end_wheel_mode(&mut self) {
         self.wheel_fingers = 0;
         self.wheel_acc = 0.;
-        crate::win32::WHEEL_CAPTURE.store(false, std::sync::atomic::Ordering::Release);
+        self.update_wheel_capture();
     }
     fn pad_scroll_end(&mut self) {
         if !std::mem::take(&mut self.pad_scrolling) {
@@ -5078,6 +5119,8 @@ pub fn run() -> Result<()> {
         wheel_mode_at: Instant::now(),
         wheel_mode_scrolled: false,
         wheel_acc: 0.,
+        edge_latch: None,
+        edge_frac: 0.,
         drag: None,
         last_scan: Instant::now(),
         placed: Default::default(),

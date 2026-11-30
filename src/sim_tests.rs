@@ -11978,3 +11978,45 @@ fn double_and_triple_wheel_clicks_turn_the_wheel_into_three_and_four_fingers() {
         "the sequence ended after the pause"
     );
 }
+
+#[test]
+fn a_border_wheel_keeps_resizing_until_the_mouse_moves() {
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    to_start(&mut h, "MON0");
+    focus(&mut h, 102);
+    h.settle();
+    let key = (1, "MON0".to_string());
+    let z = h
+        .engine
+        .edge_zones()
+        .into_iter()
+        .find(|z| z.1 == key && !z.3)
+        .expect("trailing border");
+    let c = (z.0.x + z.0.w / 2, z.0.y + z.0.h / 2);
+    h.desktop.0.lock().unwrap().cursor = c;
+    let col = z.2;
+    let wheel = |h: &mut SimHarness, x: i32| {
+        h.engine.event(Event::Wheel {
+            delta: 120,
+            tilt: false,
+            shift: false,
+            x,
+            y: c.1,
+        });
+        h.settle_quiet();
+    };
+    let l0 = h.engine.strips[&key].columns[col].length;
+    wheel(&mut h, c.0);
+    let l1 = h.engine.strips[&key].columns[col].length;
+    // The border has moved away from the cursor, yet the wheel still resizes the latched edge.
+    wheel(&mut h, c.0 + 200);
+    let l2 = h.engine.strips[&key].columns[col].length;
+    assert!(
+        l0 != l1 && l1 != l2,
+        "{l0} {l1} {l2}: resizing continues while the mouse rests"
+    );
+    // Moving the mouse releases the latch: a wheel elsewhere scrolls instead.
+    h.desktop.0.lock().unwrap().cursor = (c.0 + 300, c.1 + 100);
+    h.engine.tick().unwrap();
+    assert!(h.engine.edge_latch.is_none(), "mouse moved: latch released");
+}
