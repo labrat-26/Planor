@@ -2237,6 +2237,7 @@ fn build_jobs(
 }
 
 /// Compare decoded RGB pixels with a test-authored expected frame. Alpha is not a screen pixel.
+#[allow(dead_code)]
 fn exact_rgb_mismatch(
     expected: &Image,
     actual: &Image,

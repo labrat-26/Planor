@@ -982,6 +982,7 @@ fn run_ring_monitor(
                 Box::new(DxgiOpener {
                     device: handle.info.device.clone(),
                     index: idx,
+                    native: false,
                 }),
             )
         }
