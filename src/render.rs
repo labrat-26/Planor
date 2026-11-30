@@ -1476,8 +1476,16 @@ pub(crate) fn proxy_blit_rects(
     }
     let (sx, dx_pad) = if sx < 0 { (0, -sx) } else { (sx, 0) };
     let (sy, dy_pad) = if sy < 0 { (0, -sy) } else { (sy, 0) };
-    let sw = (clip.w - dx_pad).min(src_w - sx).max(0);
-    let sh = (clip.h - dy_pad).min(src_h - sy).max(0);
+    // The source is the whole window with its invisible resize borders; only [inset, inset + tile) is the
+    // visible frame. Never show the invisible right / bottom border (it drew peeks ~6 px past the focus border).
+    let sw = (clip.w - dx_pad)
+        .min(src_w - sx)
+        .min(ox + tile.w - sx)
+        .max(0);
+    let sh = (clip.h - dy_pad)
+        .min(src_h - sy)
+        .min(oy + tile.h - sy)
+        .max(0);
     if sw == 0 || sh == 0 {
         return None;
     }
@@ -6198,5 +6206,48 @@ mod dragged_hole_tests {
         let clipped = r(1500, 800, 420, 700); // the dragged window's hole after clipping to the host
         assert_eq!(dragged_hole_index(held, &[pip, clipped]), Some(1));
         assert_eq!(dragged_hole_index(held, &[r(0, 0, 100, 100)]), None);
+    }
+}
+
+#[cfg(test)]
+mod peek_border_tests {
+    use super::*;
+
+    #[test]
+    fn a_peek_never_shows_the_windows_invisible_right_or_bottom_border() {
+        // A 957x1140 tile whose window is 973x1148 with 8 px invisible borders left/right/bottom.
+        let tile = Rect {
+            x: -909,
+            y: 0,
+            w: 957,
+            h: 1140,
+        };
+        let clip = Rect {
+            x: 0,
+            y: 0,
+            w: 48,
+            h: 1140,
+        };
+        let (src, dst) = proxy_blit_rects(tile, clip, (973, 1148), (8, 0), (0, 0)).unwrap();
+        assert_eq!(
+            src.x + src.w,
+            8 + 957,
+            "the source ends at the visible right edge"
+        );
+        assert_eq!(dst.w, src.w);
+        let clip = Rect {
+            x: 0,
+            y: 1000,
+            w: 957,
+            h: 200,
+        };
+        let tile = Rect {
+            x: 0,
+            y: 0,
+            w: 957,
+            h: 1140,
+        };
+        let (src, _) = proxy_blit_rects(tile, clip, (973, 1148), (8, 0), (0, 0)).unwrap();
+        assert_eq!(src.y + src.h, 1140, "and the visible bottom edge");
     }
 }
