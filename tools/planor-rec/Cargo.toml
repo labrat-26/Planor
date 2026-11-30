@@ -44,3 +44,4 @@ windows-sys = { version = "0.61", features = [
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_WindowsAndMessaging",
 ] }
+lz4_flex = { version = "0.14.2", default-features = false, features = ["std"] }
