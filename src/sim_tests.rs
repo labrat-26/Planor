@@ -12114,3 +12114,52 @@ fn the_outermost_edge_flush_with_the_monitor_reaches_inward_for_the_wheel() {
         );
     }
 }
+
+#[test]
+fn a_fast_tick_alone_moves_the_carried_windows_border_and_hole() {
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    focus(&mut h, 103);
+    let r = h.rect(103);
+    mouse_hold(&mut h, 103, (r.x + r.w / 2, r.y + 20));
+    mouse_drag(&mut h, 103, (r.x + r.w / 2 + 60, r.y + 80));
+    h.engine.tick().unwrap();
+    h.settle_quiet();
+    let before = {
+        let g = h.desktop.0.lock().unwrap();
+        (g.scenes.len(), g.overlay_updates)
+    };
+    {
+        let mut g = h.desktop.0.lock().unwrap();
+        let w = g.windows.get_mut(&103).unwrap();
+        w.rect.x += 37;
+        w.rect.y += 11;
+        let (cx, cy) = g.cursor;
+        g.cursor = (cx + 37, cy + 11);
+    }
+    let frame = h.desktop.0.lock().unwrap().windows[&103].rect;
+    // Only the fast tick runs: no slow tick may be needed for the overlay to follow the window.
+    h.engine.fast_tick();
+    h.engine.layout().unwrap();
+    h.settle_quiet();
+    // The sim renderer runs on its own thread: give it a moment to apply the update.
+    let until = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < until {
+        let g = h.desktop.0.lock().unwrap();
+        if (g.scenes.len(), g.overlay_updates) != before {
+            break;
+        }
+        drop(g);
+        thread::sleep(Duration::from_millis(5));
+    }
+    let g = h.desktop.0.lock().unwrap();
+    let last = g.scenes.last().expect("a scene or overlay update followed");
+    assert!(
+        (g.scenes.len(), g.overlay_updates) != before,
+        "the fast tick produced a scene or overlay update"
+    );
+    assert_eq!(
+        last.drag_border.map(|b| b.0),
+        Some(frame),
+        "the border sits on the window's real frame"
+    );
+}

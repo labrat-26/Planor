@@ -1601,6 +1601,13 @@ impl<B: WindowBackend> Engine<B> {
             // Nothing scrolls or dwells, but the carried window's border and hole must still follow it every frame.
             self.drag_update_inner(false, false);
         }
+        // The hole (and so the border) over the carried window follows the real frame now, not at the next slow tick.
+        if carried && std::mem::take(&mut self.holes_stale) {
+            self.holes_checked = Instant::now();
+            if self.holes() != self.last_holes {
+                self.dirty = true;
+            }
+        }
     }
     fn refresh(&mut self) {
         if self.blocked() {
