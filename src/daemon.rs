@@ -2000,7 +2000,11 @@ impl<B: WindowBackend> Engine<B> {
                 DragPhase::MiddlePreview { .. } | DragPhase::MiddleGroup { .. }
             );
             // Only a stack (group mode) closes the vacated home slot; merely hovering the zone moves nothing else.
-            let close_home = dest_key != d.key && matches!(d.phase, DragPhase::MiddleGroup { .. });
+            // Only once the strip has opened after its rest: a pointer merely passing through the zone moves nothing,
+            // so a fast drag across monitors no longer reflows the home strip (and re-places every tile) twice.
+            let close_home = dest_key != d.key
+                && d.strip_open
+                && matches!(d.phase, DragPhase::MiddleGroup { .. });
             if close_home
                 && !(dest_key == d.key && preview_active)
                 && let Some(home_s) = self.strips.get(&d.key)
