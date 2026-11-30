@@ -2368,3 +2368,36 @@ fn group_insert_lands_above_or_below_the_chosen_member() {
         assert_eq!(s.active(), Some(1), "the joiner becomes the active member");
     }
 }
+
+#[test]
+fn the_drop_zone_boundary_is_sticky_so_jitter_cannot_flap_the_phase() {
+    use planor::{EntryEdge::Leading, NeighbourBand::*, classify_neighbour_entry_sticky as c};
+    // Target 0..1000: the zone ends at 250. The margin is 62 px.
+    let band = |pos, was| c(pos, 0, 1000, Leading, was).1;
+    assert_eq!(
+        band(255, Some(true)),
+        Middle { after: true },
+        "still in the zone just past the line"
+    );
+    assert_eq!(
+        band(255, Some(false)),
+        PastThreeQuarters { after: true },
+        "still beside it just inside the line"
+    );
+    assert_eq!(band(245, Some(false)), PastThreeQuarters { after: true });
+    assert_eq!(
+        band(320, Some(true)),
+        PastThreeQuarters { after: true },
+        "a deliberate move leaves the zone"
+    );
+    assert_eq!(
+        band(180, Some(false)),
+        Middle { after: true },
+        "and a deliberate move back enters it"
+    );
+    assert_eq!(
+        band(255, None),
+        PastThreeQuarters { after: true },
+        "no history: the plain line"
+    );
+}

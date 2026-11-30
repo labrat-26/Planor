@@ -4081,7 +4081,18 @@ impl<B: WindowBackend> Engine<B> {
                     d.pad_perp_accum = 0.0;
                     inferred
                 };
-                let (_progress, band) = planor::classify_neighbour_entry(cur_along, lo, span, edge);
+                let was_zone = match prev_phase {
+                    DragPhase::MiddleGroup { target, .. }
+                    | DragPhase::MiddlePreview { target, .. }
+                        if target == tid =>
+                    {
+                        Some(true)
+                    }
+                    DragPhase::PastThreeQuarters { target, .. } if target == tid => Some(false),
+                    _ => None,
+                };
+                let (_progress, band) =
+                    planor::classify_neighbour_entry_sticky(cur_along, lo, span, edge, was_zone);
                 match band {
                     planor::NeighbourBand::BeforeQuarter => {
                         d.dwell_since = None;

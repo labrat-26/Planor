@@ -9825,7 +9825,7 @@ fn drag_hover_never_draws_the_stack_border_before_group_mode() {
     assert!(scene.cue.is_none(), "no cue card exists any more");
 
     // 2. Hover in Stack (merge) region (centre of target 102)
-    h.desktop.0.lock().unwrap().cursor = (r2.x + r2.w / 4, r2.y + r2.h / 2);
+    h.desktop.0.lock().unwrap().cursor = (r2.x + r2.w / 8, r2.y + r2.h / 2);
     h.engine.tick().unwrap();
     h.settle_quiet();
     assert_eq!(

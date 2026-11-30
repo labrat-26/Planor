@@ -675,6 +675,42 @@ pub fn classify_neighbour_entry(
     (progress, band)
 }
 
+/// Like [`classify_neighbour_entry`], but sticky around the 1/4 line: a drag already in the drop zone
+/// (`was_zone`) stays there until the pointer is a margin (1/16 of the span, at least 12 px) past the
+/// line, and one already beside the target needs the same margin back inside. Without it a pointer
+/// resting on the line flips the phase (and parks/places windows) on every pixel of jitter.
+pub fn classify_neighbour_entry_sticky(
+    pos: i32,
+    target_lo: i32,
+    target_span: i32,
+    entry_edge: EntryEdge,
+    was_zone: Option<bool>,
+) -> (f64, NeighbourBand) {
+    let (progress, band) = classify_neighbour_entry(pos, target_lo, target_span, entry_edge);
+    let Some(was_zone) = was_zone else {
+        return (progress, band);
+    };
+    let span = target_span.max(1) as i64;
+    let margin = (span / 16).max(12);
+    let raw = ((pos - target_lo) as i64).clamp(0, span);
+    let num = match entry_edge {
+        EntryEdge::Leading => raw,
+        EntryEdge::Trailing => span - raw,
+    };
+    let after = entry_edge == EntryEdge::Leading;
+    let zone = if was_zone {
+        (num - margin) * 4 < span
+    } else {
+        (num + margin) * 4 < span
+    };
+    let band = if zone {
+        NeighbourBand::Middle { after }
+    } else {
+        NeighbourBand::PastThreeQuarters { after }
+    };
+    (progress, band)
+}
+
 /// Evaluate whether a drag of a stack member has reached the 1/4 directional stack-exit threshold
 /// along the strip axis (#115).
 ///
