@@ -2274,6 +2274,34 @@ impl<B: WindowBackend> Engine<B> {
             0
         };
         if self.diag.enabled {
+            // What the overlay is asked to paint besides tiles, so the recorder can verify it by position and layer.
+            if let Some(c) = &cue {
+                let kind = match c.kind {
+                    crate::cue::CueKind::DropBox { .. } => "box",
+                    crate::cue::CueKind::StackExit { .. } => "exit",
+                    _ => "group",
+                };
+                let (sr, held) = (c.slot, c.held_rect);
+                diag::trace(format!(
+                    "CUE monitor={} kind={kind} held={},{},{},{} target={} slot={}",
+                    c.monitor,
+                    held.x,
+                    held.y,
+                    held.w,
+                    held.h,
+                    c.target_rect
+                        .map(|r| format!("{},{},{},{}", r.x, r.y, r.w, r.h))
+                        .unwrap_or_else(|| "-".into()),
+                    sr.map(|r| format!("{},{},{},{}", r.x, r.y, r.w, r.h))
+                        .unwrap_or_else(|| "-".into()),
+                ));
+            }
+            if let Some((r, color)) = &drag_border {
+                diag::trace(format!(
+                    "DRAGBORDER rect={},{},{},{} rgb={color:06X}",
+                    r.x, r.y, r.w, r.h
+                ));
+            }
             let animate_ms = duration;
             for t in &tiles {
                 // A tile whose rect leaves its strip area is parked off-screen (never drawn there), so the
