@@ -2276,6 +2276,14 @@ impl<B: WindowBackend> Engine<B> {
         if self.diag.enabled {
             let animate_ms = duration;
             for t in &tiles {
+                // A tile whose rect leaves its strip area is parked off-screen (never drawn there), so the
+                // expectation says so instead of promising a visible tile the recorder would never find.
+                let off_strip = !t.fullscreen
+                    && !t.pinned
+                    && (t.rect.x < t.bound.x
+                        || t.rect.y < t.bound.y
+                        || t.rect.x + t.rect.w > t.bound.x + t.bound.w
+                        || t.rect.y + t.rect.h > t.bound.y + t.bound.h);
                 diag::trace(format!(
                     "EXPECT id={} rect={},{},{},{} monitor={} kind={} hidden={} animate_ms={}{}",
                     t.id,
@@ -2286,14 +2294,14 @@ impl<B: WindowBackend> Engine<B> {
                     t.monitor,
                     if t.fullscreen {
                         "fullscreen"
-                    } else if t.hidden {
+                    } else if t.hidden || off_strip {
                         "parked"
                     } else if t.preview {
                         "peek"
                     } else {
                         "tile"
                     },
-                    if t.hidden { 1 } else { 0 },
+                    if t.hidden || off_strip { 1 } else { 0 },
                     animate_ms,
                     if live { " live=1" } else { "" }
                 ));
