@@ -494,7 +494,7 @@ pub fn evaluate_cue(
                 w: w as f32,
                 h: h as f32,
                 rx: 8.0 * dpi,
-                fill: Some((rgb, 0.35)),
+                fill: Some((rgb, 0.12)),
                 stroke: Some((rgb, 1.0, (3.0 * dpi).max(2.0))),
             }];
             for (pv, c) in cue.previews.iter().zip(&cells) {

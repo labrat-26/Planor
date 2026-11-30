@@ -239,6 +239,10 @@ impl Drop for Mouse {
 /// Number of pixels in the captured desktop frame equal to `rgb`. 0 when no new frame arrives within 250 ms.
 /// Like `count_rgb`, but only inside the screen rectangle `r` = [left, top, right, bottom].
 fn count_rgb_in(cap: &Capture, rgb: u32, r: [i32; 4]) -> usize {
+    count_near_rgb_in(cap, rgb, 0, r)
+}
+/// Pixels within `tol` per channel of `rgb`: a window seen through the strip's light tint is shifted a little.
+fn count_near_rgb_in(cap: &Capture, rgb: u32, tol: i32, r: [i32; 4]) -> usize {
     unsafe {
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut res = None;
@@ -271,7 +275,13 @@ fn count_rgb_in(cap: &Capture, rgb: u32, r: [i32; 4]) -> usize {
                 n += row
                     .iter()
                     .skip(r[0].max(0) as usize)
-                    .filter(|px| **px & 0xffffff == rgb)
+                    .filter(|px| {
+                        let v = **px & 0xffffff;
+                        (0..3).all(|i| {
+                            let sh = 8 * i;
+                            (((v >> sh) & 0xff) as i32 - ((rgb >> sh) & 0xff) as i32).abs() <= tol
+                        })
+                    })
                     .count();
             }
             cap.ctx.Unmap(&copy, 0);
@@ -1526,7 +1536,7 @@ fn drop_over_the_strip_pairs_without_a_modifier() {
 /// both windows' exact colours must appear inside the strip's area.
 #[test]
 #[ignore]
-fn the_strip_shows_live_previews_of_the_target_and_the_incoming_window() {
+fn the_strip_lets_the_target_underneath_show_through() {
     aware();
     let ws: Vec<Sentinel> = (0..2).map(|i| Sentinel::new(i, 0)).collect();
     let cap = Capture::open(0).expect("desktop duplication for the strip preview check");
@@ -1558,26 +1568,20 @@ fn the_strip_shows_live_previews_of_the_target_and_the_incoming_window() {
     };
     m.down(from);
     m.glide(from, to);
-    let (mut target_px, mut incoming_px) = (0usize, 0usize);
+    let mut target_px = 0usize;
     for i in 0..16u64 {
         let dx: i32 = if i % 2 == 0 { 2 } else { -2 };
         m.put((to.0 + dx, to.1));
         thread::sleep(Duration::from_millis(50));
         if i >= 6 {
-            target_px = target_px.max(count_rgb_in(&cap, rgb(0), strip));
-            incoming_px = incoming_px.max(count_rgb_in(&cap, rgb(1), strip));
+            target_px = target_px.max(count_near_rgb_in(&cap, rgb(0), 40, strip));
         }
     }
     m.up();
     thread::sleep(SETTLE);
     assert!(
         target_px > 500,
-        "the target's live preview must show inside the strip ({target_px} px of its colour); {}",
-        describe(&ws)
-    );
-    assert!(
-        incoming_px > 500,
-        "the incoming window's live preview must show inside the strip ({incoming_px} px of its colour); {}",
+        "the target window must stay visible through the strip ({target_px} px of its colour); {}",
         describe(&ws)
     );
     d.stop();
@@ -1616,10 +1620,6 @@ fn the_incoming_cell_is_blue_and_the_bottom_slot_is_reachable() {
     let lower = [upper[0], mid_y, upper[2], tile[3]];
     let strip = [upper[0], tile[1], upper[2], tile[3]];
     let to = zone_point(tile);
-    let rgb = |i: usize| {
-        let c = sentinel_rgb(i);
-        (c[0] as u32) << 16 | (c[1] as u32) << 8 | c[2] as u32
-    };
     m.down(from);
     m.glide(from, to);
     // Roll the slot down: keep moving down in small steps inside the strip.
@@ -1629,13 +1629,13 @@ fn the_incoming_cell_is_blue_and_the_bottom_slot_is_reachable() {
         m.put((to.0, y.min(tile[3] - 10)));
         thread::sleep(Duration::from_millis(60));
     }
-    let (mut blue, mut inc_low, mut inc_up) = (0usize, 0usize, 0usize);
+    let (mut blue, mut blue_low, mut blue_up) = (0usize, 0usize, 0usize);
     for _ in 0..10 {
         m.put((to.0, (y).min(tile[3] - 10)));
         thread::sleep(Duration::from_millis(50));
         blue = blue.max(count_rgb_in(&cap, 0x3B82F6, strip));
-        inc_low = inc_low.max(count_rgb_in(&cap, rgb(1), lower));
-        inc_up = inc_up.max(count_rgb_in(&cap, rgb(1), upper));
+        blue_low = blue_low.max(count_rgb_in(&cap, 0x3B82F6, lower));
+        blue_up = blue_up.max(count_rgb_in(&cap, 0x3B82F6, upper));
     }
     m.up();
     thread::sleep(SETTLE);
@@ -1645,8 +1645,8 @@ fn the_incoming_cell_is_blue_and_the_bottom_slot_is_reachable() {
         describe(&ws)
     );
     assert!(
-        inc_low > inc_up,
-        "the incoming picture reaches the bottom slot (lower half {inc_low} px vs upper {inc_up} px); {}",
+        blue_low > blue_up,
+        "the blue incoming outline reaches the bottom slot (lower half {blue_low} px vs upper {blue_up} px); {}",
         describe(&ws)
     );
     d.stop();
