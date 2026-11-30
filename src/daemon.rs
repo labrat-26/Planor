@@ -2325,7 +2325,7 @@ impl<B: WindowBackend> Engine<B> {
                         || t.rect.x + t.rect.w > t.bound.x + t.bound.w
                         || t.rect.y + t.rect.h > t.bound.y + t.bound.h);
                 diag::trace(format!(
-                    "EXPECT id={} rect={},{},{},{} monitor={} kind={} hidden={} animate_ms={}{}",
+                    "EXPECT id={} rect={},{},{},{} monitor={} kind={} hidden={} animate_ms={}{}{}",
                     t.id,
                     t.rect.x,
                     t.rect.y,
@@ -2343,7 +2343,8 @@ impl<B: WindowBackend> Engine<B> {
                     },
                     if t.hidden || off_strip { 1 } else { 0 },
                     animate_ms,
-                    if live { " live=1" } else { "" }
+                    if live { " live=1" } else { "" },
+                    if t.cover.is_some() { " cover=1" } else { "" }
                 ));
             }
         }
