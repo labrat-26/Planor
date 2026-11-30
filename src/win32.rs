@@ -244,7 +244,7 @@ unsafe extern "system" fn keyboard(code: i32, w: usize, l: isize) -> isize {
 }
 /// Set by the daemon once every window has been restored and the journal removed.
 pub static SHUTDOWN_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-unsafe extern "system" fn ctrl(_: u32) -> i32 {
+extern "system" fn ctrl(_: u32) -> i32 {
     emit(Event::Stop);
     // For CTRL_CLOSE/LOGOFF/SHUTDOWN Windows kills the process as soon as this handler returns (or
     // after ~5s). Returning early would strand every window parked off-screen, so block until the
@@ -257,15 +257,7 @@ unsafe extern "system" fn ctrl(_: u32) -> i32 {
     }
     1
 }
-unsafe extern "system" fn hook(
-    _: HWINEVENTHOOK,
-    e: u32,
-    h: HWND,
-    obj: i32,
-    child: i32,
-    _: u32,
-    _: u32,
-) {
+extern "system" fn hook(_: HWINEVENTHOOK, e: u32, h: HWND, obj: i32, child: i32, _: u32, _: u32) {
     if obj == 0 && child == 0 && !h.is_null() {
         emit(Event::Window(e, h as isize))
     }
