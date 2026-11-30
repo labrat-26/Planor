@@ -1681,8 +1681,8 @@ impl<'a> Runner<'a> {
                 }
             }
             // a tile that is still moving also shows where it came from
-            if t_us < e.settle_us + 40_000 {
-                if let Some(prev) = self
+            if t_us < e.settle_us + 40_000
+                && let Some(prev) = self
                     .all_exps
                     .iter()
                     .filter(|p| p.hwnd == e.hwnd && p.t_us < e.t_us)
@@ -1693,12 +1693,11 @@ impl<'a> Runner<'a> {
                         out.push(r.expand(12));
                     }
                 }
-            }
         }
         for e in active_expectations(self.exps, t_us).filter(|e| !e.hidden && e.kind != "parked") {
             out.push(self.local(e.rect).expand(12));
-            if t_us < e.settle_us + 40_000 {
-                if let Some(prev) = self
+            if t_us < e.settle_us + 40_000
+                && let Some(prev) = self
                     .exps
                     .iter()
                     .filter(|p| {
@@ -1708,7 +1707,6 @@ impl<'a> Runner<'a> {
                 {
                     out.push(self.local(prev.rect).expand(12));
                 }
-            }
         }
         // A managed window the scene does not list (held by a drag, being moved), or one that moved in the last 200 ms
         // (a drag starts moving it before the trace says so), is shown where the OS says it is.

@@ -94,7 +94,7 @@ pub fn fill_bgra(id: u32, width: i32, height: i32, counter: u32, out: &mut [u8])
 /// Fill only the counter column (BGRA, `COUNTER_COLUMN * height * 4`) for `counter`.
 pub fn fill_counter_bgra(id: u32, height: i32, counter: u32, out: &mut [u8]) {
     let [r, g, b] = expected(id, 0, 0, counter);
-    for p in out[..(COUNTER_COLUMN * height * 4) as usize].chunks_exact_mut(4) {
+    for p in out[..(COUNTER_COLUMN * height * 4) as usize].as_chunks_mut::<4>().0 {
         p.copy_from_slice(&[b, g, r, 255]);
     }
 }
