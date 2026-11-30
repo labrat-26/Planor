@@ -1052,6 +1052,10 @@ struct Runner<'a> {
     prev_t: i64,
     frozen_start: Option<i64>,
     frozen_reported: bool,
+    /// End of the startup window (first scene after a daemon start): a monitor is not frozen while Planor's cover is up.
+    startup_end_us: i64,
+    /// `daemon-stopped` mark: border checks stop here.
+    stop_us: Option<i64>,
     lag: Vec<LagTrack>,
     /// The lag track that follows each expectation's arrival (`None`: nothing to wait for).
     exp_track: Vec<Option<usize>>,
@@ -1276,6 +1280,11 @@ impl<'a> Runner<'a> {
     }
 
     fn report(&mut self, f: Finding, img: Option<&Image>) {
+        if matches!(f.kind, "border" | "border_missing")
+            && self.stop_us.is_some_and(|s| f.t_us >= s)
+        {
+            return;
+        }
         let key = if f.kind == "border" {
             // One report per distinct stray border location; a static false positive must not
             // reappear every sample.
@@ -1820,7 +1829,7 @@ impl<'a> Runner<'a> {
                         t_us,
                         (self.cfg.black_flat_ms as i64) * 1000,
                     );
-                    if let Some(start) = frozen {
+                    if let Some(start) = frozen.filter(|s| *s >= self.startup_end_us) {
                         self.frozen_reported = true;
                         let start_frame = frame_index(self.times, start);
                         self.report(
@@ -2029,7 +2038,7 @@ impl<'a> Runner<'a> {
                     end_us,
                     (self.cfg.black_flat_ms as i64) * 1000,
                 );
-                if let Some(start) = frozen {
+                if let Some(start) = frozen.filter(|s| *s >= self.startup_end_us) {
                     self.frozen_reported = true;
                     self.report(
                         Finding {
@@ -2679,6 +2688,13 @@ fn analyze_monitor(
         prev_t: end_us,
         frozen_start: None,
         frozen_reported: false,
+        startup_end_us: exps
+            .iter()
+            .filter(|e| e.startup)
+            .map(|e| e.settle_us.max(e.t_us))
+            .max()
+            .unwrap_or(i64::MIN),
+        stop_us: daemon_stop_us(&rec.marks),
         lag,
         exp_track,
         deferred: Vec::new(),
@@ -3127,7 +3143,11 @@ fn analyze_monitor(
         runner.report(
             Finding {
                 kind: "pacing",
-                verdict: Verdict::Fail,
+                verdict: if why.is_empty() {
+                    Verdict::Fail
+                } else {
+                    Verdict::Unmeasurable
+                },
                 hwnd: None,
                 t_us: times[i],
                 frame: Some(i),
