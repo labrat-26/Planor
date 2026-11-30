@@ -659,9 +659,9 @@ pub fn classify_neighbour_entry(
         EntryEdge::Trailing => span - raw_num,
     };
     let progress = progress_num as f64 / span as f64;
-    // The drop zone is the first three quarters of the target on the side the window comes from (progress < 3/4): it pairs.
-    // Past the three-quarter line the window tiles beside the target, on the far side.
-    let band = if progress_num * 4 < span * 3 {
+    // The drop zone is the first quarter of the target, measured from the edge the window comes from (progress < 1/4): it pairs.
+    // Past the quarter line the window tiles beside the target, on the far side.
+    let band = if progress_num * 4 < span {
         NeighbourBand::Middle {
             after: entry_edge == EntryEdge::Leading,
         }

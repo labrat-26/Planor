@@ -37,9 +37,9 @@ fn height(r: [i32; 4]) -> i32 {
 fn centre(r: [i32; 4]) -> (i32, i32) {
     ((r[0] + r[2]) / 2, (r[1] + r[3]) / 2)
 }
-/// A point inside the drop zone of a tile entered from its trailing (right) side: three quarters of the way in.
+/// A point inside the drop zone of a tile entered from its trailing (right) side: inside the last quarter.
 fn zone_point(r: [i32; 4]) -> (i32, i32) {
-    (r[0] + (r[2] - r[0]) * 3 / 4, (r[1] + r[3]) / 2)
+    (r[0] + (r[2] - r[0]) * 7 / 8, (r[1] + r[3]) / 2)
 }
 fn inside(p: (i32, i32), r: &RECT) -> bool {
     p.0 >= r.left && p.0 < r.right && p.1 >= r.top && p.1 < r.bottom
@@ -1448,7 +1448,7 @@ fn drop_zone_shows_over_the_dragged_window() {
     });
     let tv = vis(&ws[0]);
     // Pointer in the upper part of the target: the dragged window hangs below it and so covers the zone.
-    let to = ((tv[0] + tv[2]) / 2, tv[1] + 120);
+    let to = (tv[0] + (tv[2] - tv[0]) * 7 / 8, tv[1] + 120);
     m.down(from);
     m.glide(from, to);
     let mut best_inside = 0usize;
@@ -1611,10 +1611,11 @@ fn the_incoming_cell_is_blue_and_the_bottom_slot_is_reachable() {
     });
     let tile = vis(&ws[0]);
     let mid_y = (tile[1] + tile[3]) / 2;
+    // The strip is the last quarter of the tile (the window comes from the right).
     let upper = [
-        tile[0] + (tile[2] - tile[0]) / 4,
-        tile[1],
         tile[0] + (tile[2] - tile[0]) * 3 / 4,
+        tile[1],
+        tile[2],
         mid_y,
     ];
     let lower = [upper[0], mid_y, upper[2], tile[3]];
@@ -1629,6 +1630,8 @@ fn the_incoming_cell_is_blue_and_the_bottom_slot_is_reachable() {
         m.put((to.0, y.min(tile[3] - 10)));
         thread::sleep(Duration::from_millis(60));
     }
+    // Rest on the strip: after 250 ms the gap opens and its cell is outlined in the focus blue.
+    thread::sleep(Duration::from_millis(400));
     let (mut blue, mut blue_low, mut blue_up) = (0usize, 0usize, 0usize);
     for _ in 0..10 {
         m.put((to.0, (y).min(tile[3] - 10)));

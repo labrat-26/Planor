@@ -2618,16 +2618,10 @@ impl RenderState {
             self.hosts
                 .retain(|k, h| s.monitors.iter().any(|(n, _, b)| n == k && b == &h.b));
             for (name, host) in &mut self.hosts {
-                let previewed = |id: isize, c: usize| {
-                    s.cue.as_ref().is_some_and(|q| {
-                        &q.monitor == name && q.previews.iter().any(|p| p.id == id && p.cookie == c)
-                    })
-                };
                 host.pictures.retain(|&(id, c), _| {
-                    previewed(id, c)
-                        || s.tiles
-                            .iter()
-                            .any(|t| t.id == id && t.cookie == c && &t.monitor == name)
+                    s.tiles
+                        .iter()
+                        .any(|t| t.id == id && t.cookie == c && &t.monitor == name)
                 });
                 host.failed_sources.retain(|&(id, c), _| {
                     s.tiles
@@ -5761,7 +5755,7 @@ mod tests {
             radius: 8.0,
             holes: std::sync::Arc::from([]),
             cue: Some(crate::cue::GestureCue {
-                previews: Vec::new(),
+                slot: None,
                 zone_trailing: false,
                 incoming_rgb: 0x3B82F6,
                 monitor: "MON0".into(),

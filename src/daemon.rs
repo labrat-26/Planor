@@ -361,6 +361,10 @@ pub(crate) struct DragSession {
     /// Group mode: the member of the target's group the drop is relative to (the carousel slot). `None` = the target
     /// itself. A pad swipe along the group axis steps it through the members; a drop lands above / below it.
     pub group_slot: Option<usize>,
+    /// When the pointer began resting on the drop strip (moving more than a few pixels restarts it).
+    pub zone_since: Option<Instant>,
+    /// The strip has been rested on for 250 ms: the gap for the incoming window is open.
+    pub strip_open: bool,
     /// Middle range: the pointer is on the far (lower / right) half of the target, so a drop lands after it.
     pub drop_after: bool,
     pub cue_sig: Option<(crate::cue::CueInput, crate::cue::CueKind, String)>,
@@ -598,6 +602,9 @@ impl<B: WindowBackend> Engine<B> {
             }
             if let Some(at) = d.edge_scroll_at.as_mut() {
                 *at = at.checked_sub(delta).unwrap_or(*at);
+            }
+            if let Some(z) = d.zone_since.as_mut() {
+                *z = z.checked_sub(delta).unwrap_or(*z);
             }
         }
     }
@@ -1498,7 +1505,11 @@ impl<B: WindowBackend> Engine<B> {
     pub(crate) fn wants_fast_tick(&self) -> bool {
         self.inertia.is_some()
             || self.drag.as_ref().is_some_and(|d| {
-                !d.resizing && d.moved && (d.edge_scroll_at.is_some() || d.dwell_since.is_some())
+                !d.resizing
+                    && d.moved
+                    && (d.edge_scroll_at.is_some()
+                        || d.dwell_since.is_some()
+                        || d.zone_since.is_some())
             })
     }
     /// One frame-rate step (about 8 ms): momentum after a swipe, drag edge-scrolling, or dwell check.
@@ -1511,7 +1522,11 @@ impl<B: WindowBackend> Engine<B> {
         }
         if !self.blocked()
             && self.drag.as_ref().is_some_and(|d| {
-                !d.resizing && d.moved && (d.edge_scroll_at.is_some() || d.dwell_since.is_some())
+                !d.resizing
+                    && d.moved
+                    && (d.edge_scroll_at.is_some()
+                        || d.dwell_since.is_some()
+                        || d.zone_since.is_some())
             })
         {
             self.drag_update();
@@ -1849,43 +1864,46 @@ impl<B: WindowBackend> Engine<B> {
                 // The arrows point where the window will go: that is the side a drop lands on (last when they point
                 // down / right, first otherwise), frozen on arrival like the arrows.
                 d.drop_after = d.cue_first_end;
-                // Group mode: live pictures of the group's members with the incoming window at its slot.
-                let mut previews = Vec::new();
-                if let DragPhase::MiddleGroup {
-                    target: gt,
-                    direction,
-                } = d.phase
+                // Once the pointer has rested on the strip, the gap opened for the incoming window is outlined in it.
+                let mut slot = None;
+                if d.strip_open
+                    && let DragPhase::MiddleGroup {
+                        target: gt,
+                        direction,
+                    } = d.phase
                     && let Some(st) = dest_strip.locate(gt).map(|(c, _)| &dest_strip.columns[c])
                 {
                     let held = d.id;
                     let members: Vec<isize> =
                         st.members.iter().copied().filter(|m| *m != held).collect();
-                    let slot = d.group_slot_in(&members, gt, direction);
-                    let cookie = |id: isize| self.journal.entries.get(&id).map_or(0, |e| e.cookie);
-                    for (i, m) in members.iter().enumerate() {
-                        if i == slot {
-                            previews.push(crate::cue::CuePreview {
-                                id: held,
-                                cookie: cookie(held),
-                                incoming: true,
-                            });
+                    let n = members.len().max(1);
+                    let idx = d.group_slot_in(&members, gt, direction).min(members.len());
+                    let h = dest_strip.area.horizontal();
+                    let gap = (if h { d.original.h } else { d.original.w }) / 2;
+                    let (lo, len) = if h {
+                        (target_rect.y, target_rect.h)
+                    } else {
+                        (target_rect.x, target_rect.w)
+                    };
+                    let at = lo + (len as i64 * idx as i64 / n as i64) as i32;
+                    slot = Some(if h {
+                        Rect {
+                            x: target_rect.x,
+                            y: at - gap / 2,
+                            w: target_rect.w,
+                            h: gap,
                         }
-                        previews.push(crate::cue::CuePreview {
-                            id: *m,
-                            cookie: cookie(*m),
-                            incoming: false,
-                        });
-                    }
-                    if slot >= members.len() {
-                        previews.push(crate::cue::CuePreview {
-                            id: held,
-                            cookie: cookie(held),
-                            incoming: true,
-                        });
-                    }
+                    } else {
+                        Rect {
+                            x: at - gap / 2,
+                            y: target_rect.y,
+                            w: gap,
+                            h: target_rect.h,
+                        }
+                    });
                 }
                 cue = Some(crate::cue::GestureCue {
-                    previews,
+                    slot,
                     zone_trailing: d.entry_edge == Some(planor::EntryEdge::Trailing),
                     incoming_rgb: hot.focused_color.unwrap_or(0x3B82F6),
                     monitor: dest_key.1.clone(),
@@ -1937,8 +1955,8 @@ impl<B: WindowBackend> Engine<B> {
                 if let Some(d) = self.drag.as_ref()
                     && d.moved
                     && !d.resizing
-                    && let DragPhase::MiddlePreview { target, .. }
-                    | DragPhase::MiddleGroup { target, .. } = d.phase
+                    && d.strip_open
+                    && let DragPhase::MiddleGroup { target, direction } = d.phase
                     && strip
                         .locate(target)
                         .is_some_and(|(c, _)| Some(c) == strip.locate(id).map(|x| x.0))
@@ -1946,13 +1964,31 @@ impl<B: WindowBackend> Engine<B> {
                         .as_ref()
                         .is_some_and(|dest| dest.0 == *desk && dest.1 == *name)
                 {
-                    // Half of the held window's extent along the arrow axis: the preview of where it would land.
-                    let half = if strip.area.horizontal() {
+                    // The rested-on strip opens a gap of half the held window's extent at the drop slot, in line with the
+                    // group: the members before the slot move back by half of it, the ones after it forward.
+                    let members: Vec<isize> = strip
+                        .locate(target)
+                        .map(|(c, _)| strip.columns[c].members.clone())
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|m| *m != d.id)
+                        .collect();
+                    let slot = d.group_slot_in(&members, target, direction);
+                    let idx = members.iter().position(|m| *m == id).unwrap_or(0);
+                    let gap = if strip.area.horizontal() {
                         d.original.h
                     } else {
                         d.original.w
                     } / 2;
-                    let step = if d.cue_first_end { -half } else { half };
+                    // A slot at either end pushes the whole group the other way by the full gap; a slot between members
+                    // splits it: the ones before move back by half of it, the ones after forward by half.
+                    let step = if idx < slot {
+                        if slot < members.len() { -gap / 2 } else { -gap }
+                    } else if slot > 0 {
+                        gap / 2
+                    } else {
+                        gap
+                    };
                     if strip.area.horizontal() {
                         rect.y += step;
                     } else {
@@ -2504,6 +2540,8 @@ impl<B: WindowBackend> Engine<B> {
                 cue_started_at: None,
                 cue_first_end: false,
                 group_slot: None,
+                zone_since: None,
+                strip_open: false,
                 drop_after: false,
                 cue_sig: None,
                 pad_perp_accum: 0.0,
@@ -3743,6 +3781,35 @@ impl<B: WindowBackend> Engine<B> {
         );
         if !keep_slot {
             d.group_slot = None;
+        }
+        // 250 ms resting on the strip opens the gap; leaving the strip (or changing target) closes it and normal
+        // tiling carries on. Moving more than a few pixels restarts the wait until the gap is open.
+        if keep_slot {
+            if !d.strip_open {
+                let still =
+                    (p.0 - d.dwell_anchor.0).abs() <= 6 && (p.1 - d.dwell_anchor.1).abs() <= 6;
+                if !still || d.zone_since.is_none() {
+                    d.dwell_anchor = p;
+                    d.zone_since = Some(now);
+                } else if d
+                    .zone_since
+                    .is_some_and(|z| now.duration_since(z) >= Duration::from_millis(250))
+                {
+                    d.strip_open = true;
+                    d.zone_since = None;
+                    self.action = "drag_reflow";
+                    self.instant = false;
+                    self.dirty = true;
+                }
+            }
+        } else {
+            d.strip_open = false;
+            d.zone_since = if matches!(new_phase, DragPhase::MiddleGroup { .. }) {
+                d.dwell_anchor = p;
+                Some(now)
+            } else {
+                None
+            };
         }
         // Mouse: moving along the group axis (up / down on a landscape strip) rolls the drop slot through the members,
         // like the pad swipe does.

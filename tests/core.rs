@@ -1093,36 +1093,36 @@ fn mockup_spec_states_match_layout() {
 
 #[test]
 fn neighbour_bands_are_measured_from_the_entry_edge() {
-    // span 400 at lo 100: the first three quarters from the entry edge (progress < 3/4) is the drop zone, the rest tiles beside.
+    // span 400 at lo 100: the first quarter from the entry edge (progress < 1/4) is the drop zone, the rest tiles beside.
     let c = |pos, edge| classify_neighbour_entry(pos, 100, 400, edge).1;
-    // Leading entry: zone is the left three quarters [100, 400), after = true (it lands on the far side if tiled).
+    // Leading entry: zone is the left quarter [100, 200), after = true (it lands on the far side if tiled).
     assert_eq!(
         c(100, EntryEdge::Leading),
         NeighbourBand::Middle { after: true }
     );
     assert_eq!(
-        c(399, EntryEdge::Leading),
+        c(199, EntryEdge::Leading),
         NeighbourBand::Middle { after: true }
     );
     assert_eq!(
-        c(400, EntryEdge::Leading),
+        c(200, EntryEdge::Leading),
         NeighbourBand::PastThreeQuarters { after: true }
     );
     assert_eq!(
         c(499, EntryEdge::Leading),
         NeighbourBand::PastThreeQuarters { after: true }
     );
-    // Trailing entry mirrors it: zone is the right three quarters (200, 500].
+    // Trailing entry mirrors it: zone is the right quarter (400, 500].
     assert_eq!(
         c(500, EntryEdge::Trailing),
         NeighbourBand::Middle { after: false }
     );
     assert_eq!(
-        c(201, EntryEdge::Trailing),
+        c(401, EntryEdge::Trailing),
         NeighbourBand::Middle { after: false }
     );
     assert_eq!(
-        c(200, EntryEdge::Trailing),
+        c(400, EntryEdge::Trailing),
         NeighbourBand::PastThreeQuarters { after: false }
     );
     assert_eq!(
