@@ -2709,7 +2709,28 @@ fn analyze_monitor(
     let layout = image::LayoutContext::new(work_local, taskbars_local, rec.config.gap_px);
     let (jobs, lag, exp_track) =
         build_jobs(&exps, &rec.os, &times, end_us, &rec.config, monitor.rect);
-    let activity = monitor_activity_times(monitor, &rec.events, &rec.os);
+    // With Planor's own trace, the moments when pixels are due to change are its EXPECT changes on this monitor
+    // (a visible tile's rectangle changed), not OS window rectangles: Planor draws stand-ins in an overlay, so the
+    // real windows move underneath pictures that are already final, and the overlay window itself covers a whole
+    // monitor without painting anything new.
+    let mut activity = monitor_activity_times(
+        monitor,
+        &rec.events,
+        if has_planor_expectations {
+            &[]
+        } else {
+            &rec.os
+        },
+    );
+    if has_planor_expectations {
+        activity.extend(
+            exps.iter()
+                .filter(|e| !e.hidden && e.kind != "parked" && !e.clamped)
+                .map(|e| e.t_us),
+        );
+        activity.sort_unstable();
+        activity.dedup();
+    }
     let suspects_dir = rec.dir.join("suspects");
     util::ensure_dir(&suspects_dir)?;
 
