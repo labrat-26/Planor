@@ -1456,3 +1456,54 @@ fn drop_zone_shows_over_the_dragged_window() {
     );
     d.stop();
 }
+
+/// Owner: dropping a window over the purple strip pairs it (no modifier), and while hovering the dragged window
+/// stays above the group (it is the window under the pointer).
+#[test]
+#[ignore]
+fn drop_over_the_strip_pairs_without_a_modifier() {
+    aware();
+    let ws: Vec<Sentinel> = (0..2).map(|i| Sentinel::new(i, 0)).collect();
+    let mut d = Daemon::new("s4-strip-pairs");
+    let mut m = Mouse::begin();
+    d.start();
+    assert!(
+        wait_settled(&d, 1, Duration::from_millis(2500)),
+        "drag daemon did not settle within 2.5 s"
+    );
+    thread::sleep(Duration::from_millis(120));
+    let from = grab_raised(&ws[1]).unwrap_or_else(|| {
+        panic!(
+            "window 1 has no on-screen caption to grab; {}",
+            describe(&ws)
+        )
+    });
+    let to = centre(vis(&ws[0]));
+    m.down(from);
+    m.glide(from, to);
+    for i in 0..8u64 {
+        let dx: i32 = if i % 2 == 0 { 2 } else { -2 };
+        m.put((to.0 + dx, to.1));
+        thread::sleep(Duration::from_millis(50));
+    }
+    // The dragged window is the topmost thing at its own caption while the strip is previewed.
+    let held_caption = (to.0, ws[1].rect()[1] + 12);
+    let top = window_at(held_caption);
+    let root =
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetAncestor(top as _, 2) } as isize;
+    assert!(
+        top == ws[1].hwnd as isize || root == ws[1].hwnd as isize,
+        "the dragged window must stay on top while hovering the strip (hit {top:#x}, expected {:#x}); {}",
+        ws[1].hwnd as isize,
+        describe(&ws)
+    );
+    m.up();
+    thread::sleep(SETTLE);
+    let (r0, r1) = (reachable(&ws[0]), reachable(&ws[1]));
+    assert!(
+        r0 ^ r1,
+        "a plain drop over the strip pairs the windows (exactly one reachable, the other a peek): w0={r0} w1={r1}; {}",
+        describe(&ws)
+    );
+    d.stop();
+}

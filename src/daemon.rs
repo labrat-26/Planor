@@ -145,6 +145,7 @@ pub(crate) struct HotCfg {
     pub focus_follows_mouse: bool,
     pub warp_cursor_to_focused: bool,
     pub reveal_on_focus: bool,
+    #[allow(dead_code)]
     pub drag_stack_modifier_vk: i32,
     #[allow(dead_code)] // legacy: the cue card that showed the key name was retired
     pub drag_stack_modifier_name: &'static str,
@@ -1812,7 +1813,8 @@ impl<B: WindowBackend> Engine<B> {
             let prev_cue_start = d.cue_started_at.take();
             // The drop box: a small filled box in the target while the pointer is between 1/4 and 3/4 of it,
             // on the monitor the window is over (it moves to the next monitor when the window crosses).
-            if let DragPhase::MiddlePreview { target, .. } = d.phase
+            if let DragPhase::MiddlePreview { target, .. } | DragPhase::MiddleGroup { target, .. } =
+                d.phase
                 && Some(dest_key.0) == self.desktop
                 && let Some(dest_strip) = self.strips.get(&dest_key)
                 && let Some(target_rect) = dest_strip
@@ -3066,10 +3068,9 @@ impl<B: WindowBackend> Engine<B> {
                         dy = 0.;
                     }
                 }
-                DragPhase::MiddleGroup { target, direction } => {
+                DragPhase::MiddleGroup { target, .. } => {
                     // Swiping along the group axis rolls the carousel: each step moves the drop slot to the next /
-                    // previous member (up / left = previous). Stepping past the first or last member in the direction
-                    // opposite to the one that entered group mode leaves it again, as before.
+                    // previous member (up / left = previous). The slot stops at the first / last member.
                     d.pad_perp_accum += raw_perp;
                     if d.pad_perp_accum.abs() >= perp_thresh {
                         let step: i64 = if d.pad_perp_accum < 0.0 { -1 } else { 1 };
@@ -3091,21 +3092,6 @@ impl<B: WindowBackend> Engine<B> {
                         match next {
                             Some(n) if n >= 0 && (n as usize) < members.len() => {
                                 d.group_member = Some(members[n as usize]);
-                                perp_triggered = true;
-                            }
-                            _ if step * (direction as i64) < 0 => {
-                                let after = d.point_after_mid_fallback(
-                                    self.strips.get(&d.key),
-                                    target,
-                                    stack_peek,
-                                );
-                                d.phase = DragPhase::MiddlePreview { target, after };
-                                d.mode = if after {
-                                    planor::Drag::After
-                                } else {
-                                    planor::Drag::Before
-                                };
-                                d.group_member = None;
                                 perp_triggered = true;
                             }
                             _ => {}
@@ -3189,8 +3175,8 @@ impl<B: WindowBackend> Engine<B> {
         let committed = self.drag.as_ref().is_some_and(|d| {
             matches!(
                 d.phase,
-                DragPhase::MiddleGroup { .. } | DragPhase::StackExit { .. }
-            )
+                DragPhase::MiddleGroup { direction, .. } if direction != 0 || d.group_member.is_some()
+            ) || matches!(d.phase, DragPhase::StackExit { .. })
         });
         if self.hot.swipe_fling_enabled && !committed && vx.hypot(vy) >= threshold {
             let (dx, dy) = if vx.abs() >= vy.abs() {
@@ -3374,7 +3360,7 @@ impl<B: WindowBackend> Engine<B> {
         let mut edge_scrolled = false;
         // The edge zone wins over a preview or stack-exit phase (dragging toward an edge usually pauses over a
         // neighbour first); only a committed group (modifier latched) holds the strip still.
-        let block_edge_scroll = matches!(d.phase, DragPhase::MiddleGroup { .. });
+        let block_edge_scroll = d.pad_drag && matches!(d.phase, DragPhase::MiddleGroup { .. });
         if allow_edge_scroll && !block_edge_scroll && hot.drag_edge_scroll_percent > 0 {
             if let Some(s) = self.strips.get_mut(&k) {
                 let horizontal = s.area.horizontal();
@@ -3644,62 +3630,23 @@ impl<B: WindowBackend> Engine<B> {
                         } else {
                             planor::Drag::Before
                         };
-                        if already_preview_or_group {
-                            d.dwell_since = None; // nothing left to time: stop the fast tick (review #5)
-                            if !d.pad_drag {
-                                // Group mode latches once the modifier activated it: releasing the key together with the
-                                // mouse button must not downgrade the drop to a plain tile.
-                                let latched = matches!(prev_phase, DragPhase::MiddleGroup { target, .. } if target == tid);
-                                let down = self.backend.key_down(hot.drag_stack_modifier_vk);
-                                // Edge semantics (review #13): a key already held when the preview began must be released and
-                                // pressed again; only a fresh press activates group mode.
-                                if !down {
-                                    d.modifier_held_at_preview = false;
-                                }
-                                if latched || (down && !d.modifier_held_at_preview) {
-                                    (
-                                        Some(tid),
-                                        DragPhase::MiddleGroup {
-                                            target: tid,
-                                            direction: 0,
-                                        },
-                                        planor::Drag::Stack,
-                                    )
-                                } else {
-                                    (
-                                        Some(tid),
-                                        DragPhase::MiddlePreview { target: tid, after },
-                                        tile_mode,
-                                    )
-                                }
-                            } else if let DragPhase::MiddleGroup { target, direction } = prev_phase
-                                && target == tid
-                            {
-                                (
-                                    Some(tid),
-                                    DragPhase::MiddleGroup { target, direction },
-                                    planor::Drag::Stack,
-                                )
-                            } else {
-                                (
-                                    Some(tid),
-                                    DragPhase::MiddlePreview { target: tid, after },
-                                    tile_mode,
-                                )
+                        let prev_dir = match prev_phase {
+                            DragPhase::MiddleGroup { target, direction } if target == tid => {
+                                direction
                             }
-                        } else {
-                            // No dwell: entering the middle range previews at once (the space opens and the
-                            // drop box shows in real time). Always enter the preview first: only a press seen
-                            // afterwards activates group mode (review #21).
-                            d.dwell_since = None;
-                            d.modifier_held_at_preview =
-                                self.backend.key_down(hot.drag_stack_modifier_vk);
-                            (
-                                Some(tid),
-                                DragPhase::MiddlePreview { target: tid, after },
-                                tile_mode,
-                            )
-                        }
+                            _ => 0,
+                        };
+                        let _ = (tile_mode, already_preview_or_group);
+                        // Dropping over the purple strip pairs the window: the middle band is group mode at once.
+                        d.dwell_since = None;
+                        (
+                            Some(tid),
+                            DragPhase::MiddleGroup {
+                                target: tid,
+                                direction: prev_dir,
+                            },
+                            planor::Drag::Stack,
+                        )
                     }
                     planor::NeighbourBand::PastThreeQuarters { after } => {
                         d.dwell_since = None;
@@ -3737,14 +3684,51 @@ impl<B: WindowBackend> Engine<B> {
         if !keep_slot {
             d.group_member = None;
         }
+        // Mouse: moving along the group axis (up / down on a landscape strip) rolls the drop slot through the members,
+        // like the pad swipe does.
+        if !d.pad_drag
+            && keep_slot
+            && let DragPhase::MiddleGroup { target, .. } = new_phase
+            && let Some(st) = self.strips.get(&d.key)
+        {
+            let delta = if st.area.horizontal() {
+                p.1 - prev_point.1
+            } else {
+                p.0 - prev_point.0
+            } as f64;
+            d.pad_perp_accum += delta;
+            if d.pad_perp_accum.abs() >= 24.0 {
+                let step: i64 = if d.pad_perp_accum < 0.0 { -1 } else { 1 };
+                d.pad_perp_accum = 0.0;
+                let held = d.id;
+                let members: Vec<isize> = st
+                    .locate(target)
+                    .map(|(c, _)| st.columns[c].members.clone())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|m| *m != held)
+                    .collect();
+                let cur = d.group_member.unwrap_or(target);
+                if let Some(at) = members.iter().position(|m| *m == cur) {
+                    let n = at as i64 + step;
+                    if n >= 0 && (n as usize) < members.len() {
+                        d.group_member = Some(members[n as usize]);
+                        self.action = "drag_reflow";
+                        self.instant = false;
+                        self.dirty = true;
+                    }
+                }
+            }
+        } else if !d.pad_drag && !keep_slot {
+            d.pad_perp_accum = 0.0;
+        }
         d.target = new_target;
         d.phase = new_phase;
         d.mode = new_mode;
 
-        if matches!(
-            new_phase,
-            DragPhase::MiddleGroup { .. } | DragPhase::StackExit { .. }
-        ) {
+        if (d.pad_drag && matches!(new_phase, DragPhase::MiddleGroup { .. }))
+            || matches!(new_phase, DragPhase::StackExit { .. })
+        {
             d.edge_scroll_at = None;
             d.edge_scroll_frac = 0.0;
             d.edge_scroll_dir = 0;

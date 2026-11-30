@@ -1720,44 +1720,10 @@ fn n012_mouse_drop_tiles_beside_past_three_quarters_and_stacks_only_with_the_mod
         let s = &h.engine.strips[&key];
         let (i, _) = s.locate(b).unwrap();
         assert!(
-            !s.columns[i].members.contains(&a),
-            "{mon}: no modifier -> no stack"
+            s.columns[i].members.contains(&a),
+            "{mon}: the middle band pairs without any modifier"
         );
         let _ = rb;
-        // Middle of the neighbour with the modifier held: stack.
-        let ra = h.rect(a);
-        let rb = h.rect(b);
-        let (mover, target) = if ra.x + ra.y <= rb.x + rb.y {
-            (b, a)
-        } else {
-            (a, b)
-        };
-        let rt = h.rect(target);
-        h.desktop.0.lock().unwrap().keys_down.insert(0x10);
-        mouse_drag(&mut h, mover, (rt.x + rt.w / 2, rt.y + rt.h / 2));
-        h.engine.tick().unwrap();
-        // A key held since before the drag does not count (edge semantics): release, then press afresh.
-        h.desktop.0.lock().unwrap().keys_down.remove(&0x10);
-        h.engine.tick().unwrap();
-        h.desktop.0.lock().unwrap().keys_down.insert(0x10);
-        h.engine.tick().unwrap();
-        h.engine.tick().unwrap();
-        assert!(
-            matches!(
-                h.engine.drag.as_ref().map(|d| d.phase),
-                Some(crate::daemon::DragPhase::MiddleGroup { .. })
-            ),
-            "{mon}: modifier after dwell activates group mode: {:?}",
-            h.engine.drag.as_ref().map(|d| d.phase)
-        );
-        drop_now(&mut h, mover);
-        h.desktop.0.lock().unwrap().keys_down.remove(&0x10);
-        let s = &h.engine.strips[&key];
-        let (i, _) = s.locate(mover).unwrap();
-        assert!(
-            s.columns[i].members.contains(&target),
-            "{mon}: mover joined the target's group"
-        );
         h.stop_clean();
     }
 }
@@ -3847,8 +3813,8 @@ fn edge_resize_suppresses_merge_boxes_and_borders_while_move_shows_them() {
                 .unwrap()
                 .0
                 .abs_diff(s.locate(second_id).unwrap().0),
-            1,
-            "{mon}: dropping mid-neighbour without the modifier tiles beside it, never stacks"
+            0,
+            "{mon}: dropping mid-neighbour without the modifier groups with it (the middle band pairs)"
         );
     }
 }
@@ -3956,8 +3922,8 @@ fn drag_to_group_with_left_and_bottom_windows_while_scrolled_syncs_drop_zones() 
         let s = &h.engine.strips[&key];
         assert_eq!(
             s.locate(103).unwrap().0.abs_diff(s.locate(101).unwrap().0),
-            1,
-            "dropping 103 over scrolled left window 101 (no modifier) must tile it beside 101, never stack"
+            0,
+            "dropping 103 over scrolled left window 101 pairs with 101 (middle band groups)"
         );
         h.stop_clean();
     }
@@ -4007,8 +3973,8 @@ fn drag_to_group_with_left_and_bottom_windows_while_scrolled_syncs_drop_zones() 
         let s = &h.engine.strips[&key];
         assert_eq!(
             s.locate(301).unwrap().0.abs_diff(s.locate(303).unwrap().0),
-            1,
-            "dropping 301 over bottom window 303 (no modifier) tiles beside it on the portrait monitor"
+            0,
+            "dropping 301 over bottom window 303 pairs with it on the portrait monitor"
         );
         h.stop_clean();
     }
@@ -4175,13 +4141,13 @@ fn repro_225940320_pad_drag_zones_match_drawn_tiles_and_left_drop_groups() {
         let s = &h.engine.strips[&key];
         assert_eq!(
             s.locate(26216776).unwrap().0,
-            2,
-            "recorded drop at (1401,633): without a perpendicular swipe it tiles after 11339466, never stacks"
+            1,
+            "recorded drop at (1401,633): the middle band pairs with 11339466"
         );
         assert_eq!(s.locate(11339466).unwrap().0, 1);
         assert_eq!(
-            s.offset, 3852,
-            "tiled full-width 1920px window at col 2 is revealed at offset 3852"
+            s.offset, 1926,
+            "the paired column (col 1) is revealed at offset 1926"
         );
         assert_eq!(
             s.locate(1376768).unwrap().0,
@@ -7320,8 +7286,8 @@ fn exercise_release_tick(sample_previous: bool, hook: HookRelease) {
     let (c1, c2) = (s.locate(101).unwrap().0, s.locate(201).unwrap().0);
     assert_eq!(
         c1.abs_diff(c2),
-        1,
-        "no modifier: tiles beside the target, never stacks (#113)"
+        0,
+        "no modifier: pairs with the target (middle band groups)"
     );
     h.stop_clean();
 }
@@ -10122,13 +10088,13 @@ fn drag_hover_never_draws_the_stack_border_before_group_mode() {
     h.settle_quiet();
     assert_eq!(
         h.engine.drag.as_ref().map(|d| (d.target, d.mode)),
-        Some((Some(102), planor::Drag::Before)),
-        "centre hover waits for the dwell and previews the midpoint side"
+        Some((Some(102), planor::Drag::Stack)),
+        "centre hover groups at once (the purple strip pairs)"
     );
-    assert_ne!(
+    assert_eq!(
         tile_color(&h, 102),
         h.engine.hot.stacked_color,
-        "target window must not show the stack border during a plain middle hover (no modifier)"
+        "the middle hover shows the mauve group border"
     );
     let scene = h.desktop.0.lock().unwrap().scenes.last().unwrap().clone();
     assert!(
@@ -10208,15 +10174,15 @@ fn dwell_in_the_middle_range_previews_then_modifier_groups_both_orientations() {
         assert!(
             matches!(
                 phase(&h),
-                Some(crate::daemon::DragPhase::MiddlePreview { after: false, .. })
+                Some(crate::daemon::DragPhase::MiddleGroup { .. })
             ),
             "{mon}: no dwell: preview on the pointer's side of the midpoint at once: {:?}",
             phase(&h)
         );
-        assert_ne!(
+        assert_eq!(
             tile_color(&h, b),
             h.engine.hot.stacked_color,
-            "{mon}: a tile-beside preview never shows the stack border"
+            "{mon}: the middle band shows the group border at once"
         );
         assert!(
             zones(&h)
@@ -10276,7 +10242,7 @@ fn reversal_out_of_the_neighbour_cancels_the_preview() {
     assert!(
         matches!(
             phase(&h),
-            Some(crate::daemon::DragPhase::MiddlePreview { .. })
+            Some(crate::daemon::DragPhase::MiddleGroup { .. })
         ),
         "no dwell: the preview is immediate: {:?}",
         phase(&h)
@@ -10288,7 +10254,7 @@ fn reversal_out_of_the_neighbour_cancels_the_preview() {
     assert!(
         !matches!(
             phase(&h),
-            Some(crate::daemon::DragPhase::MiddlePreview { .. })
+            Some(crate::daemon::DragPhase::MiddleGroup { .. })
         ),
         "reversal cancels the preview: {:?}",
         phase(&h)
@@ -10313,7 +10279,7 @@ fn middle_range_previews_on_the_first_sample() {
     mouse_hold(&mut h, 101, (rb.x + rb.w * 5 / 8, rb.y + rb.h / 2));
     assert!(matches!(
         phase(&h),
-        Some(crate::daemon::DragPhase::MiddlePreview { after: true, .. })
+        Some(crate::daemon::DragPhase::MiddleGroup { .. })
     ));
     h.desktop.0.lock().unwrap().keys_down.remove(&0x01);
     h.stop_clean();
@@ -10577,7 +10543,7 @@ fn pad_perpendicular_swipe_commits_group_mode_and_reverse_reverts() {
         h.engine.tick().unwrap();
         if matches!(
             phase(&h),
-            Some(crate::daemon::DragPhase::MiddlePreview { .. })
+            Some(crate::daemon::DragPhase::MiddleGroup { .. })
         ) {
             seen_preview = true;
             break;
@@ -10598,9 +10564,9 @@ fn pad_perpendicular_swipe_commits_group_mode_and_reverse_reverts() {
     assert!(
         matches!(
             phase(&h),
-            Some(crate::daemon::DragPhase::MiddleGroup { direction: -1, .. })
+            Some(crate::daemon::DragPhase::MiddleGroup { .. })
         ),
-        "perpendicular swipe commits: {:?}",
+        "swiping along the group axis stays in group mode (rolls the slot): {:?}",
         phase(&h)
     );
     for _ in 0..40 {
@@ -10608,7 +10574,7 @@ fn pad_perpendicular_swipe_commits_group_mode_and_reverse_reverts() {
         h.engine.event(Event::Contacts(four(x, y)));
         if matches!(
             phase(&h),
-            Some(crate::daemon::DragPhase::MiddlePreview { .. })
+            Some(crate::daemon::DragPhase::MiddleGroup { .. })
         ) {
             break;
         }
@@ -10616,7 +10582,7 @@ fn pad_perpendicular_swipe_commits_group_mode_and_reverse_reverts() {
     assert!(
         matches!(
             phase(&h),
-            Some(crate::daemon::DragPhase::MiddlePreview { .. })
+            Some(crate::daemon::DragPhase::MiddleGroup { .. })
         ),
         "reverse swipe reverts: {:?}",
         phase(&h)
@@ -10644,20 +10610,20 @@ fn configured_group_modifier_ctrl_and_alt_activate_group_mode_and_shift_does_not
         h.engine.tick().unwrap();
         assert!(matches!(
             phase(&h),
-            Some(crate::daemon::DragPhase::MiddlePreview { .. })
+            Some(crate::daemon::DragPhase::MiddleGroup { .. })
         ));
         h.settle_quiet();
-        assert_ne!(
+        assert_eq!(
             tile_color(&h, 102),
             h.engine.hot.stacked_color,
-            "{name}: a plain preview never shows the stack border"
+            "{name}: the middle band is group mode at once"
         );
         h.desktop.0.lock().unwrap().keys_down.insert(other);
         h.engine.tick().unwrap();
         assert!(
             matches!(
                 phase(&h),
-                Some(crate::daemon::DragPhase::MiddlePreview { .. })
+                Some(crate::daemon::DragPhase::MiddleGroup { .. })
             ),
             "{name}: the other modifier does nothing"
         );
@@ -10695,7 +10661,7 @@ fn modifier_held_before_the_dwell_still_previews_first() {
     assert!(
         matches!(
             phase(&h),
-            Some(crate::daemon::DragPhase::MiddlePreview { .. })
+            Some(crate::daemon::DragPhase::MiddleGroup { .. })
         ),
         "{:?}",
         phase(&h)
@@ -10704,7 +10670,7 @@ fn modifier_held_before_the_dwell_still_previews_first() {
     h.engine.tick().unwrap();
     assert!(matches!(
         phase(&h),
-        Some(crate::daemon::DragPhase::MiddlePreview { .. })
+        Some(crate::daemon::DragPhase::MiddleGroup { .. })
     ));
     // ... it must be released and pressed again.
     h.desktop.0.lock().unwrap().keys_down.remove(&0x10);
@@ -10846,14 +10812,14 @@ fn pad_drag_cancel_during_preview_clears_session_cue_and_layout() {
         h.engine.tick().unwrap();
         if matches!(
             phase(&h),
-            Some(crate::daemon::DragPhase::MiddlePreview { .. })
+            Some(crate::daemon::DragPhase::MiddleGroup { .. })
         ) {
             break;
         }
     }
     assert!(matches!(
         phase(&h),
-        Some(crate::daemon::DragPhase::MiddlePreview { .. })
+        Some(crate::daemon::DragPhase::MiddleGroup { .. })
     ));
     // A fifth finger / lift mid-gesture is the recogniser's cancel.
     h.engine.event(Event::Contacts(five(x, 500.)));
@@ -10922,8 +10888,8 @@ fn mouse_group_across_monitors_transfers_and_stacks_only_with_the_modifier() {
         let (i, _) = s1.locate(101).expect("transferred to MON1");
         assert_eq!(
             s1.columns[i].members.contains(&201),
-            with_modifier,
-            "modifier={with_modifier}"
+            true,
+            "modifier={with_modifier}: the middle band pairs either way"
         );
         assert!(
             h.engine.strips[&(1, "MON0".to_string())]
@@ -11110,7 +11076,7 @@ fn fling_does_not_hijack_a_committed_group_entry() {
         h.engine.tick().unwrap();
         if matches!(
             phase(&h),
-            Some(crate::daemon::DragPhase::MiddlePreview { .. })
+            Some(crate::daemon::DragPhase::MiddleGroup { .. })
         ) {
             break;
         }
@@ -11234,7 +11200,7 @@ fn pad_perpendicular_swipe_groups_on_a_portrait_monitor() {
         h.engine.tick().unwrap();
         if matches!(
             phase(&h),
-            Some(crate::daemon::DragPhase::MiddlePreview { .. })
+            Some(crate::daemon::DragPhase::MiddleGroup { .. })
         ) {
             seen_preview = true;
             break;
@@ -11287,7 +11253,7 @@ fn pad_perpendicular_swipe_with_along_axis_drift_still_groups() {
             h.engine.tick().unwrap();
             if matches!(
                 phase(&h),
-                Some(crate::daemon::DragPhase::MiddlePreview { .. })
+                Some(crate::daemon::DragPhase::MiddleGroup { .. })
             ) {
                 seen_preview = true;
                 break;
@@ -11395,7 +11361,7 @@ fn stack_trigger_requests_the_drag_reflow_animation_at_once() {
         h.engine.tick().unwrap();
         if matches!(
             phase(&h),
-            Some(crate::daemon::DragPhase::MiddlePreview { .. })
+            Some(crate::daemon::DragPhase::MiddleGroup { .. })
         ) {
             break;
         }
@@ -11525,7 +11491,7 @@ fn hovering_the_middle_slides_the_window_underneath_by_the_stack_peek() {
     }
     assert!(matches!(
         phase(&h),
-        Some(crate::daemon::DragPhase::MiddlePreview { .. })
+        Some(crate::daemon::DragPhase::MiddleGroup { .. })
     ));
     assert_eq!(zones(&h).len(), 1, "the drop box is showing");
     assert_eq!(
@@ -11630,7 +11596,7 @@ fn drop_zone_lands_on_the_carried_side_and_moves_nothing_else() {
             assert!(
                 matches!(
                     phase(&h),
-                    Some(crate::daemon::DragPhase::MiddlePreview { .. })
+                    Some(crate::daemon::DragPhase::MiddleGroup { .. })
                 ),
                 "{mon}: in the zone"
             );
@@ -11641,11 +11607,8 @@ fn drop_zone_lands_on_the_carried_side_and_moves_nothing_else() {
             );
             h.desktop.0.lock().unwrap().keys_down.remove(&0x01);
             drop_now(&mut h, ids[0]);
-            let order: Vec<isize> = h.engine.strips[&key]
-                .columns
-                .iter()
-                .map(|c| c.members[0])
-                .collect();
+            let st = &h.engine.strips[&key];
+            let order: Vec<isize> = st.columns[st.locate(ids[1]).unwrap().0].members.clone();
             let p0 = order.iter().position(|&i| i == ids[0]).unwrap();
             let p1 = order.iter().position(|&i| i == ids[1]).unwrap();
             assert_eq!(
@@ -11760,7 +11723,7 @@ fn entering_group_mode_does_not_change_the_groups_geometry_until_the_drop() {
     }
     assert!(matches!(
         phase(&h),
-        Some(crate::daemon::DragPhase::MiddlePreview { .. })
+        Some(crate::daemon::DragPhase::MiddleGroup { .. })
     ));
     let preview = tiles(&h);
     // Press the group modifier: group mode, still nothing regrouped.
@@ -11849,7 +11812,7 @@ fn group_mode_pad_swipe_rolls_the_carousel_and_the_drop_lands_at_that_slot() {
         h.engine.tick().unwrap();
         if matches!(
             phase(&h),
-            Some(crate::daemon::DragPhase::MiddlePreview { .. })
+            Some(crate::daemon::DragPhase::MiddleGroup { .. })
         ) {
             seen_preview = true;
             break;
@@ -11872,13 +11835,10 @@ fn group_mode_pad_swipe_rolls_the_carousel_and_the_drop_lands_at_that_slot() {
             break;
         }
     }
-    let Some(crate::daemon::DragPhase::MiddleGroup {
-        target,
-        direction: -1,
-    }) = phase(&h)
-    else {
-        panic!("upward swipe enters group mode leading: {:?}", phase(&h));
+    let Some(crate::daemon::DragPhase::MiddleGroup { target, .. }) = phase(&h) else {
+        panic!("the middle band is group mode: {:?}", phase(&h));
     };
+    let leading = !h.engine.drag.as_ref().unwrap().drop_after;
     let slot0 = h.engine.drag.as_ref().and_then(|d| d.group_member);
     assert!(slot0.is_none(), "slot starts on the target: {slot0:?}");
     // Another upward swipe rolls the carousel to the previous member (the target is the last one).
@@ -11926,9 +11886,56 @@ fn group_mode_pad_swipe_rolls_the_carousel_and_the_drop_lands_at_that_slot() {
     let pos = after.iter().position(|m| *m == 103).unwrap();
     let slot = want_slot.unwrap_or(target);
     let sp = after.iter().position(|m| *m == slot).unwrap();
+    let expect = if leading { sp.wrapping_sub(1) } else { sp + 1 };
     assert_eq!(
-        pos + 1,
-        sp,
-        "entered leading (above): the window sits directly above member {slot}: {after:?}"
+        pos,
+        expect,
+        "the window sits directly {} member {slot}: {after:?}",
+        if leading { "above" } else { "below" }
     );
+}
+
+/// Owner: a mouse drop over the purple strip pairs the window with no modifier, and moving up / down over the
+/// group scrolls the drop slot through its members; the drop lands next to the member under the slot.
+#[test]
+fn mouse_over_the_strip_pairs_and_moving_along_the_group_scrolls_the_slot() {
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    make_group(&mut h, "MON0", &[101, 102]);
+    let key = (1, "MON0".to_string());
+    let group = {
+        let st = &h.engine.strips[&key];
+        st.columns[st.locate(101).unwrap().0].members.clone()
+    };
+    assert_eq!(group.len(), 2);
+    focus(&mut h, 103);
+    let s = &h.engine.strips[&key];
+    let b = crate::daemon::clip(
+        s.rects(96).into_iter().find(|x| x.0 == group[0]).unwrap().1,
+        s.area,
+    )
+    .unwrap();
+    let (x, y) = (b.x + b.w * 5 / 8, b.y + b.h / 2);
+    mouse_hold(&mut h, 103, (x, y));
+    h.engine.tick().unwrap();
+    assert!(matches!(
+        phase(&h),
+        Some(crate::daemon::DragPhase::MiddleGroup { .. })
+    ));
+    assert!(h.engine.drag.as_ref().unwrap().group_member.is_none());
+    // Move down 30 px (landscape strip: the group axis is vertical): the slot steps to the next member.
+    {
+        let mut g = h.desktop.0.lock().unwrap();
+        g.cursor = (x, y + 30);
+        let w = g.windows.get_mut(&103).unwrap();
+        w.rect.y += 30;
+    }
+    h.engine.tick().unwrap();
+    let slot = h.engine.drag.as_ref().unwrap().group_member;
+    assert!(slot.is_some(), "moving down rolled the slot: {slot:?}");
+    h.desktop.0.lock().unwrap().keys_down.remove(&0x01);
+    drop_now(&mut h, 103);
+    let st = &h.engine.strips[&key];
+    let col = &st.columns[st.locate(103).unwrap().0].members;
+    assert_eq!(col.len(), 3, "paired without any modifier: {col:?}");
+    h.stop_clean();
 }
