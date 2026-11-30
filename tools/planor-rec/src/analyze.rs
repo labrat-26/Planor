@@ -1073,6 +1073,10 @@ struct Runner<'a> {
     prev_t: i64,
     frozen_start: Option<i64>,
     frozen_reported: bool,
+    /// `drag_border_lag` state: (consecutive trailing frames, first frame, first time, worst lag in us, reported).
+    lag_run: (u32, usize, i64, i64, bool),
+    /// Painted-minus-OS offset of the drag border, calibrated on the first judged frame of a drag.
+    held_calib: Option<(i32, i32)>,
     /// End of the startup window (first scene after a daemon start): a monitor is not frozen while Planor's cover is up.
     startup_end_us: i64,
     /// Intervals where a drag cue (translucent drop zone) and the held window's own drag border are on screen.
@@ -1387,6 +1391,202 @@ impl<'a> Runner<'a> {
             _ => Vec::new(),
         };
         (db, cues)
+    }
+
+    /// Rectangles where border / cue colours may legitimately appear at `t_us` (monitor-local): rings around the
+    /// expected tiles, the ring of the current DRAGBORDER line (no paint grace) and the CUE regions of the drag.
+    fn stray_allowed(&self, t_us: i64) -> Vec<Rect> {
+        let ring = |r: Rect, w: i32, out: &mut Vec<Rect>| {
+            out.push(Rect::new(r.x - w, r.y - w, r.w + 2 * w, 2 * w));
+            out.push(Rect::new(r.x - w, r.bottom() - w, r.w + 2 * w, 2 * w));
+            out.push(Rect::new(r.x - w, r.y - w, 2 * w, r.h + 2 * w));
+            out.push(Rect::new(r.right() - w, r.y - w, 2 * w, r.h + 2 * w));
+        };
+        let mut out = Vec::new();
+        for e in active_expectations(self.exps, t_us).filter(|e| !e.hidden && e.kind != "parked") {
+            let mut r = self.local(e.rect);
+            if t_us < e.settle_us {
+                // still animating: anywhere between the previous rectangle of this window and the target
+                if let Some(prev) = self
+                    .exps
+                    .iter()
+                    .filter(|p| p.hwnd == e.hwnd && p.t_us < e.t_us)
+                    .max_by_key(|p| p.t_us)
+                {
+                    r = r.union(self.local(prev.rect));
+                }
+            }
+            ring(r, 12, &mut out);
+        }
+        let in_span = self
+            .drag_spans
+            .iter()
+            .any(|(a, b)| t_us >= *a && t_us <= *b);
+        if in_span {
+            let i = self.drag_borders.partition_point(|l| l.t_us <= t_us);
+            if let Some(d) = i.checked_sub(1).map(|i| &self.drag_borders[i]) {
+                ring(self.local(d.rect), 10, &mut out);
+            }
+            let j = self.cues.partition_point(|l| l.t_us <= t_us);
+            if let Some(last) = j.checked_sub(1) {
+                let t0 = self.cues[last].t_us;
+                for c in self.cues[..j].iter().rev().take_while(|c| c.t_us == t0) {
+                    for r in [c.held, c.target, c.slot].into_iter().flatten() {
+                        out.push(self.local(r).expand(24));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Border / cue-coloured pixels outside every place Planor may paint them (on any monitor, in every frame; drag
+    /// spans are not exempt) are a stray paint: a border left behind, drawn on the wrong monitor, or oversized.
+    fn check_stray_paint(&mut self, img: &Image, t_us: i64, frame: usize) {
+        if !self.has_planor_expectations
+            || t_us < self.startup_end_us
+            || self.stop_us.is_some_and(|s| t_us >= s)
+        {
+            return;
+        }
+        let mut allowed = self.stray_allowed(t_us);
+        // taskbar icons (Start, Chrome, ...) are in the border colours; the taskbar itself is judged by `border`
+        allowed.extend(self.taskbars.iter().copied());
+        let Some((count, bbox)) = stray_paint(
+            img,
+            &allowed,
+            &BORDER_COLOURS,
+            STRAY_TOLERANCE,
+            STRAY_MIN_PIXELS,
+        ) else {
+            return;
+        };
+        let near = {
+            let i = self.drag_borders.partition_point(|l| l.t_us <= t_us);
+            i.checked_sub(1)
+                .map(|i| {
+                    format!(
+                        "DRAGBORDER {:?} at {} ms",
+                        self.drag_borders[i].rect.to_array(),
+                        (self.drag_borders[i].t_us - self.base_us) / 1000
+                    )
+                })
+                .unwrap_or_else(|| "no DRAGBORDER line yet".into())
+        };
+        let screen = self.screen(bbox);
+        let f = self.overlay_finding(
+            "stray_paint",
+            t_us,
+            frame,
+            bbox,
+            format!(
+                "{count} border/cue-coloured pixel(s) outside every expected outline, drag border and cue region, bbox screen {:?}; nearest: {near}",
+                screen.to_array()
+            ),
+            bbox,
+        );
+        self.report(f, Some(img));
+    }
+
+    /// While a window is held, the painted drag border must follow it: it trails when its position equals an older OS
+    /// snapshot of the window instead of the current one, for more than 3 consecutive frames. The OS snapshots are
+    /// polled about every 35 ms, so lag below one snapshot interval is not measurable.
+    fn check_drag_border_lag(&mut self, img: &Image, t_us: i64, frame: usize) {
+        let i = self.drag_borders.partition_point(|l| l.t_us <= t_us);
+        let line = i.checked_sub(1).map(|i| self.drag_borders[i].clone());
+        let in_span = self
+            .drag_spans
+            .iter()
+            .any(|(a, b)| t_us >= *a && t_us <= *b);
+        let Some(line) = line.filter(|l| in_span && t_us - l.t_us < 3_000_000) else {
+            self.lag_run = (0, 0, 0, 0, false);
+            self.held_calib = None;
+            return;
+        };
+        let Some(cur_ws) = state_at(self.os, t_us) else {
+            return;
+        };
+        // held window: same size as the traced rectangle, nearest position
+        let Some(held) = cur_ws
+            .iter()
+            .filter(|w| w.rect.w == line.rect.w && w.rect.h == line.rect.h)
+            .min_by_key(|w| (w.rect.x - line.rect.x).abs() + (w.rect.y - line.rect.y).abs())
+            .cloned()
+        else {
+            return;
+        };
+        let cur = self.local(held.rect);
+        let colour = line.rgb;
+        let hit = |x: i32, y: i32| {
+            img.in_bounds(x, y) && {
+                let p = img.rgb(x, y);
+                (0..3).all(|k| (p[k] as i32 - colour[k] as i32).abs() <= 40)
+            }
+        };
+        // painted left / top edge: first border pixel found within 80 px of the window rectangle, median of 3 lines
+        let scan_x = |y: i32| (cur.x - 80..cur.x + 80).find(|&x| hit(x, y) && hit(x, y + 1));
+        let scan_y = |x: i32| (cur.y - 80..cur.y + 80).find(|&y| hit(x, y) && hit(x + 1, y));
+        let mut xs: Vec<i32> = [cur.h / 4, cur.h / 2, cur.h - 20]
+            .iter()
+            .filter_map(|d| scan_x(cur.y + d))
+            .collect();
+        let mut ys: Vec<i32> = [cur.w / 4, cur.w / 2, cur.w - 20]
+            .iter()
+            .filter_map(|d| scan_y(cur.x + d))
+            .collect();
+        if xs.is_empty() || ys.is_empty() {
+            return;
+        }
+        xs.sort_unstable();
+        ys.sort_unstable();
+        let (px, py) = (xs[xs.len() / 2], ys[ys.len() / 2]);
+        let calib = *self.held_calib.get_or_insert((px - cur.x, py - cur.y));
+        // which snapshot (within the last 400 ms) has the position the border was painted at?
+        let want = (px - calib.0, py - calib.1);
+        let lag_us = self
+            .os
+            .iter()
+            .rev()
+            .skip_while(|s| s.t_us > t_us)
+            .take_while(|s| t_us - s.t_us <= 400_000)
+            .find_map(|s| {
+                let r = self.local(s.windows.iter().find(|w| w.hwnd == held.hwnd)?.rect);
+                ((r.x - want.0).abs() <= 1 && (r.y - want.1).abs() <= 1).then_some(t_us - s.t_us)
+            });
+        let now_ok = (cur.x - want.0).abs() <= 2 && (cur.y - want.1).abs() <= 2;
+        let latest_snap = self.os[..self.os.partition_point(|s| s.t_us <= t_us)]
+            .last()
+            .map_or(t_us, |s| s.t_us);
+        let trailing = !now_ok && lag_us.is_some_and(|l| l > t_us - latest_snap + 1_000);
+        if trailing {
+            let l = lag_us.unwrap_or(0);
+            if self.lag_run.0 == 0 {
+                self.lag_run = (1, frame, t_us, l, false);
+            } else {
+                self.lag_run.0 += 1;
+                self.lag_run.3 = self.lag_run.3.max(l);
+            }
+            if self.lag_run.0 > 3 && !self.lag_run.4 {
+                self.lag_run.4 = true;
+                let (n, first, t0, worst, _) = self.lag_run;
+                let mut f = self.overlay_finding(
+                    "drag_border_lag",
+                    t0,
+                    first,
+                    line.rect,
+                    format!(
+                        "the painted drag border trails the held window (hwnd {}) by up to {} ms for {n}+ consecutive frames",
+                        held.hwnd,
+                        worst / 1000
+                    ),
+                    cur.expand(6),
+                );
+                f.hwnd = Some(held.hwnd);
+                self.report(f, Some(img));
+            }
+        } else {
+            self.lag_run = (0, 0, 0, 0, false);
+        }
     }
 
     /// Verify Planor's drag overlay against the trace: the DRAGBORDER colour must be painted as an outline 1 to 3 px
@@ -3044,6 +3244,8 @@ fn analyze_monitor(
         prev_t: end_us,
         frozen_start: None,
         frozen_reported: false,
+        lag_run: (0, 0, 0, 0, false),
+        held_calib: None,
         // Planor's startup cover is up on every monitor, so use the startup EXPECTs of all of them.
         startup_end_us: rec
             .trace
@@ -3242,6 +3444,8 @@ fn analyze_monitor(
         if frame_no % 3 == 0 {
             runner.check_overlay(img, t_us, frame_no);
         }
+        runner.check_stray_paint(img, t_us, frame_no);
+        runner.check_drag_border_lag(img, t_us, frame_no);
         if let Some(list) = jobs.get(&frame_no) {
             for job in list {
                 match *job {
@@ -4147,6 +4351,43 @@ fn drag_border_samples(
         }
     }
     (hit, total, on_taskbar)
+}
+
+/// Colour tolerance for stray border / cue pixels (tighter than the border search: content must not match).
+const STRAY_TOLERANCE: i32 = 30;
+/// A frame with at least this many stray border-coloured pixels has a `stray_paint`.
+const STRAY_MIN_PIXELS: usize = 40;
+
+/// Pixels of the border colours that lie in none of `allowed`. Returns their count and bounding box.
+fn stray_paint(
+    img: &Image,
+    allowed: &[Rect],
+    colours: &[(&str, [u8; 3])],
+    tolerance: i32,
+    min_pixels: usize,
+) -> Option<(usize, Rect)> {
+    let (mut count, mut x0, mut y0, mut x1, mut y1) =
+        (0usize, i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+    for y in 0..img.h {
+        for x in 0..img.w {
+            let p = img.rgb(x, y);
+            if !colours
+                .iter()
+                .any(|(_, c)| (0..3).all(|k| (p[k] as i32 - c[k] as i32).abs() <= tolerance))
+            {
+                continue;
+            }
+            if allowed.iter().any(|r| r.contains(x, y)) {
+                continue;
+            }
+            count += 1;
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x);
+            y1 = y1.max(y);
+        }
+    }
+    (count >= min_pixels).then(|| (count, Rect::new(x0, y0, x1 - x0 + 1, y1 - y0 + 1)))
 }
 
 #[cfg(test)]
@@ -5225,5 +5466,23 @@ mod lag_slack_tests {
         let plain = Image::solid(240, 180, [0, 0, 90]);
         let (hit0, total0, _) = drag_border_samples(&plain, r, blue, work, &tb);
         assert!(total0 > 0 && hit0 == 0);
+    }
+
+    #[test]
+    fn stray_paint_flags_border_colour_outside_allowed_regions() {
+        let blue = [59u8, 130, 246];
+        let mut img = Image::solid(300, 200, [0, 0, 90]);
+        img.outline(Rect::new(20, 20, 100, 80), blue, 2);
+        let allowed = [Rect::new(10, 10, 120, 100)];
+        assert!(stray_paint(&img, &allowed, &BORDER_COLOURS, 30, 40).is_none());
+        // the same outline painted on another part of the screen (e.g. another monitor) is stray
+        img.outline(Rect::new(180, 100, 90, 70), blue, 2);
+        let (n, bb) = stray_paint(&img, &allowed, &BORDER_COLOURS, 30, 40).unwrap();
+        assert!(n >= 40);
+        assert!(bb.x >= 180 && bb.y >= 100, "{bb:?}");
+        // a few stray pixels (below the threshold) are ignored
+        let mut few = Image::solid(300, 200, [0, 0, 90]);
+        few.fill(Rect::new(200, 150, 5, 5), blue);
+        assert!(stray_paint(&few, &allowed, &BORDER_COLOURS, 30, 40).is_none());
     }
 }
