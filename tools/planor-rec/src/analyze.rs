@@ -4838,6 +4838,15 @@ fn unexpected_event_times(rec: &Recording, exps: &[Exp]) -> Vec<i64> {
     let mut out: Vec<i64> = exps.iter().map(|e| e.t_us).collect();
     out.extend(rec.trace.drags.iter().copied());
     out.extend(rec.trace.fg_changes.iter().copied());
+    // `PLACE` lines (Planor moved a real window) are dropped from the expectations when EXPECT lines exist, but
+    // the window still changes the picture when it moves.
+    out.extend(
+        rec.trace
+            .expectations
+            .iter()
+            .filter(|e| e.kind == "place")
+            .map(|e| e.t_us),
+    );
     out.extend(rec.trace.cues.iter().map(|c| c.t_us));
     out.extend(rec.trace.drag_borders.iter().map(|d| d.t_us));
     out.extend(pointer_samples(&rec.events).into_iter().map(|p| p.0));
