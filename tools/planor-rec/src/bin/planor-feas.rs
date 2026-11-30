@@ -618,6 +618,17 @@ fn main() {
     let drive_on = flag("--drive");
     let out = arg("--out").unwrap_or_else(|| "feas.json".into());
     let monitors = capture::monitors().expect("monitors");
+    if flag("--baseline") {
+        // Same Planor drive for the same time, no painter and no capture: the reference for P2's Planor impact.
+        let stop = Arc::new(AtomicBool::new(false));
+        let s = stop.clone();
+        let d = std::thread::spawn(move || drive(&s));
+        std::thread::sleep(Duration::from_secs(seconds));
+        stop.store(true, Ordering::Relaxed);
+        let _ = d.join();
+        println!("{{\"baseline\": true, \"seconds\": {seconds}}}");
+        return;
+    }
     let stop = Arc::new(AtomicBool::new(false));
     let start = Arc::new(Barrier::new(monitors.len() + 1));
     let mut painters = Vec::new();
