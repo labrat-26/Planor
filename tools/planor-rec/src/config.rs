@@ -61,6 +61,9 @@ pub struct Config {
     pub gap_px: i32,
     /// Compare every captured frame against an independent, full-frame RGB PNG; fail on incomplete capture.
     pub strict_frames: bool,
+    /// Display refresh rate (Hz). When set, any capture interval above 1.5x the refresh period is a
+    /// `frame_pacing` failure, independent of `strict_ignore_pacing`.
+    pub pacing_refresh_hz: Option<f64>,
     /// Strict mode: do not fail on capture-timeline gaps (frame pacing); pixel, position and frame-count checks stay.
     pub strict_ignore_pacing: bool,
     /// Optional directory containing monitor-N/frame-XXXXXX.png golden frames.
@@ -82,6 +85,7 @@ impl Default for Config {
             settle_margin_ms: d_settle(),
             gap_px: d_gap(),
             strict_frames: false,
+            pacing_refresh_hz: None,
             strict_ignore_pacing: false,
             expected_frames_dir: None,
         }
