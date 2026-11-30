@@ -2017,13 +2017,9 @@ impl<B: WindowBackend> Engine<B> {
                 cloned.fill();
                 preview_strips.insert(d.key.clone(), cloned);
             }
-            match d.phase {
-                // Middle range and group mode: no preview strip. The group keeps its geometry (no regrouping, no
-                // resizing, no new peeks) until the drop actually groups the window; only the gap below shows.
-                // (owner: dragging onto a window must not move it). The strip reorders on drop.
-                DragPhase::MiddleGroup { .. } => {}
-                _ => (),
-            }
+            // Middle range and group mode: no preview strip. The group keeps its geometry (no regrouping, no
+            // resizing, no new peeks) until the drop actually groups the window; only the gap below shows.
+            // (owner: dragging onto a window must not move it). The strip reorders on drop.
         }
         for (key, base_strip) in &self.strips {
             let (desk, name) = key;
