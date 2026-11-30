@@ -2326,3 +2326,33 @@ fn short_quick_flick_reads_its_true_speed() {
     // Samples older than 120 ms never count.
     assert_eq!(fling_velocity(&[(0.5, 0., 900.)]), (0., 0.));
 }
+
+/// Dropping into a group lands above / below the chosen member, not only first or last.
+#[test]
+fn group_insert_lands_above_or_below_the_chosen_member() {
+    let area = Rect {
+        x: 0,
+        y: 0,
+        w: 1000,
+        h: 800,
+    };
+    // Group [2, 3, 4] (landscape: top to bottom); window 1 joins it at every slot.
+    for (index, want) in [
+        (0usize, vec![1, 2, 3, 4]),
+        (1, vec![2, 1, 3, 4]),
+        (2, vec![2, 3, 1, 4]),
+        (3, vec![2, 3, 4, 1]),
+        (9, vec![2, 3, 4, 1]),
+    ] {
+        let mut s = Strip::new(area);
+        for id in 1..=4 {
+            s.insert(id, 300);
+        }
+        s.group(3, 2);
+        s.group(4, 2);
+        s.group_insert(1, 2, index);
+        let (c, _) = s.locate(1).unwrap();
+        assert_eq!(s.columns[c].members, want, "index {index}");
+        assert_eq!(s.active(), Some(1), "the joiner becomes the active member");
+    }
+}

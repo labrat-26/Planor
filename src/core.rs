@@ -265,6 +265,25 @@ impl Strip {
             c.active = 0;
         }
     }
+    /// Join `target`'s group with `id` inserted at `index` among the members left after `id` is taken out of
+    /// wherever it was (0 = first / above on landscape, len = last); the joiner becomes the active member.
+    pub fn group_insert(&mut self, id: WindowId, target: WindowId, index: usize) {
+        self.group(id, target);
+        let Some((i, _)) = self.locate(id) else {
+            return;
+        };
+        let c = &mut self.columns[i];
+        if c.members.len() < 2 {
+            return;
+        }
+        let Some(at) = c.members.iter().position(|m| *m == id) else {
+            return;
+        };
+        let m = c.members.remove(at);
+        let to = index.min(c.members.len());
+        c.members.insert(to, m);
+        c.active = to;
+    }
     pub fn ungroup(&mut self, id: WindowId) {
         if let Some((i, _)) = self.locate(id)
             && self.columns[i].members.len() > 1

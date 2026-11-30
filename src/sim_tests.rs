@@ -11815,3 +11815,120 @@ fn drop_box_follows_the_window_to_the_other_monitor() {
     h.desktop.0.lock().unwrap().keys_down.remove(&0x01);
     h.stop_clean();
 }
+
+/// Group mode: the dragged window lands above / below the hovered member by the direction it entered with, and a
+/// pad swipe along the group axis rolls the carousel to another member first. A swipe back past the ends leaves group mode.
+#[test]
+fn group_mode_pad_swipe_rolls_the_carousel_and_the_drop_lands_at_that_slot() {
+    let mut cfg = note_cfg();
+    cfg["touchpad"]["swipe_fling_enabled"] = toml::Value::Boolean(false);
+    cfg["touchpad"]["drag_axis_lock"] = toml::Value::Boolean(false);
+    let mut h = SimHarness::with_setup(three_monitor_rig(), cfg, three_per_monitor);
+    make_group(&mut h, "MON0", &[101, 102]);
+    let members = |h: &SimHarness| -> Vec<isize> {
+        let st = &h.engine.strips[&(1, "MON0".to_string())];
+        let (c, _) = st.locate(103).unwrap();
+        st.columns[c].members.clone()
+    };
+    let before = h.engine.strips[&(1, "MON0".to_string())].clone();
+    let group: Vec<isize> = {
+        let (c, _) = before.locate(102).unwrap();
+        before.columns[c].members.clone()
+    };
+    assert!(
+        group.len() >= 2 && !group.contains(&103),
+        "setup group {group:?}"
+    );
+    focus(&mut h, 103);
+    h.engine.event(Event::Contacts(four(500., 500.)));
+    let mut x = 500.;
+    let mut seen_preview = false;
+    for _ in 0..120 {
+        x -= 8.;
+        h.engine.event(Event::Contacts(four(x, 500.)));
+        h.engine.tick().unwrap();
+        if matches!(
+            phase(&h),
+            Some(crate::daemon::DragPhase::MiddlePreview { .. })
+        ) {
+            seen_preview = true;
+            break;
+        }
+    }
+    assert!(
+        seen_preview,
+        "pad drag onto the group previews: {:?}",
+        phase(&h)
+    );
+    // Enter group mode with an upward swipe (above / leading).
+    let mut y = 500.;
+    for _ in 0..30 {
+        y -= 8.;
+        h.engine.event(Event::Contacts(four(x, y)));
+        if matches!(
+            phase(&h),
+            Some(crate::daemon::DragPhase::MiddleGroup { .. })
+        ) {
+            break;
+        }
+    }
+    let Some(crate::daemon::DragPhase::MiddleGroup {
+        target,
+        direction: -1,
+    }) = phase(&h)
+    else {
+        panic!("upward swipe enters group mode leading: {:?}", phase(&h));
+    };
+    let slot0 = h.engine.drag.as_ref().and_then(|d| d.group_member);
+    assert!(slot0.is_none(), "slot starts on the target: {slot0:?}");
+    // Another upward swipe rolls the carousel to the previous member (the target is the last one).
+    let others: Vec<isize> = group.iter().copied().filter(|m| *m != 103).collect();
+    let at = others.iter().position(|m| *m == target).unwrap();
+    let want_slot = at.checked_sub(1).and_then(|i| others.get(i).copied());
+    assert!(
+        want_slot.is_some(),
+        "the target has a previous member: {others:?}"
+    );
+    for _ in 0..6 {
+        y -= 8.;
+        h.engine.event(Event::Contacts(four(x, y)));
+        if h.engine
+            .drag
+            .as_ref()
+            .and_then(|d| d.group_member)
+            .is_some()
+        {
+            break;
+        }
+    }
+    if let Some(next) = want_slot {
+        assert_eq!(
+            h.engine.drag.as_ref().and_then(|d| d.group_member),
+            Some(next),
+            "swipe rolled to the next member"
+        );
+        assert!(
+            matches!(
+                phase(&h),
+                Some(crate::daemon::DragPhase::MiddleGroup { .. })
+            ),
+            "still in group mode after rolling: {:?}",
+            phase(&h)
+        );
+    }
+    h.engine.event(Event::Contacts(vec![]));
+    h.settle();
+    let after = members(&h);
+    assert!(
+        after.contains(&103) && after.len() == group.len() + 1,
+        "dropped into the group: {after:?}"
+    );
+    let pos = after.iter().position(|m| *m == 103).unwrap();
+    let slot = want_slot.unwrap_or(target);
+    let sp = after.iter().position(|m| *m == slot).unwrap();
+    assert_eq!(
+        pos + 1,
+        sp,
+        "entered leading (above): the window sits directly above member {slot}: {after:?}"
+    );
+}
