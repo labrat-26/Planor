@@ -516,3 +516,7 @@ daemon emits these lines (checked on the real trace).
   stopping the recorder. Not covered by automated tests (they need a real desktop).
 - Not verified: a real monitor dropout. Unplugging or switching real monitors was out of bounds, so the
   reopen path is proven with a fake duplicator, not with a real dock.
+
+**Refresh pacing check.** `pacing_refresh_hz = 120.0` in `planor-rec.toml` fails (`frame_pacing`) when any capture
+interval exceeds 1.5x the refresh period, even with `strict_ignore_pacing = true` (functional runs ignore the
+timeline-gap check; this one is opt-in per drag/scroll run). The capture fps must be >= the refresh rate.

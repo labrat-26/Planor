@@ -2944,6 +2944,32 @@ fn analyze_monitor(
                 None,
             );
         }
+        if let Some(hz) = rec.config.pacing_refresh_hz.filter(|hz| *hz > 0.0) {
+            let limit_us = (1_500_000.0 / hz) as i64;
+            let late = gap_stretches(&times, limit_us);
+            if let Some(first) = late.first() {
+                runner.report(
+                    Finding {
+                        kind: "frame_pacing",
+                        verdict: Verdict::Fail,
+                        hwnd: None,
+                        t_us: first.start_us,
+                        frame: Some(first.first_frame),
+                        expected: None,
+                        reported: None,
+                        measured: None,
+                        detail: format!(
+                            "{} frame interval(s) exceed 1.5x the {hz} Hz refresh period; first at frame {} ({} ms)",
+                            late.len(),
+                            first.first_frame,
+                            first.duration_ms()
+                        ),
+                        crop: None,
+                    },
+                    None,
+                );
+            }
+        }
         let (dropped, first_drop) = dropped_frames(&rec.events, monitor.index);
         if dropped > 0 {
             runner.report(
