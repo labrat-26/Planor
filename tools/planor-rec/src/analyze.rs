@@ -1229,7 +1229,58 @@ impl<'a> Runner<'a> {
                 fraction = Some(1.0);
             }
         }
+        // The gap strip between two neighbouring tiles must show the wallpaper too (the tiles' own exclusion
+        // margin hides it): another program's window showing through the gap makes edge measurements snap to
+        // the neighbour, so the monitor is not clean.
+        if let Some(gap) = self.gap_foreign_fraction(img, t_us) {
+            fraction = Some(fraction.map_or(gap, |f| f.max(gap)));
+        }
         self.env.observe(t_us, frame, fraction);
+    }
+
+    /// Share of non-wallpaper samples inside the gap strips between horizontally or vertically adjacent live
+    /// tiles (gaps of 2..=24 px), `None` when there are none.
+    fn gap_foreign_fraction(&self, img: &Image, t_us: i64) -> Option<f32> {
+        let tiles: Vec<Rect> = active_expectations(self.exps, t_us)
+            .filter(|e| !e.hidden && e.kind != "parked")
+            .map(|e| self.local(e.rect))
+            .collect();
+        let (mut total, mut foreign) = (0usize, 0usize);
+        for (i, a) in tiles.iter().enumerate() {
+            for b in &tiles[i + 1..] {
+                let (lo, hi) = if a.x <= b.x { (a, b) } else { (b, a) };
+                let gap_x = hi.x - lo.right();
+                let y0 = a.y.max(b.y);
+                let y1 = a.bottom().min(b.bottom());
+                if (2..=24).contains(&gap_x) && y1 - y0 > 32 {
+                    let x = lo.right() + gap_x / 2;
+                    let mut y = y0 + 8;
+                    while y < y1 - 8 {
+                        total += 1;
+                        if img.in_bounds(x, y) && !image::is_wallpaper_rgb(img.rgb(x, y)) {
+                            foreign += 1;
+                        }
+                        y += 8;
+                    }
+                }
+                let (lo, hi) = if a.y <= b.y { (a, b) } else { (b, a) };
+                let gap_y = hi.y - lo.bottom();
+                let x0 = a.x.max(b.x);
+                let x1 = a.right().min(b.right());
+                if (2..=24).contains(&gap_y) && x1 - x0 > 32 {
+                    let y = lo.bottom() + gap_y / 2;
+                    let mut x = x0 + 8;
+                    while x < x1 - 8 {
+                        total += 1;
+                        if img.in_bounds(x, y) && !image::is_wallpaper_rgb(img.rgb(x, y)) {
+                            foreign += 1;
+                        }
+                        x += 8;
+                    }
+                }
+            }
+        }
+        (total >= 10).then(|| foreign as f32 / total as f32)
     }
 
     /// A timeline row with no live capture: the picture is a repeat of the last good one. Forget every
