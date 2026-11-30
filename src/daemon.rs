@@ -2901,7 +2901,10 @@ impl<B: WindowBackend> Engine<B> {
     /// The resizable borders of every strip's active window: a thin band along each outer edge that is a real window
     /// edge (not cut by the work area). `(band, strip, column, leading)`; a wheel turned over a band resizes it.
     pub(crate) fn edge_zones(&self) -> Vec<(Rect, Key, usize, bool)> {
-        const BAND: i32 = 12;
+        // Where Windows shows its resize arrows: the invisible resize border outside the visible edge (at least 6 px,
+        // more when the window reports a wider one) and 2 px inside it, never past the monitor.
+        const OUT_MIN: i32 = 6;
+        const IN: i32 = 2;
         let stack_peek = self.hot.stack_peek_px.unwrap_or(DEFAULT_STACK_PEEK);
         let mut out = Vec::new();
         if self.blocked() || self.drag.is_some() || self.pad.is_some() {
@@ -2924,56 +2927,85 @@ impl<B: WindowBackend> Engine<B> {
                 continue;
             };
             let Some(c) = clip(r, s.area) else { continue };
-            if s.area.horizontal() {
-                if c.x == r.x && s.focus > 0 {
-                    out.push((
-                        Rect {
-                            w: BAND.min(c.w),
-                            ..c
-                        },
-                        key.clone(),
-                        s.focus,
-                        true,
-                    ));
+            let Some(mon) = self.displays.iter().find(|m| m.0 == key.1).map(|m| m.2) else {
+                continue;
+            };
+            let horizontal = s.area.horizontal();
+            let (win, vis) = (self.backend.window_rect(id), self.backend.frame(id));
+            let reach = |lead: bool| {
+                let extra = match (win, vis) {
+                    (Some(w), Some(v)) if horizontal => {
+                        if lead {
+                            v.x - w.x
+                        } else {
+                            w.x + w.w - (v.x + v.w)
+                        }
+                    }
+                    (Some(w), Some(v)) => {
+                        if lead {
+                            v.y - w.y
+                        } else {
+                            w.y + w.h - (v.y + v.h)
+                        }
+                    }
+                    _ => 0,
+                };
+                extra.max(OUT_MIN)
+            };
+            for lead in [true, false] {
+                if lead && s.focus == 0 {
+                    continue;
                 }
-                if c.x + c.w == r.x + r.w {
-                    let w = BAND.min(c.w);
-                    out.push((
-                        Rect {
-                            x: c.x + c.w - w,
-                            w,
-                            ..c
-                        },
-                        key.clone(),
-                        s.focus,
-                        false,
-                    ));
+                let (lo, hi, mlo, mhi, whole) = if horizontal {
+                    (
+                        r.x,
+                        r.x + r.w,
+                        mon.x,
+                        mon.x + mon.w,
+                        c.x == r.x || c.x + c.w == r.x + r.w,
+                    )
+                } else {
+                    (
+                        r.y,
+                        r.y + r.h,
+                        mon.y,
+                        mon.y + mon.h,
+                        c.y == r.y || c.y + c.h == r.y + r.h,
+                    )
+                };
+                let _ = whole;
+                // The edge must really be that window's: not cut off by the work area (scrolled partly out).
+                let (clo, chi) = if horizontal {
+                    (c.x, c.x + c.w)
+                } else {
+                    (c.y, c.y + c.h)
+                };
+                if (lead && clo != lo) || (!lead && chi != hi) {
+                    continue;
                 }
-            } else {
-                if c.y == r.y && s.focus > 0 {
-                    out.push((
-                        Rect {
-                            h: BAND.min(c.h),
-                            ..c
-                        },
-                        key.clone(),
-                        s.focus,
-                        true,
-                    ));
+                let (from, to) = if lead {
+                    (lo - reach(true), lo + IN)
+                } else {
+                    (hi - IN, hi + reach(false))
+                };
+                let (from, to) = (from.max(mlo), to.min(mhi));
+                if to <= from {
+                    continue;
                 }
-                if c.y + c.h == r.y + r.h {
-                    let h = BAND.min(c.h);
-                    out.push((
-                        Rect {
-                            y: c.y + c.h - h,
-                            h,
-                            ..c
-                        },
-                        key.clone(),
-                        s.focus,
-                        false,
-                    ));
-                }
+                let band = if horizontal {
+                    Rect {
+                        x: from,
+                        w: to - from,
+                        ..c
+                    }
+                } else {
+                    Rect {
+                        y: from,
+                        h: to - from,
+                        ..c
+                    }
+                };
+                out.push((band, key.clone(), s.focus, lead));
             }
         }
         out
@@ -3007,7 +3039,17 @@ impl<B: WindowBackend> Engine<B> {
         if px == 0 || col >= s.columns.len() {
             return;
         }
-        let len = s.columns[col].length + px;
+        // Never past the app's maximum, the strip, nor (core) below the app's minimum or the neighbour's.
+        let (max_w, max_h) = s.columns[col]
+            .members
+            .get(s.columns[col].active)
+            .map(|&m| self.backend.maximum_size(m))
+            .unwrap_or((i32::MAX, i32::MAX));
+        let cap = if s.area.horizontal() { max_w } else { max_h }.min(s.area.length());
+        let len = (s.columns[col].length + px).min(cap.max(s.columns[col].length.min(cap)));
+        if len == s.columns[col].length {
+            return;
+        }
         s.resize(col, len, leading);
         self.active = key.1.clone();
         self.action = "resize";

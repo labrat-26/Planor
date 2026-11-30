@@ -45,6 +45,10 @@ pub(crate) trait WindowBackend {
     fn minimum_size(&self, id: isize) -> (i32, i32) {
         (self.minimum(id, true), self.minimum(id, false))
     }
+    /// The app's maximum size (`i32::MAX` = none).
+    fn maximum_size(&self, _id: isize) -> (i32, i32) {
+        (i32::MAX, i32::MAX)
+    }
     fn owner(&self, id: isize) -> isize;
     fn root_owner(&self, id: isize) -> isize;
     fn foreground(&self) -> isize;
@@ -258,6 +262,10 @@ impl WindowBackend for Win32Backend {
         win32::minimum_size(id)
     }
 
+    fn maximum_size(&self, id: isize) -> (i32, i32) {
+        win32::maximum_size(id)
+    }
+
     fn owner(&self, id: isize) -> isize {
         unsafe { GetWindow(id as _, GW_OWNER) as isize }
     }
@@ -439,6 +447,9 @@ pub(crate) mod sim {
         pub normal_rect: Rect,
         pub min_w: i32,
         pub min_h: i32,
+        /// The simulated application's maximum size (0 = none).
+        pub max_w: i32,
+        pub max_h: i32,
         /// When set (> min_w/min_h), simulates an application refusing smaller sizes on `place`.
         pub min_enforced_w: i32,
         pub min_enforced_h: i32,
@@ -471,6 +482,8 @@ pub(crate) mod sim {
                 normal_rect: rect,
                 min_w: 160,
                 min_h: 120,
+                max_w: 0,
+                max_h: 0,
                 min_enforced_w: 0,
                 min_enforced_h: 0,
                 visible: true,
@@ -894,6 +907,15 @@ pub(crate) mod sim {
 
         fn window_rect(&self, id: isize) -> Option<Rect> {
             self.frame(id)
+        }
+
+        fn maximum_size(&self, id: isize) -> (i32, i32) {
+            let g = self.0.lock().unwrap();
+            let Some(w) = g.windows.get(&id) else {
+                return (i32::MAX, i32::MAX);
+            };
+            let cap = |v: i32| if v > 0 { v } else { i32::MAX };
+            (cap(w.max_w), cap(w.max_h))
         }
 
         fn minimum(&self, id: isize, horizontal: bool) -> i32 {

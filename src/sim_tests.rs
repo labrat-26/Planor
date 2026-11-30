@@ -12020,3 +12020,68 @@ fn a_border_wheel_keeps_resizing_until_the_mouse_moves() {
     h.engine.tick().unwrap();
     assert!(h.engine.edge_latch.is_none(), "mouse moved: latch released");
 }
+
+#[test]
+fn border_wheel_zone_is_the_resize_arrow_area_and_respects_minimum_and_maximum() {
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    to_start(&mut h, "MON0");
+    focus(&mut h, 101);
+    h.settle();
+    let key = (1, "MON0".to_string());
+    let vis = h.rect(101);
+    // The arrows show just outside the visible edge too.
+    let zone = h
+        .engine
+        .edge_zones()
+        .into_iter()
+        .find(|z| z.1 == key && !z.3)
+        .expect("trailing border");
+    assert!(
+        zone.0.x + zone.0.w > vis.x + vis.w,
+        "zone reaches outside the visible edge"
+    );
+    assert!(zone.0.x <= vis.x + vis.w - 1, "and a little inside it");
+    let c = (zone.0.x + zone.0.w - 1, zone.0.y + zone.0.h / 2);
+    h.desktop.0.lock().unwrap().cursor = c;
+    let col = zone.2;
+    let wheel = |h: &mut SimHarness, d: i32| {
+        h.engine.event(Event::Wheel {
+            delta: d,
+            tilt: false,
+            shift: false,
+            x: c.0,
+            y: c.1,
+        });
+        h.settle_quiet();
+    };
+    // Maximum: the app allows only 20 px more.
+    let l0 = h.engine.strips[&key].columns[col].length;
+    h.desktop
+        .0
+        .lock()
+        .unwrap()
+        .windows
+        .get_mut(&101)
+        .unwrap()
+        .max_w = l0 + 20;
+    for _ in 0..10 {
+        wheel(&mut h, 120);
+    }
+    let l1 = h.engine.strips[&key].columns[col].length;
+    assert!(l1 <= l0 + 20, "never past the app's maximum ({l0} -> {l1})");
+    // Minimum: shrinking stops at the app's minimum.
+    h.desktop
+        .0
+        .lock()
+        .unwrap()
+        .windows
+        .get_mut(&101)
+        .unwrap()
+        .max_w = 0;
+    for _ in 0..80 {
+        wheel(&mut h, -120);
+    }
+    let min = h.engine.backend.minimum(101, true);
+    let l2 = h.engine.strips[&key].columns[col].length;
+    assert!(l2 >= min, "never below the app's minimum ({l2} < {min})");
+}

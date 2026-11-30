@@ -807,6 +807,42 @@ pub fn minimum_size(id: isize) -> (i32, i32) {
         )
     }
 }
+/// The window's maximum width / height from `WM_GETMINMAXINFO` (`ptMaxTrackSize`), in visible-frame pixels;
+/// `i32::MAX` when the app reports no real limit or does not answer.
+pub fn maximum_size(id: isize) -> (i32, i32) {
+    unsafe {
+        let mut info = MINMAXINFO::default();
+        let mut result = 0;
+        let ok = SendMessageTimeoutW(
+            id as _,
+            WM_GETMINMAXINFO,
+            0,
+            &mut info as *mut _ as _,
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            40,
+            &mut result,
+        );
+        if ok == 0 {
+            return (i32::MAX, i32::MAX);
+        }
+        let mut r = RECT::default();
+        GetWindowRect(id as _, &mut r);
+        let outer = rect(r);
+        let visible = frame(id).unwrap_or(outer);
+        let cap = |track: i32, o: i32, v: i32| {
+            // The system default is the virtual screen: no real limit.
+            if track <= 0 || track >= 16_000 {
+                i32::MAX
+            } else {
+                (track - o + v).max(1)
+            }
+        };
+        (
+            cap(info.ptMaxTrackSize.x, outer.w, visible.w),
+            cap(info.ptMaxTrackSize.y, outer.h, visible.h),
+        )
+    }
+}
 /// DWORD settings Planor forces to 0 while it runs: Snap assist / layouts / bar / joint resize, and the
 /// precision-touchpad three- and four-finger gestures (Planor reads the raw touchpad contacts itself).
 // The touchpad gesture values are deliberately NOT managed any more: writing them from outside the
