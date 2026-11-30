@@ -12085,3 +12085,33 @@ fn border_wheel_zone_is_the_resize_arrow_area_and_respects_minimum_and_maximum()
     let l2 = h.engine.strips[&key].columns[col].length;
     assert!(l2 >= min, "never below the app's minimum ({l2} < {min})");
 }
+
+#[test]
+fn the_outermost_edge_flush_with_the_monitor_reaches_inward_for_the_wheel() {
+    for (mon, id, horizontal) in [("MON0", 103, true), ("MON2", 303, false)] {
+        let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+        to_start(&mut h, mon);
+        focus(&mut h, id);
+        h.settle();
+        let key = (1, mon.to_string());
+        let bounds = h.engine.displays.iter().find(|m| m.0 == mon).unwrap().2;
+        let z = h
+            .engine
+            .edge_zones()
+            .into_iter()
+            .find(|z| z.1 == key && !z.3)
+            .unwrap_or_else(|| panic!("{mon}: last window has a trailing zone"));
+        let (end, edge) = if horizontal {
+            (z.0.x + z.0.w, bounds.x + bounds.w)
+        } else {
+            (z.0.y + z.0.h, bounds.y + bounds.h)
+        };
+        let start = if horizontal { z.0.x } else { z.0.y };
+        assert!(end <= edge, "{mon}: zone stays on the monitor");
+        assert!(
+            edge - start >= 6,
+            "{mon}: reaches at least 6 px inward from the screen edge ({})",
+            edge - start
+        );
+    }
+}

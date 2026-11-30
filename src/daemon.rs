@@ -2983,10 +2983,19 @@ impl<B: WindowBackend> Engine<B> {
                 if (lead && clo != lo) || (!lead && chi != hi) {
                     continue;
                 }
+                // An edge flush with the monitor boundary has its invisible resize border off-screen where the cursor can
+                // never go: its band reaches inward by that border's width instead, so hovering at the screen edge counts.
+                let inward = |r: i32| IN.max(r);
                 let (from, to) = if lead {
-                    (lo - reach(true), lo + IN)
+                    (
+                        lo - reach(true),
+                        lo + if lo <= mlo { inward(reach(true)) } else { IN },
+                    )
                 } else {
-                    (hi - IN, hi + reach(false))
+                    (
+                        hi - if hi >= mhi { inward(reach(false)) } else { IN },
+                        hi + reach(false),
+                    )
                 };
                 let (from, to) = (from.max(mlo), to.min(mhi));
                 if to <= from {
