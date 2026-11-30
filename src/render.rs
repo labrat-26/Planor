@@ -2145,9 +2145,16 @@ fn warm_hosts(
         if let std::collections::btree_map::Entry::Vacant(e) = hosts.entry(n) {
             let generation = *next_gen;
             *next_gen += 1;
+            let started = Instant::now();
             if let Ok(h) = Host::new(generation, b) {
                 e.insert(h);
             }
+            crate::diag::trace(format!(
+                "WARM host {}x{} took {} ms",
+                b.w,
+                b.h,
+                started.elapsed().as_millis()
+            ));
         }
     }
 }
@@ -3791,6 +3798,9 @@ pub fn start() -> crossbeam_channel::Sender<Message> {
             None,
             windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
         );
+        // The GPU devices are built once (~200 ms) on this thread; doing it now overlaps with the daemon's
+        // first window scan instead of delaying the first overlay host.
+        let _ = shared_devices();
         let (source_tx, source_jobs) = crossbeam_channel::unbounded::<SourceJob>();
         let (source_done_tx, source_done) = crossbeam_channel::unbounded::<SourceDone>();
         std::thread::Builder::new()
