@@ -37,7 +37,7 @@ use windows_sys::Win32::{
 pub const MIC_DEVICE: &str = "Microphone Array (AMD Audio Device)";
 
 /// Frames the encoder queue of one monitor may hold before frames are dropped on purpose.
-pub const ENCODER_QUEUE_FRAMES: usize = 4;
+pub const ENCODER_QUEUE_FRAMES: usize = 12;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct HotkeyStatus {
@@ -617,6 +617,16 @@ fn record_monitor(
     // A rotated panel: hand FFmpeg the native frames and let it transpose (the CPU rotation cost 35-111 ms).
     let transpose =
         capture::native_transpose_filter(&monitor.device, index).filter(|_| size.0 != size.1);
+    // Multi-threaded, cheap RGB->YUV conversion (the conversion, not x264, is the bottleneck with 3 monitors).
+    let convert = if lossless {
+        String::from("null")
+    } else {
+        String::from("scale=flags=fast_bilinear:threads=4,format=yuv420p")
+    };
+    let vf = match transpose {
+        Some(t) => format!("{t},{convert}"),
+        None => convert,
+    };
     let input_size = if transpose.is_some() {
         (size.1, size.0)
     } else {
@@ -643,7 +653,10 @@ fn record_monitor(
             "pipe:0",
             "-an",
             "-vf",
-            transpose.unwrap_or("null"),
+            &vf,
+            // Cheaper RGB->YUV conversion and no encoder look-ahead: three monitors must encode at 60 fps.
+            "-tune",
+            "zerolatency",
             "-c:v",
             codec,
             "-preset",
