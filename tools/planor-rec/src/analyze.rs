@@ -1407,46 +1407,23 @@ impl<'a> Runner<'a> {
         };
         let mut findings: Vec<Finding> = Vec::new();
         if let Some(d) = db {
-            let r = self.local(d.rect);
-            let (mut total, mut hit, mut on_taskbar) = (0usize, 0usize, 0usize);
-            for side in 0..4 {
-                let (lo, hi) = if side < 2 {
-                    (r.y, r.bottom())
-                } else {
-                    (r.x, r.right())
-                };
-                let (lo, hi) = (lo + 16, hi - 16);
-                let mut along = lo;
-                while along < hi {
-                    let (mut counted, mut matched) = (false, false);
-                    for o in 1..=3 {
-                        let (x, y) = match side {
-                            0 => (r.x - o, along),
-                            1 => (r.right() - 1 + o, along),
-                            2 => (along, r.y - o),
-                            _ => (along, r.bottom() - 1 + o),
-                        };
-                        if self.taskbars.iter().any(|t| t.contains(x, y)) {
-                            if near(x, y, d.rgb) {
-                                on_taskbar += 1;
-                            }
-                            continue;
-                        }
-                        if !work.contains(x, y) || !frame_rect.contains(x, y) {
-                            continue;
-                        }
-                        counted = true;
-                        matched |= near(x, y, d.rgb);
-                    }
-                    if counted {
-                        total += 1;
-                        hit += usize::from(matched);
-                    }
-                    along += 8;
+            let r0 = self.local(d.rect);
+            // The held window can jitter a few pixels around the traced rectangle (the trace is written on scene
+            // changes only): judge the best of a few horizontal shifts, so only a clearly missing outline fails.
+            let mut best: Option<(usize, usize, usize, Rect)> = None;
+            for dx in [0, -2, 2, -4, 4, -6, 6] {
+                let r = Rect::new(r0.x + dx, r0.y, r0.w, r0.h);
+                let (hit, total, on_taskbar) =
+                    drag_border_samples(img, r, d.rgb, work, &self.taskbars);
+                if best.is_none_or(|(bh, bt, _, _)| {
+                    (hit as f32 / total.max(1) as f32) > (bh as f32 / bt.max(1) as f32)
+                }) {
+                    best = Some((hit, total, on_taskbar, r));
                 }
             }
+            let (hit, total, on_taskbar, r) = best.unwrap();
             let hex_rgb = format!("{:02X}{:02X}{:02X}", d.rgb[0], d.rgb[1], d.rgb[2]);
-            if total >= 20 && (hit as f32) < 0.6 * total as f32 {
+            if total >= 60 && (hit as f32) < 0.6 * total as f32 {
                 findings.push(self.overlay_finding(
                     "drag_border",
                     t_us,
@@ -4116,6 +4093,62 @@ pub fn probe(
     })?;
     Ok(())
 }
+/// Samples 1-3 px outside `r` on all four sides (every 8 px, 16 px in from the corners). Points outside the work
+/// area or the frame (a window hanging off the monitor) are not counted; points on a taskbar only count towards
+/// the third value (border colour painted over the taskbar). Returns (matching, counted, on_taskbar).
+fn drag_border_samples(
+    img: &Image,
+    r: Rect,
+    rgb: [u8; 3],
+    work: Rect,
+    taskbars: &[Rect],
+) -> (usize, usize, usize) {
+    let frame_rect = Rect::new(0, 0, img.w, img.h);
+    let near = |x: i32, y: i32| {
+        img.in_bounds(x, y) && {
+            let p = img.rgb(x, y);
+            (0..3).all(|k| (p[k] as i32 - rgb[k] as i32).abs() <= 40)
+        }
+    };
+    let (mut total, mut hit, mut on_taskbar) = (0usize, 0usize, 0usize);
+    for side in 0..4 {
+        let (lo, hi) = if side < 2 {
+            (r.y, r.bottom())
+        } else {
+            (r.x, r.right())
+        };
+        let mut along = lo + 16;
+        while along < hi - 16 {
+            let (mut counted, mut matched) = (false, false);
+            for o in 1..=3 {
+                let (x, y) = match side {
+                    0 => (r.x - o, along),
+                    1 => (r.right() - 1 + o, along),
+                    2 => (along, r.y - o),
+                    _ => (along, r.bottom() - 1 + o),
+                };
+                if taskbars.iter().any(|t| t.contains(x, y)) {
+                    if near(x, y) {
+                        on_taskbar += 1;
+                    }
+                    continue;
+                }
+                if !work.contains(x, y) || !frame_rect.contains(x, y) {
+                    continue;
+                }
+                counted = true;
+                matched |= near(x, y);
+            }
+            if counted {
+                total += 1;
+                hit += usize::from(matched);
+            }
+            along += 8;
+        }
+    }
+    (hit, total, on_taskbar)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5167,5 +5200,30 @@ mod lag_slack_tests {
             ),
             (1000, FrameState::Ok, 0)
         );
+    }
+
+    #[test]
+    fn drag_border_off_monitor_part_is_not_sampled() {
+        // monitor 240x180, work 240x140 (taskbar below); the dragged window hangs off the bottom
+        let mut img = Image::solid(240, 180, [0, 0, 90]);
+        let blue = [59u8, 130, 246];
+        let r = Rect::new(40, 30, 120, 300);
+        // outline painted only where it is visible (left, right, top)
+        img.fill(Rect::new(38, 28, 124, 2), blue);
+        img.fill(Rect::new(38, 28, 2, 112), blue);
+        img.fill(Rect::new(160, 28, 2, 112), blue);
+        let work = Rect::new(0, 0, 240, 140);
+        let tb = [Rect::new(0, 140, 240, 40)];
+        let (hit, total, on_tb) = drag_border_samples(&img, r, blue, work, &tb);
+        assert!(total > 0 && hit == total, "{hit}/{total}");
+        assert_eq!(on_tb, 0);
+        // the unpainted bottom (y=330) lies outside the frame and adds no samples
+        let (_, total_small, _) =
+            drag_border_samples(&img, Rect::new(40, 30, 120, 100), blue, work, &tb);
+        assert!(total_small > 0);
+        // a missing outline is still detected
+        let plain = Image::solid(240, 180, [0, 0, 90]);
+        let (hit0, total0, _) = drag_border_samples(&plain, r, blue, work, &tb);
+        assert!(total0 > 0 && hit0 == 0);
     }
 }
