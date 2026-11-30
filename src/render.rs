@@ -3131,8 +3131,15 @@ impl RenderState {
                         w: r.w + 2 * o,
                         h: r.h + 2 * o,
                     };
-                    if out.intersect(host.b).is_some() {
-                        scratch.lines.push(border_line(out, c, host.b, host.b));
+                    // Never over the taskbar: clip to this monitor's work area.
+                    let work = s
+                        .monitors
+                        .iter()
+                        .find(|m| &m.0 == name)
+                        .map(|m| m.1)
+                        .unwrap_or(host.b);
+                    if out.intersect(work).is_some() {
+                        scratch.lines.push(border_line(out, c, work, host.b));
                     }
                 }
                 host.thumbs.retain(|id, t| {
