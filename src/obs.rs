@@ -22,6 +22,7 @@ const QUEUE_CAP: usize = 65_536;
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 static WRITTEN: AtomicU64 = AtomicU64::new(0);
+static EMITTED: AtomicU64 = AtomicU64::new(0);
 static FRAME_ID: AtomicU64 = AtomicU64::new(0);
 static QUEUE: OnceLock<ArrayQueue<Record>> = OnceLock::new();
 static RUN: Mutex<Option<Run>> = Mutex::new(None);
@@ -85,6 +86,7 @@ pub fn emit(r: Record) {
     if !active() {
         return;
     }
+    EMITTED.fetch_add(1, Ordering::Relaxed);
     if queue().push(r).is_err() {
         DROPPED.fetch_add(1, Ordering::Relaxed);
     }
@@ -126,6 +128,8 @@ struct Header<'a> {
 struct Footer {
     k: &'static str,
     t: i64,
+    /// Records offered to the stream during the run; always `written + dropped`.
+    emitted: u64,
     written: u64,
     dropped: u64,
     /// Time the writer spent serialising and writing, µs (the stream's own cost).
@@ -160,6 +164,7 @@ pub fn start(dir: &Path) -> std::io::Result<String> {
     while queue().pop().is_some() {}
     DROPPED.store(0, Ordering::Relaxed);
     WRITTEN.store(0, Ordering::Relaxed);
+    EMITTED.store(0, Ordering::Relaxed);
     let stop = std::sync::Arc::new(AtomicBool::new(false));
     let s2 = stop.clone();
     let start_frame = frame_id();
@@ -187,6 +192,7 @@ pub fn start(dir: &Path) -> std::io::Result<String> {
         let footer = Footer {
             k: "obs.end",
             t: now_us(),
+            emitted: EMITTED.load(Ordering::Relaxed),
             written: WRITTEN.load(Ordering::Relaxed),
             dropped: DROPPED.load(Ordering::Relaxed),
             writer_busy_us: busy_us,
@@ -266,7 +272,11 @@ mod tests {
         assert!(lines.iter().any(|l| l["k"] == "span" && l["frame"] == f));
         let written = last["written"].as_u64().unwrap();
         let dropped = last["dropped"].as_u64().unwrap();
-        assert_eq!(written + dropped, 3 + (QUEUE_CAP * 3) as u64, "every record is either written or counted");
+        // Other tests in this process may emit spans while the run is active: compare with what the stream counted.
+        let emitted = last["emitted"].as_u64().unwrap();
+        assert!(emitted >= 3 + (QUEUE_CAP * 3) as u64);
+        assert_eq!(written + dropped, emitted, "every record is either written or counted");
+        assert!(dropped > 0, "the flood must overflow the queue");
         assert_eq!(lines.len() as u64, written + 2);
         assert_eq!(summary["dropped"].as_u64().unwrap(), dropped);
         let _ = std::fs::remove_dir_all(&dir);
