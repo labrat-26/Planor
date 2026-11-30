@@ -2247,6 +2247,22 @@ impl<B: WindowBackend> Engine<B> {
                 r.x, r.y, r.w, r.h
             ));
         }
+        if self.diag.enabled && drag_border.is_none() && self.last_drag_border.is_some() {
+            let why = self.drag.as_ref().map(|d| {
+                format!(
+                    "moved={} resizing={} cleared={} focused={} active_ok={}",
+                    d.moved,
+                    d.resizing,
+                    d.visuals_cleared,
+                    focused_id == Some(d.id),
+                    self.active == d.key.1
+                )
+            });
+            diag::trace(format!(
+                "DRAGBORDER off {}",
+                why.as_deref().unwrap_or("no drag")
+            ));
+        }
         self.last_drag_border = drag_border;
         if overlay_only {
             self.overlay_seq += 1;
