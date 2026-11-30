@@ -10,6 +10,7 @@ pub mod capture;
 pub mod config;
 pub mod events;
 pub mod image;
+pub mod pattern;
 pub mod pipe;
 pub mod prune;
 pub mod record;
