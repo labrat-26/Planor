@@ -71,17 +71,15 @@ impl EventRing {
                 .map(|(front_t, _)| t - *front_t > self.window_us && self.buf.len() > 32)
                 .unwrap_or(false)
         {
-            if let Some((old_t, old_ev)) = self.buf.pop_front() {
-                if old_ev.get("kind").and_then(|v| v.as_str()) == Some("os") {
-                    if self
-                        .last_os
-                        .as_ref()
-                        .map(|(lt, _)| *lt <= old_t)
-                        .unwrap_or(true)
-                    {
-                        self.last_os = Some((old_t, old_ev));
-                    }
-                }
+            if let Some((old_t, old_ev)) = self.buf.pop_front()
+                && old_ev.get("kind").and_then(|v| v.as_str()) == Some("os")
+                && self
+                    .last_os
+                    .as_ref()
+                    .map(|(lt, _)| *lt <= old_t)
+                    .unwrap_or(true)
+            {
+                self.last_os = Some((old_t, old_ev));
             }
         }
     }
@@ -94,10 +92,11 @@ impl EventRing {
             .any(|(t, v)| *t >= since_us && v.get("kind").and_then(|k| k.as_str()) == Some("os"));
         let mut pre_os: Option<(i64, &Value)> = self.last_os.as_ref().map(|(t, v)| (*t, v));
         for (t, v) in &self.buf {
-            if *t < since_us && v.get("kind").and_then(|k| k.as_str()) == Some("os") {
-                if pre_os.as_ref().map(|(pt, _)| *t >= *pt).unwrap_or(true) {
-                    pre_os = Some((*t, v));
-                }
+            if *t < since_us
+                && v.get("kind").and_then(|k| k.as_str()) == Some("os")
+                && pre_os.as_ref().map(|(pt, _)| *t >= *pt).unwrap_or(true)
+            {
+                pre_os = Some((*t, v));
             }
         }
         if let Some((_, os_ev)) = pre_os {
@@ -105,10 +104,9 @@ impl EventRing {
                 out.push(os_ev.clone());
             } else if let Some((first_t, _)) = self.buf.iter().find(|(t, v)| {
                 *t >= since_us && v.get("kind").and_then(|k| k.as_str()) == Some("os")
-            }) {
-                if *first_t > since_us + 100_000 {
-                    out.push(os_ev.clone());
-                }
+            }) && *first_t > since_us + 100_000
+            {
+                out.push(os_ev.clone());
             }
         }
         for (t, v) in &self.buf {
@@ -157,17 +155,17 @@ impl EventWriter {
                 now
             }
         };
-        if let Ok(mut guard) = self.ring.lock() {
-            if let Some(ring) = guard.as_mut() {
-                ring.push(t, event.clone());
-            }
+        if let Ok(mut guard) = self.ring.lock()
+            && let Some(ring) = guard.as_mut()
+        {
+            ring.push(t, event.clone());
         }
-        if let Ok(mut guard) = self.file.lock() {
-            if let Some(file) = guard.as_mut() {
-                let _ = serde_json::to_writer(&mut *file, &event);
-                let _ = file.write_all(b"\n");
-                let _ = file.flush();
-            }
+        if let Ok(mut guard) = self.file.lock()
+            && let Some(file) = guard.as_mut()
+        {
+            let _ = serde_json::to_writer(&mut *file, &event);
+            let _ = file.write_all(b"\n");
+            let _ = file.flush();
         }
     }
 
@@ -192,10 +190,10 @@ impl EventWriter {
     }
 
     pub fn close(&self) {
-        if let Ok(mut guard) = self.file.lock() {
-            if let Some(mut file) = guard.take() {
-                let _ = file.flush();
-            }
+        if let Ok(mut guard) = self.file.lock()
+            && let Some(mut file) = guard.take()
+        {
+            let _ = file.flush();
         }
     }
 }

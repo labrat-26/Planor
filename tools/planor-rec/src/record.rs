@@ -147,7 +147,7 @@ pub struct RecordArgs {
 
 static CONTROL_C: AtomicBool = AtomicBool::new(false);
 
-unsafe extern "system" fn ctrl_handler(_ctrl_type: u32) -> i32 {
+extern "system" fn ctrl_handler(_ctrl_type: u32) -> i32 {
     CONTROL_C.store(true, Ordering::SeqCst);
     1
 }
@@ -351,12 +351,12 @@ fn list_audio_devices(ffmpeg: &Path) -> Vec<String> {
         if !line.contains("(audio)") {
             continue;
         }
-        if let Some(start) = line.find('"') {
-            if let Some(end) = line[start + 1..].find('"') {
-                let name = &line[start + 1..start + 1 + end];
-                if !name.is_empty() && !devices.iter().any(|d| d == name) {
-                    devices.push(name.to_string());
-                }
+        if let Some(start) = line.find('"')
+            && let Some(end) = line[start + 1..].find('"')
+        {
+            let name = &line[start + 1..start + 1 + end];
+            if !name.is_empty() && !devices.iter().any(|d| d == name) {
+                devices.push(name.to_string());
             }
         }
     }
@@ -922,18 +922,18 @@ pub fn limit_reached(
     max_size_mb: Option<u64>,
     max_minutes: Option<f64>,
 ) -> Option<String> {
-    if let Some(minutes) = max_minutes {
-        if elapsed.as_secs_f64() >= minutes * 60.0 {
-            return Some(format!("--max-minutes {minutes} reached"));
-        }
+    if let Some(minutes) = max_minutes
+        && elapsed.as_secs_f64() >= minutes * 60.0
+    {
+        return Some(format!("--max-minutes {minutes} reached"));
     }
-    if let Some(mb) = max_size_mb {
-        if bytes >= mb.saturating_mul(1024 * 1024) {
-            return Some(format!(
-                "--max-size-mb {mb} reached ({:.1} MB written)",
-                bytes as f64 / 1_048_576.0
-            ));
-        }
+    if let Some(mb) = max_size_mb
+        && bytes >= mb.saturating_mul(1024 * 1024)
+    {
+        return Some(format!(
+            "--max-size-mb {mb} reached ({:.1} MB written)",
+            bytes as f64 / 1_048_576.0
+        ));
     }
     None
 }

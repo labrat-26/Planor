@@ -146,7 +146,7 @@ impl SyntheticSource {
         }
         // Planor backdrop color RGB(0, 0, 90) -> BGRA [90, 0, 0, 255].
         let bg = [90u8, 0, 0, 255];
-        for px in out.chunks_exact_mut(4) {
+        for px in out.as_chunks_mut::<4>().0 {
             px.copy_from_slice(&bg);
         }
         // Moving bright box (BGR [246, 130, 59, 255] ~ focus blue) for real motion/encoding load.
@@ -158,7 +158,7 @@ impl SyntheticSource {
         let fg = [246u8, 130, 59, 255];
         for y in y0..(y0 + box_h).min(h) {
             let row = &mut out[(y * w + x0) * 4..(y * w + (x0 + box_w).min(w)) * 4];
-            for px in row.chunks_exact_mut(4) {
+            for px in row.as_chunks_mut::<4>().0 {
                 px.copy_from_slice(&fg);
             }
         }
@@ -218,7 +218,7 @@ pub struct RingArgs {
 
 static RING_CTRL_C: AtomicBool = AtomicBool::new(false);
 
-unsafe extern "system" fn ring_ctrl_handler(_ctrl_type: u32) -> i32 {
+extern "system" fn ring_ctrl_handler(_ctrl_type: u32) -> i32 {
     RING_CTRL_C.store(true, Ordering::SeqCst);
     1
 }
@@ -474,10 +474,10 @@ pub fn select_segments(entries: &[SegmentEntry], seconds: u32, wrap: u32) -> Vec
         .filter(|s| s.end_sec > cutoff || (target_end - cutoff) < 0.25)
         .cloned()
         .collect();
-    if chosen.is_empty() {
-        if let Some(last) = safe.last() {
-            chosen.push(last.clone());
-        }
+    if chosen.is_empty()
+        && let Some(last) = safe.last()
+    {
+        chosen.push(last.clone());
     }
     chosen
 }
@@ -709,10 +709,10 @@ impl RingCoordinator {
             for entry in &selected {
                 let src = m.scratch.join(&entry.filename);
                 let dst = tmp.join(&entry.filename);
-                if let Ok(bytes) = copy_ts_aligned(&src, &dst) {
-                    if bytes >= SEGMENT_BYTES_PACKET as u64 {
-                        seg_paths.push(dst);
-                    }
+                if let Ok(bytes) = copy_ts_aligned(&src, &dst)
+                    && bytes >= SEGMENT_BYTES_PACKET as u64
+                {
+                    seg_paths.push(dst);
                 }
             }
 

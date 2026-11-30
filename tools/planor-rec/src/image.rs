@@ -23,7 +23,7 @@ impl Image {
     /// Solid-colour frame, useful for tests (and as the "no frame yet" placeholder).
     pub fn solid(w: i32, h: i32, rgb: [u8; 3]) -> Self {
         let mut bgra = vec![0u8; (w * h * 4) as usize];
-        for px in bgra.chunks_exact_mut(4) {
+        for px in bgra.as_chunks_mut::<4>().0 {
             px[0] = rgb[2];
             px[1] = rgb[1];
             px[2] = rgb[0];
@@ -549,10 +549,10 @@ fn classify_side(
                     Some((scan_lo + b as i32, (b - a) as i32, far))
                 }
             };
-            if let Some(entry) = entry {
-                if (entry.0 - target).abs() <= search {
-                    entries.push(entry);
-                }
+            if let Some(entry) = entry
+                && (entry.0 - target).abs() <= search
+            {
+                entries.push(entry);
             }
         }
         rows += 1;
@@ -1562,7 +1562,7 @@ pub fn write_png(path: &std::path::Path, img: &Image) -> std::io::Result<()> {
     }
     let file = std::fs::File::create(path)?;
     let mut rgb = Vec::with_capacity((img.w.max(0) * img.h.max(0) * 3) as usize);
-    for px in img.bgra.chunks_exact(4) {
+    for px in img.bgra.as_chunks::<4>().0 {
         rgb.extend_from_slice(&[px[2], px[1], px[0]]);
     }
     let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), img.w as u32, img.h as u32);
