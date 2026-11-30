@@ -9031,8 +9031,8 @@ fn axis_lock_does_not_apply_over_the_windows_own_group() {
         );
         let horizontal = st.area.horizontal();
         let along = if horizontal { (6., 0.) } else { (0., 6.) };
-        let across = if horizontal { (0., 2.) } else { (2., 0.) };
-        // Start along the strip, then move across it a little (below the release threshold).
+        let across = if horizontal { (0., 8.) } else { (8., 0.) };
+        // Start along the strip, then push across it deliberately: that switches the track (a drift would not).
         let (mut x, mut y) = (500., 500.);
         h.engine.event(Event::Contacts(four(x, y)));
         for _ in 0..4 {
@@ -11734,4 +11734,76 @@ fn resting_250ms_on_the_strip_opens_a_gap_and_leaving_closes_it() {
     h.desktop.0.lock().unwrap().keys_down.remove(&0x01);
     drop_now(&mut h, 103);
     h.stop_clean();
+}
+
+#[test]
+fn outer_edge_of_the_last_column_resizes_on_both_orientations() {
+    for (mon, ids) in [("MON0", [101, 102, 103]), ("MON2", [301, 302, 303])] {
+        let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+        to_start(&mut h, mon);
+        let last = ids[2];
+        h.engine.event(Event::Window(EVENT_SYSTEM_FOREGROUND, last));
+        h.settle();
+        let r = h.rect(last);
+        let horizontal = mon == "MON0";
+        let (new, cur) = if horizontal {
+            (Rect { w: r.w - 100, ..r }, (r.x + r.w - 100, r.y + r.h / 2))
+        } else {
+            (Rect { h: r.h - 100, ..r }, (r.x + r.w / 2, r.y + r.h - 100))
+        };
+        mouse_resize(&mut h, last, new, cur);
+        let after = h.rect(last);
+        let (a, b) = if horizontal {
+            (after.w, r.w)
+        } else {
+            (after.h, r.h)
+        };
+        eprintln!("{mon}: before {r:?} after {after:?}");
+        assert_ne!(
+            a, b,
+            "{mon}: outer edge resize of the last column was dropped"
+        );
+    }
+}
+
+#[test]
+fn inside_the_group_column_the_carry_follows_one_track() {
+    for (mon, id, along, across) in [
+        ("MON0", 101, (4., 0.), (0., 2.)),
+        ("MON2", 301, (0., 4.), (2., 0.)),
+    ] {
+        let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+        make_group(&mut h, mon, &[id, id + 1]);
+        let f = h.engine.backend.frame(id).unwrap();
+        h.desktop.0.lock().unwrap().cursor = (f.x + f.w / 2, f.y + f.h / 2);
+        let horizontal = mon == "MON0";
+        let cross_of = |c: (f64, f64)| if horizontal { c.1 } else { c.0 };
+        let (mut x, mut y) = (500., 500.);
+        h.engine.event(Event::Contacts(four(x, y)));
+        // The first travel is along the strip: that picks the track.
+        for _ in 0..4 {
+            x += along.0;
+            y += along.1;
+            h.engine.event(Event::Contacts(four(x, y)));
+        }
+        let p = h.engine.pad.as_ref().expect("carrying");
+        assert!(
+            cursor_in_own_group(&h, &(1, mon.to_string()), p),
+            "{mon}: still over the column"
+        );
+        let c0 = cross_of(p.cursor);
+        for _ in 0..3 {
+            x += across.0;
+            y += across.1;
+            h.engine.event(Event::Contacts(four(x, y)));
+        }
+        let p = h.engine.pad.as_ref().expect("carrying");
+        assert_eq!(
+            cross_of(p.cursor),
+            c0,
+            "{mon}: a drifting finger does not leave the chosen track"
+        );
+        h.engine.event(Event::Contacts(vec![]));
+        h.settle();
+    }
 }

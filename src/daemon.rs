@@ -419,6 +419,11 @@ pub(crate) struct PadDrag {
     pub line: f64,
     /// Strip the window was picked up from (its area bounds the lock; its group column is never locked).
     pub home: Option<Key>,
+    /// Over the window's own group column the carry follows one track too: the first move past the dead zone picks
+    /// the group axis (across the strip) or the strip axis, and the other one is held until the cursor leaves the
+    /// column. `col_axis` is `Some(true)` for horizontal motion; `col_accum` collects the raw deltas that decide.
+    pub col_axis: Option<bool>,
+    pub col_accum: (f64, f64),
 }
 pub(crate) struct Engine<B: WindowBackend> {
     pub backend: B,
@@ -2999,6 +3004,8 @@ impl<B: WindowBackend> Engine<B> {
                 cx as f64
             },
             home,
+            col_axis: None,
+            col_accum: (0., 0.),
         });
     }
     fn pad_move(&mut self, dx: f64, dy: f64) {
@@ -3048,6 +3055,47 @@ impl<B: WindowBackend> Engine<B> {
             } else {
                 dx = 0.;
             }
+        }
+        // Inside the own group column the same track rule applies, with the track picked by the first move.
+        if p.lock.is_some() && in_column {
+            let axis = match p.col_axis {
+                Some(a) => {
+                    // Drift off the track is held; a deliberate push across it (perp threshold) switches tracks.
+                    let (on, off) = if a {
+                        (raw_dx, raw_dy)
+                    } else {
+                        (raw_dy, raw_dx)
+                    };
+                    if on.abs() >= off.abs() {
+                        p.col_accum = (0., 0.);
+                    }
+                    p.col_accum.0 += off;
+                    if p.col_accum.0.abs() >= perp_thresh {
+                        p.col_accum = (0., 0.);
+                        Some(!a)
+                    } else {
+                        Some(a)
+                    }
+                }
+                None => {
+                    p.col_accum.0 += raw_dx;
+                    p.col_accum.1 += raw_dy;
+                    (p.col_accum.0.hypot(p.col_accum.1) >= self.hot.axis_lock_deadzone)
+                        .then(|| p.col_accum.0.abs() >= p.col_accum.1.abs())
+                }
+            };
+            p.col_axis = axis;
+            match axis {
+                Some(true) => dy = 0.,
+                Some(false) => dx = 0.,
+                None => {
+                    dx = 0.;
+                    dy = 0.;
+                }
+            }
+        } else {
+            p.col_axis = None;
+            p.col_accum = (0., 0.);
         }
         let now = Instant::now();
         let dt = now.duration_since(p.seen).as_secs_f64().clamp(0.008, 0.1);
