@@ -222,15 +222,15 @@ fn group_is_a_deck_of_equal_windows_with_peeking_neighbours_in_landscape() {
     );
     assert_eq!(
         (rect_of(&two, 1).y + rect_of(&two, 1).h, rect_of(&two, 1).h),
-        (28, 600 - 28),
-        "the pair's other member is full size, ending at the peek line above"
+        (28 - pair.gap, 600 - 28),
+        "the pair's other member is full size, ending one gap above the peek line"
     );
     pair.select(1);
     let first = pair.rects(28);
     assert_eq!(
         (rect_of(&first, 1).y, rect_of(&first, 2).y),
-        (0, 600 - 28),
-        "first member active: the second peeks below"
+        (0, 600 - 28 + 6),
+        "first member active: the second starts one gap below the peek line"
     );
     let three = group_of_three(area).rects(28);
     let active = rect_of(&three, 3);
@@ -244,13 +244,13 @@ fn group_is_a_deck_of_equal_windows_with_peeking_neighbours_in_landscape() {
     let next = rect_of(&three, 1);
     assert_eq!(
         (prev.y + prev.h, prev.h),
-        (28, active.h),
-        "previous member ends where the active one starts, same size"
+        (28 - 6, active.h),
+        "previous member ends one gap above the active one, same size"
     );
     assert_eq!(
         (next.y, next.h),
-        (28 + active.h, active.h),
-        "next member starts where the active one ends, same size"
+        (28 + active.h + 6, active.h),
+        "next member starts one gap below the active one, same size"
     );
     let mut four = group_of_three(area);
     four.insert(4, 1);
@@ -264,13 +264,13 @@ fn group_is_a_deck_of_equal_windows_with_peeking_neighbours_in_landscape() {
     // The visible part of a neighbour is exactly the peek: its rectangle clipped to the column.
     assert_eq!(
         600 - next.y,
-        28,
-        "28 px of the next member show below the active one"
+        28 - 6,
+        "the peek less one gap of the next member shows below the active one"
     );
     assert_eq!(
         prev.y + prev.h,
-        28,
-        "28 px of the previous member show above it"
+        28 - 6,
+        "the peek less one gap of the previous member shows above it"
     );
 }
 #[test]
@@ -292,13 +292,13 @@ fn group_is_a_deck_sideways_in_portrait() {
     let (prev, next) = (rect_of(&three, 2), rect_of(&three, 1));
     assert_eq!(
         prev.x + prev.w,
-        28,
-        "previous member ends where the active one starts"
+        28 - 6,
+        "previous member ends one gap before the active one"
     );
     assert_eq!(
         next.x,
-        28 + active.w,
-        "next member starts where the active one ends"
+        28 + active.w + 6,
+        "next member starts one gap after the active one"
     );
     assert_eq!(
         (prev.w, next.w),
@@ -1436,9 +1436,9 @@ fn a_member_sliding_out_stays_drawn_until_it_has_left() {
     let rs = s.rects(96);
     let (first, second) = (rect_of(&rs, 1), rect_of(&rs, 2));
     assert_eq!(
-        first.y + first.h,
+        first.y + first.h + 6,
         second.y,
-        "first member ends where the active second one starts"
+        "first member ends one gap above the active second one"
     );
     assert_eq!(
         second.y, 96,

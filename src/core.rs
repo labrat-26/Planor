@@ -539,6 +539,8 @@ impl Strip {
                 0
             };
             let size = depth - peek - if both { peek } else { 0 };
+            // Deck members are separated by the strip gap, like columns are: the peek shows `peek - gap` pixels.
+            let pitch = size as f64 + self.gap.clamp(0, peek) as f64;
             let before = if both {
                 peek as f64
             } else if n == 2 {
@@ -548,7 +550,7 @@ impl Strip {
             };
             for (j, &id) in c.members.iter().enumerate() {
                 let r = if n > 1 { c.relative(j) } else { 0. };
-                let cross = before + r * size as f64;
+                let cross = before + r * pitch;
                 out.push((
                     id,
                     self.area
