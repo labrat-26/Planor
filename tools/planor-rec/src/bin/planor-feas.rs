@@ -225,7 +225,7 @@ fn drive(stop: &AtomicBool) {
     };
     let mut i = 0u32;
     while !stop.load(Ordering::Relaxed) {
-        tap(if (i / 3) % 2 == 0 { 0x27 } else { 0x25 });
+        tap(if (i / 3).is_multiple_of(2) { 0x27 } else { 0x25 });
         i += 1;
         std::thread::sleep(Duration::from_millis(300));
     }
