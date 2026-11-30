@@ -39,6 +39,8 @@ pub struct Note {
 pub struct Trace {
     pub expectations: Vec<Expectation>,
     pub notes: Vec<Note>,
+    /// Times of `DRAG phase` lines (a drag with a drop cue / the held window's drag border is on screen).
+    pub drags: Vec<i64>,
     pub lines: usize,
 }
 
@@ -198,6 +200,7 @@ pub fn parse(text: &str, qpc_start_us: i64, utc_start_unix_ms: i64) -> Trace {
                     });
                 }
             }
+            "DRAG" if body.starts_with("phase ") => trace.drags.push(t_us),
             "NOTE" | "MARK" => trace.notes.push(Note {
                 t_us,
                 text: body.to_string(),
@@ -207,6 +210,7 @@ pub fn parse(text: &str, qpc_start_us: i64, utc_start_unix_ms: i64) -> Trace {
     }
     trace.expectations.sort_by_key(|e| e.t_us);
     trace.notes.sort_by_key(|n| n.t_us);
+    trace.drags.sort_unstable();
     trace
 }
 
