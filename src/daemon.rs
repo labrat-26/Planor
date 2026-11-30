@@ -456,6 +456,7 @@ pub(crate) struct Engine<B: WindowBackend> {
     pub last_holes_arc: Arc<[Rect]>,
     pub last_tile_geometry: Vec<(isize, Rect, String, bool, bool, bool, bool, Rect)>,
     pub last_cue: Option<crate::cue::GestureCue>,
+    last_drag_border: Option<(Rect, u32)>,
     pub drag_gen: u64,
     pub topology_gen: u64,
     pub overlay_seq: u64,
@@ -556,6 +557,7 @@ impl<B: WindowBackend> Engine<B> {
             last_holes_arc: Arc::from([]),
             last_tile_geometry: vec![],
             last_cue: None,
+            last_drag_border: None,
             drag_gen: 0,
             topology_gen: 0,
             overlay_seq: 0,
@@ -2232,6 +2234,17 @@ impl<B: WindowBackend> Engine<B> {
             && !self.quick
             && !self.last_tile_geometry.is_empty()
             && self.last_tile_geometry == geom;
+        // Every border position the overlay is asked to paint, including overlay-only refreshes.
+        if self.diag.enabled
+            && let Some((r, color)) = &drag_border
+            && self.last_drag_border != Some((*r, *color))
+        {
+            diag::trace(format!(
+                "DRAGBORDER rect={},{},{},{} rgb={color:06X}",
+                r.x, r.y, r.w, r.h
+            ));
+        }
+        self.last_drag_border = drag_border;
         if overlay_only {
             self.overlay_seq += 1;
             let colors = tiles.iter().map(|t| (t.id, t.color)).collect();
@@ -2292,12 +2305,6 @@ impl<B: WindowBackend> Engine<B> {
                         .unwrap_or_else(|| "-".into()),
                     sr.map(|r| format!("{},{},{},{}", r.x, r.y, r.w, r.h))
                         .unwrap_or_else(|| "-".into()),
-                ));
-            }
-            if let Some((r, color)) = &drag_border {
-                diag::trace(format!(
-                    "DRAGBORDER rect={},{},{},{} rgb={color:06X}",
-                    r.x, r.y, r.w, r.h
                 ));
             }
             let animate_ms = duration;
@@ -5094,6 +5101,7 @@ pub fn run() -> Result<()> {
         last_holes_arc: Arc::from([]),
         last_tile_geometry: vec![],
         last_cue: None,
+        last_drag_border: None,
         drag_gen: 0,
         topology_gen: 0,
         overlay_seq: 0,
