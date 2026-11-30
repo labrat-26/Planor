@@ -1849,7 +1849,49 @@ impl<B: WindowBackend> Engine<B> {
                 // The arrows point where the window will go: that is the side a drop lands on (last when they point
                 // down / right, first otherwise), frozen on arrival like the arrows.
                 d.drop_after = d.cue_first_end;
+                // Group mode: live pictures of the group's members with the incoming window at its slot.
+                let mut previews = Vec::new();
+                if let DragPhase::MiddleGroup {
+                    target: gt,
+                    direction,
+                } = d.phase
+                    && let Some(st) = dest_strip.locate(gt).map(|(c, _)| &dest_strip.columns[c])
+                {
+                    let held = d.id;
+                    let members: Vec<isize> =
+                        st.members.iter().copied().filter(|m| *m != held).collect();
+                    let slot = d.group_member.unwrap_or(gt);
+                    let above = if direction != 0 {
+                        direction < 0
+                    } else {
+                        !d.drop_after
+                    };
+                    let at = members.iter().position(|m| *m == slot).unwrap_or(0);
+                    let cookie = |id: isize| self.journal.entries.get(&id).map_or(0, |e| e.cookie);
+                    for (i, m) in members.iter().enumerate() {
+                        if i == at && above {
+                            previews.push(crate::cue::CuePreview {
+                                id: held,
+                                cookie: cookie(held),
+                                incoming: true,
+                            });
+                        }
+                        previews.push(crate::cue::CuePreview {
+                            id: *m,
+                            cookie: cookie(*m),
+                            incoming: false,
+                        });
+                        if i == at && !above {
+                            previews.push(crate::cue::CuePreview {
+                                id: held,
+                                cookie: cookie(held),
+                                incoming: true,
+                            });
+                        }
+                    }
+                }
                 cue = Some(crate::cue::GestureCue {
+                    previews,
                     monitor: dest_key.1.clone(),
                     monitor_area: dest_strip.area,
                     held_rect: _held_rect,

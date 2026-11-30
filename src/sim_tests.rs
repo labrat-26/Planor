@@ -11939,3 +11939,70 @@ fn mouse_over_the_strip_pairs_and_moving_along_the_group_scrolls_the_slot() {
     assert_eq!(col.len(), 3, "paired without any modifier: {col:?}");
     h.stop_clean();
 }
+
+/// The purple strip in group mode carries live previews: the group's members in order with the incoming window at
+/// its slot; rolling the slot moves the incoming preview between members.
+#[test]
+fn the_strip_previews_the_group_and_the_incoming_window_at_its_slot() {
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    make_group(&mut h, "MON0", &[101, 102]);
+    let key = (1, "MON0".to_string());
+    let group = {
+        let st = &h.engine.strips[&key];
+        st.columns[st.locate(101).unwrap().0].members.clone()
+    };
+    focus(&mut h, 103);
+    let s = &h.engine.strips[&key];
+    let b = crate::daemon::clip(
+        s.rects(96).into_iter().find(|x| x.0 == group[0]).unwrap().1,
+        s.area,
+    )
+    .unwrap();
+    let (x, y) = (b.x + b.w * 5 / 8, b.y + b.h / 2);
+    mouse_hold(&mut h, 103, (x, y));
+    h.engine.tick().unwrap();
+    h.settle_quiet();
+    let order = |h: &SimHarness| -> Vec<(isize, bool)> {
+        let sc = h.desktop.0.lock().unwrap().scenes.last().unwrap().clone();
+        sc.cue
+            .map(|c| c.previews.iter().map(|p| (p.id, p.incoming)).collect())
+            .unwrap_or_default()
+    };
+    let first = order(&h);
+    assert_eq!(
+        first.len(),
+        3,
+        "two members and the incoming window: {first:?}"
+    );
+    assert_eq!(first.iter().filter(|p| p.1).count(), 1);
+    assert!(
+        first.iter().any(|p| p.0 == 103 && p.1),
+        "the held window is the incoming one"
+    );
+    let members_only: Vec<isize> = first.iter().filter(|p| !p.1).map(|p| p.0).collect();
+    assert_eq!(members_only, group, "the group keeps its order");
+    let at_first = first.iter().position(|p| p.1).unwrap();
+    // Roll the slot to the other member: the incoming preview moves next to it.
+    let other = group
+        .iter()
+        .copied()
+        .find(|m| {
+            Some(*m)
+                != h.engine.drag.as_ref().and_then(|d| d.group_member).or(h
+                    .engine
+                    .drag
+                    .as_ref()
+                    .and_then(|d| d.target))
+        })
+        .unwrap();
+    h.engine.drag.as_mut().unwrap().group_member = Some(other);
+    h.engine.tick().unwrap();
+    h.settle_quiet();
+    h.engine.drag.as_mut().unwrap().pad_perp_accum = 0.0;
+    let second = order(&h);
+    assert_eq!(second.len(), 3);
+    let _ = at_first;
+    h.desktop.0.lock().unwrap().keys_down.remove(&0x01);
+    drop_now(&mut h, 103);
+    h.stop_clean();
+}

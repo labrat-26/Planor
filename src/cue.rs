@@ -41,9 +41,19 @@ pub enum CueKind {
     DropBox { rgb: u32 },
 }
 
+/// One live picture inside the drop strip: a member of the target's group, or the incoming window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CuePreview {
+    pub id: isize,
+    pub cookie: usize,
+    pub incoming: bool,
+}
+
 /// Non-interactive animated SVG guidance cue placed on one monitor's overlay.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GestureCue {
+    /// Drop strip only: the group's members in order with the incoming window at its slot, drawn as live pictures.
+    pub previews: Vec<CuePreview>,
     pub monitor: String,
     pub monitor_area: Rect,
     pub held_rect: Rect,
@@ -326,6 +336,54 @@ pub fn place_cue_rect(cue: &GestureCue, holes: &[Rect], dpi: f32) -> Rect {
 }
 
 /// Evaluate the animated SVG cue at `phase_ms` into concrete vector primitives.
+/// The drop strip's rectangle (desktop coordinates): the middle half of the target.
+pub fn drop_box_rect(cue: &GestureCue, dpi: f32) -> Rect {
+    let dpi = dpi.clamp(0.5, 4.0);
+    let t = cue.target_rect.unwrap_or(cue.monitor_area);
+    let inset = (4.0 * dpi).round() as i32;
+    let landscape = cue.monitor_area.w >= cue.monitor_area.h;
+    let (w, h) = if landscape {
+        ((t.w / 2 - 2 * inset).max(1), (t.h - 2 * inset).max(1))
+    } else {
+        ((t.w - 2 * inset).max(1), (t.h / 2 - 2 * inset).max(1))
+    };
+    Rect {
+        x: t.x + (t.w - w) / 2,
+        y: t.y + (t.h - h) / 2,
+        w,
+        h,
+    }
+}
+
+/// `n` equal cells inside a strip of `w` x `h` (origin 0,0), stacked along the strip axis: top to bottom on a
+/// landscape monitor, left to right on portrait.
+pub fn strip_cells(w: i32, h: i32, n: usize, landscape: bool, dpi: f32) -> Vec<Rect> {
+    let n = n.max(1) as i32;
+    let pad = (8.0 * dpi.clamp(0.5, 4.0)).round() as i32;
+    let gap = pad / 2;
+    (0..n)
+        .map(|i| {
+            if landscape {
+                let ch = ((h - 2 * pad - gap * (n - 1)) / n).max(1);
+                Rect {
+                    x: pad,
+                    y: pad + i * (ch + gap),
+                    w: (w - 2 * pad).max(1),
+                    h: ch,
+                }
+            } else {
+                let cw = ((w - 2 * pad - gap * (n - 1)) / n).max(1);
+                Rect {
+                    x: pad + i * (cw + gap),
+                    y: pad,
+                    w: cw,
+                    h: (h - 2 * pad).max(1),
+                }
+            }
+        })
+        .collect()
+}
+
 pub fn evaluate_cue(
     cue: &GestureCue,
     phase_ms: u64,
@@ -353,6 +411,51 @@ pub fn evaluate_cue(
             w,
             h,
         };
+        if !cue.previews.is_empty() {
+            // The strip holds live pictures of the group and the incoming window (drawn by the renderer in the
+            // cells below); the incoming cell is outlined bright, the others faintly.
+            let cells = strip_cells(w, h, cue.previews.len(), landscape, dpi);
+            let mut elements = vec![SvgElem::RoundedRect {
+                x: 0.0,
+                y: 0.0,
+                w: w as f32,
+                h: h as f32,
+                rx: 8.0 * dpi,
+                fill: Some((rgb, 0.35)),
+                stroke: Some((rgb, 1.0, (3.0 * dpi).max(2.0))),
+            }];
+            for (pv, c) in cue.previews.iter().zip(&cells) {
+                elements.push(SvgElem::RoundedRect {
+                    x: c.x as f32,
+                    y: c.y as f32,
+                    w: c.w as f32,
+                    h: c.h as f32,
+                    rx: 5.0 * dpi,
+                    fill: None,
+                    stroke: Some((
+                        0xFFFFFF,
+                        if pv.incoming { 1.0 } else { 0.3 },
+                        if pv.incoming {
+                            (3.0 * dpi).max(2.0)
+                        } else {
+                            dpi.max(1.0)
+                        },
+                    )),
+                });
+            }
+            return SvgScene {
+                rect,
+                dpi,
+                horizontal: cue.horizontal,
+                input: cue.input,
+                kind: cue.kind,
+                slide_offset: (0.0, 0.0),
+                arrow_vector: (0.0, 0.0),
+                key_label: None,
+                committed: false,
+                elements,
+            };
+        }
         // A Windows-style window (not maximised) starts in the middle of the zone and slides one way only:
         // toward the half the pointer is in (`first_toward_end` is frozen when the cue appears), then the loop
         // restarts from the middle. Three chevrons like runway lights show the direction and light up in turn.
@@ -1145,6 +1248,7 @@ mod tests {
             }
         };
         GestureCue {
+            previews: Vec::new(),
             monitor: "MON0".into(),
             monitor_area,
             held_rect: Rect {
@@ -1326,5 +1430,37 @@ mod tests {
         assert_ne!(dark_pal.ink, light_pal.ink);
         assert_eq!(dark_pal.accent, 0x332211);
         assert_eq!(light_pal.accent, 0x665544);
+    }
+}
+
+#[cfg(test)]
+mod strip_tests {
+    use super::*;
+    #[test]
+    fn strip_cells_stack_along_the_axis_inside_the_strip() {
+        for landscape in [true, false] {
+            let (w, h) = if landscape { (400, 900) } else { (900, 400) };
+            let cells = strip_cells(w, h, 3, landscape, 1.0);
+            assert_eq!(cells.len(), 3);
+            for c in &cells {
+                assert!(
+                    c.x >= 0 && c.y >= 0 && c.x + c.w <= w && c.y + c.h <= h,
+                    "{c:?} inside"
+                );
+            }
+            for pair in cells.windows(2) {
+                if landscape {
+                    assert!(
+                        pair[1].y >= pair[0].y + pair[0].h,
+                        "top to bottom, no overlap"
+                    );
+                } else {
+                    assert!(
+                        pair[1].x >= pair[0].x + pair[0].w,
+                        "left to right, no overlap"
+                    );
+                }
+            }
+        }
     }
 }

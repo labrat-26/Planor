@@ -1507,3 +1507,64 @@ fn drop_over_the_strip_pairs_without_a_modifier() {
     );
     d.stop();
 }
+
+/// Owner: the purple strip shows live previews of the target (group) and of the incoming window. While hovering,
+/// both windows' exact colours must appear inside the strip's area.
+#[test]
+#[ignore]
+fn the_strip_shows_live_previews_of_the_target_and_the_incoming_window() {
+    aware();
+    let ws: Vec<Sentinel> = (0..2).map(|i| Sentinel::new(i, 0)).collect();
+    let cap = Capture::open(0).expect("desktop duplication for the strip preview check");
+    let mut d = Daemon::new("s4-strip-preview");
+    let mut m = Mouse::begin();
+    d.start();
+    assert!(
+        wait_settled(&d, 1, Duration::from_millis(2500)),
+        "drag daemon did not settle within 2.5 s"
+    );
+    thread::sleep(Duration::from_millis(120));
+    let from = grab_raised(&ws[1]).unwrap_or_else(|| {
+        panic!(
+            "window 1 has no on-screen caption to grab; {}",
+            describe(&ws)
+        )
+    });
+    let tile = vis(&ws[0]);
+    let strip = [
+        tile[0] + (tile[2] - tile[0]) / 4,
+        tile[1],
+        tile[0] + (tile[2] - tile[0]) * 3 / 4,
+        tile[3],
+    ];
+    let to = centre(tile);
+    let rgb = |i: usize| {
+        let c = sentinel_rgb(i);
+        (c[0] as u32) << 16 | (c[1] as u32) << 8 | c[2] as u32
+    };
+    m.down(from);
+    m.glide(from, to);
+    let (mut target_px, mut incoming_px) = (0usize, 0usize);
+    for i in 0..16u64 {
+        let dx: i32 = if i % 2 == 0 { 2 } else { -2 };
+        m.put((to.0 + dx, to.1));
+        thread::sleep(Duration::from_millis(50));
+        if i >= 6 {
+            target_px = target_px.max(count_rgb_in(&cap, rgb(0), strip));
+            incoming_px = incoming_px.max(count_rgb_in(&cap, rgb(1), strip));
+        }
+    }
+    m.up();
+    thread::sleep(SETTLE);
+    assert!(
+        target_px > 500,
+        "the target's live preview must show inside the strip ({target_px} px of its colour); {}",
+        describe(&ws)
+    );
+    assert!(
+        incoming_px > 500,
+        "the incoming window's live preview must show inside the strip ({incoming_px} px of its colour); {}",
+        describe(&ws)
+    );
+    d.stop();
+}

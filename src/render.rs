@@ -575,6 +575,8 @@ pub(crate) fn border_line(drawn: Rect, color: u32, bound: Rect, host: Rect) -> B
 }
 #[derive(Clone, Debug)]
 struct CueDraw {
+    /// Live pictures for the drop strip cells: (destination in host pixels, source rect, picture).
+    pictures: Vec<(Rect, Rect, ID2D1Bitmap1)>,
     cue: crate::cue::GestureCue,
     host_origin: (i32, i32),
     world_holes: Vec<Rect>,
@@ -1050,6 +1052,27 @@ impl Surface {
                                 }
                             }
                         }
+                    }
+                    for (dst, src, bitmap) in &cd.pictures {
+                        let x = (dst.x + off.x) as f32;
+                        let y = (dst.y + off.y) as f32;
+                        rt.DrawBitmap(
+                            bitmap,
+                            Some(&D2D_RECT_F {
+                                left: x,
+                                top: y,
+                                right: x + dst.w as f32,
+                                bottom: y + dst.h as f32,
+                            }),
+                            1.,
+                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                            Some(&D2D_RECT_F {
+                                left: src.x as f32,
+                                top: src.y as f32,
+                                right: (src.x + src.w) as f32,
+                                bottom: (src.y + src.h) as f32,
+                            }),
+                        )
                     }
                     // Unmanaged windows, system flyouts and PiP always stay above the zone: punch their holes again
                     // after it. The dragged window's own hole is the one that matches the cue's held rect best; it is
@@ -2595,10 +2618,16 @@ impl RenderState {
             self.hosts
                 .retain(|k, h| s.monitors.iter().any(|(n, _, b)| n == k && b == &h.b));
             for (name, host) in &mut self.hosts {
+                let previewed = |id: isize, c: usize| {
+                    s.cue.as_ref().is_some_and(|q| {
+                        &q.monitor == name && q.previews.iter().any(|p| p.id == id && p.cookie == c)
+                    })
+                };
                 host.pictures.retain(|&(id, c), _| {
-                    s.tiles
-                        .iter()
-                        .any(|t| t.id == id && t.cookie == c && &t.monitor == name)
+                    previewed(id, c)
+                        || s.tiles
+                            .iter()
+                            .any(|t| t.id == id && t.cookie == c && &t.monitor == name)
                 });
                 host.failed_sources.retain(|&(id, c), _| {
                     s.tiles
@@ -2644,6 +2673,32 @@ impl RenderState {
                     host.pending_sources.insert(key);
                     let _ = self.source_tx.send((
                         tile.monitor.clone(),
+                        host.generation,
+                        key,
+                        SendDevice(surface.gpu.clone()),
+                    ));
+                }
+            }
+        }
+        if let Some(q) = s.cue.as_ref() {
+            for pv in &q.previews {
+                let Some(host) = self.hosts.get_mut(&q.monitor) else {
+                    continue;
+                };
+                let key = (pv.id, pv.cookie);
+                if host.pictures.contains_key(&key)
+                    || host.pending_sources.contains(&key)
+                    || host
+                        .failed_sources
+                        .get(&key)
+                        .is_some_and(|at| at.elapsed() < Duration::from_secs(5))
+                {
+                    continue;
+                }
+                if let Some(surface) = host.surface.as_ref() {
+                    host.pending_sources.insert(key);
+                    let _ = self.source_tx.send((
+                        q.monitor.clone(),
                         host.generation,
                         key,
                         SendDevice(surface.gpu.clone()),
@@ -3118,6 +3173,7 @@ impl RenderState {
                 scratch.cue = s.cue.as_ref().filter(|c| &c.monitor == name).map(|c| {
                     let phase_ms = c.started_at.elapsed().as_millis() as u64;
                     CueDraw {
+                        pictures: Vec::new(),
                         cue: c.clone(),
                         host_origin: (host.b.x, host.b.y),
                         world_holes: scratch.mine.clone(),
@@ -3127,6 +3183,63 @@ impl RenderState {
                         phase_bucket: phase_ms,
                     }
                 });
+                if let Some(cd) = scratch.cue.as_mut()
+                    && !cd.cue.previews.is_empty()
+                    && let Some(surface) = host.surface.as_ref()
+                {
+                    let dpi = GetDpiForWindow(host.h) as f32 / 96.;
+                    let strip = crate::cue::drop_box_rect(&cd.cue, dpi);
+                    let landscape = cd.cue.monitor_area.w >= cd.cue.monitor_area.h;
+                    let cells = crate::cue::strip_cells(
+                        strip.w,
+                        strip.h,
+                        cd.cue.previews.len(),
+                        landscape,
+                        dpi,
+                    );
+                    for (pv, cell) in cd.cue.previews.iter().zip(cells) {
+                        let Some(source) = host.pictures.get_mut(&(pv.id, pv.cookie)) else {
+                            continue;
+                        };
+                        let r = if source.bitmap.is_some() {
+                            source.update_live(surface).map(|_| ())
+                        } else {
+                            source.update(surface, 0)
+                        };
+                        if let Err(e) = r
+                            && (is_device_lost_hr(e.code().0)
+                                || surface.gpu.GetDeviceRemovedReason().is_err())
+                        {
+                            source_device_lost = Some(surface.device_gen);
+                        }
+                        let Some(bm) = &source.bitmap else { continue };
+                        let px = bm.GetPixelSize();
+                        let (sw, sh) = (px.width as f32, px.height as f32);
+                        if sw < 1. || sh < 1. {
+                            continue;
+                        }
+                        let inset = (4.0 * dpi) as i32;
+                        let (cw, ch) = (
+                            (cell.w - 2 * inset).max(1) as f32,
+                            (cell.h - 2 * inset).max(1) as f32,
+                        );
+                        let k = (cw / sw).min(ch / sh);
+                        let (dw, dh) = ((sw * k) as i32, (sh * k) as i32);
+                        let dst = Rect {
+                            x: strip.x - host.b.x + cell.x + inset + (cw as i32 - dw) / 2,
+                            y: strip.y - host.b.y + cell.y + inset + (ch as i32 - dh) / 2,
+                            w: dw.max(1),
+                            h: dh.max(1),
+                        };
+                        let src = Rect {
+                            x: 0,
+                            y: 0,
+                            w: px.width as i32,
+                            h: px.height as i32,
+                        };
+                        cd.pictures.push((dst, src, bm.clone()));
+                    }
+                }
                 if let Some(dead_gen) = source_device_lost {
                     reset_shared_devices_if_generation(dead_gen);
                     invalidated_device_gen = Some(dead_gen);
@@ -5731,6 +5844,7 @@ mod tests {
             radius: 8.0,
             holes: std::sync::Arc::from([]),
             cue: Some(crate::cue::GestureCue {
+                previews: Vec::new(),
                 monitor: "MON0".into(),
                 monitor_area: Rect {
                     x: 0,
