@@ -5,8 +5,7 @@
 .EXAMPLE
   .\scripts\digest.ps1                          # latest verify results (build\verify\latest.md)
   .\scripts\digest.ps1 -Verify <verify/watch dir> # verify.json or watch.json summary (<= 20 lines)
-  .\scripts\digest.ps1 -Rec <recording dir>     # planor-rec report (report.json, or verify/watch fallback)
-  .\scripts\digest.ps1 -Trace <trace.log>       # daemon trace: latencies, STALL/SLOW lines, notes
+  .\scripts\digest.ps1 -Trace <obs.jsonl>       # obs stream or trace: latencies, STALL/SLOW lines, notes
   .\scripts\digest.ps1 -Log <cargo test log>    # one test log: failing assertion & context
   .\scripts\digest.ps1 -Perf [perf.json]        # perf report budgets, OS counters & top spans
   .\scripts\digest.ps1 -Bundle <bundle dir>     # Win+W note bundle or watchdog stall bundle
@@ -90,10 +89,27 @@ elseif ($Bundle) {
   $vidMp4 = Get-ChildItem (Join-Path $Bundle "video") -Filter "*.mp4" -ErrorAction SilentlyContinue | Select-Object -First 1
   $vidTxt = if ($vidMp4) { $vidMp4.Name } else { "none" }
   Add-Line "files: screenshot=$hasPng perf.trace=$hasTrace video=$vidTxt"
-  $tp = Join-Path $Bundle "trace.tail.log"
-  if (Test-Path $tp) {
-    Add-Line "trace tail (last 5):"
-    Get-Content $tp -Tail 5 | ForEach-Object { Add-Line ("  " + (Short $_ 150)) }
+  $obsPath = Join-Path $Bundle "obs.jsonl"
+  if (Test-Path $obsPath) {
+    $obsLines = Get-Content $obsPath -ErrorAction SilentlyContinue
+    $traces = @()
+    foreach ($ol in $obsLines) {
+      if ($ol -match '"k":"(trace|mark)"') {
+        try {
+          $obj = $ol | ConvertFrom-Json
+          if ($obj.k -eq "trace") { $traces += "t=$($obj.t) $($obj.line)" }
+          elseif ($obj.k -eq "mark") { $traces += "t=$($obj.t) [$($obj.name)] $($obj.detail)" }
+        } catch {}
+      }
+    }
+    Add-Line "obs.jsonl: $($obsLines.Count) records, $($traces.Count) trace/mark lines (last 5):"
+    $traces | Select-Object -Last 5 | ForEach-Object { Add-Line ("  " + (Short $_ 150)) }
+  } else {
+    $tp = Join-Path $Bundle "trace.tail.log"
+    if (Test-Path $tp) {
+      Add-Line "trace tail (last 5):"
+      Get-Content $tp -Tail 5 | ForEach-Object { Add-Line ("  " + (Short $_ 150)) }
+    }
   }
 }
 elseif ($Log) {
@@ -148,47 +164,51 @@ elseif ($Verify) {
   }
 }
 elseif ($Rec) {
-  $j = Join-Path $Rec "report.json"
-  if (-not (Test-Path $j)) {
-    if ((Test-Path (Join-Path $Rec "verify.json")) -or (Test-Path (Join-Path $Rec "watch.json"))) {
-      & $PSCommandPath -Verify $Rec -Max $Max
-      return
-    }
-    throw "no report.json, verify.json, or watch.json in $Rec"
-  }
-  $r = Get-Content $j -Raw -Encoding UTF8 | ConvertFrom-Json
-  Add-Line "recording: $Rec"
-  if ($r.summary) { Add-Line ($r.summary | ConvertTo-Json -Compress -Depth 3) }
-  $findings = @($r.checks | Where-Object { $_.verdict -ne "pass" })
-  $groups = $findings | Group-Object { "$($_.verdict) $($_.kind)" } | Sort-Object Count -Descending
-  foreach ($g in $groups) {
-    $first = $g.Group[0]
-    $msg = if ($first.detail) { $first.detail } elseif ($first.note) { $first.note } else { "" }
-    $when = if ($null -ne $first.time_ms) { " first@$($first.time_ms)ms" } else { "" }
-    Add-Line ("{0} x{1}{2} mon{3}: {4}" -f $g.Name, $g.Count, $when, $first.monitor, (Short $msg 150))
-  }
-  if ($groups.Count -eq 0) { Add-Line "no failing or suspect findings" }
+  & $PSCommandPath -Verify $Rec -Max $Max
+  return
 }
 elseif ($Trace) {
   if (-not (Test-Path $Trace)) { throw "no such trace $Trace" }
   $all = Get-Content $Trace
-  Add-Line "trace: $Trace  ($($all.Count) lines, $(($all[0] -split ' ')[0]) .. $(($all[-1] -split ' ')[0]))"
-  $kinds = $all | ForEach-Object { ($_ -split " ", 3)[1] } | Group-Object | Sort-Object Count -Descending | Select-Object -First 8
-  Add-Line ("kinds: " + (($kinds | ForEach-Object { "$($_.Name)=$($_.Count)" }) -join " "))
-  $lat = @(); $sceneT = $null
-  foreach ($l in $all) {
-    if ($l -match "^(\d\d):(\d\d):(\d\d)\.(\d+) SCENE ") { $sceneT = ([int]$Matches[1] * 3600 + [int]$Matches[2] * 60 + [int]$Matches[3]) * 1000 + [int]$Matches[4].PadRight(3, "0").Substring(0, 3) }
-    elseif ($sceneT -and $l -match "^(\d\d):(\d\d):(\d\d)\.(\d+) PLACE ") { $t = ([int]$Matches[1] * 3600 + [int]$Matches[2] * 60 + [int]$Matches[3]) * 1000 + [int]$Matches[4].PadRight(3, "0").Substring(0, 3); $lat += ($t - $sceneT); $sceneT = $null }
+  if ($Trace.EndsWith(".jsonl") -or ($all.Count -gt 0 -and $all[0].TrimStart().StartsWith("{"))) {
+    $traces = @(); $marks = @(); $spans = 0; $frames = 0; $dropped = 0
+    foreach ($l in $all) {
+      if (-not $l.Trim()) { continue }
+      try { $o = $l | ConvertFrom-Json } catch { continue }
+      switch ($o.k) {
+        "trace" { $traces += $o }
+        "mark" { $marks += $o }
+        "span" { $spans++ }
+        "frame" { $frames++ }
+        "obs.end" { if ($null -ne $o.dropped) { $dropped = [int]$o.dropped } }
+      }
+    }
+    Add-Line "obs: $Trace  ($($all.Count) records: trace=$($traces.Count) mark=$($marks.Count) span=$spans frame=$frames dropped=$dropped)"
+    $kinds = $traces | ForEach-Object { ($_.line -split " ", 2)[0] } | Group-Object | Sort-Object Count -Descending | Select-Object -First 8
+    if ($kinds) { Add-Line ("trace kinds: " + (($kinds | ForEach-Object { "$($_.Name)=$($_.Count)" }) -join " ")) }
+    $lat = @(); $sceneT = $null
+    foreach ($tr in $traces) {
+      if ($tr.line -match "^SCENE ") { $sceneT = [int64]$tr.t }
+      elseif ($null -ne $sceneT -and $tr.line -match "^PLACE ") { $lat += [Math]::Round(([int64]$tr.t - $sceneT) / 1000.0, 2); $sceneT = $null }
+    }
+    if ($lat.Count) { $s = $lat | Sort-Object; Add-Line ("scene->first PLACE ms: n={0} p50={1} max={2} first={3}" -f $s.Count, $s[[int]($s.Count / 2)], $s[-1], $lat[0]) }
+    $stalls = $marks | Where-Object { $_.name -eq "STALL" } | ForEach-Object { "STALL $($_.detail)" }
+    if ($stalls) { Add-Line "STALL (collapsed):"; Collapse $stalls | Select-Object -First 8 | ForEach-Object { Add-Line "  $_" } }
+    $janks = $marks | Where-Object { $_.name -eq "JANK" } | ForEach-Object { "JANK $($_.detail)" }
+    if ($janks) { Add-Line "JANK (collapsed):"; Collapse $janks | Select-Object -First 6 | ForEach-Object { Add-Line "  $_" } }
+    $slow = $traces | Where-Object { $_.line -match "^SLOW " } | ForEach-Object { $_.line }
+    if ($slow) { Add-Line "SLOW (collapsed):"; Collapse $slow | Select-Object -First 8 | ForEach-Object { Add-Line "  $_" } }
+    $notes = $traces | Where-Object { $_.line -match "^NOTE " } | ForEach-Object { $_.line }
+    foreach ($n in ($notes | Select-Object -First 5)) { Add-Line (Short $n) }
+  } else {
+    Add-Line "trace: $Trace  ($($all.Count) lines, $(($all[0] -split ' ')[0]) .. $(($all[-1] -split ' ')[0]))"
+    $kinds = $all | ForEach-Object { ($_ -split " ", 3)[1] } | Group-Object | Sort-Object Count -Descending | Select-Object -First 8
+    Add-Line ("kinds: " + (($kinds | ForEach-Object { "$($_.Name)=$($_.Count)" }) -join " "))
+    $stalls = $all | Where-Object { $_ -match " STALL " } | ForEach-Object { ($_ -split " ", 2)[1] }
+    if ($stalls) { Add-Line "STALL (collapsed):"; Collapse $stalls | Select-Object -First 8 | ForEach-Object { Add-Line "  $_" } }
+    $slow = $all | Where-Object { $_ -match " SLOW " } | ForEach-Object { ($_ -split " ", 2)[1] }
+    if ($slow) { Add-Line "SLOW (collapsed):"; Collapse $slow | Select-Object -First 8 | ForEach-Object { Add-Line "  $_" } }
   }
-  if ($lat.Count) { $s = $lat | Sort-Object; Add-Line ("scene->first PLACE ms: n={0} p50={1} max={2} first={3}" -f $s.Count, $s[[int]($s.Count / 2)], $s[-1], $lat[0]) }
-  $stalls = $all | Where-Object { $_ -match " STALL " } | ForEach-Object { ($_ -split " ", 2)[1] }
-  if ($stalls) { Add-Line "STALL (collapsed):"; Collapse $stalls | Select-Object -First 8 | ForEach-Object { Add-Line "  $_" } }
-  $slow = $all | Where-Object { $_ -match " SLOW " } | ForEach-Object { ($_ -split " ", 2)[1] }
-  if ($slow) { Add-Line "SLOW (collapsed):"; Collapse $slow | Select-Object -First 8 | ForEach-Object { Add-Line "  $_" } }
-  $notes = $all | Where-Object { $_ -match " NOTE " }
-  foreach ($n in ($notes | Select-Object -First 5)) { Add-Line (Short $n) }
-  $odd = $all | Where-Object { $_ -match "INVARIANT|hook removed|reinstall|panic|error" } | ForEach-Object { ($_ -split " ", 2)[1] }
-  if ($odd) { Add-Line "warnings (collapsed):"; Collapse $odd | Select-Object -First 6 | ForEach-Object { Add-Line "  $_" } }
 }
 else {
   $rj = Join-Path $root "build\verify\latest.md"

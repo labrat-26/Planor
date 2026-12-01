@@ -1,5 +1,5 @@
 //! Test-authored visual contracts: what a monitor must show between two markers, rendered into an expected
-//! frame and compared pixel-exactly with a captured one. Shared by `analyze` (recorded video) and `watch` (live).
+//! frame and compared pixel-exactly with a captured one by `planor-rec watch`.
 use crate::image::Image;
 use crate::util::Rect;
 use std::collections::HashMap;

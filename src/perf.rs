@@ -5,7 +5,7 @@
 
 use crate::diag;
 use crossbeam_queue::ArrayQueue;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
     ffi::c_void,
@@ -257,6 +257,10 @@ impl SpanKind {
         }
     }
 
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.name() == name)
+    }
+
     pub fn category(self) -> &'static str {
         match self {
             SpanKind::Idle => "idle",
@@ -341,7 +345,7 @@ struct InstantMarker {
     detail: String,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct CounterSample {
     pub qpc_us: i64,
     pub uptime_ms: u64,
@@ -1458,5 +1462,512 @@ pub fn animation_stats() -> Vec<AnimationStats> {
 pub fn reset_frames() {
     if let Ok(mut f) = FRAMES.lock() {
         f.clear();
+    }
+}
+
+// ---- Unified obs.jsonl snapshot & offline perf/trace views (#127) ----
+
+/// Build a valid `obs.jsonl` snapshot from the daemon's in-memory recent trace ring, span ring,
+/// instant markers and counter samples on the shared QPC microsecond clock. Used by Win+W note
+/// bundles, watchdog stall bundles, and `planor perf --bundle` in place of the retired `trace.log`.
+pub fn export_obs_snapshot(dir: &std::path::Path, seconds: Option<u64>) -> String {
+    let now = qpc_us();
+    let cutoff = seconds.map(|s| now.saturating_sub(s as i64 * 1_000_000));
+    let mut entries: Vec<(i64, crate::obs::Record)> = Vec::new();
+
+    for (t, tid, line) in crate::obs::recent_traces(cutoff, 3_000) {
+        entries.push((t, crate::obs::Record::Trace { t, tid, line }));
+    }
+
+    if let Ok(mut agg) = store().agg.lock() {
+        drain_into(&mut agg);
+        for rec in &agg.ring {
+            if cutoff.is_some_and(|c| rec.start_qpc_us < c) {
+                continue;
+            }
+            entries.push((
+                rec.start_qpc_us,
+                crate::obs::Record::Span {
+                    t: rec.start_qpc_us,
+                    dur: rec.dur_us,
+                    name: rec.kind.name(),
+                    cat: rec.kind.category(),
+                    tid: rec.tid,
+                    arg: rec.arg,
+                    frame: 0,
+                },
+            ));
+        }
+        for m in &agg.markers {
+            if cutoff.is_some_and(|c| m.qpc_us < c) {
+                continue;
+            }
+            entries.push((
+                m.qpc_us,
+                crate::obs::Record::Mark {
+                    t: m.qpc_us,
+                    name: m.name,
+                    cat: m.cat,
+                    tid: m.tid,
+                    detail: m.detail.clone(),
+                },
+            ));
+        }
+        for c in &agg.counters {
+            if cutoff.is_some_and(|cut| c.qpc_us < cut) {
+                continue;
+            }
+            if let Ok(sample) = serde_json::to_value(c) {
+                entries.push((
+                    c.qpc_us,
+                    crate::obs::Record::Counters {
+                        t: c.qpc_us,
+                        sample,
+                    },
+                ));
+            }
+        }
+    }
+
+    entries.sort_by_key(|(t, _)| *t);
+    let mut out = String::with_capacity(entries.len() * 96 + 256);
+    let exe = std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    let start_t = entries.first().map(|(t, _)| *t).unwrap_or(now);
+    let header = serde_json::json!({
+        "k": "obs.start",
+        "t": start_t,
+        "qpc_frequency": qpc_frequency(),
+        "pid": current_pid(),
+        "exe": exe,
+        "dir": dir,
+        "snapshot": true,
+    });
+    out.push_str(&header.to_string());
+    out.push('\n');
+    let mut written = 0u64;
+    for (_, rec) in &entries {
+        if let Ok(line) = serde_json::to_string(rec) {
+            out.push_str(&line);
+            out.push('\n');
+            written += 1;
+        }
+    }
+    let footer = serde_json::json!({
+        "k": "obs.end",
+        "t": now,
+        "emitted": written,
+        "written": written,
+        "dropped": 0,
+        "writer_busy_us": 0,
+        "frames": 0,
+    });
+    out.push_str(&footer.to_string());
+    out.push('\n');
+    out
+}
+
+/// Compute a `PerfReport` (span percentiles, slowest spans, OS/GPU counters, budgets) directly
+/// from an `obs.jsonl` file written by `planor obs start` or a diagnostic bundle.
+pub fn report_from_obs(path: &std::path::Path) -> std::io::Result<PerfReport> {
+    let raw = std::fs::read_to_string(path)?;
+    let mut qpc_freq = qpc_frequency();
+    let mut pid = 0u32;
+    let mut first_t: Option<i64> = None;
+    let mut last_t: i64 = 0;
+    let mut stalls = 0u64;
+    let mut first_place_ms: Option<f64> = None;
+    let mut buckets: [Vec<u64>; 24] = std::array::from_fn(|_| Vec::new());
+    let mut all_spans: Vec<SpanRecord> = Vec::new();
+    let mut counters: Vec<CounterSample> = Vec::new();
+
+    for line in raw.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let Some(k) = v["k"].as_str() else {
+            continue;
+        };
+        if let Some(t) = v["t"].as_i64() {
+            first_t = Some(first_t.map_or(t, |f| f.min(t)));
+            last_t = last_t.max(t);
+        }
+        match k {
+            "obs.start" => {
+                if let Some(f) = v["qpc_frequency"].as_i64()
+                    && f > 0
+                {
+                    qpc_freq = f;
+                }
+                if let Some(p) = v["pid"].as_u64() {
+                    pid = p as u32;
+                }
+            }
+            "span" => {
+                let Some(name) = v["name"].as_str() else {
+                    continue;
+                };
+                let Some(kind) = SpanKind::from_name(name) else {
+                    continue;
+                };
+                let t = v["t"].as_i64().unwrap_or(0);
+                let dur = v["dur"].as_u64().unwrap_or(0);
+                let tid = v["tid"].as_u64().unwrap_or(0) as u32;
+                let arg = v["arg"].as_u64().unwrap_or(0);
+                if kind == SpanKind::StartupFirstPlace && first_place_ms.is_none() {
+                    first_place_ms = Some(dur as f64 / 1000.0);
+                }
+                buckets[kind as usize].push(dur);
+                all_spans.push(SpanRecord {
+                    kind,
+                    start_qpc_us: t,
+                    dur_us: dur,
+                    tid,
+                    arg,
+                });
+            }
+            "mark" => {
+                if v["name"].as_str() == Some("STALL") {
+                    stalls += 1;
+                }
+            }
+            "counters" => {
+                if let Ok(c) = serde_json::from_value::<CounterSample>(v["sample"].clone()) {
+                    counters.push(c);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut spans = Vec::new();
+    for kind in SpanKind::ALL {
+        let vals = &buckets[kind as usize];
+        if vals.is_empty() {
+            continue;
+        }
+        let mut sorted = vals.clone();
+        sorted.sort_unstable();
+        let total_us: u64 = sorted.iter().sum();
+        let min_us = sorted[0];
+        let max_us = sorted[sorted.len() - 1];
+        let avg_us = total_us / sorted.len() as u64;
+        let p50_us = percentile(&sorted, 50, 100);
+        let p95_us = percentile(&sorted, 95, 100);
+        let p99_us = percentile(&sorted, 99, 100);
+        let thr = kind.slow_threshold_us();
+        let slow_count = sorted.iter().filter(|&&v| v >= thr).count();
+        let mut histogram = [0u64; 6];
+        for &v in &sorted {
+            let b = if v < 1_000 {
+                0
+            } else if v < 4_000 {
+                1
+            } else if v < 16_000 {
+                2
+            } else if v < 50_000 {
+                3
+            } else if v < 100_000 {
+                4
+            } else {
+                5
+            };
+            histogram[b] += 1;
+        }
+        spans.push(SpanStats {
+            name: kind.name(),
+            category: kind.category(),
+            count: sorted.len(),
+            total_us,
+            min_us,
+            avg_us,
+            p50_us,
+            p95_us,
+            p99_us,
+            max_us,
+            slow_count,
+            threshold_us: thr,
+            histogram,
+        });
+    }
+
+    let mut slowest_spans: Vec<SlowestSpan> = all_spans
+        .iter()
+        .map(|r| SlowestSpan {
+            name: r.kind.name(),
+            category: r.kind.category(),
+            qpc_us: r.start_qpc_us,
+            dur_us: r.dur_us,
+            tid: r.tid,
+            arg: r.arg,
+        })
+        .collect();
+    slowest_spans.sort_by(|a, b| b.dur_us.cmp(&a.dur_us));
+    slowest_spans.truncate(20);
+
+    let warm_scene_samples: Vec<u64> = all_spans
+        .iter()
+        .filter(|r| r.kind == SpanKind::RenderScene && r.arg > 1)
+        .map(|r| r.dur_us)
+        .collect();
+    let render_scene_warm_p99_ms = if !warm_scene_samples.is_empty() {
+        let mut s = warm_scene_samples;
+        s.sort_unstable();
+        Some(percentile(&s, 99, 100) as f64 / 1000.0)
+    } else {
+        spans
+            .iter()
+            .find(|s| s.name == "render.scene")
+            .map(|s| s.p99_us as f64 / 1000.0)
+    };
+    let gesture_to_place_p99_ms = spans
+        .iter()
+        .find(|s| s.name == "gesture.to_place")
+        .map(|s| s.p99_us as f64 / 1000.0);
+    let hook_callbacks_max_ms = spans
+        .iter()
+        .filter(|s| s.name == "hook.mouse" || s.name == "hook.keyboard")
+        .map(|s| s.max_us as f64 / 1000.0)
+        .reduce(f64::max);
+
+    let obs_refresh_us = counters
+        .last()
+        .and_then(|c| c.gpu.dwm_refresh_hz)
+        .and_then(planor::pacing::clamp_hz)
+        .map(planor::pacing::period_us);
+    let eff_refresh = planor::pacing::effective_refresh_us(obs_refresh_us, None);
+    let frame_budget = planor::pacing::frame_budget_120_ms(eff_refresh);
+    let span_p99 = |name: &str| {
+        spans
+            .iter()
+            .find(|s| s.name == name)
+            .map(|s| s.p99_us as f64 / 1000.0)
+    };
+    let draw_p99_ms = span_p99("render.draw");
+    let tick_p99_ms = span_p99("daemon.tick");
+
+    let startup_ok = first_place_ms.is_none_or(|v| v < 600.0);
+    let render_scene_ok = render_scene_warm_p99_ms.is_none_or(|v| v < frame_budget);
+    let gesture_budget = (planor::pacing::frame_budget_ms(eff_refresh) * 2.0).max(frame_budget);
+    let gesture_ok = gesture_to_place_p99_ms.is_none_or(|v| v < gesture_budget);
+    let hook_ok = hook_callbacks_max_ms.is_none_or(|v| v < 5.0);
+    let draw_ok = draw_p99_ms.is_none_or(|v| v < frame_budget);
+    let tick_ok = tick_p99_ms.is_none_or(|v| v < frame_budget);
+
+    let last_c = counters.last();
+    let peak_ws = counters
+        .iter()
+        .map(|c| c.working_set_mb)
+        .fold(0.0_f64, f64::max);
+    let cpu_avg = if !counters.is_empty() {
+        counters.iter().map(|c| c.cpu_pct).sum::<f64>() / counters.len() as f64
+    } else {
+        0.0
+    };
+    let uptime_ms = last_c
+        .map(|c| c.uptime_ms)
+        .unwrap_or_else(|| first_t.map_or(0, |f| ((last_t - f).max(0) / 1000) as u64));
+
+    Ok(PerfReport {
+        schema_version: 1,
+        enabled: true,
+        qpc_frequency: qpc_freq,
+        qpc_now_us: last_t,
+        uptime_ms,
+        first_place_ms,
+        stalls,
+        process: ProcessProfile {
+            pid,
+            cpu_user_ms: 0.0,
+            cpu_kernel_ms: 0.0,
+            cpu_avg_pct: cpu_avg,
+            working_set_mb: last_c.map_or(0.0, |c| c.working_set_mb),
+            peak_working_set_mb: peak_ws,
+            private_mb: last_c.map_or(0.0, |c| c.private_mb),
+            gdi_objects: last_c.map_or(0, |c| c.gdi_objects),
+            user_objects: last_c.map_or(0, |c| c.user_objects),
+            os_handles: last_c.map_or(0, |c| c.os_handles),
+            gpu: last_c.map(|c| c.gpu),
+        },
+        threads: Vec::new(),
+        spans,
+        slowest_spans,
+        frame_telemetry: None,
+        counters,
+        budgets: PerfBudgets {
+            startup_first_place_ms: first_place_ms,
+            startup_budget_ms: 600.0,
+            startup_ok,
+            render_scene_warm_p99_ms,
+            render_scene_budget_ms: frame_budget,
+            render_scene_ok,
+            gesture_to_place_p99_ms,
+            gesture_budget_ms: gesture_budget,
+            gesture_ok,
+            draw_p99_ms,
+            draw_budget_ms: frame_budget,
+            draw_ok,
+            tick_p99_ms,
+            tick_budget_ms: frame_budget,
+            tick_ok,
+            hook_callbacks_max_ms,
+            hook_budget_ms: 5.0,
+            hook_ok,
+            all_pass: startup_ok && render_scene_ok && gesture_ok && draw_ok && tick_ok && hook_ok,
+        },
+        animation: Vec::new(),
+    })
+}
+
+/// Export Perfetto / Chrome Trace JSON directly from an `obs.jsonl` file.
+pub fn chrome_trace_from_obs(
+    path: &std::path::Path,
+    seconds: Option<u64>,
+) -> std::io::Result<serde_json::Value> {
+    let raw = std::fs::read_to_string(path)?;
+    let mut qpc_freq = qpc_frequency();
+    let mut pid = 0u32;
+    let mut last_t = 0i64;
+    let mut parsed: Vec<serde_json::Value> = Vec::new();
+    for line in raw.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if let Some(t) = v["t"].as_i64() {
+            last_t = last_t.max(t);
+        }
+        if v["k"].as_str() == Some("obs.start") {
+            if let Some(f) = v["qpc_frequency"].as_i64()
+                && f > 0
+            {
+                qpc_freq = f;
+            }
+            if let Some(p) = v["pid"].as_u64() {
+                pid = p as u32;
+            }
+        }
+        parsed.push(v);
+    }
+    let cutoff = seconds.map(|s| last_t.saturating_sub(s as i64 * 1_000_000));
+    let mut events = Vec::<serde_json::Value>::new();
+    events.push(serde_json::json!({
+        "ph": "M",
+        "pid": pid,
+        "tid": 0,
+        "name": "process_name",
+        "args": { "name": "planor" }
+    }));
+    for v in &parsed {
+        let Some(k) = v["k"].as_str() else {
+            continue;
+        };
+        let t = v["t"].as_i64().unwrap_or(0);
+        if cutoff.is_some_and(|c| t < c) {
+            continue;
+        }
+        match k {
+            "span" => {
+                events.push(serde_json::json!({
+                    "ph": "X",
+                    "pid": pid,
+                    "tid": v["tid"].as_u64().unwrap_or(0),
+                    "cat": v["cat"].as_str().unwrap_or("planor"),
+                    "name": v["name"].as_str().unwrap_or("span"),
+                    "ts": t,
+                    "dur": v["dur"].as_u64().unwrap_or(0),
+                    "args": {
+                        "qpc_us": t,
+                        "arg": v["arg"].as_u64().unwrap_or(0),
+                        "frame": v["frame"].as_u64().unwrap_or(0),
+                    }
+                }));
+            }
+            "mark" => {
+                events.push(serde_json::json!({
+                    "ph": "i",
+                    "pid": pid,
+                    "tid": v["tid"].as_u64().unwrap_or(0),
+                    "cat": v["cat"].as_str().unwrap_or("mark"),
+                    "name": v["name"].as_str().unwrap_or("mark"),
+                    "s": "p",
+                    "ts": t,
+                    "args": { "detail": v["detail"].as_str().unwrap_or("") }
+                }));
+            }
+            "counters" => {
+                let s = &v["sample"];
+                events.push(serde_json::json!({
+                    "ph": "C",
+                    "pid": pid,
+                    "name": "planor.resources",
+                    "ts": t,
+                    "args": {
+                        "cpu_pct": s["cpu_pct"],
+                        "working_set_mb": s["working_set_mb"],
+                        "private_mb": s["private_mb"],
+                        "gdi_objects": s["gdi_objects"],
+                        "user_objects": s["user_objects"],
+                        "os_handles": s["os_handles"],
+                        "gpu_engine_pct": s["gpu"]["engine_pct"],
+                        "gpu_local_mb": s["gpu"]["local_mb"],
+                        "dwm_compose_fps": s["gpu"]["dwm_compose_fps"],
+                    }
+                }));
+            }
+            _ => {}
+        }
+    }
+    Ok(serde_json::json!({
+        "schema_version": 1,
+        "clock": "qpc_us",
+        "qpc_frequency": qpc_freq,
+        "qpc_now_us": last_t,
+        "displayTimeUnit": "ms",
+        "traceEvents": events,
+    }))
+}
+
+#[cfg(test)]
+mod obs_perf_tests {
+    use super::*;
+
+    #[test]
+    fn obs_snapshot_roundtrips_into_report_and_chrome_trace() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init(false);
+        reset();
+        crate::obs::trace("PLACE id=1");
+        record_span(SpanKind::RenderScene, qpc_us(), 2_500, 2);
+        record_instant("STALL", "watchdog", "thread=daemon ms=350");
+        sample_counters();
+
+        let dir = std::env::temp_dir().join(format!("planor-obs-perf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let obs_path = dir.join("obs.jsonl");
+        std::fs::write(&obs_path, export_obs_snapshot(&dir, Some(60))).unwrap();
+
+        let report = report_from_obs(&obs_path).unwrap();
+        assert_eq!(report.stalls, 1);
+        assert!(report.spans.iter().any(|s| s.name == "render.scene"));
+        assert!(!report.counters.is_empty());
+        assert!(report.budgets.render_scene_ok);
+
+        let chrome = chrome_trace_from_obs(&obs_path, Some(60)).unwrap();
+        assert_eq!(chrome["clock"], "qpc_us");
+        let events = chrome["traceEvents"].as_array().unwrap();
+        assert!(events.iter().any(|e| e["name"] == "render.scene"));
+        assert!(events.iter().any(|e| e["name"] == "STALL"));
+        let _ = std::fs::remove_dir_all(&dir);
+        reset();
     }
 }

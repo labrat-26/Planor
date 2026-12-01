@@ -201,6 +201,9 @@ enum Command {
         json: bool,
         #[arg(long)]
         bundle: Option<PathBuf>,
+        /// Compute the perf report or Chrome trace offline from an `obs.jsonl` file.
+        #[arg(long)]
+        from_obs: Option<PathBuf>,
     },
     Autostart {
         mode: Switch,
@@ -227,9 +230,16 @@ enum Command {
 }
 #[derive(Subcommand, Serialize, Deserialize, Debug)]
 enum ObsAction {
-    Start { dir: PathBuf },
+    Start {
+        dir: PathBuf,
+    },
     Stop,
     Status,
+    /// Return a valid `obs.jsonl` snapshot of the daemon's recent in-memory trace/span/counter rings.
+    Snapshot {
+        #[arg(long)]
+        seconds: Option<u64>,
+    },
 }
 #[derive(Subcommand, Serialize, Deserialize, Debug)]
 enum GestureAction {
@@ -564,6 +574,37 @@ fn main() -> Result<()> {
             std::thread::sleep(std::time::Duration::from_secs(1))
         },
         Command::Perf {
+            from_obs: Some(ref obs_path),
+            ref trace,
+            seconds,
+            json,
+            ..
+        } => {
+            if let Some(out_path) = trace {
+                let payload =
+                    serde_json::to_string(&perf::chrome_trace_from_obs(obs_path, seconds)?)?;
+                if out_path.as_os_str() == "-" {
+                    println!("{payload}");
+                } else {
+                    if let Some(parent) = out_path.parent()
+                        && !parent.as_os_str().is_empty()
+                    {
+                        fs::create_dir_all(parent)?;
+                    }
+                    fs::write(out_path, payload)?;
+                    println!("{}", out_path.display());
+                }
+            } else {
+                let report = perf::report_from_obs(obs_path)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    println!("{}", perf::format_summary(&report));
+                }
+            }
+            Ok(())
+        }
+        Command::Perf {
             bundle: Some(ref dir),
             seconds,
             ..
@@ -578,6 +619,7 @@ fn main() -> Result<()> {
                     seconds,
                     json: true,
                     bundle: None,
+                    from_obs: None,
                 },
             )?;
             let trace_json = client(
@@ -588,18 +630,23 @@ fn main() -> Result<()> {
                     seconds: seconds.or(Some(15)),
                     json: false,
                     bundle: None,
+                    from_obs: None,
                 },
             )?;
+            let obs_jsonl = client(
+                &pipe_name(),
+                &Command::Obs {
+                    action: ObsAction::Snapshot {
+                        seconds: seconds.or(Some(30)),
+                    },
+                },
+            )
+            .unwrap_or_default();
             fs::write(dir.join("state.json"), state_json)?;
             fs::write(dir.join("perf.json"), perf_json)?;
             fs::write(dir.join("perf.trace.json"), trace_json)?;
-            if let Ok(local) = folder("LOCALAPPDATA") {
-                let trace_log = local.join("trace.log");
-                if let Ok(raw) = fs::read_to_string(&trace_log) {
-                    let lines: Vec<&str> = raw.lines().collect();
-                    let start = lines.len().saturating_sub(400);
-                    fs::write(dir.join("trace.tail.log"), lines[start..].join("\n"))?;
-                }
+            if !obs_jsonl.is_empty() {
+                fs::write(dir.join("obs.jsonl"), obs_jsonl)?;
             }
             if let Ok(exe) = std::env::current_exe() {
                 let candidates = [
@@ -635,6 +682,7 @@ fn main() -> Result<()> {
                     seconds,
                     json: false,
                     bundle: None,
+                    from_obs: None,
                 },
             )?;
             if path.as_os_str() == "-" {

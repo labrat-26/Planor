@@ -127,8 +127,6 @@ pub struct RecordArgs {
     pub mic_device: Option<String>,
     pub monitors: String,
     pub fps: u32,
-    /// Planor trace to copy instead of `%LOCALAPPDATA%\planor\trace.log`.
-    pub trace: Option<PathBuf>,
     /// A marker written at the start (a test name).
     pub mark: Option<String>,
     /// Pipe name suffix so several recorders can coexist.
@@ -152,68 +150,6 @@ extern "system" fn ctrl_handler(_ctrl_type: u32) -> i32 {
     1
 }
 
-pub fn default_trace_path() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .map(|p| p.join("planor/trace.log"))
-}
-
-fn copy_trace(dir: &Path, name: &str, source: &Option<PathBuf>) {
-    if let Some(source) = source.clone().or_else(default_trace_path) {
-        if source.is_file() {
-            let target = dir.join(name);
-            match std::fs::copy(&source, &target) {
-                Ok(bytes) => println!(
-                    "planor-rec: copied Planor trace ({bytes} bytes) to {}",
-                    target.display()
-                ),
-                Err(e) => eprintln!("planor-rec: could not copy {}: {e}", source.display()),
-            }
-        } else if !dir.join(name).is_file() {
-            println!(
-                "planor-rec: no Planor trace at {} (diagnostics may be off)",
-                source.display()
-            );
-        }
-    }
-}
-
-/// Keep `dst` a copy of `src` while recording. An isolated test daemon deletes its folder (and its trace)
-/// when it exits, which can be before the recording is stopped, so the recorder keeps its own copy as the
-/// trace grows and never removes it. The copy is only refreshed when the size or modified time changed.
-pub fn spawn_trace_follower(
-    src: PathBuf,
-    dst: PathBuf,
-    stop: Arc<AtomicBool>,
-) -> thread::JoinHandle<()> {
-    thread::spawn(move || {
-        let mut last: Option<(u64, Option<std::time::SystemTime>)> = None;
-        while !stop.load(Ordering::Relaxed) {
-            follow_trace_once(&src, &dst, &mut last);
-            for _ in 0..6 {
-                if stop.load(Ordering::Relaxed) {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(50));
-            }
-        }
-        follow_trace_once(&src, &dst, &mut last);
-    })
-}
-
-/// One refresh step of `spawn_trace_follower`.
-pub fn follow_trace_once(
-    src: &Path,
-    dst: &Path,
-    last: &mut Option<(u64, Option<std::time::SystemTime>)>,
-) {
-    if let Ok(m) = std::fs::metadata(src) {
-        let key = (m.len(), m.modified().ok());
-        if *last != Some(key) && std::fs::copy(src, dst).is_ok() {
-            *last = Some(key);
-        }
-    }
-}
 pub fn select_monitors(
     monitors: &[MonitorInfo],
     spec: &str,
@@ -1053,13 +989,6 @@ pub fn run(args: RecordArgs) -> util::anyhow_lite::Result<()> {
         topology_log.clone(),
     );
 
-    copy_trace(&out, "trace-start.log", &args.trace);
-    // An explicit --trace is an isolated test daemon's trace: follow it, it may vanish before we stop.
-    let trace_follower = args
-        .trace
-        .clone()
-        .map(|src| spawn_trace_follower(src, out.join("trace.log"), stop.clone()));
-
     let mut audio_proc = if args.mic {
         spawn_audio(&out, &args.mic_device)
     } else {
@@ -1169,9 +1098,6 @@ pub fn run(args: RecordArgs) -> util::anyhow_lite::Result<()> {
     let _ = input.join();
     let _ = os.join();
     let _ = topology.join();
-    if let Some(h) = trace_follower {
-        let _ = h.join();
-    }
     if let Some((handle, thread_id)) = hotkey_thread {
         // Wake the message loop so the hotkeys are released.
         unsafe { PostThreadMessageW(thread_id, WM_QUIT, 0, 0) };
@@ -1185,7 +1111,6 @@ pub fn run(args: RecordArgs) -> util::anyhow_lite::Result<()> {
         "reason": stop_reason,
     }));
     writer.close();
-    copy_trace(&out, "trace.log", &args.trace);
 
     let mut done = meta;
     done.mic_device = audio_meta.as_ref().map(|a| a.device.clone());
@@ -1351,28 +1276,6 @@ mod tests {
         // The writer keeps the handle open, as FFmpeg does.
         assert_eq!(recording_bytes(&dir), 123_456);
         drop(f);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn the_trace_follower_keeps_a_copy_after_the_source_is_deleted() {
-        let dir = tmp("follow");
-        let src = dir.join("src.log");
-        let dst = dir.join("copy.log");
-        let mut last = None;
-        // Nothing to copy yet.
-        follow_trace_once(&src, &dst, &mut last);
-        assert!(!dst.exists());
-        std::fs::write(&src, "one\n").unwrap();
-        follow_trace_once(&src, &dst, &mut last);
-        assert_eq!(std::fs::read_to_string(&dst).unwrap(), "one\n");
-        std::fs::write(&src, "one\ntwo\n").unwrap();
-        follow_trace_once(&src, &dst, &mut last);
-        assert_eq!(std::fs::read_to_string(&dst).unwrap(), "one\ntwo\n");
-        // The daemon exits and deletes its folder: the copy stays.
-        std::fs::remove_file(&src).unwrap();
-        follow_trace_once(&src, &dst, &mut last);
-        assert_eq!(std::fs::read_to_string(&dst).unwrap(), "one\ntwo\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -400,7 +400,6 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
- "toml",
  "windows 0.62.2",
  "windows-sys",
 ]

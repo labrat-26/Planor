@@ -228,9 +228,8 @@ A missed composition (`missed_frame`), a foreign window or Windows notification/
 - Zero missed compositions while comparing (#125): dirty 64×64 group classification; 5/5 clean driven runs pass at 95.5% certified share.
 - Pixel-exact straight-edge border verification and unfocused stray-border check, P6 (#124): `obs::FrameRecord` emits desktop border rects, clips, colours, solid stroke widths and corner radii; `wrong_border` fault caught.
 - P10 environment guards: HDR (`IDXGIOutput6`), Windows Night light (CloudStore blob), mid-run display topology/DPI/refresh-rate changes, and Windows toast notifications/flyouts.
-- Live scenario-test contract verifier (`planor-rec watch`), `planor-rec rundb <dir> [--obs <path>] --correlate`, and `scripts/digest.ps1 -Verify <dir>` (#127): all 6 recorded scenario tests (`scn_focus`, `scn_taskbar`, `scn_drag` ×4) pass on `watch` in strict mode with 0 missed compositions.
+- Live scenario-test contract verifier (`planor-rec watch`), `planor-rec rundb <dir> [--obs <path>] --correlate`, `scripts/digest.ps1 -Verify <dir>`, and full #127 retirement: `Recording::start` runs `planor-rec watch` unconditionally for all 6 recorded scenario tests, `diag::trace` / Win+W / watchdog / `planor perf --bundle` write `obs.jsonl` (no `trace.log` on disk), `planor perf --from-obs <obs.jsonl>` computes reports and Chrome traces offline, and legacy `analyze.rs` / `review.rs` / `trace.rs` / `unexpected.rs` / `config.rs` / `correlate.ps1` / `planor-feas*` have been removed.
 
 **Remaining for follow-up:**
 - elevated (UAC) privileged windows (requires admin session)
 - 5 min touchpad flood
-- migrating `planor perf`, Win+W bundles and non-strict `PLANOR_RECORD=1` retries off `perf.rs` / `trace.log` before deleting `analyze` / `correlate.ps1` (#127).

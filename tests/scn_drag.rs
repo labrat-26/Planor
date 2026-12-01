@@ -417,18 +417,21 @@ fn check_layout(ws: &[(usize, &Sentinel)], wr: RECT, vertical: bool, ctx: &str) 
 }
 
 /// Drag on the primary monitor with real mouse input. Shared body of the monitor tests.
-fn monitor_roundtrip(mon: usize, vertical: bool, label: &str) {
+fn monitor_roundtrip(mon: usize, vertical: bool, label: &str, rec: Option<&Recording>) {
     aware();
     let kind = if vertical { "portrait" } else { "landscape" };
     let ms = mons();
     let (_, wr) = ms[mon];
     let (_, pw) = ms[0];
     // Two residents on the target monitor, created before the daemon so they are tiled at startup.
-    let res_a = Sentinel::at(0, 0, wr.left + 100, wr.top + 100);
-    let res_b = Sentinel::at(1, 0, wr.left + 500, wr.top + 500);
-    // The mover and one more window on the primary monitor.
-    let mover = Sentinel::new(2, 0);
-    let other = Sentinel::new(3, 0);
+    let ws = [
+        Sentinel::at(0, 0, wr.left + 100, wr.top + 100),
+        Sentinel::at(1, 0, wr.left + 500, wr.top + 500),
+        // The mover and one more window on the primary monitor.
+        Sentinel::new(2, 0),
+        Sentinel::new(3, 0),
+    ];
+    let (res_a, res_b, mover, other) = (&ws[0], &ws[1], &ws[2], &ws[3]);
     let mut d = Daemon::new(label);
     let mut m = Mouse::begin();
     d.start();
@@ -491,6 +494,9 @@ fn monitor_roundtrip(mon: usize, vertical: bool, label: &str) {
         on_screen_fraction(&mover),
         vis(&mover)
     );
+    if let Some(r) = rec {
+        r.checkpoint("moved", &ws, false);
+    }
 
     // Drag it back to the primary: the primary now holds only window 3, so drop on its left edge.
     let from = grab_raised(&mover).unwrap_or_else(|| {
@@ -530,6 +536,9 @@ fn monitor_roundtrip(mon: usize, vertical: bool, label: &str) {
         &[(0, &res_a), (1, &res_b), (2, &mover), (3, &other)],
         "after drag back to primary",
     );
+    if let Some(r) = rec {
+        r.checkpoint("returned", &ws, false);
+    }
     d.stop();
 }
 
@@ -852,7 +861,7 @@ fn drag_to_portrait_monitor() {
         println!("SKIPPED_NO_PORTRAIT_MONITOR");
         return;
     };
-    monitor_roundtrip(mon, true, "s4-portrait");
+    monitor_roundtrip(mon, true, "s4-portrait", None);
 }
 
 #[test]
@@ -867,7 +876,7 @@ fn drag_to_other_landscape_monitor() {
     // With PLANOR_RECORD=1 the scenario is screen-recorded and the recording is checked against the pixels;
     // otherwise `rec` is inert and nothing changes.
     let rec = Recording::start("drag_to_other_landscape_monitor", "s4-landscape");
-    monitor_roundtrip(mon, false, "s4-landscape");
+    monitor_roundtrip(mon, false, "s4-landscape", Some(&rec));
     assert_recording_clean(&rec);
 }
 

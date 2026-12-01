@@ -1050,6 +1050,9 @@ impl<B: WindowBackend> Engine<B> {
                     crate::ObsAction::Start { dir } => Ok(crate::obs::start(&dir)?),
                     crate::ObsAction::Stop => Ok(crate::obs::stop()?),
                     crate::ObsAction::Status => Ok(crate::obs::status()),
+                    crate::ObsAction::Snapshot { seconds } => {
+                        Ok(perf::export_obs_snapshot(std::path::Path::new(""), seconds))
+                    }
                 };
             }
             Command::Diag { action } => return self.diag.command(action),

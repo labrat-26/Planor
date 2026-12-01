@@ -24,7 +24,11 @@ static DROPPED: AtomicU64 = AtomicU64::new(0);
 static WRITTEN: AtomicU64 = AtomicU64::new(0);
 static EMITTED: AtomicU64 = AtomicU64::new(0);
 static FRAME_ID: AtomicU64 = AtomicU64::new(0);
+const RECENT_TRACE_CAP: usize = 4_096;
+
 static QUEUE: OnceLock<ArrayQueue<Record>> = OnceLock::new();
+static RECENT_TRACES: OnceLock<Mutex<std::collections::VecDeque<(i64, u32, String)>>> =
+    OnceLock::new();
 static RUN: Mutex<Option<Run>> = Mutex::new(None);
 
 struct Run {
@@ -38,7 +42,7 @@ struct Run {
 #[derive(Serialize, Debug, Clone, PartialEq)]
 #[serde(tag = "k", rename_all = "snake_case")]
 pub enum Record {
-    /// A diag trace line (the same text `trace.log` gets).
+    /// A diag trace line on the QPC microsecond clock.
     Trace { t: i64, tid: u32, line: String },
     /// A profiler span. `frame` is the render frame it belongs to (0: not frame-bound).
     Span {
@@ -127,14 +131,43 @@ pub fn now_us() -> i64 {
     crate::perf::qpc_us()
 }
 
+fn recent_traces_ring() -> &'static Mutex<std::collections::VecDeque<(i64, u32, String)>> {
+    RECENT_TRACES.get_or_init(|| Mutex::new(std::collections::VecDeque::with_capacity(512)))
+}
+
 pub fn trace(line: &str) {
+    let t = now_us();
+    let tid = crate::perf::current_tid();
+    if let Ok(mut ring) = recent_traces_ring().lock() {
+        if ring.len() == RECENT_TRACE_CAP {
+            ring.pop_front();
+        }
+        ring.push_back((t, tid, line.to_string()));
+    }
     if active() {
         emit(Record::Trace {
-            t: now_us(),
-            tid: crate::perf::current_tid(),
+            t,
+            tid,
             line: line.to_string(),
         });
     }
+}
+
+/// Return recent trace lines (from the in-memory ring) at or after `cutoff_qpc_us`, capped to the
+/// newest `max_lines`. Used when writing diagnostic bundles (`obs.jsonl`) without a `trace.log`.
+pub fn recent_traces(cutoff_qpc_us: Option<i64>, max_lines: usize) -> Vec<(i64, u32, String)> {
+    let Ok(ring) = recent_traces_ring().lock() else {
+        return Vec::new();
+    };
+    let mut out: Vec<(i64, u32, String)> = ring
+        .iter()
+        .filter(|(t, _, _)| cutoff_qpc_us.is_none_or(|c| *t >= c))
+        .cloned()
+        .collect();
+    if out.len() > max_lines {
+        out.drain(..out.len() - max_lines);
+    }
+    out
 }
 
 #[derive(Serialize)]

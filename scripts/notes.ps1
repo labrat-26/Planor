@@ -35,7 +35,7 @@ function Build-NotesMarkdown($doc) {
   $lines = [System.Collections.Generic.List[string]]::new()
   $lines.Add("# Open Win+W notes")
   $lines.Add("")
-  $lines.Add("Generated from [notes.json](notes.json) via ``scripts\notes.ps1 -Generate``. Raw text lives in ``%LOCALAPPDATA%\planor\trace.log`` (timestamps UTC).")
+  $lines.Add("Generated from [notes.json](notes.json) via ``scripts\notes.ps1 -Generate``. Diagnostic bundles live in ``%LOCALAPPDATA%\planor\bundles`` (``obs.jsonl``, QPC clock).")
   $lines.Add("")
   $lines.Add("| ID | Time (UTC) | Note | State |")
   $lines.Add("|---|---|---|---|")

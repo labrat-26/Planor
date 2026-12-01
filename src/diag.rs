@@ -92,9 +92,7 @@ pub fn append(dir: &Path, msg: &[u8], cap: u64, count: usize) -> Result<()> {
     f.write_all(b"\n")?;
     Ok(())
 }
-/// Diagnostics trace: one text file, `%LOCALAPPDATA%\planor\trace.log`, every line stamped with UTC
-/// wall-clock time (HH:MM:SS.mmm). A file (not stderr) so it works however the daemon was started.
-static TRACE: std::sync::OnceLock<std::sync::Mutex<Option<fs::File>>> = std::sync::OnceLock::new();
+/// UTC wall-clock stamp (HH:MM:SS.mmm) used in bundle directory names and note headers.
 pub fn stamp() -> String {
     let d = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -108,35 +106,15 @@ pub fn stamp() -> String {
         d.subsec_millis()
     )
 }
+/// Diagnostics trace: forwarded directly into the unified QPC observation stream (`obs`), which
+/// keeps an in-memory recent ring for Win+W / watchdog / perf bundles and streams to `obs.jsonl`
+/// while an observation run is active. No separate `trace.log` file is written to disk.
 pub fn trace(line: impl AsRef<str>) {
-    // Unit and simulated tests run the engine in-process: they must never touch the owner's trace (the first
-    // line used to rename the running daemon's trace.log away and interleave test lines into recordings).
     if cfg!(test) {
         let _ = line;
         return;
     }
-    use std::io::Write;
-    let slot = TRACE.get_or_init(|| {
-        let file = std::env::var("LOCALAPPDATA").ok().and_then(|dir| {
-            let dir = std::path::PathBuf::from(dir).join("planor");
-            let _ = fs::create_dir_all(&dir);
-            let path = dir.join("trace.log");
-            // Keep the previous run, start a fresh file each daemon start.
-            let _ = fs::rename(&path, dir.join("trace.prev.log"));
-            fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-                .ok()
-        });
-        std::sync::Mutex::new(file)
-    });
     crate::obs::trace(line.as_ref());
-    if let Ok(mut guard) = slot.lock()
-        && let Some(f) = guard.as_mut()
-    {
-        let _ = writeln!(f, "{} {}", stamp(), line.as_ref());
-    }
 }
 #[cfg(test)]
 mod tests {

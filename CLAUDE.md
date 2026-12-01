@@ -2,7 +2,7 @@
 
 Planor is a Windows 11 headless scrolling tiling window manager (Rust 2024). Crate root: `src/` (daemon, core layout,
 render overlay, win32), `tests/` (unit `core.rs` + live scenario tests), `tools/planor-rec/` (screen recorder and
-analyzer), `docs/` (plans, results, notes).
+visual verifier), `docs/` (plans, results, notes).
 
 ## Run tests: always through the script
 
@@ -48,9 +48,9 @@ and expect other windows to interfere. Failures re-run with `PLANOR_RECORD=1` by
   behaviour, and say which one and why.
 - Report only what you ran. "Not verified" is a valid and required answer. Give exact counts and failure messages.
 - Use git: commit before risky changes, `git diff` / `git bisect` to find a regression. Do not rewrite history.
-- Put debugging output behind `diag::trace` (writes `%LOCALAPPDATA%\planor\trace.log` when diagnostics are on); do not
+- Put debugging output behind `diag::trace` (streams to `obs.jsonl` / in-memory obs ring); do not
   add `println!` to the daemon (it is headless).
-- The analyzer in `tools/planor-rec` must never call an LLM. LLM review of flagged frames goes to a Haiku subagent.
+- The visual verifier in `tools/planor-rec` must never call an LLM.
 - Wallpaper must stay RGB(0,0,90): the recorder classifies pixels against it.
 
 ## Known state & references
@@ -59,7 +59,7 @@ and expect other windows to interfere. Failures re-run with `PLANOR_RECORD=1` by
   `docs/MOCKUP_DECISIONS.md`, `docs/ARCHITECTURE.md`, and `docs/TASK_BRIEF_TEMPLATE.md` (for delegated agent briefs).
 - Tracked user notes live in `docs/notes.json` (regenerated into `docs/NOTES_OPEN.md` via `scripts/notes.ps1 -Generate`,
   verified via `scripts/notes.ps1 -Check`). Win+W saves a diagnostic bundle under `%LOCALAPPDATA%\planor\bundles\<stamp>-<slug>\`
-  (note, screenshot PNG, `state.json`, `perf.json`, `perf.trace.json`, trace tail, plus optional ring video dump).
+  (note, screenshot PNG, `state.json`, `perf.json`, `perf.trace.json`, `obs.jsonl`, plus optional ring video dump).
 - Known flaky: `drag_to_portrait_monitor` (passes alone). Check `build\verify\latest.md` for the current table.
 - Pre-commit hook (`scripts/install-hooks.ps1`): fails unless `cargo fmt --all -- --check` is clean (run `cargo fmt --all`),
   checks no `println!` in `src/{backend,daemon,render,win32,perf,watchdog}.rs`,
@@ -79,12 +79,12 @@ and expect other windows to interfere. Failures re-run with `PLANOR_RECORD=1` by
   `tests/fixtures/gestures/recorded/`, where `sim_tests::recorded_gestures_replay_on_landscape_and_portrait` replays it on both
   orientations.
 - `planor state --json`: dump live monitors, strips, active/parked tiles, expected rects, and config version.
-- `planor perf [--json | --trace <file> | --bundle <dir> | --reset]`: QPC span latency percentiles (p50/p95/p99/max),
+- `planor perf [--json | --trace <file> | --bundle <dir> | --from-obs <obs.jsonl> | --reset]`: QPC span latency percentiles (p50/p95/p99/max),
   CPU/RAM/GDI/USER/handles, GPU (`gpu.draw` GPU time per overlay draw, engine %, VRAM, DWM compose fps vs refresh Hz), Chrome/Perfetto JSON traces, and budgets (`startup <600ms`, `render.scene <16ms`,
-  `gesture_to_place <16ms`, `hook <5ms`). Watchdog logs `STALL <thread> <ms>` and saves `%LOCALAPPDATA%\planor\stalls\`.
-- Trace lines: `EXPECT`, `PLACE`, `SCENE`, `FG`, `SLOW *`, `STALL *`, `INVARIANT *`, `PAD`.
-- Rolling ring capture: `planor-rec ring [--seconds 10 --fps 30 --source dxgi|synthetic]`, `planor-rec ring-status`,
-  `planor-rec dump --out <dir>`, `planor-rec stop --pipe ring`. Correlate video failures with QPC spans via `scripts\correlate.ps1 -Dir <dir>`.
+  `gesture_to_place <16ms`, `hook <5ms`). Watchdog emits `STALL <thread> <ms>` marks and saves `%LOCALAPPDATA%\planor\stalls\`.
+- Unified QPC observation stream: `planor obs start <dir>` / `stop` / `status` / `snapshot` writes `obs.jsonl` (`trace`, `span`, `mark`, `counters`, `frame`). No separate `trace.log` is written to disk.
+- Rolling ring capture & correlation: `planor-rec ring [--seconds 10 --fps 30 --source dxgi|synthetic]`, `planor-rec ring-status`,
+  `planor-rec dump --out <dir>`, `planor-rec stop --pipe ring`. Build `run.db` and correlate findings with QPC spans via `planor-rec rundb <dir> [--obs <obs.jsonl>] --correlate`.
 
 ## Read data through the digest, not raw logs
 
@@ -96,8 +96,8 @@ scripts\digest.ps1                    # latest verify results: failures, flakes,
 scripts\digest.ps1 -Perf [perf.json]  # OS counters, budget verdicts, and top spans (<= 20 lines)
 scripts\digest.ps1 -Bundle <dir>      # Win+W note bundle or watchdog stall bundle (<= 20 lines)
 scripts\digest.ps1 -Log <test log>    # failing assertion and context
-scripts\digest.ps1 -Rec <rec dir>     # recorder findings grouped by kind with counts
-scripts\digest.ps1 -Trace <trace>     # scene-to-first-PLACE latency, STALL/SLOW lines collapsed, notes
+scripts\digest.ps1 -Verify <dir>      # verify.json or watch.json summary (<= 20 lines)
+scripts\digest.ps1 -Trace <obs.jsonl> # obs.jsonl latencies, STALL/JANK/SLOW lines collapsed, notes
 scripts\compare-runs.ps1              # delta between two results.json runs + p99 perf shifts
 ```
 
