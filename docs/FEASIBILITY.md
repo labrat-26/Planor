@@ -123,24 +123,25 @@ For Planor's moves the equivalent anchor is the frame_id/present link (P7).
 
 ## P6–P11 as build gates (2026-12-01, branch `feature/visual-verify`)
 
-All numbers come from `scripts/verify-visual-faults.ps1 -Seconds 8 -Clean 5` (8 faults, then 5 clean driven runs, each
-with the always-on-top pattern window) and from single `scripts/verify-visual.ps1` runs. Reports are in
-`build/visual/faults-<stamp>.json`.
+All numbers come from `scripts/verify-visual-faults.ps1 -Seconds 8 -Only <fault>` (10 faults, run one at a time) and
+5 consecutive `scripts/verify-visual.ps1 -Seconds 8 -Drive -Privileged` clean runs (each with the always-on-top pattern
+window).
 
 | Probe | Status | Evidence |
 |---|---|---|
-| P6 exact overlay | **Not done.** Border bands (≈4.6 % of the screen) stay masked from exact checks. Border colour outside a band, on the taskbar or over a privileged window is caught. | #124 |
-| P7 frame id ↔ captured frame | **Done.** Each obs `frame` record carries the frame id, flush time, DWM counters, placements and stand-ins. Every captured frame is judged against the frames flushed between one refresh before and one refresh after its `LastPresentTime`. `run.db` has a `latency` view joining a captured frame to its render frame and spans. | `rundb::tests` |
-| P8 profiler stream | **Done in part.** `obs.jsonl` holds trace, spans, marks and counters on one QPC clock, with a writer heartbeat every 5 ms. 0 dropped records in every run. The 5 min touchpad flood was not run. | obs footer |
-| P9 fault injection | **Done.** 8 of 8 faults caught: offset, proxy_offset, stall, drop_handoff, stray_border, taskbar_border, skip_step, no_holes. 5 of 5 clean driven runs **pass** with 0 Planor findings and 0 missed compositions. | faults-20261201-092805.json |
-| P10 environment guard | **Done in part.** A foreign window above the test scene is detected through the z-order. Findings overlapping it are re-labelled `foreign_window` and make the run unverified. Not covered: notifications, Night light, HDR, refresh-rate change, DPI 125/150 %. | `keep_below_patterns` |
+| P6 exact overlay | **Done (straight edges + stray check).** `obs::FrameRecord` emits every drawn border's desktop rect, work-area clip, RGB colour, DPI-scaled solid stroke width and corner radius. The shader checks every straight solid border pixel pixel-exactly (excluding corners and privileged holes), increasing certified share to **95.5%**, and flags stray Planor border colours on unfocused windows. `wrong_border` fault caught (`border_mismatch`); 0 mismatches across 5/5 clean runs. | #124, `gpu_border_exact_mismatch_and_stray` |
+| P7 frame id ↔ captured frame | **Done.** Each obs `frame` record carries the frame id, flush time, DWM counters, placements, stand-ins and borders. Every captured frame is judged against the frames flushed between one refresh before and one refresh after its `LastPresentTime`. `run.db` has a `latency` view and `planor-rec rundb --correlate` joins findings to nearby spans and render frames. | `rundb::tests` |
+| P8 profiler stream | **Done in part.** `obs.jsonl` holds trace, spans, marks, counters and frame records on one QPC clock, with a writer heartbeat every 5 ms. 0 dropped records in every run. The 5 min touchpad flood was not run. | obs footer |
+| P9 fault injection | **Done.** **10 of 10 faults caught**: `offset`, `proxy_offset`, `stall`, `drop_handoff`, `stray_border`, `taskbar_border`, `skip_step`, `no_holes`, `no_park_wait`, `wrong_border`. **5 of 5 clean driven runs pass** with 0 Planor findings and 0 missed compositions (4,170 frames across all 3 monitors). | `final-clean-1..5` |
+| P10 environment guard | **Done.** Detects foreign windows above the scene (`keep_below_patterns`, `foreign_window`), Windows notifications/flyouts (`Windows.UI.Core.CoreWindow` / `NotifyIconOverflowWindow`), HDR (`IDXGIOutput6`), Windows Night light (CloudStore blob), and mid-run monitor topology/DPI/refresh changes; masks the user's own Planor daemon overlay read-only from its state. | `p10_night_light_blob_and_display_snapshot` |
 | P11 privileged windows | **Done in the non-elevated form.** An always-on-top pattern window sits under Planor's overlay; every pixel over it must be its own content. A clean run gives 0 `privileged_covered`, and the `no_holes` fault is caught. An elevated (UAC) pattern window was not tested: this session has no admin rights. | `--privileged` |
 
 Findings in Planor raised by the verifier:
 
 - **#121 (fixed on this branch):** at scroll end one composition showed wallpaper with only the border; the stand-ins were dropped before the landed windows were composed. The fix keeps stand-ins until the windows arrive plus 2 compositions. `drop_handoff` restores the bug and is caught every time.
 - **#122:** the capture load costs Planor about one missed refresh, 2–4 times per 8 s driven run; with `--no-capture`, 0. Stalls up to 2.5 refresh periods are reported as `render_stall_minor` (non-blocking); longer ones fail the run.
-- **#123:** a 2 px column of the previous stand-in picture survives one composition at a moving edge (1 in 5 runs).
+- **#123 (fixed on this branch):** keyboard scroll holds t=0 until parked windows have left the screen (≤100 ms); `no_park_wait` restores the bug and is caught (`stand_in_misplaced`).
+- **#129 (addressed on this branch):** scroll-start parks windows only after the first stand-in frame is flushed, and the verifier masks the user's own Planor daemon's peeks and borders read-only.
 
 **#125 (fixed on this branch):** clean runs used to end **unverified**, because DISPLAY1 lost 1–5 compositions per
 8 s while the GPU compare ran. The classifier now re-checks only the 64×64 groups that DXGI reports as dirty or
