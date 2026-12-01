@@ -584,7 +584,137 @@ fn run_pattern_window(
 
 /// Plain wallpaper-coloured windows over every monitor's work area, below the pattern windows. Planor never tiles
 /// them (no WS_THICKFRAME, NOACTIVATE); the class keeps the user's real daemon off them.
-fn run_backdrop(areas: Vec<crate::Rect>, ready: Arc<Barrier>, stop: Arc<AtomicBool>) {
+/// Keep each backdrop directly below the lowest pattern window, above every other app: a window activated during
+/// the run (seen live: a 6 px gap between tiles showed another app) must not show through as unexpected pixels.
+/// `Z_OK` says the order was found correct on the last check; capture starts only once it is. `Z_BROKEN` holds the
+/// QPC µs (found, fixed) of every check that found a foreign window above the backdrop.
+static Z_OK: AtomicBool = AtomicBool::new(false);
+static Z_BROKEN: Mutex<Vec<(i64, i64)>> = Mutex::new(Vec::new());
+/// Class and rect of the foreign windows found above the backdrop (first 20), for the report.
+static Z_WHO: Mutex<Vec<String>> = Mutex::new(Vec::new());
+fn keep_below_patterns(
+    backdrops: &[windows_sys::Win32::Foundation::HWND],
+    windows: &[Arc<PatternWindow>],
+) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    let ids: Vec<isize> = windows
+        .iter()
+        .map(|w| w.hwnd.load(Ordering::Relaxed) as isize)
+        .filter(|&h| h != 0)
+        .collect();
+    if ids.is_empty() {
+        return;
+    }
+    unsafe {
+        // Walk the z-order top-down: the last pattern window seen is the lowest; a backdrop must come right after it.
+        // Walk the z-order top-down over normal (non-topmost) visible windows: only pattern windows may come before
+        // the backdrops. Topmost windows (taskbar, Planor's overlay) are above every normal window anyway.
+        let mut h = GetTopWindow(std::ptr::null_mut());
+        let mut lowest = std::ptr::null_mut();
+        let mut misplaced = false;
+        let mut reached_backdrop = false;
+        while !h.is_null() {
+            if ids.contains(&(h as isize)) {
+                lowest = h;
+                if reached_backdrop {
+                    misplaced = true;
+                }
+            } else if backdrops.contains(&h) {
+                reached_backdrop = true;
+            } else if !reached_backdrop
+                && IsWindowVisible(h) != 0
+                && IsIconic(h) == 0
+                && GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST == 0
+                && {
+                    // Zero-area helpers (IME) show nothing.
+                    let mut r = std::mem::zeroed();
+                    GetWindowRect(h, &mut r);
+                    r.right > r.left && r.bottom > r.top
+                }
+                && {
+                    // Our own windows (a pattern window not registered yet) are not foreign.
+                    let mut c = [0u16; 64];
+                    let n = GetClassNameW(h, c.as_mut_ptr(), 64).max(0) as usize;
+                    !String::from_utf16_lossy(&c[..n]).starts_with("PlanorSentinelVerify")
+                }
+            {
+                let mut cloaked = 0u32;
+                windows_sys::Win32::Graphics::Dwm::DwmGetWindowAttribute(
+                    h,
+                    14, // DWMWA_CLOAKED
+                    &mut cloaked as *mut _ as _,
+                    4,
+                );
+                if cloaked == 0 {
+                    misplaced = true; // a foreign window above the backdrop
+                    if let Ok(mut s) = Z_WHO.lock()
+                        && s.len() < 20
+                    {
+                        let mut c = [0u16; 128];
+                        let n = GetClassNameW(h, c.as_mut_ptr(), 128).max(0) as usize;
+                        let mut r = std::mem::zeroed();
+                        GetWindowRect(h, &mut r);
+                        s.push(format!(
+                            "{} [{},{},{},{}]",
+                            String::from_utf16_lossy(&c[..n]),
+                            r.left,
+                            r.top,
+                            r.right,
+                            r.bottom
+                        ));
+                    }
+                }
+            }
+            h = GetWindow(h, GW_HWNDNEXT);
+        }
+        if lowest.is_null() {
+            return;
+        }
+        if misplaced {
+            // Raise the pattern windows (keeping their order) above every normal window, without activating them.
+            let now = util::qpc_us();
+            Z_BROKEN.lock().unwrap().push((now, now));
+            let mut after = HWND_TOP;
+            for &id in &ids {
+                SetWindowPos(
+                    id as _,
+                    after,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                );
+                after = id as _;
+            }
+            lowest = after;
+        }
+        let below = GetWindow(lowest, GW_HWNDNEXT);
+        if !misplaced && backdrops.contains(&below) {
+            Z_OK.store(true, Ordering::Release);
+            return;
+        }
+        Z_OK.store(false, Ordering::Release);
+        for &b in backdrops {
+            SetWindowPos(
+                b,
+                lowest,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            );
+        }
+    }
+}
+
+fn run_backdrop(
+    areas: Vec<crate::Rect>,
+    windows: Vec<Arc<PatternWindow>>,
+    ready: Arc<Barrier>,
+    stop: Arc<AtomicBool>,
+) {
     use windows_sys::Win32::Graphics::Gdi::CreateSolidBrush;
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -644,6 +774,7 @@ fn run_backdrop(areas: Vec<crate::Rect>, ready: Arc<Barrier>, stop: Arc<AtomicBo
             while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
                 DispatchMessageW(&msg);
             }
+            keep_below_patterns(&hs, &windows);
             std::thread::sleep(Duration::from_millis(10));
         }
         for h in hs {
@@ -668,6 +799,9 @@ pub struct FrameRow {
     pub plan_frames: u32,
     pub plan_late: bool,
     pub proxy_overflow: bool,
+    /// Native frame size (for evidence PNGs).
+    #[serde(skip)]
+    pub size: [u32; 2],
     pub agg: FrameAgg,
 }
 
@@ -816,7 +950,11 @@ impl LivePlan {
                         if v["k"].as_str() == Some("frame") {
                             me.frames.lock().unwrap().push(Self::parse_frame(&v));
                         }
-                        if let Some(t) = v["t"].as_i64() {
+                        // Only the writer's heartbeat proves completeness: other records (spans) can be written after
+                        // later-stamped ones.
+                        if v["k"].as_str() == Some("tick")
+                            && let Some(t) = v["t"].as_i64()
+                        {
                             me.seen_us.fetch_max(t, Ordering::Relaxed);
                         }
                     }
@@ -1246,7 +1384,13 @@ fn monitor_thread(
         let mut tex_size = (0u32, 0u32);
         let mut in_flight: Vec<Option<FrameRow>> = vec![None; RING];
         let mut held: std::collections::VecDeque<Held> = std::collections::VecDeque::new();
-        let finish = |in_flight: &mut Vec<Option<FrameRow>>, k: usize, wait: bool| -> bool {
+        // Evidence: the first few frames with a hole or many unexpected pixels are saved as PNG (native orientation).
+        let dumped = std::cell::Cell::new(0u32);
+        let finish = |in_flight: &mut Vec<Option<FrameRow>>,
+                      texs: &Vec<Option<(ID3D11Texture2D, ID3D11ShaderResourceView)>>,
+                      k: usize,
+                      wait: bool|
+         -> bool {
             if in_flight[k].is_none() {
                 return true;
             }
@@ -1255,6 +1399,21 @@ fn monitor_thread(
                     let mut row = in_flight[k].take().unwrap();
                     row.agg = agg;
                     row.gpu_us = gpu;
+                    if (row.agg.hidden > 1000 || row.agg.unexpected > 1000)
+                        && dumped.get() < 3
+                        && let Some((t, _)) = texs[k].as_ref()
+                    {
+                        dumped.set(dumped.get() + 1);
+                        let _ = dump_png(
+                            &dev,
+                            &ctx,
+                            t,
+                            row.size[0],
+                            row.size[1],
+                            &sh.out
+                                .join(format!("evidence-m{}-s{}.png", row.monitor, row.seq)),
+                        );
+                    }
                     rows.lock().unwrap().push(row);
                     true
                 }
@@ -1310,7 +1469,7 @@ fn monitor_thread(
         while Instant::now() < t_end {
             release(&mut held, &mut in_flight, &texs, false)?;
             for k in 0..RING {
-                finish(&mut in_flight, k, false);
+                finish(&mut in_flight, &texs, k, false);
             }
             let mut fi = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut resource = None;
@@ -1331,7 +1490,7 @@ fn monitor_thread(
                 // A mode change: judge what is held with the old textures, then rebuild the ring.
                 release(&mut held, &mut in_flight, &texs, true)?;
                 for k in 0..RING {
-                    finish(&mut in_flight, k, true);
+                    finish(&mut in_flight, &texs, k, true);
                 }
                 let d = D3D11_TEXTURE2D_DESC {
                     Usage: D3D11_USAGE_DEFAULT,
@@ -1361,7 +1520,7 @@ fn monitor_thread(
             if held.iter().any(|h| h.slot == k) {
                 release(&mut held, &mut in_flight, &texs, true)?;
             }
-            finish(&mut in_flight, k, true);
+            finish(&mut in_flight, &texs, k, true);
             let cur = (!sh.include_pointer).then(|| cursor_box(cursor, prev_cursor));
             prev_cursor = cursor;
             let (p, rects) = params(&sh, &info, rot, desc.Width, desc.Height, cur);
@@ -1387,6 +1546,7 @@ fn monitor_thread(
                     accumulated: fi.AccumulatedFrames,
                     cursor,
                     rects,
+                    size: [desc.Width, desc.Height],
                     ..Default::default()
                 },
                 params: p,
@@ -1402,7 +1562,7 @@ fn monitor_thread(
         }
         release(&mut held, &mut in_flight, &texs, true)?;
         for k in 0..RING {
-            finish(&mut in_flight, k, true);
+            finish(&mut in_flight, &texs, k, true);
         }
         Ok(())
     })();
@@ -1803,7 +1963,7 @@ pub struct Report {
 }
 
 /// Kinds that are not Planor's fault and do not fail a run (they are still reported).
-const NOT_PLANOR: &[&str] = &["test_window_skip"];
+const NOT_PLANOR: &[&str] = &["test_window_skip", "foreign_window"];
 
 pub fn run(o: Options) -> std::io::Result<()> {
     capture::dpi_aware();
@@ -1816,12 +1976,13 @@ pub fn run(o: Options) -> std::io::Result<()> {
     let stop = Arc::new(AtomicBool::new(false));
     let bd_ready = Arc::new(Barrier::new(2));
     let bd = {
-        let (areas, r, s) = (
+        let (areas, ws, r, s) = (
             mons.iter().map(|m| m.work).collect(),
+            windows.clone(),
             bd_ready.clone(),
             stop.clone(),
         );
-        std::thread::spawn(move || run_backdrop(areas, r, s))
+        std::thread::spawn(move || run_backdrop(areas, ws, r, s))
     };
     bd_ready.wait();
     let ready = Arc::new(Barrier::new(n as usize + 1));
@@ -1904,6 +2065,16 @@ pub fn run(o: Options) -> std::io::Result<()> {
             }
         })
     });
+    // The backdrop must sit right below the pattern windows before the first checked frame (a foreign window in a
+    // gap is not Planor's fault). 30 ms lets one more composition carry the corrected order.
+    let z_wait = Instant::now();
+    while !Z_OK.load(Ordering::Acquire) && z_wait.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if !Z_OK.load(Ordering::Acquire) {
+        reasons.push("backdrop z-order not confirmed below the pattern windows".into());
+    }
+    std::thread::sleep(Duration::from_millis(30));
     start.wait();
     let mut errors: BTreeMap<u32, String> = BTreeMap::new();
     for (m, c) in mons.iter().zip(caps) {
@@ -1951,7 +2122,28 @@ pub fn run(o: Options) -> std::io::Result<()> {
         .map(|w| (w.id, w.present_times.lock().unwrap().clone()))
         .collect();
     let period_us = (1e6 / 60.0) as i64;
-    let findings = judge(&rows, &plan, &hwnd_of, &presents, period_us);
+    let mut findings = judge(&rows, &plan, &hwnd_of, &presents, period_us);
+    // A foreign window raised above the test scene (the user or a notification activating an app) is the environment,
+    // not Planor: findings from a refresh before it was seen until 100 ms after it was pushed back are re-labelled, and
+    // the run is unverified (never a pass) when it happened.
+    let broken = Z_BROKEN.lock().unwrap().clone();
+    if !broken.is_empty() {
+        let who = Z_WHO.lock().unwrap().clone();
+        reasons.push(format!(
+            "a foreign window rose above the test scene {} times: {}",
+            broken.len(),
+            who.join("; ")
+        ));
+        for f in findings.iter_mut() {
+            if broken
+                .iter()
+                .any(|&(a, b)| f.present_us >= a - 200_000 && f.present_us <= b + 100_000)
+            {
+                f.detail = format!("{} ({})", f.kind, f.detail);
+                f.kind = "foreign_window";
+            }
+        }
+    }
     let mut by_kind = BTreeMap::new();
     for f in &findings {
         *by_kind.entry(f.kind).or_insert(0) += 1;

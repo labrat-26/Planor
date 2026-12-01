@@ -208,11 +208,14 @@ pub fn start(dir: &Path) -> std::io::Result<String> {
                     n += 1;
                 }
                 if n > 0 {
-                    // Flushed every drain: a live reader (`planor-rec verify`) tails the file to judge stand-ins.
-                    file.flush()?;
                     WRITTEN.fetch_add(n, Ordering::Relaxed);
-                    busy_us += (now_us() - t0).max(0) as u64;
                 }
+                // Heartbeat: everything stamped before `t0` and queued by then is now in the file, so a live reader
+                // (`planor-rec verify`) knows how far the stream is complete even while Planor is idle.
+                serde_json::to_writer(&mut file, &serde_json::json!({"k": "tick", "t": t0}))?;
+                file.write_all(b"\n")?;
+                file.flush()?;
+                busy_us += (now_us() - t0).max(0) as u64;
                 if done {
                     break;
                 }

@@ -1851,13 +1851,20 @@ pub(crate) fn partition_landing_placements(
 /// (`sync_landing` + `async_landing`) that should be placed asynchronously and tracked by
 /// `open_landing` until arrival (or the 350 ms handoff timeout). Returns `None` for non-open/close
 /// actions, mid-animation frames (`t < 1.0`), or when both landing lists are empty.
+/// Actions whose last frame hands stand-ins over to the landed windows (kept until they arrive and DWM had time to
+/// compose them). Without it a scroll's landing frame dropped the stand-ins before the moved windows were on screen:
+/// one composition showed only wallpaper and the borders (#121).
+pub(crate) fn handoff_action(action: &str) -> bool {
+    matches!(action, "open_close" | "scroll")
+}
+
 pub(crate) fn open_landing_items(
     action: &str,
     t: f64,
     sync_landing: &[Placement],
     async_landing: &[Placement],
 ) -> Option<Vec<Placement>> {
-    if action != "open_close" || t < 1. || (sync_landing.is_empty() && async_landing.is_empty()) {
+    if !handoff_action(action) || t < 1. || (sync_landing.is_empty() && async_landing.is_empty()) {
         return None;
     }
     let mut items = Vec::with_capacity(sync_landing.len() + async_landing.len());
@@ -2136,6 +2143,9 @@ struct OpenLanding {
     started: Instant,
     items: Vec<(isize, Rect, Rect)>,
     stable: HashMap<isize, (Rect, u8)>,
+    /// DWM composition count when every item was first seen arrived: the landed windows are only on screen a
+    /// composition or two later, so the stand-ins stay until then (#121).
+    arrived_frame: Option<u64>,
 }
 struct VerifyState {
     epoch: u64,
@@ -2604,7 +2614,12 @@ impl RenderState {
                     })
                 });
                 let timed_out = ol.started.elapsed() >= Duration::from_millis(350);
-                (current && (arrived || timed_out)).then_some((ol.epoch, !arrived))
+                let composed = arrived && {
+                    let now = win32::dwm_frame_counters().map(|c| c.0);
+                    let first = *ol.arrived_frame.get_or_insert(now.unwrap_or(0));
+                    now.is_none_or(|n| n >= first + LANDING_COMPOSITIONS)
+                };
+                (current && (composed || timed_out)).then_some((ol.epoch, !arrived))
             });
             if let Some((epoch, timed_out)) = async_landed {
                 self.open_landed = Some(epoch);
@@ -3604,7 +3619,7 @@ impl RenderState {
                 // Parking never waits for the app. The last on-screen move of an open/close animation is
                 // asynchronous too: its thumbnail remains above it until `open_landed` confirms arrival.
                 let mut placed_async_landing = false;
-                let moved_landing: Vec<(isize, Rect, Rect)> = if s.action == "open_close" && t >= 1.
+                let moved_landing: Vec<(isize, Rect, Rect)> = if handoff_action(s.action) && t >= 1.
                 {
                     open_landing_items(s.action, t, &scratch.landing, &scratch.async_landing)
                         .into_iter()
@@ -3636,6 +3651,7 @@ impl RenderState {
                         started: Instant::now(),
                         items: moved_landing,
                         stable: HashMap::new(),
+                        arrived_frame: None,
                     });
                     placed_async_landing = true;
                 }
@@ -3895,6 +3911,8 @@ impl RenderState {
         }
     }
 }
+/// Compositions after a landing's windows reached their rects before its stand-ins are dropped (#121).
+const LANDING_COMPOSITIONS: u64 = 2;
 pub static EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub fn start() -> crossbeam_channel::Sender<Message> {
     let (tx, rx) = crossbeam_channel::unbounded();
@@ -4115,7 +4133,7 @@ pub fn start() -> crossbeam_channel::Sender<Message> {
             };
             let park = s.monitors.iter().map(|m| m.2.x + m.2.w).max().unwrap_or(0) + 1024;
             let open_handoff =
-                s.action == "open_close" && t >= 1. && state.open_landed != Some(s.epoch);
+                handoff_action(s.action) && t >= 1. && state.open_landed != Some(s.epoch);
             let any_cover_active = state.build_all_hosts(&s, t, park, open_handoff);
             let place_start = Instant::now();
             let (retries, placement_us, did_place) =
