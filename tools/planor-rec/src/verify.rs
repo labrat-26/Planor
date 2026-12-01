@@ -42,6 +42,8 @@ const STRIDE: usize = 21;
 const MAX_PROXIES: usize = 24;
 /// Most candidate Planor frames per captured frame (slot bits in the shader).
 const MAX_SLOTS: usize = 3;
+/// Rects of foreign Planor overlay content (the user's daemon) masked per frame.
+const MAX_FOREIGN: usize = 12;
 const SLOTS: usize = GEN + 8 * STRIDE;
 /// Most 64x64 pixel groups per monitor (up to 7680x7680); one dirty bit each in `Params::gd`.
 const MAX_GROUPS: usize = 2304;
@@ -67,6 +69,8 @@ cbuffer P : register(b0) {
   uint ngx; uint gpad0; uint gpad1; uint gpad2;
   uint4 gd[18];
   int4 wp[8];
+  uint nfm; uint fpad0; uint fpad1; uint fpad2;
+  int4 fm[12];
 };
 Texture2D<float4> F : register(t0);
 RWByteAddressBuffer O : register(u0);
@@ -148,6 +152,7 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 grp : SV_GroupID, uint gi : SV_
     bool ontask = false;
     for (uint t = 0; t < ntask; t++) ontask = ontask || inr(sx, sy, task[t]);
     masked = masked || ontask;
+    for (uint q = 0; q < nfm; q++) masked = masked || inr(sx, sy, fm[q]);
     if (masked) {
       nmask++;
       // The taskbar is masked, but a Planor border or cue colour on it is still a finding.
@@ -301,6 +306,10 @@ struct Params {
     gd: [[u32; 4]; GDW4],
     /// Per window: its previous rect `[x0, y0, x1, y1)` for 25 ms after it moved, else empty.
     wp: [[i32; 4]; 8],
+    /// Rects another Planor instance (the user's own daemon) draws its overlay in: peeks and borders. Masked.
+    nfm: u32,
+    fpad: [u32; 3],
+    fm: [[i32; 4]; MAX_FOREIGN],
 }
 
 /// Whether output slot `j` merges across groups by addition (else by max; min slots store `0xFFFFFFFF - min`).
@@ -424,6 +433,13 @@ fn mark_plan_changes(p: &mut Params, prev: &Params) {
         let (a, b) = (p.cur, prev.cur);
         mark_desk(p, 0, a);
         mark_desk(p, 0, b);
+    }
+    if p.nfm != prev.nfm || p.fm != prev.fm {
+        for q in 0..MAX_FOREIGN {
+            let (a, b) = (p.fm[q], prev.fm[q]);
+            mark_desk(p, 0, a);
+            mark_desk(p, 0, b);
+        }
     }
     if p.pr != prev.pr {
         let (a, b) = (p.pr, prev.pr);
@@ -1288,6 +1304,8 @@ pub struct Shared {
     pub id_of: BTreeMap<isize, u32>,
     /// Planor border colours as 0x00BBGGRR.
     pub cue: Vec<u32>,
+    /// Overlay rects of the user's own Planor daemon (read from its state, never changed), masked.
+    pub foreign: Mutex<Vec<[i32; 4]>>,
 }
 
 fn cursor_pos() -> [i32; 2] {
@@ -1345,6 +1363,13 @@ fn params(
         if ww > 0 && hh > 0 {
             p.privid = w.id;
             p.pr = [x, y, x + ww, y + hh];
+        }
+    }
+    {
+        let fr = sh.foreign.lock().unwrap();
+        for r in fr.iter().take(MAX_FOREIGN) {
+            p.fm[p.nfm as usize] = *r;
+            p.nfm += 1;
         }
     }
     if !sh.include_taskbar {
@@ -2515,6 +2540,73 @@ pub struct Options {
     pub privileged: bool,
 }
 
+/// Overlay rects of the user's own Planor daemon (no `PLANOR_INSTANCE`), read from `planor state --json` and never
+/// changed. Its peeks (the visible edge of a parked window) and borders sit on top of every window, so on a shared
+/// desktop they show up in the capture. They are foreign to the run under test and are masked like the pointer.
+/// Returns (tile rects clipped to their monitor and grown by the border band, count found beyond the mask table).
+fn foreign_overlay(
+    exe: &Path,
+    mons: &[capture::MonitorInfo],
+    own: &BTreeMap<isize, u32>,
+) -> Option<(Vec<[i32; 4]>, usize)> {
+    let o = std::process::Command::new(exe)
+        .args(["state", "--json"])
+        .env_remove("PLANOR_INSTANCE")
+        .env_remove("PLANOR_TEST_MODE")
+        .output()
+        .ok()?;
+    if !o.status.success() {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).ok()?;
+    let mut out = Vec::new();
+    for t in v["tiles"].as_array().into_iter().flatten() {
+        let id = t["id"].as_i64().unwrap_or(0) as isize;
+        if own.contains_key(&id) || t["fullscreen"].as_bool() == Some(true) {
+            continue;
+        }
+        let r = &t["expected_rect"];
+        let g = |k: &str| r[k].as_i64().unwrap_or(0) as i32;
+        let (x, y, w, h) = (g("x"), g("y"), g("w"), g("h"));
+        if w <= 0 || h <= 0 {
+            continue;
+        }
+        const PAD: i32 = 4; // border width + its anti-aliased ring
+        // A parked tile is drawn by the overlay as a peek: its expected rect clipped to the monitor. A tile with a
+        // border colour gets a ring only (the window itself sits below the verifier's backdrop).
+        let parts: Vec<[i32; 4]> = if t["parked"].as_bool() == Some(true) {
+            vec![[x - PAD, y - PAD, x + w + PAD, y + h + PAD]]
+        } else if t["color"].is_string() {
+            vec![
+                [x - PAD, y - PAD, x + w + PAD, y + PAD],
+                [x - PAD, y + h - PAD, x + w + PAD, y + h + PAD],
+                [x - PAD, y - PAD, x + PAD, y + h + PAD],
+                [x + w - PAD, y - PAD, x + w + PAD, y + h + PAD],
+            ]
+        } else {
+            Vec::new()
+        };
+        for p in parts {
+            for m in mons {
+                let b = m.rect;
+                let c = [
+                    p[0].max(b.x),
+                    p[1].max(b.y),
+                    p[2].min(b.x + b.w),
+                    p[3].min(b.y + b.h),
+                ];
+                if c[2] > c[0] && c[3] > c[1] {
+                    out.push(c);
+                }
+            }
+        }
+    }
+    // Largest first: if the table overflows, the smallest are the ones left unmasked (and reported).
+    out.sort_by_key(|r| -((r[2] - r[0]) as i64 * (r[3] - r[1]) as i64));
+    let over = out.len().saturating_sub(MAX_FOREIGN);
+    out.truncate(MAX_FOREIGN);
+    Some((out, over))
+}
 fn planor_cmd(exe: &Path, args: &[&str]) -> Result<String, String> {
     let o = std::process::Command::new(exe)
         .args(args)
@@ -2664,6 +2756,38 @@ pub fn run(o: Options) -> std::io::Result<()> {
             .iter()
             .map(|&[r, g, b]| r as u32 | (g as u32) << 8 | (b as u32) << 16)
             .collect(),
+        foreign: Mutex::new(Vec::new()),
+    });
+    // The user's own daemon shares the desktop: mask its peeks and borders, refreshed every second.
+    let foreign_over = Arc::new(AtomicU32::new(0));
+    let foreign_seen = Arc::new(AtomicBool::new(false));
+    let foreign_poll = o.planor.clone().map(|exe| {
+        let (sh2, s, mons2, over, seen) = (
+            sh.clone(),
+            stop.clone(),
+            mons.clone(),
+            foreign_over.clone(),
+            foreign_seen.clone(),
+        );
+        let read = move || {
+            if let Some((r, n)) = foreign_overlay(&exe, &mons2, &sh2.id_of) {
+                seen.store(true, Ordering::Relaxed);
+                over.fetch_max(n as u32, Ordering::Relaxed);
+                *sh2.foreign.lock().unwrap() = r;
+            }
+        };
+        read();
+        std::thread::spawn(move || {
+            while !s.load(Ordering::Relaxed) {
+                for _ in 0..10 {
+                    if s.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                read();
+            }
+        })
     });
     let rows = Arc::new(Mutex::new(Vec::new()));
     let start = Arc::new(Barrier::new(mons.len() + 1));
@@ -2750,6 +2874,15 @@ pub fn run(o: Options) -> std::io::Result<()> {
     stop.store(true, Ordering::Relaxed);
     if let Some(d) = driver {
         let _ = d.join();
+    }
+    if let Some(p) = foreign_poll {
+        let _ = p.join();
+    }
+    let over = foreign_over.load(Ordering::Relaxed);
+    if over > 0 {
+        reasons.push(format!(
+            "the user's own Planor daemon drew {over} overlay rects beyond the mask table: not all masked"
+        ));
     }
     if obs_started && let Err(e) = planor_cmd(o.planor.as_ref().unwrap(), &["obs", "stop"]) {
         reasons.push(format!("observation stream stop failed: {e}"));
@@ -2843,6 +2976,12 @@ pub fn run(o: Options) -> std::io::Result<()> {
     // the run is unverified (never a pass) when it happened.
     let broken = Z_BROKEN.lock().unwrap().clone();
     let mut notes = Vec::new();
+    if foreign_seen.load(Ordering::Relaxed) {
+        notes.push(
+            "the user's own Planor daemon was running: its peeks and borders were masked"
+                .to_string(),
+        );
+    }
     {
         let z = Z_FIX.lock().unwrap().clone();
         if !z.is_empty() {

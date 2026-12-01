@@ -3677,7 +3677,21 @@ impl RenderState {
                     });
                     placed_async_landing = true;
                 }
-                if retries == 0 {
+                // A keyboard scroll's first frame only draws the stand-ins (over the windows, still in place). The
+                // windows are parked from the next frame on, after this frame's DwmFlush: parking in the same frame
+                // let DWM compose the moving windows a composition before the overlay commit, with nothing covering
+                // them (#129).
+                let defer_park = s.action == "scroll"
+                    && !s.live
+                    && s.duration > 0
+                    && t < 1.
+                    && self.frame_of_scene == 0
+                    && !crate::fault::is(crate::fault::Fault::NoParkWait);
+                if retries == 0 && defer_park {
+                    if !placed_async_landing && !scratch.async_landing.is_empty() {
+                        win32::place_async(&scratch.async_landing);
+                    }
+                } else if retries == 0 {
                     if crate::fault::is(crate::fault::Fault::NoParkWait)
                         && !scratch.parking.is_empty()
                     {
