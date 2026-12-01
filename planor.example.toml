@@ -46,7 +46,6 @@ placeholder = true
 [touchpad]
 three_finger_enabled = true
 axis_lock_deadzone = 12
-scroll_sensitivity = 1.0
 # Three fingers step the focus (left/right/up/down); four fingers move the focused window left/right.
 # One step per swipe_step_px of finger travel. natural_direction: content follows the fingers.
 swipe_step_px = 60
