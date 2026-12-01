@@ -2851,6 +2851,100 @@ fn stage(s: &str) {
         eprintln!("verify: {s}");
     }
 }
+/// P10 environment snapshot for one monitor: `(device, rect, dpi, refresh_hz)`.
+pub type DisplaySnap = Vec<(String, util::Rect, u32, u32)>;
+
+fn monitor_refresh_hz(device: &str) -> u32 {
+    use windows_sys::Win32::Graphics::Gdi::{
+        DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW,
+    };
+    let wide: Vec<u16> = device.encode_utf16().chain([0]).collect();
+    unsafe {
+        let mut dm: DEVMODEW = std::mem::zeroed();
+        dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+        if EnumDisplaySettingsW(wide.as_ptr(), ENUM_CURRENT_SETTINGS, &mut dm) != 0 {
+            dm.dmDisplayFrequency
+        } else {
+            0
+        }
+    }
+}
+
+/// Capture `(device, rect, dpi, refresh_hz)` for every monitor so a topology/DPI/refresh change mid-run is caught (P10).
+pub fn display_snapshot(mons: &[capture::MonitorInfo]) -> DisplaySnap {
+    mons.iter()
+        .map(|m| {
+            (
+                m.device.clone(),
+                m.rect,
+                m.dpi,
+                monitor_refresh_hz(&m.device),
+            )
+        })
+        .collect()
+}
+
+/// Return the device names of any monitors currently outputting HDR (BT.2020 PQ), where SDR pixel exactness does not hold (P10).
+pub fn hdr_monitors() -> Vec<String> {
+    let mut out = Vec::new();
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
+            return out;
+        };
+        let mut ai = 0u32;
+        while let Ok(adapter) = factory.EnumAdapters1(ai) {
+            let mut oi = 0u32;
+            while let Ok(output) = adapter.EnumOutputs(oi) {
+                if let Ok(o6) = output.cast::<IDXGIOutput6>()
+                    && let Ok(desc) = o6.GetDesc1()
+                    && desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+                {
+                    let end = desc
+                        .DeviceName
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(desc.DeviceName.len());
+                    out.push(String::from_utf16_lossy(&desc.DeviceName[..end]));
+                }
+                oi += 1;
+            }
+            ai += 1;
+        }
+    }
+    out
+}
+
+/// Parse Windows 10/11 CloudStore `bluelightreductionstate` binary `Data` blob: true when Night light is active (P10).
+pub fn parse_night_light_blob(data: &[u8]) -> bool {
+    // When Night light has never been toggled on, the blob is 13 bytes; when toggled, byte 18 is 0x15 (ON) vs 0x13 (OFF).
+    data.len() >= 25 && data[18] == 0x15
+}
+
+/// True when Windows Night light is currently active (shifts desktop colour temperature, breaking pixel-exact RGB, P10).
+pub fn night_light_active() -> bool {
+    let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\CloudStore\Store\DefaultAccount\Current\default$windows.data.bluelightreduction.bluelightreductionstate\windows.data.bluelightreduction.bluelightreductionstate";
+    let Ok(out) = std::process::Command::new("reg")
+        .args(["query", key, "/v", "Data"])
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let Some(hex) = text
+        .lines()
+        .find_map(|l| l.split("REG_BINARY").nth(1))
+        .map(str::trim)
+    else {
+        return false;
+    };
+    let bytes: Vec<u8> = (0..hex.len() / 2)
+        .filter_map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok())
+        .collect();
+    parse_night_light_blob(&bytes)
+}
 
 pub fn run(o: Options) -> std::io::Result<()> {
     capture::dpi_aware();
@@ -2899,6 +2993,18 @@ pub fn run(o: Options) -> std::io::Result<()> {
     ready.wait();
     std::thread::sleep(Duration::from_millis(1500)); // Planor tiles them and settles
     let mut reasons = Vec::new();
+    // P10 environment guards: HDR, Night light, and mid-run topology/DPI/refresh changes invalidate pixel-exact claims.
+    let env_before = display_snapshot(&mons);
+    let hdr = hdr_monitors();
+    if !hdr.is_empty() {
+        reasons.push(format!(
+            "HDR active on {} (pixel values are not SDR)",
+            hdr.join(", ")
+        ));
+    }
+    if night_light_active() {
+        reasons.push("Windows Night light is active (display colours are shifted)".into());
+    }
     let obs_started = match &o.planor {
         Some(exe) => match planor_cmd(exe, &["obs", "start", &o.out.display().to_string()]) {
             Ok(_) => true,
@@ -3205,6 +3311,22 @@ pub fn run(o: Options) -> std::io::Result<()> {
             reasons.push(line);
         } else {
             notes.push(line);
+        }
+        if who.iter().any(|w| {
+            w.starts_with("Windows.UI.Core.CoreWindow") || w.starts_with("NotifyIconOverflowWindow")
+        }) {
+            reasons.push(format!(
+                "Windows notification/flyout appeared during run: {}",
+                who.join("; ")
+            ));
+        }
+    }
+    if let Ok(mons_after) = capture::monitors() {
+        let env_after = display_snapshot(&mons_after);
+        if env_after != env_before {
+            reasons.push(format!(
+                "display topology, DPI, or refresh rate changed during run ({env_before:?} -> {env_after:?})"
+            ));
         }
     }
     let mut by_kind = BTreeMap::new();
@@ -3873,6 +3995,25 @@ mod tests {
         assert!(
             a3.border_stray > 400,
             "expected stray border caught: {a3:?}"
+        );
+    }
+
+    #[test]
+    fn p10_night_light_blob_and_display_snapshot() {
+        assert!(!parse_night_light_blob(&[]));
+        assert!(!parse_night_light_blob(&[0u8; 13]));
+        let mut off = vec![0u8; 41];
+        off[18] = 0x13;
+        assert!(!parse_night_light_blob(&off));
+        let mut on = vec![0u8; 43];
+        on[18] = 0x15;
+        assert!(parse_night_light_blob(&on));
+        let mons = capture::monitors().unwrap();
+        let snap = display_snapshot(&mons);
+        assert_eq!(snap.len(), mons.len());
+        assert!(
+            snap.iter().all(|(_, _, dpi, hz)| *dpi >= 96 && *hz > 0),
+            "{snap:?}"
         );
     }
 }
