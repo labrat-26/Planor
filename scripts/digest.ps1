@@ -4,13 +4,15 @@
 
 .EXAMPLE
   .\scripts\digest.ps1                          # latest verify results (build\verify\latest.md)
-  .\scripts\digest.ps1 -Rec <recording dir>     # planor-rec report (report.json)
+  .\scripts\digest.ps1 -Verify <verify/watch dir> # verify.json or watch.json summary (<= 20 lines)
+  .\scripts\digest.ps1 -Rec <recording dir>     # planor-rec report (report.json, or verify/watch fallback)
   .\scripts\digest.ps1 -Trace <trace.log>       # daemon trace: latencies, STALL/SLOW lines, notes
   .\scripts\digest.ps1 -Log <cargo test log>    # one test log: failing assertion & context
   .\scripts\digest.ps1 -Perf [perf.json]        # perf report budgets, OS counters & top spans
   .\scripts\digest.ps1 -Bundle <bundle dir>     # Win+W note bundle or watchdog stall bundle
 #>
 param(
+  [string]$Verify = "",
   [string]$Rec = "",
   [string]$Trace = "",
   [string]$Log = "",
@@ -29,7 +31,8 @@ function Collapse([string[]]$items) {
 }
 
 if ($Perf) {
-  # `-Perf <file>` binds the file to the first positional parameter (-Rec) when run with -File.
+  # `-Perf <file>` binds the file to the first positional parameter when run with -File.
+  if (-not $Rest -and $Verify) { $Rest = @($Verify); $Verify = "" }
   if (-not $Rest -and $Rec) { $Rest = @($Rec); $Rec = "" }
   $perfPath = if ($Rest -and $Rest.Count -gt 0 -and $Rest[0]) { $Rest[0] } else { Join-Path $root "build\verify\latest-perf.json" }
   if (-not (Test-Path $perfPath)) {
@@ -112,9 +115,47 @@ elseif ($Log) {
   $e = [regex]::Matches($t, "(?m)^error(\[E\d+\])?:[^\r\n]*") | Select-Object -First 5
   foreach ($x in $e) { Add-Line (Short $x.Value) }
 }
+elseif ($Verify) {
+  $Max = [Math]::Min($Max, 20)
+  $vj = if ($Verify.EndsWith(".json")) { $Verify } else { Join-Path $Verify "verify.json" }
+  $wj = if ($Verify.EndsWith(".json")) { "" } else { Join-Path $Verify "watch.json" }
+  if (Test-Path $vj) {
+    $v = Get-Content $vj -Raw -Encoding UTF8 | ConvertFrom-Json
+    $cert = if ($null -ne $v.certified_share) { " certified={0:P1}" -f [double]$v.certified_share } else { "" }
+    $db = if (Test-Path (Join-Path (Split-Path $vj -Parent) "run.db")) { " run.db=yes" } else { "" }
+    Add-Line ("verify: $vj | verdict=$($v.verdict)$cert$db")
+    if ($v.reasons -and $v.reasons.Count -gt 0) { Add-Line ("reasons: " + ($v.reasons -join "; ")) }
+    if ($v.notes -and $v.notes.Count -gt 0) { Add-Line ("notes: " + (Short ($v.notes -join " | ") 160)) }
+    foreach ($m in @($v.monitors)) {
+      if ($m) { Add-Line ("mon$($m.monitor): frames=$($m.frames) missed=$($m.missed_frames) gpu_p50={0:N2}ms gpu_p99={1:N2}ms{2}" -f [double]$m.gpu_ms_p50, [double]$m.gpu_ms_p99, $(if ($m.error) { " err=$($m.error)" } else { "" })) }
+    }
+    $findings = @($v.findings)
+    $groups = $findings | Group-Object kind | Sort-Object Count -Descending
+    foreach ($g in ($groups | Select-Object -First 8)) {
+      $first = $g.Group[0]
+      Add-Line ("  $($g.Name) x$($g.Count) mon$($first.monitor) seq=$($first.seq): " + (Short "$($first.detail)" 120))
+    }
+    if ($groups.Count -eq 0) { Add-Line "findings: none" }
+  } elseif ($wj -and (Test-Path $wj)) {
+    $w = Get-Content $wj -Raw -Encoding UTF8 | ConvertFrom-Json
+    Add-Line ("watch: $wj | verdict=$($w.verdict) checks=$($w.summary.checks) fail=$($w.summary.fail) unmeas=$($w.summary.unmeasurable) pass=$($w.summary.pass)")
+    if ($w.notes -and $w.notes.Count -gt 0) { Add-Line ("notes: " + (Short ($w.notes -join " | ") 160)) }
+    foreach ($c in (@($w.checks | Where-Object { $_.verdict -ne "pass" }) | Select-Object -First 10)) {
+      Add-Line ("  $($c.verdict) $($c.kind) mon$($c.monitor) @$($c.time_ms)ms: " + (Short "$($c.detail)" 130))
+    }
+  } else {
+    throw "no verify.json or watch.json in $Verify"
+  }
+}
 elseif ($Rec) {
   $j = Join-Path $Rec "report.json"
-  if (-not (Test-Path $j)) { throw "no report.json in $Rec (run: planor-rec analyze <dir>)" }
+  if (-not (Test-Path $j)) {
+    if ((Test-Path (Join-Path $Rec "verify.json")) -or (Test-Path (Join-Path $Rec "watch.json"))) {
+      & $PSCommandPath -Verify $Rec -Max $Max
+      return
+    }
+    throw "no report.json, verify.json, or watch.json in $Rec"
+  }
   $r = Get-Content $j -Raw -Encoding UTF8 | ConvertFrom-Json
   Add-Line "recording: $Rec"
   if ($r.summary) { Add-Line ($r.summary | ConvertTo-Json -Compress -Depth 3) }

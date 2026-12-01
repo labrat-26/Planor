@@ -488,7 +488,7 @@ unsafe fn collect_dirty(
         if !all {
             let mut need = 0u32;
             match dupl.GetFrameDirtyRects(
-                (drects.len() * std::mem::size_of::<windows::Win32::Foundation::RECT>()) as u32,
+                std::mem::size_of_val(drects) as u32,
                 drects.as_mut_ptr(),
                 &mut need,
             ) {
@@ -506,7 +506,7 @@ unsafe fn collect_dirty(
         if !all {
             let mut need = 0u32;
             match dupl.GetFrameMoveRects(
-                (mrects.len() * std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>()) as u32,
+                std::mem::size_of_val(mrects) as u32,
                 mrects.as_mut_ptr(),
                 &mut need,
             ) {
@@ -940,7 +940,7 @@ fn run_pattern_window(
             let sc = sc.as_ref().unwrap();
             counter = counter.wrapping_add(1);
             // Injected fault `skip_step`: every window skips one counter value every 120 presents (a lost step).
-            if SKIP_STEP.load(Ordering::Relaxed) && counter % 120 == 0 {
+            if SKIP_STEP.load(Ordering::Relaxed) && counter.is_multiple_of(120) {
                 counter = counter.wrapping_add(1);
                 // The skipped value was never presented: a sentinel time far in the past (never "superseded").
                 w.present_times.lock().unwrap().push(i64::MIN / 4);
@@ -2544,7 +2544,7 @@ pub struct Options {
 /// changed. Its peeks (the visible edge of a parked window) and borders sit on top of every window, so on a shared
 /// desktop they show up in the capture. They are foreign to the run under test and are masked like the pointer.
 /// Returns (tile rects clipped to their monitor and grown by the border band, count found beyond the mask table).
-fn foreign_overlay(
+pub(crate) fn foreign_overlay(
     exe: &Path,
     mons: &[capture::MonitorInfo],
     own: &BTreeMap<isize, u32>,

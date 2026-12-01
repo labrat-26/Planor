@@ -8,6 +8,7 @@
 pub mod analyze;
 pub mod capture;
 pub mod config;
+pub mod contract;
 pub mod events;
 pub mod image;
 pub mod pattern;
@@ -22,5 +23,6 @@ pub mod trace;
 pub mod unexpected;
 pub mod util;
 pub mod verify;
+pub mod watch;
 
 pub use util::Rect;

@@ -97,6 +97,36 @@ enum Command {
         #[arg(long)]
         include_unmeasurable: bool,
     },
+    /// Live contract check for the scenario tests: the test opens and closes contract segments over the pipe
+    /// (`seg-begin <json>`, `seg-end`); every composition shown while one is open is compared pixel-exactly.
+    Watch {
+        #[arg(long)]
+        out: PathBuf,
+        /// Pipe name suffix (`\.\pipe\planor-rec-<name>`).
+        #[arg(long)]
+        pipe: Option<String>,
+        /// planor.exe used to read (never change) the user's own daemon's overlay, which is masked.
+        #[arg(long)]
+        planor: Option<PathBuf>,
+        /// Stop by itself after this long.
+        #[arg(long, default_value_t = 600)]
+        max_seconds: u64,
+    },
+    /// Build `<dir>/run.db` from a verify, watch, or ring-dump directory (optionally pairing an external `obs.jsonl`),
+    /// and optionally print a QPC-correlated summary of findings against nearby spans (`--correlate`).
+    Rundb {
+        /// Run or ring-dump directory.
+        dir: PathBuf,
+        /// Optional external `obs.jsonl` to join into `run.db` (e.g. for a ring dump).
+        #[arg(long)]
+        obs: Option<PathBuf>,
+        /// Print a QPC correlation summary of findings vs spans (replaces `scripts/correlate.ps1`).
+        #[arg(long)]
+        correlate: bool,
+        /// Half-window in ms around each finding for `--correlate`.
+        #[arg(long, default_value_t = 50)]
+        window_ms: i64,
+    },
     /// Frame-exact visual verification: pattern windows tiled by Planor, every frame of every monitor checked on
     /// the GPU against the pattern and Planor's placements (docs/VISUAL_VERIFICATION_PLAN.md).
     Verify {
@@ -308,6 +338,49 @@ fn main() {
                 .map(|reply| println!("{reply}"))
                 .map_err(|e| unreachable_recorder(&pipe, e))
         }
+        Command::Watch {
+            out,
+            pipe,
+            planor,
+            max_seconds,
+        } => planor_rec::watch::run(planor_rec::watch::Options {
+            out,
+            pipe,
+            planor,
+            max_seconds,
+        })
+        .map_err(|e| util::fmt_err(e.to_string())),
+        Command::Rundb {
+            dir,
+            obs,
+            correlate,
+            window_ms,
+        } => planor_rec::rundb::build_with_obs(&dir, obs.as_deref())
+            .and_then(|counts| {
+                if correlate {
+                    let lines = planor_rec::rundb::correlate_report(&dir, window_ms, 25)?;
+                    for l in lines {
+                        println!("{l}");
+                    }
+                } else {
+                    let summary: Vec<String> = counts
+                        .into_iter()
+                        .filter(|(_, n)| *n > 0)
+                        .map(|(k, n)| format!("{k}={n}"))
+                        .collect();
+                    println!(
+                        "run.db: {} ({})",
+                        dir.join("run.db").display(),
+                        if summary.is_empty() {
+                            "empty".into()
+                        } else {
+                            summary.join(" ")
+                        }
+                    );
+                }
+                Ok(())
+            })
+            .map_err(|e| util::fmt_err(e.to_string())),
         Command::Verify {
             out,
             seconds,

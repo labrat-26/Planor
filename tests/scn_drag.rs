@@ -634,15 +634,11 @@ fn drop_on_center_stacks() {
     });
     // Centre of window 0 is the middle 50% of its width: hover there for HOVER, then drop.
     let to = zone_point(vis(&ws[0]));
-    // The target tile before the drag (its real window is parked while the pointer hovers it): the drop zone is the
-    // middle half of its width, full height, on a landscape monitor.
+    // The drop zone is the 1/4 strip on the incoming window's entry side (trailing/right quarter when window 1 enters
+    // from the right), full height, on a landscape monitor.
     let tile = vis(&ws[0]);
-    let zone = [
-        tile[0] + (tile[2] - tile[0]) / 4,
-        tile[1],
-        (tile[2] - tile[0]) / 2,
-        tile[3] - tile[1],
-    ];
+    let w = tile[2] - tile[0];
+    let zone = [tile[0] + w * 3 / 4, tile[1], w / 4, tile[3] - tile[1]];
     // Instrumentation: the dragged window must follow the cursor before the drop. If it does not, the drag
     // never reached the window/daemon and the stack failure below says nothing about stacking.
     let start = vis(&ws[1]);

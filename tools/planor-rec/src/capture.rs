@@ -206,6 +206,11 @@ pub struct Duplicator {
     rotate_us: i64,
     /// Hand frames over in the panel's own orientation (FFmpeg turns them with `transpose`).
     native_out: bool,
+    /// QPC microseconds of the last frame's `LastPresentTime` (0: only the pointer moved) and its `AccumulatedFrames`.
+    pub last_present_us: i64,
+    pub accumulated: u32,
+    /// Draw the mouse pointer into delivered frames (default). `watch` turns it off: the pointer is not Planor's.
+    pub pointer_overlay: bool,
 }
 
 struct PointerShape {
@@ -427,6 +432,9 @@ impl Duplicator {
                 phases_us: [0; 4],
                 native: Vec::new(),
                 native_out: false,
+                last_present_us: 0,
+                accumulated: 0,
+                pointer_overlay: true,
                 rotate_us: 0,
             })
         }
@@ -491,6 +499,12 @@ impl Duplicator {
                 Err(e) => return Err(e),
             }
             self.capture_pointer(&info);
+            self.last_present_us = if info.LastPresentTime == 0 {
+                0
+            } else {
+                crate::util::ticks_to_us(info.LastPresentTime, crate::util::qpc_frequency())
+            };
+            self.accumulated = info.AccumulatedFrames;
             let mut phases = [acquire_us, 0i64, 0i64, 0i64];
             let mut rotated = false;
             let result = (|| {
@@ -569,7 +583,7 @@ impl Duplicator {
                 0
             };
             let _ = self.dupl.ReleaseFrame();
-            if result.is_ok() {
+            if result.is_ok() && self.pointer_overlay {
                 let position = info.PointerPosition.Position;
                 let visible = info.PointerPosition.Visible.as_bool();
                 composite_pointer_mapped(
