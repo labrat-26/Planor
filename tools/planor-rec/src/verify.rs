@@ -2054,6 +2054,8 @@ pub struct Options {
     /// Verifier-side fault to inject: `stray_border` (a focus-blue bar on another monitor), `taskbar_border`
     /// (a focus-blue bar over the taskbar), `skip_step` (pattern window 1 skips one counter value every 2 s).
     pub inject: Option<String>,
+    /// Baseline run: no capture (only Planor's own marks and spans are judged).
+    pub no_capture: bool,
 }
 
 fn planor_cmd(exe: &Path, args: &[&str]) -> Result<String, String> {
@@ -2105,7 +2107,12 @@ pub struct Report {
 }
 
 /// Kinds that are not Planor's fault and do not fail a run (they are still reported).
-const NOT_PLANOR: &[&str] = &["test_window_skip", "foreign_window", "capture_gap_skip"];
+const NOT_PLANOR: &[&str] = &[
+    "test_window_skip",
+    "foreign_window",
+    "capture_gap_skip",
+    "render_stall_minor",
+];
 
 pub fn run(o: Options) -> std::io::Result<()> {
     capture::dpi_aware();
@@ -2191,7 +2198,14 @@ pub fn run(o: Options) -> std::io::Result<()> {
             rows.clone(),
             o.seconds,
         );
+        let baseline = o.no_capture;
         caps.push(std::thread::spawn(move || {
+            if baseline {
+                // Baseline: same scene and driving, no duplication or GPU compare (isolates the verifier's load).
+                st.wait();
+                std::thread::sleep(Duration::from_secs(secs));
+                return Ok(());
+            }
             monitor_thread(info, sh2, secs, st, rw)
         }));
     }
@@ -2297,9 +2311,22 @@ pub fn run(o: Options) -> std::io::Result<()> {
     let mut findings = judge(&rows, &plan, &hwnd_of, &presents, period_us);
     // A render frame Planor itself measured as late (JANK: > 1.5 refresh periods between animation frames) is a visible
     // stall of the animation even when every frame that did reach the screen was exact.
+    // Capture load itself costs Planor ~1 missed refresh now and then (measured: 2-4 per 8 s driven run with capture,
+    // 0 without, #122), so a stall of up to 2.5 refresh periods is reported apart and does not fail the run; a longer
+    // one (the injected 40 ms stall lands at ~56 ms) does.
     for (t, detail) in &plan.janks {
+        let ms: f64 = detail
+            .split(' ')
+            .find_map(|kv| kv.strip_prefix("interval_ms="))
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(f64::MAX);
+        let limit = 2.5 * period_us as f64 / 1000.0;
         findings.push(Finding {
-            kind: "render_stall",
+            kind: if ms > limit {
+                "render_stall"
+            } else {
+                "render_stall_minor"
+            },
             monitor: 0,
             seq: 0,
             present_us: *t,
@@ -2400,7 +2427,7 @@ pub fn run(o: Options) -> std::io::Result<()> {
         };
         total += s.pixels_checked + s.pixels_masked;
         certified += s.pixels_checked - s.pixels_border_zone;
-        if s.frames == 0 {
+        if s.frames == 0 && !o.no_capture {
             reasons.push(format!("{}: no frames captured", m.device));
         }
         if s.missed_frames > 0 {

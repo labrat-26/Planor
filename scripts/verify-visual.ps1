@@ -17,7 +17,8 @@ param(
   [string]$Out,
   # Self-test: a fault this run must catch. Planor-side (via PLANOR_FAULT, test mode only): offset, proxy_offset,
   # stall, drop_handoff. Verifier-side: stray_border, taskbar_border, skip_step.
-  [string]$Inject
+  [string]$Inject,
+  [switch]$NoCapture
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -47,6 +48,7 @@ try {
   if ($daemon.HasExited) { throw "isolated planor exited (code $($daemon.ExitCode))" }
   $args = @('verify', '--out', $Out, '--seconds', $Seconds, '--windows', $Windows, '--planor', $exe)
   if ($Drive) { $args += '--drive' }
+  if ($NoCapture) { $args += '--no-capture' }
   if ($IncludePointer) { $args += '--include-pointer' }
   if ($IncludeTaskbar) { $args += '--include-taskbar' }
   if ($Inject -in @('stray_border', 'taskbar_border', 'skip_step')) { $args += @('--inject', $Inject) }

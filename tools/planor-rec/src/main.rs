@@ -127,6 +127,9 @@ enum Command {
         /// go through PLANOR_FAULT, see scriptsverify-visual.ps1 -Inject).
         #[arg(long)]
         inject: Option<String>,
+        /// Baseline: run the scene and driving without capture (Planor's JANK marks only).
+        #[arg(long)]
+        no_capture: bool,
     },
     /// Print where the outline fit finds a rectangle in each frame between two times (a diagnostic).
     Probe {
@@ -313,6 +316,7 @@ fn main() {
             include_pointer,
             include_taskbar,
             inject,
+            no_capture,
         } => planor_rec::verify::run(planor_rec::verify::Options {
             out,
             seconds,
@@ -324,6 +328,7 @@ fn main() {
             include_pointer,
             include_taskbar,
             inject,
+            no_capture,
         })
         .map_err(|e| util::fmt_err(e.to_string())),
         Command::Analyze { dir, trace } => analyze::run(&dir, trace.as_deref()),

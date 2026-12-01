@@ -56,7 +56,7 @@ foreach ($f in $matrix.Keys) {
   "{0,-15} caught={1,-5} verdict={2,-10} found={3}" -f $f, $caught, $res.verdict, ($res.kinds -join ',')
 }
 if (-not $Only) {
-  $notPlanor = @('missed_frame', 'test_window_skip', 'foreign_window', 'capture_gap_skip')
+  $notPlanor = @('missed_frame', 'test_window_skip', 'foreign_window', 'capture_gap_skip', 'render_stall_minor')
   for ($i = 1; $i -le $Clean; $i++) {
     $res = Run-One "clean-$i" $null $true
     $planor = @($res.kinds | Where-Object { $notPlanor -notcontains $_ })
