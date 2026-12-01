@@ -36,13 +36,17 @@ pub const WALLPAPER: [u8; 3] = [0, 0, 90];
 /// Planor's default border colours (focused, stacked, pinned) as RGB: none may appear on the taskbar.
 pub const BORDER_COLOURS: [[u8; 3]; 3] =
     [[0x3B, 0x82, 0xF6], [0xA8, 0x55, 0xF7], [0xF5, 0x9E, 0x0B]];
-const GEN: usize = 13;
+const GEN: usize = 14;
 const STRIDE: usize = 21;
 /// Most stand-ins (one per window per candidate Planor frame) the shader takes per captured frame.
 const MAX_PROXIES: usize = 24;
 /// Most candidate Planor frames per captured frame (slot bits in the shader).
 const MAX_SLOTS: usize = 3;
 const SLOTS: usize = GEN + 8 * STRIDE;
+/// Most 64x64 pixel groups per monitor (up to 7680x7680); one dirty bit each in `Params::gd`.
+const MAX_GROUPS: usize = 2304;
+/// `Params::gd` as uint4 words: MAX_GROUPS bits / 128.
+const GDW4: usize = MAX_GROUPS / 128;
 const COORD_BIAS: i32 = 16384;
 const BLK: u32 = 8;
 const RING: usize = 8;
@@ -60,10 +64,12 @@ cbuffer P : register(b0) {
   uint npx; uint slotmask; uint ncue; uint privid;
   uint4 cue;
   int4 pr;
+  uint ngx; uint gpad0; uint gpad1; uint gpad2;
+  uint4 gd[18];
 };
 Texture2D<float4> F : register(t0);
 RWByteAddressBuffer O : register(u0);
-#define GEN 13
+#define GEN 14
 #define STRIDE 21
 #define SLOTS (GEN + 8 * STRIDE)
 #define BIAS 16384
@@ -109,7 +115,12 @@ void flushw(uint w, Acc a) {
   if (a.npc > 0) { gadd(b + 20, a.npc); gmin(b + 18, a.pcr.x); gmax(b + 19, a.pcr.y); }
 }
 [numthreads(8,8,1)]
-void main(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+void main(uint3 tid : SV_DispatchThreadID, uint3 grp : SV_GroupID, uint gi : SV_GroupIndex) {
+  // This group covers one 64x64 px tile. A group whose dirty bit is clear has not changed since the frame
+  // that last classified it: keep that frame's cached per-group result and do nothing.
+  uint gid = grp.y * ((nw + 63) / 64) + grp.x;
+  uint gw = gid >> 5;
+  if (((gd[gw >> 2][gw & 3] >> (gid & 31)) & 1u) == 0u) return;
   for (uint i = gi; i < SLOTS; i += 64) g[i] = 0;
   GroupMemoryBarrierWithGroupSync();
   uint nchk = 0, nmask = 0, nbord = 0, nwall = 0, nun = 0, nhid = 0, ntb = 0, npriv = 0, nmiss = 0;
@@ -244,14 +255,10 @@ void main(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
   gadd(0, nchk); gadd(1, nmask); gadd(2, nbord); gadd(3, nwall); gadd(9, nhid); gadd(10, ntb); gadd(11, npriv); gadd(12, nmiss);
   if (nun > 0) { gadd(4, nun); gmin(5, ub.x); gmin(6, ub.y); gmax(7, ub.z); gmax(8, ub.w); }
   GroupMemoryBarrierWithGroupSync();
-  for (uint j = gi; j < SLOTS; j += 64) {
-    uint v = g[j];
-    if (v == 0) continue;
-    uint o;
-    uint s = j < GEN ? j : (j - GEN) % STRIDE;
-    bool isadd = j < GEN ? (j <= 4 || j >= 9) : (s <= 1 || s == 10 || (s >= 13 && s <= 17) || s == 20);
-    if (isadd) O.InterlockedAdd(j * 4, v, o); else O.InterlockedMax(j * 4, v, o);
-  }
+  // Per-group result into the persistent output buffer: the CPU merges groups (sum slots add, min/max slots
+  // take the max of the stored values; min slots hold 0xFFFFFFFF - min) into the frame totals.
+  uint base = gid * SLOTS;
+  for (uint j = gi; j < SLOTS; j += 64) O.Store((base + j) * 4, g[j]);
 }
 "#;
 
@@ -284,6 +291,247 @@ struct Params {
     cue: [u32; 4],
     /// Its rect `[x0, y0, x1, y1)`.
     pr: [i32; 4],
+    /// 64x64 groups per row; group `gid = gy * ngx + gx` is classified only when its bit in `gd` is set,
+    /// otherwise its previous per-group result stays cached in the output buffer (#125).
+    ngx: u32,
+    gpad: [u32; 3],
+    gd: [[u32; 4]; GDW4],
+}
+
+/// Whether output slot `j` merges across groups by addition (else by max; min slots store `0xFFFFFFFF - min`).
+fn slot_is_add(j: usize) -> bool {
+    if j < GEN {
+        j <= 4 || j >= 9
+    } else {
+        let s = (j - GEN) % STRIDE;
+        s <= 1 || s == 10 || (13..=17).contains(&s) || s == 20
+    }
+}
+
+/// Mark the groups a native-space rect `[x0, y0, x1, y1)` covers as dirty.
+fn mark_rect(p: &mut Params, ngx: u32, ngy: u32, r: [i32; 4]) {
+    let gx0 = (r[0].max(0) as u32 / 64).min(ngx.saturating_sub(1));
+    let gy0 = (r[1].max(0) as u32 / 64).min(ngy.saturating_sub(1));
+    let gx1 = ((r[2] - 1).max(0) as u32 / 64).min(ngx.saturating_sub(1));
+    let gy1 = ((r[3] - 1).max(0) as u32 / 64).min(ngy.saturating_sub(1));
+    let mut gy = gy0;
+    while gy <= gy1 {
+        let mut gx = gx0;
+        while gx <= gx1 {
+            let gid = (gy * ngx + gx) as usize;
+            if gid < MAX_GROUPS {
+                p.gd[gid >> 7][(gid >> 5) & 3] |= 1 << (gid & 31);
+            }
+            gx += 1;
+        }
+        gy += 1;
+    }
+}
+
+/// Inverse of the shader's `tomon`: a desktop point to the native (unrotated) texture point.
+fn desk_to_native(rot: u32, nw: u32, nh: u32, mx: i32, my: i32, d: [i32; 2]) -> [i32; 2] {
+    let (dx, dy) = (d[0] - mx, d[1] - my);
+    match rot {
+        2 => [dy, nh as i32 - 1 - dx],
+        3 => [nw as i32 - 1 - dx, nh as i32 - 1 - dy],
+        4 => [nw as i32 - 1 - dy, dx],
+        _ => [dx, dy],
+    }
+}
+
+/// Mark the groups a desktop rect `[x0, y0, x1, y1)` covers (grown by `pad` px for border rings) as dirty.
+fn mark_desk(p: &mut Params, pad: i32, r: [i32; 4]) {
+    if r[2] <= r[0] || r[3] <= r[1] {
+        return;
+    }
+    let ngx = p.nw.div_ceil(64);
+    let ngy = p.nh.div_ceil(64);
+    let a = desk_to_native(p.rot, p.nw, p.nh, p.mx, p.my, [r[0] - pad, r[1] - pad]);
+    let b = desk_to_native(
+        p.rot,
+        p.nw,
+        p.nh,
+        p.mx,
+        p.my,
+        [r[2] - 1 + pad, r[3] - 1 + pad],
+    );
+    let (x0, x1) = (a[0].min(b[0]), a[0].max(b[0]) + 1);
+    let (y0, y1) = (a[1].min(b[1]), a[1].max(b[1]) + 1);
+    if x1 <= 0 || y1 <= 0 || x0 >= p.nw as i32 || y0 >= p.nh as i32 {
+        return;
+    }
+    mark_rect(p, ngx, ngy, [x0, y0, x1, y1]);
+}
+
+/// A cached group result is only valid while what the group is judged against is unchanged. Where the plan
+/// differs from the previous dispatch (a window moved/opened/closed, a stand-in changed, the cursor box,
+/// taskbar or privileged rect moved), mark both the old and the new area dirty; a change to a global
+/// setting marks everything.
+fn mark_plan_changes(p: &mut Params, prev: &Params) {
+    const PAD: i32 = 16;
+    if p.rot != prev.rot
+        || p.nw != prev.nw
+        || p.nh != prev.nh
+        || p.mx != prev.mx
+        || p.my != prev.my
+        || p.wall != prev.wall
+        || p.ring != prev.ring
+        || p.ncue != prev.ncue
+        || p.cue != prev.cue
+        || p.privid != prev.privid
+    {
+        p.gd = [[u32::MAX; 4]; GDW4];
+        return;
+    }
+    for w in 0..8 {
+        let (on, was) = ((p.openmask >> w) & 1, (prev.openmask >> w) & 1);
+        if on != was || (on == 1 && p.wr[w] != prev.wr[w]) {
+            let (a, b) = (p.wr[w], prev.wr[w]);
+            if on == 1 {
+                mark_desk(p, PAD, a);
+            }
+            if was == 1 {
+                mark_desk(p, PAD, b);
+            }
+        }
+    }
+    let n = (p.npx as usize).min(MAX_PROXIES);
+    let m = (prev.npx as usize).min(MAX_PROXIES);
+    if n != m
+        || p.slotmask != prev.slotmask
+        || p.pc[..n] != prev.pc[..m]
+        || p.po[..n] != prev.po[..m]
+    {
+        for q in 0..n {
+            let r = p.pc[q];
+            mark_desk(p, PAD, r);
+        }
+        for q in 0..m {
+            mark_desk(p, PAD, prev.pc[q]);
+        }
+    }
+    if p.cur != prev.cur {
+        let (a, b) = (p.cur, prev.cur);
+        mark_desk(p, 0, a);
+        mark_desk(p, 0, b);
+    }
+    if p.pr != prev.pr {
+        let (a, b) = (p.pr, prev.pr);
+        mark_desk(p, PAD, a);
+        mark_desk(p, PAD, b);
+    }
+    if p.ntask != prev.ntask || p.task != prev.task {
+        for t in 0..4 {
+            let (a, b) = (p.task[t], prev.task[t]);
+            mark_desk(p, 0, a);
+            mark_desk(p, 0, b);
+        }
+    }
+}
+
+/// Count the groups whose dirty bit is set.
+fn count_dirty(p: &Params) -> u32 {
+    let n = (p.nw.div_ceil(64) * p.nh.div_ceil(64)) as usize;
+    (0..n.min(MAX_GROUPS))
+        .map(|g| (p.gd[g >> 7][(g >> 5) & 3] >> (g & 31)) & 1)
+        .sum()
+}
+
+/// Fill `p.gd` from DXGI's dirty/move rects (everything that changed since the previous acquired frame).
+/// Falls back to marking every group when the rects overflow, on error, or when `full` is set. The cursor
+/// mask box is always marked so a region the cursor left is re-checked even if DWM under-reports.
+/// Returns (dirty groups, all groups).
+unsafe fn collect_dirty(
+    dupl: &IDXGIOutputDuplication,
+    p: &mut Params,
+    rot: u32,
+    w: u32,
+    h: u32,
+    cur: Option<[i32; 4]>,
+    drects: &mut [windows::Win32::Foundation::RECT],
+    mrects: &mut [DXGI_OUTDUPL_MOVE_RECT],
+    full: bool,
+) -> (u32, u32) {
+    unsafe {
+        let ngx = w.div_ceil(64);
+        let ngy = h.div_ceil(64);
+        let ngroups = (ngx * ngy) as usize;
+        p.ngx = ngx;
+        p.gd = [[0; 4]; GDW4];
+        let mut all = full || ngroups > MAX_GROUPS;
+        if !all {
+            let mut need = 0u32;
+            match dupl.GetFrameDirtyRects(
+                (drects.len() * std::mem::size_of::<windows::Win32::Foundation::RECT>()) as u32,
+                drects.as_mut_ptr(),
+                &mut need,
+            ) {
+                Ok(()) => {
+                    let n = (need as usize
+                        / std::mem::size_of::<windows::Win32::Foundation::RECT>())
+                    .min(drects.len());
+                    for r in &drects[..n] {
+                        mark_rect(p, ngx, ngy, [r.left, r.top, r.right, r.bottom]);
+                    }
+                }
+                Err(_) => all = true,
+            }
+        }
+        if !all {
+            let mut need = 0u32;
+            match dupl.GetFrameMoveRects(
+                (mrects.len() * std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>()) as u32,
+                mrects.as_mut_ptr(),
+                &mut need,
+            ) {
+                Ok(()) => {
+                    let n = (need as usize / std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>())
+                        .min(mrects.len());
+                    for mr in &mrects[..n] {
+                        let d = mr.DestinationRect;
+                        mark_rect(p, ngx, ngy, [d.left, d.top, d.right, d.bottom]);
+                        mark_rect(
+                            p,
+                            ngx,
+                            ngy,
+                            [
+                                mr.SourcePoint.x,
+                                mr.SourcePoint.y,
+                                mr.SourcePoint.x + (d.right - d.left),
+                                mr.SourcePoint.y + (d.bottom - d.top),
+                            ],
+                        );
+                    }
+                }
+                Err(_) => all = true,
+            }
+        }
+        if let Some(c) = cur {
+            let n0 = desk_to_native(rot, w, h, p.mx, p.my, [c[0], c[1]]);
+            let n1 = desk_to_native(rot, w, h, p.mx, p.my, [c[2], c[3]]);
+            mark_rect(
+                p,
+                ngx,
+                ngy,
+                [
+                    n0[0].min(n1[0]),
+                    n0[1].min(n1[1]),
+                    n0[0].max(n1[0]),
+                    n0[1].max(n1[1]),
+                ],
+            );
+        }
+        if all {
+            for gid in 0..ngroups.min(MAX_GROUPS) {
+                p.gd[gid >> 7][(gid >> 5) & 3] |= 1 << (gid & 31);
+            }
+        }
+        let mut dirty = 0u32;
+        for gid in 0..ngroups.min(MAX_GROUPS) {
+            dirty += (p.gd[gid >> 7][(gid >> 5) & 3] >> (gid & 31)) & 1;
+        }
+        (dirty, ngroups.min(MAX_GROUPS) as u32)
+    }
 }
 
 /// Per-window aggregate of one captured frame.
@@ -744,6 +992,8 @@ static Z_OK: AtomicBool = AtomicBool::new(false);
 static Z_BROKEN: Mutex<Vec<(i64, [i32; 4])>> = Mutex::new(Vec::new());
 /// Class and rect of the foreign windows found above the backdrop (first 20), for the report.
 static Z_WHO: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// QPC µs and kind (0 = pattern windows raised, 1 = backdrops re-inserted) of every z-order change the guard made.
+static Z_FIX: Mutex<Vec<(i64, u8)>> = Mutex::new(Vec::new());
 fn keep_below_patterns(
     backdrops: &[windows_sys::Win32::Foundation::HWND],
     windows: &[Arc<PatternWindow>],
@@ -773,6 +1023,9 @@ fn keep_below_patterns(
                 lowest = h;
                 if reached_backdrop {
                     misplaced = true;
+                    if let Ok(mut z) = Z_FIX.lock() {
+                        z.push((util::qpc_us(), 2));
+                    }
                 }
             } else if backdrops.contains(&h) {
                 reached_backdrop = true;
@@ -854,6 +1107,9 @@ fn keep_below_patterns(
                 after = id as _;
             }
             lowest = after;
+            if let Ok(mut z) = Z_FIX.lock() {
+                z.push((util::qpc_us(), 0));
+            }
         }
         let below = GetWindow(lowest, GW_HWNDNEXT);
         if !misplaced && backdrops.contains(&below) {
@@ -861,6 +1117,9 @@ fn keep_below_patterns(
             return;
         }
         Z_OK.store(false, Ordering::Release);
+        if let Ok(mut z) = Z_FIX.lock() {
+            z.push((util::qpc_us(), 1));
+        }
         for &b in backdrops {
             SetWindowPos(
                 b,
@@ -871,6 +1130,11 @@ fn keep_below_patterns(
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
             );
+        }
+        // Repaired: confirm the order now, so a foreign window that keeps rising (seen: a full-screen app re-raising
+        // itself every 50 ms) does not leave the start-of-capture check unconfirmed. Frames it reaches are re-labelled.
+        if backdrops.contains(&GetWindow(lowest, GW_HWNDNEXT)) {
+            Z_OK.store(true, Ordering::Release);
         }
     }
 }
@@ -965,6 +1229,10 @@ pub struct FrameRow {
     pub plan_frames: u32,
     pub plan_late: bool,
     pub proxy_overflow: bool,
+    /// 64x64 groups re-classified this frame vs all groups (dirty-rect classification, #125): groups that did
+    /// not change keep the verified result of the frame that last touched them.
+    pub dirty_groups: u32,
+    pub total_groups: u32,
     /// Native frame size (for evidence PNGs).
     #[serde(skip)]
     pub size: [u32; 2],
@@ -1265,6 +1533,8 @@ struct Slot {
     t0: ID3D11Query,
     t1: ID3D11Query,
     result: ID3D11Buffer,
+    /// Groups (`ngx * ngy`) the last dispatch on this slot covered.
+    groups: std::cell::Cell<u32>,
 }
 
 fn compile(src: &str) -> windows::core::Result<Vec<u8>> {
@@ -1342,7 +1612,7 @@ impl Classifier {
                 )?;
                 Ok(b.unwrap())
             };
-            let out_bytes = (SLOTS * 4) as u32;
+            let out_bytes = (MAX_GROUPS * SLOTS * 4) as u32;
             let uav_buf = mk_buf(
                 out_bytes,
                 D3D11_USAGE_DEFAULT,
@@ -1359,7 +1629,7 @@ impl Classifier {
                     Anonymous: D3D11_UNORDERED_ACCESS_VIEW_DESC_0 {
                         Buffer: D3D11_BUFFER_UAV {
                             FirstElement: 0,
-                            NumElements: SLOTS as u32,
+                            NumElements: (MAX_GROUPS * SLOTS) as u32,
                             Flags: D3D11_BUFFER_UAV_FLAG_RAW.0 as u32,
                         },
                     },
@@ -1390,6 +1660,7 @@ impl Classifier {
                     dj: q(D3D11_QUERY_TIMESTAMP_DISJOINT)?,
                     t0: q(D3D11_QUERY_TIMESTAMP)?,
                     t1: q(D3D11_QUERY_TIMESTAMP)?,
+                    groups: std::cell::Cell::new(0),
                     result: mk_buf(
                         out_bytes,
                         D3D11_USAGE_STAGING,
@@ -1432,7 +1703,7 @@ impl Classifier {
             ctx.Unmap(&self.cb, 0);
             let slot = &self.slots[k];
             ctx.End(&slot.t0);
-            ctx.ClearUnorderedAccessViewUint(&self.uav, &[0; 4]);
+            slot.groups.set(nw.div_ceil(BLK * 8) * nh.div_ceil(BLK * 8));
             ctx.CSSetShader(&self.cs, None);
             ctx.CSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
             ctx.CSSetShaderResources(0, Some(&[Some(srv.clone())]));
@@ -1479,7 +1750,24 @@ impl Classifier {
                 .Map(&slot.result, 0, D3D11_MAP_READ, 0, Some(&mut m))
                 .is_ok()
             {
-                std::ptr::copy_nonoverlapping(m.pData as *const u32, s.as_mut_ptr(), SLOTS);
+                // Merge the per-group results: sum slots add, the rest take the max (min slots store
+                // 0xFFFFFFFF - min, so the max of the complements is the complement of the min).
+                let groups = slot.groups.get() as usize;
+                let buf = std::slice::from_raw_parts(m.pData as *const u32, groups * SLOTS);
+                for g in 0..groups {
+                    let base = g * SLOTS;
+                    for j in 0..SLOTS {
+                        let v = buf[base + j];
+                        if v == 0 {
+                            continue;
+                        }
+                        if slot_is_add(j) {
+                            s[j] = s[j].saturating_add(v);
+                        } else if v > s[j] {
+                            s[j] = v;
+                        }
+                    }
+                }
                 self.ctx.Unmap(&slot.result, 0);
             }
             Some((decode_slots(&s), gpu))
@@ -1571,6 +1859,10 @@ fn monitor_thread(
         let mut tex_size = (0u32, 0u32);
         let mut in_flight: Vec<Option<FrameRow>> = vec![None; RING];
         let mut held: std::collections::VecDeque<Held> = std::collections::VecDeque::new();
+        // #125: classify only the groups DXGI reports changed; the first frame and every mode change classify all.
+        let mut drects = vec![windows::Win32::Foundation::RECT::default(); 64];
+        let mut mrects = vec![DXGI_OUTDUPL_MOVE_RECT::default(); 64];
+        let mut full = true;
         // Evidence: the first few frames with a hole or many unexpected pixels are saved as PNG (native orientation).
         let dumped = std::cell::Cell::new(0u32);
         let finish = |in_flight: &mut Vec<Option<FrameRow>>,
@@ -1586,7 +1878,9 @@ fn monitor_thread(
                     let mut row = in_flight[k].take().unwrap();
                     row.agg = agg;
                     row.gpu_us = gpu;
-                    if (row.agg.hidden > 1000 || row.agg.unexpected > 1000)
+                    if (row.agg.hidden > 1000
+                        || row.agg.unexpected > 1000
+                        || row.agg.window_missing > 1000)
                         && dumped.get() < 3
                         && let Some((t, _)) = texs[k].as_ref()
                     {
@@ -1609,6 +1903,8 @@ fn monitor_thread(
         };
         let period_us = (1e6 / 60.0) as i64;
         // Dispatch held frames in order while the plan covers them (or they waited too long).
+        // Params of the last dispatch: a group's cached result is reused only where the plan is unchanged.
+        let prev_p = std::cell::RefCell::new(Params::default());
         let release = |held: &mut std::collections::VecDeque<Held>,
                        in_flight: &mut Vec<Option<FrameRow>>,
                        texs: &Vec<Option<(ID3D11Texture2D, ID3D11ShaderResourceView)>>,
@@ -1633,6 +1929,13 @@ fn monitor_thread(
                         h.row.proxy_overflow = true;
                     }
                 }
+                // Cached group results stay valid only where the plan did not change since the last dispatch.
+                {
+                    let mut pp = prev_p.borrow_mut();
+                    mark_plan_changes(&mut h.params, &pp);
+                    *pp = h.params;
+                }
+                h.row.dirty_groups = count_dirty(&h.params);
                 let (_, sv) = texs[h.slot].as_ref().unwrap();
                 ctx.Begin(&cls.slots[h.slot].dj);
                 cls.dispatch(h.slot, &h.params, sv, h.params.nw, h.params.nh)?;
@@ -1701,6 +2004,7 @@ fn monitor_thread(
                     *t = Some((tx, v.unwrap()));
                 }
                 tex_size = (desc.Width, desc.Height);
+                full = true;
             }
             let k = n % RING;
             // The slot is free once its held frame was dispatched and its result read back.
@@ -1710,7 +2014,19 @@ fn monitor_thread(
             finish(&mut in_flight, &texs, k, true);
             let cur = (!sh.include_pointer).then(|| cursor_box(cursor, prev_cursor));
             prev_cursor = cursor;
-            let (p, rects) = params(&sh, &info, rot, desc.Width, desc.Height, cur);
+            let (mut p, rects) = params(&sh, &info, rot, desc.Width, desc.Height, cur);
+            let (dirty_groups, total_groups) = collect_dirty(
+                &dupl,
+                &mut p,
+                rot,
+                desc.Width,
+                desc.Height,
+                cur,
+                &mut drects,
+                &mut mrects,
+                full,
+            );
+            full = false;
             let (st, _) = texs[k].as_ref().unwrap();
             ctx.CopyResource(st, &tex);
             dupl.ReleaseFrame()?;
@@ -1731,6 +2047,8 @@ fn monitor_thread(
                     seq: n as u64,
                     present_us: util::ticks_to_us(fi.LastPresentTime, util::qpc_frequency()),
                     accumulated: fi.AccumulatedFrames,
+                    dirty_groups,
+                    total_groups,
                     cursor,
                     rects,
                     size: [desc.Width, desc.Height],
@@ -2197,6 +2515,9 @@ pub struct Report {
     pub seconds: u64,
     /// Share of screen pixels checked exactly (not masked, not in a border zone).
     pub certified_share: f64,
+    /// Share of 64x64 groups the classifier recomputed (dirty-rect classification, #125); the rest kept
+    /// their verified result from the frame that last changed them.
+    pub reclassified_share: f64,
     pub monitors: Vec<MonitorSummary>,
     pub findings_by_kind: BTreeMap<&'static str, usize>,
     pub findings: Vec<Finding>,
@@ -2483,6 +2804,20 @@ pub fn run(o: Options) -> std::io::Result<()> {
     // the run is unverified (never a pass) when it happened.
     let broken = Z_BROKEN.lock().unwrap().clone();
     let mut notes = Vec::new();
+    {
+        let z = Z_FIX.lock().unwrap().clone();
+        if !z.is_empty() {
+            notes.push(format!(
+                "z-order guard acted {} times (0 = patterns raised, 1 = backdrops re-inserted, 2 = a backdrop was above a pattern window): {}",
+                z.len(),
+                z.iter()
+                    .take(40)
+                    .map(|(t, k)| format!("{t}:{k}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ));
+        }
+    }
     if !broken.is_empty() {
         let who = Z_WHO.lock().unwrap().clone();
         let mut hit = 0;
@@ -2521,6 +2856,7 @@ pub fn run(o: Options) -> std::io::Result<()> {
     }
     let mut monitors = Vec::new();
     let (mut total, mut certified) = (0u64, 0u64);
+    let (mut gdirty, mut gall) = (0u64, 0u64);
     for m in &mons {
         let rs: Vec<&FrameRow> = rows.iter().filter(|r| r.monitor == m.index).collect();
         let mut gpu: Vec<f64> = rs.iter().filter_map(|r| r.gpu_us).collect();
@@ -2549,6 +2885,8 @@ pub fn run(o: Options) -> std::io::Result<()> {
         };
         total += s.pixels_checked + s.pixels_masked;
         certified += s.pixels_checked - s.pixels_border_zone;
+        gdirty += rs.iter().map(|r| r.dirty_groups as u64).sum::<u64>();
+        gall += rs.iter().map(|r| r.total_groups as u64).sum::<u64>();
         if s.frames == 0 && !o.no_capture {
             reasons.push(format!("{}: no frames captured", m.device));
         }
@@ -2580,6 +2918,7 @@ pub fn run(o: Options) -> std::io::Result<()> {
         notes,
         seconds: o.seconds,
         certified_share: if total > 0 { certified as f64 / total as f64 } else { 0.0 },
+        reclassified_share: if gall > 0 { gdirty as f64 / gall as f64 } else { 1.0 },
         monitors,
         findings_by_kind: by_kind,
         findings: findings.iter().take(2000).cloned().collect(),
@@ -2667,12 +3006,50 @@ mod tests {
             p.openmask |= 1 << id;
             p.wr[id as usize] = r;
         }
+        p.ngx = W.div_ceil(64);
+        p.gd = [[u32::MAX; 4]; GDW4];
         p
     }
 
     fn classifier() -> Classifier {
         let (d, c) = d3d().expect("d3d device");
         Classifier::new(&d, &c).expect("classifier")
+    }
+
+    #[test]
+    fn gpu_clean_groups_keep_their_cached_result() {
+        let mut c = classifier();
+        let r1 = [10, 20, 150, 180];
+        let mut p = p_for(&[(1, r1)]);
+        let img = image(&[(1, r1, 41)]);
+        let a = c.classify_image(&p, &img, W, H).unwrap();
+        assert_eq!(a.unexpected, 0);
+        // Corrupt one pixel inside the window (left half, groups gx < 3), but classify with only the
+        // right-hand groups dirty: the left groups must keep their cached (clean) result.
+        let mut bad = img.clone();
+        let i = ((100u32 * W + 50) * 4) as usize;
+        bad[i..i + 4].copy_from_slice(&[0, 0, 255, 255]);
+        let ngx = W.div_ceil(64);
+        p.gd = [[0; 4]; GDW4];
+        for gx in 3..ngx {
+            for gy in 0..H.div_ceil(64) {
+                let gid = (gy * ngx + gx) as usize;
+                p.gd[gid >> 7][(gid >> 5) & 3] |= 1 << (gid & 31);
+            }
+        }
+        let a2 = c.classify_image(&p, &bad, W, H).unwrap();
+        assert_eq!(
+            a2.unexpected, 0,
+            "cached groups must not see the corruption"
+        );
+        assert_eq!(
+            a2.checked, a.checked,
+            "clean groups keep counting with their cached result"
+        );
+        // With every group dirty again, the same corruption is caught.
+        p.gd = [[u32::MAX; 4]; GDW4];
+        let a3 = c.classify_image(&p, &bad, W, H).unwrap();
+        assert_eq!(a3.unexpected, 1);
     }
 
     #[test]
