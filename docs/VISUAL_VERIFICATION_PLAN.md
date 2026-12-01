@@ -229,6 +229,12 @@ A missed composition (`missed_frame`), a foreign window that reaches a checked f
 - elevated (UAC) privileged windows
 - notifications / Night light / HDR / DPI guards
 - a 5 min touchpad flood
-- zero missed compositions while comparing (#125)
 
-The old stack (`analyze`, `correlate.ps1`, `digest.ps1` for recordings) stays until clean runs come back `pass` rather than `unverified`. The live scenario tests still record through `planor-rec analyze` (`tests/common/helpers.rs`).
+Zero missed compositions while comparing (#125) is done: the classifier re-checks only changed 64×64 groups, and 5/5 clean runs pass.
+
+The old stack stays for now, because `verify` does not yet cover what it does:
+- the live scenario tests (`Recording::start` in `tests/common/helpers.rs`, used by `scn_drag`, `scn_focus` and `scn_taskbar`) record real apps and judge them with `planor-rec analyze`;
+- `verify.ps1` re-runs failures with `PLANOR_RECORD=1`;
+- `planor perf`, the Win+W bundles and the perf budgets read `perf.rs` and `trace.log`.
+
+Retiring it needs three things: a real-app mode in `verify` (the weaker check, labelled as weaker), the scenario tests moved onto it, and `planor perf` / bundles reading from obs. That is tracked as its own issue.

@@ -132,7 +132,7 @@ with the always-on-top pattern window) and from single `scripts/verify-visual.ps
 | P6 exact overlay | **Not done.** Border bands (≈4.6 % of the screen) stay masked from exact checks. Border colour outside a band, on the taskbar or over a privileged window is caught. | #124 |
 | P7 frame id ↔ captured frame | **Done.** Each obs `frame` record carries the frame id, flush time, DWM counters, placements and stand-ins. Every captured frame is judged against the frames flushed between one refresh before and one refresh after its `LastPresentTime`. `run.db` has a `latency` view joining a captured frame to its render frame and spans. | `rundb::tests` |
 | P8 profiler stream | **Done in part.** `obs.jsonl` holds trace, spans, marks and counters on one QPC clock, with a writer heartbeat every 5 ms. 0 dropped records in every run. The 5 min touchpad flood was not run. | obs footer |
-| P9 fault injection | **Done.** 8 of 8 faults caught: offset, proxy_offset, stall, drop_handoff, stray_border, taskbar_border, skip_step, no_holes. 4 of 5 clean runs had 0 Planor findings; the 5th had one `stand_in_torn` (#123). | faults-20261201-023024.json |
+| P9 fault injection | **Done.** 8 of 8 faults caught: offset, proxy_offset, stall, drop_handoff, stray_border, taskbar_border, skip_step, no_holes. 5 of 5 clean driven runs **pass** with 0 Planor findings and 0 missed compositions. | faults-20261201-092805.json |
 | P10 environment guard | **Done in part.** A foreign window above the test scene is detected through the z-order. Findings overlapping it are re-labelled `foreign_window` and make the run unverified. Not covered: notifications, Night light, HDR, refresh-rate change, DPI 125/150 %. | `keep_below_patterns` |
 | P11 privileged windows | **Done in the non-elevated form.** An always-on-top pattern window sits under Planor's overlay; every pixel over it must be its own content. A clean run gives 0 `privileged_covered`, and the `no_holes` fault is caught. An elevated (UAC) pattern window was not tested: this session has no admin rights. | `--privileged` |
 
@@ -142,6 +142,10 @@ Findings in Planor raised by the verifier:
 - **#122:** the capture load costs Planor about one missed refresh, 2–4 times per 8 s driven run; with `--no-capture`, 0. Stalls up to 2.5 refresh periods are reported as `render_stall_minor` (non-blocking); longer ones fail the run.
 - **#123:** a 2 px column of the previous stand-in picture survives one composition at a moving edge (1 in 5 runs).
 
-Clean runs are usually **unverified** rather than pass: DISPLAY1 loses 1–5 compositions per 8 s while the GPU compare
-runs, and a missed composition can never be a pass. Reducing the capture's GPU cost (skip unchanged blocks using
-DXGI dirty rects) is the next lever, and it would also remove #122.
+**#125 (fixed on this branch):** clean runs used to end **unverified**, because DISPLAY1 lost 1–5 compositions per
+8 s while the GPU compare ran. The classifier now re-checks only the 64×64 groups that DXGI reports as dirty or
+moved, plus groups whose plan changed (window or stand-in rect, cursor box, taskbar, privileged rect). Every other
+group keeps its cached result. About 45 % of groups are re-checked during a driven run. Result: 0 missed
+compositions, and 5/5 clean runs pass. A second cause was the z-order guard never confirming the order while a
+full-screen app re-raised itself every 50 ms. The guard now confirms right after its own repair; frames the app
+reaches are still re-labelled `foreign_window`.
