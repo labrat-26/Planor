@@ -17,8 +17,8 @@ use windows_sys::Win32::{
         INVALID_HANDLE_VALUE,
     },
     Storage::FileSystem::{
-        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
-        ReadFile, WriteFile,
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, FlushFileBuffers, OPEN_EXISTING,
+        PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
     },
     System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
@@ -115,7 +115,7 @@ fn read_command(handle: HANDLE) -> Option<String> {
             break;
         }
         bytes.extend_from_slice(&buf[..read as usize]);
-        if bytes.contains(&b'\n') || bytes.len() > 4096 {
+        if bytes.contains(&b'\n') || bytes.len() > (1 << 20) {
             break;
         }
     }
@@ -212,6 +212,8 @@ pub fn spawn_server_with(
                 }
             }
             unsafe {
+                // Wait until the client read the reply: disconnecting discards unread data.
+                FlushFileBuffers(handle);
                 DisconnectNamedPipe(handle);
                 CloseHandle(handle);
             }

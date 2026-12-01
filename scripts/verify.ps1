@@ -391,8 +391,7 @@ try {
         Name = "-p planor-rec"
         Steps = @(@(
           @{ Exe = $unitBinExes["lib:planor_rec"]; Args = "" },
-          @{ Exe = $unitBinExes["bin:planor-rec"]; Args = "" },
-          @{ Exe = $testExes["analyze_synthetic"]; Args = "" }
+          @{ Exe = $unitBinExes["bin:planor-rec"]; Args = "" }
         ) | Where-Object { $_.Exe })
       }
     )

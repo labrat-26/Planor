@@ -1,14 +1,14 @@
 //! `planor-rec`: record the desktop on one clock, then check Planor's claims against pixels.
 
 use clap::{Parser, Subcommand};
-use planor_rec::{analyze, capture, pipe, prune, record, review, ring, util};
+use planor_rec::{capture, pipe, prune, record, ring, util};
 use std::path::PathBuf;
 
 #[derive(Parser)]
 #[command(
     name = "planor-rec",
     version,
-    about = "Planor screen recorder and pixel analyzer"
+    about = "Planor desktop recorder and frame-exact visual verifier"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -34,10 +34,6 @@ enum Command {
         /// Frames per second on the constant timeline (default: the highest refresh rate of any monitor).
         #[arg(long)]
         fps: Option<u32>,
-        /// Planor trace to copy into the recording instead of %LOCALAPPDATA%\planor\trace.log
-        /// (an isolated test daemon writes its trace elsewhere).
-        #[arg(long)]
-        trace: Option<PathBuf>,
         /// Write this text as a marker at the start (a test name).
         #[arg(long)]
         mark: Option<String>,
@@ -79,23 +75,35 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         text: Vec<String>,
     },
-    /// Analyze a recording: writes report.json, report.md and suspects/.
-    Analyze {
-        dir: PathBuf,
-        /// Planor trace to use instead of the one in the recording or in %LOCALAPPDATA%.
+    /// Live contract check for the scenario tests: the test opens and closes contract segments over the pipe
+    /// (`seg-begin <json>`, `seg-end`); every composition shown while one is open is compared pixel-exactly.
+    Watch {
         #[arg(long)]
-        trace: Option<PathBuf>,
+        out: PathBuf,
+        /// Pipe name suffix (`\.\pipe\planor-rec-<name>`).
+        #[arg(long)]
+        pipe: Option<String>,
+        /// planor.exe used to read (never change) the user's own daemon's overlay, which is masked.
+        #[arg(long)]
+        planor: Option<PathBuf>,
+        /// Stop by itself after this long.
+        #[arg(long, default_value_t = 600)]
+        max_seconds: u64,
     },
-    /// Copy only the flagged suspect crops (no video) into <dir>\review\ with a manifest and a narrow
-    /// prompt for a Haiku subagent. Never sends anything anywhere.
-    ReviewPack {
+    /// Build `<dir>/run.db` from a verify, watch, or ring-dump directory (optionally pairing an external `obs.jsonl`),
+    /// and optionally print a QPC-correlated summary of findings against nearby spans (`--correlate`).
+    Rundb {
+        /// Run or ring-dump directory.
         dir: PathBuf,
-        /// Most images in the pack.
-        #[arg(long, default_value_t = 12)]
-        max_images: usize,
-        /// Also include `unmeasurable` suspects (failures only by default).
+        /// Optional external `obs.jsonl` to join into `run.db` (e.g. for a ring dump).
         #[arg(long)]
-        include_unmeasurable: bool,
+        obs: Option<PathBuf>,
+        /// Print a QPC correlation summary of findings vs spans (replaces `scripts/correlate.ps1`).
+        #[arg(long)]
+        correlate: bool,
+        /// Half-window in ms around each finding for `--correlate`.
+        #[arg(long, default_value_t = 50)]
+        window_ms: i64,
     },
     /// Frame-exact visual verification: pattern windows tiled by Planor, every frame of every monitor checked on
     /// the GPU against the pattern and Planor's placements (docs/VISUAL_VERIFICATION_PLAN.md).
@@ -134,23 +142,6 @@ enum Command {
         #[arg(long)]
         privileged: bool,
     },
-    /// Print where the outline fit finds a rectangle in each frame between two times (a diagnostic).
-    Probe {
-        dir: PathBuf,
-        #[arg(long)]
-        monitor: u32,
-        /// Desktop rectangle `x,y,w,h` to look for.
-        #[arg(long, allow_hyphen_values = true)]
-        rect: String,
-        /// Milliseconds since the recording start.
-        #[arg(long)]
-        from_ms: i64,
-        #[arg(long)]
-        to_ms: i64,
-        /// Also print the wallpaper/window runs along this desktop y row.
-        #[arg(long, allow_hyphen_values = true)]
-        row: Option<i32>,
-    },
     /// Delete the oldest recordings in a folder, keeping the newest N.
     Prune {
         /// Folder that contains recording folders (each with a meta.json).
@@ -181,9 +172,6 @@ enum Command {
         /// Pipe name suffix (defaults to `ring`, listening on `\\.\pipe\planor-rec-ring`).
         #[arg(long)]
         pipe: Option<String>,
-        /// Optional trace file to tail into dumps (defaults to `%LOCALAPPDATA%\planor\trace.log`).
-        #[arg(long)]
-        trace: Option<PathBuf>,
         /// Scratch directory for temporary rolling TS segments.
         #[arg(long)]
         dir: Option<PathBuf>,
@@ -274,7 +262,6 @@ fn main() {
             mic_device,
             monitors,
             fps,
-            trace,
             mark,
             pipe,
             no_hotkeys,
@@ -289,7 +276,6 @@ fn main() {
             mic_device,
             monitors,
             fps: fps.unwrap_or_else(max_refresh_hz),
-            trace,
             mark,
             pipe,
             no_hotkeys,
@@ -308,6 +294,49 @@ fn main() {
                 .map(|reply| println!("{reply}"))
                 .map_err(|e| unreachable_recorder(&pipe, e))
         }
+        Command::Watch {
+            out,
+            pipe,
+            planor,
+            max_seconds,
+        } => planor_rec::watch::run(planor_rec::watch::Options {
+            out,
+            pipe,
+            planor,
+            max_seconds,
+        })
+        .map_err(|e| util::fmt_err(e.to_string())),
+        Command::Rundb {
+            dir,
+            obs,
+            correlate,
+            window_ms,
+        } => planor_rec::rundb::build_with_obs(&dir, obs.as_deref())
+            .and_then(|counts| {
+                if correlate {
+                    let lines = planor_rec::rundb::correlate_report(&dir, window_ms, 25)?;
+                    for l in lines {
+                        println!("{l}");
+                    }
+                } else {
+                    let summary: Vec<String> = counts
+                        .into_iter()
+                        .filter(|(_, n)| *n > 0)
+                        .map(|(k, n)| format!("{k}={n}"))
+                        .collect();
+                    println!(
+                        "run.db: {} ({})",
+                        dir.join("run.db").display(),
+                        if summary.is_empty() {
+                            "empty".into()
+                        } else {
+                            summary.join(" ")
+                        }
+                    );
+                }
+                Ok(())
+            })
+            .map_err(|e| util::fmt_err(e.to_string())),
         Command::Verify {
             out,
             seconds,
@@ -336,37 +365,6 @@ fn main() {
             privileged,
         })
         .map_err(|e| util::fmt_err(e.to_string())),
-        Command::Analyze { dir, trace } => analyze::run(&dir, trace.as_deref()),
-        Command::ReviewPack {
-            dir,
-            max_images,
-            include_unmeasurable,
-        } => review::run_with(&dir, max_images, include_unmeasurable),
-        Command::Probe {
-            dir,
-            monitor,
-            rect,
-            from_ms,
-            to_ms,
-            row,
-        } => {
-            let parts: Vec<i32> = rect
-                .split(",")
-                .filter_map(|v| v.trim().parse().ok())
-                .collect();
-            if parts.len() != 4 {
-                Err(util::fmt_err("--rect must be x,y,w,h"))
-            } else {
-                analyze::probe(
-                    &dir,
-                    monitor,
-                    planor_rec::Rect::new(parts[0], parts[1], parts[2], parts[3]),
-                    from_ms,
-                    to_ms,
-                    row,
-                )
-            }
-        }
         Command::Prune { dir, keep, dry_run } => prune::run(&dir, keep, dry_run),
         Command::Ring {
             seconds,
@@ -375,7 +373,6 @@ fn main() {
             preset,
             encoder_threads,
             pipe,
-            trace,
             dir,
             source,
             synthetic_size,
@@ -387,7 +384,6 @@ fn main() {
             preset,
             encoder_threads,
             pipe,
-            trace,
             dir,
             source,
             synthetic_size,

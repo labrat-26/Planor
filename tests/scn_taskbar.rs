@@ -258,16 +258,19 @@ fn tiles_stay_inside_work_area() {
     );
     thread::sleep(Duration::from_millis(120));
     check_inside_work_area(&ws, &mons_v, "after settle");
+    rec.checkpoint("settled", &ws, false);
     for step in 1..=2 {
         press(&[ALT], RIGHT);
         rec.mark(&format!("Alt+Right step {step}"));
         check_inside_work_area(&ws, &mons_v, &format!("after Alt+Right step {step}"));
     }
+    rec.checkpoint("scrolled-right", &ws, false);
     for step in 1..=2 {
         press(&[ALT], LEFT);
         rec.mark(&format!("Alt+Left step {step}"));
         check_inside_work_area(&ws, &mons_v, &format!("after Alt+Left step {step}"));
     }
+    rec.checkpoint("scrolled-left", &ws, false);
     assert_recording_clean(&rec);
 }
 

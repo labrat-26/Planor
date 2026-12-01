@@ -503,13 +503,14 @@ fn encode_png_rgba(path: &std::path::Path, w: u32, h: u32, rgba: &[u8]) -> io::R
 }
 
 /// Write a self-contained diagnostic bundle (`note.txt`, `state.json`, `perf.json`,
-/// `perf.trace.json`, `trace.tail.log`, and optional `screenshot.png`) under `base_dir/bundles/`.
+/// `perf.trace.json`, `obs.jsonl`, and optional `screenshot.png`) under `base_dir/bundles/`.
 pub fn write_bundle(
     base_dir: &std::path::Path,
     text: &str,
     state_json: &str,
     perf_json: &str,
     perf_trace_json: &str,
+    obs_jsonl: &str,
     screenshot_rgba: Option<(u32, u32, &[u8])>,
 ) -> io::Result<PathBuf> {
     let stamp = diag::stamp().replace([':', '.'], "");
@@ -528,14 +529,8 @@ pub fn write_bundle(
     fs::write(bundle_dir.join("state.json"), state_json)?;
     fs::write(bundle_dir.join("perf.json"), perf_json)?;
     fs::write(bundle_dir.join("perf.trace.json"), perf_trace_json)?;
-
-    let trace_src = base_dir.join("trace.log");
-    if let Ok(raw) = fs::read_to_string(&trace_src) {
-        let lines: Vec<&str> = raw.lines().collect();
-        // #56: 400 lines covered only ~4 s once touchpad PAD/SCENE lines flooded the trace, so the moment a note
-        // describes ("clicking the bar made everything disappear") had already scrolled out. Keep 3000.
-        let start = lines.len().saturating_sub(3000);
-        fs::write(bundle_dir.join("trace.tail.log"), lines[start..].join("\n"))?;
+    if !obs_jsonl.is_empty() {
+        fs::write(bundle_dir.join("obs.jsonl"), obs_jsonl)?;
     }
 
     if let Some((w, h, rgba)) = screenshot_rgba {
@@ -557,6 +552,7 @@ fn save_note_bundle(text: &str) {
         .unwrap_or_else(|_| "{}".to_string());
     let trace_json = serde_json::to_string(&perf::export_chrome_trace(Some(15)))
         .unwrap_or_else(|_| "{}".to_string());
+    let obs_jsonl = perf::export_obs_snapshot(&base_dir, Some(60));
     let shot_ref = shot.as_ref().map(|(w, h, b)| (*w, *h, b.as_slice()));
     let Ok(bundle_dir) = write_bundle(
         &base_dir,
@@ -564,6 +560,7 @@ fn save_note_bundle(text: &str) {
         &state_json,
         &perf_json,
         &trace_json,
+        &obs_jsonl,
         shot_ref,
     ) else {
         return;
@@ -589,19 +586,15 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("planor-note-bundle-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        fs::write(
-            dir.join("trace.log"),
-            "12:00:00.000 START test\n12:00:01.000 PLACE 1\n",
-        )
-        .unwrap();
-
         let rgba = vec![0xffu8; 4 * 4 * 4];
+        let obs_sample = "{\"k\":\"obs.start\",\"t\":1}\n{\"k\":\"trace\",\"t\":2,\"tid\":1,\"line\":\"PLACE 1\"}\n{\"k\":\"obs.end\",\"t\":3}\n";
         let bundle = write_bundle(
             &dir,
             "jumpy scroll right!!",
             "{\"schema_version\":1,\"tiles\":[]}",
             "{\"schema_version\":1,\"budgets\":{\"all_pass\":true}}",
             "{\"traceEvents\":[]}",
+            obs_sample,
             Some((4, 4, &rgba)),
         )
         .unwrap();
@@ -615,8 +608,8 @@ mod tests {
         assert!(bundle.join("state.json").is_file());
         assert!(bundle.join("perf.json").is_file());
         assert!(bundle.join("perf.trace.json").is_file());
-        let tail = fs::read_to_string(bundle.join("trace.tail.log")).unwrap();
-        assert!(tail.contains("PLACE 1"));
+        let obs = fs::read_to_string(bundle.join("obs.jsonl")).unwrap();
+        assert!(obs.contains("PLACE 1"));
         let png_bytes = fs::read(bundle.join("screenshot.png")).unwrap();
         assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
         let _ = fs::remove_dir_all(&dir);

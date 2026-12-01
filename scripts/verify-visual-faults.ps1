@@ -27,6 +27,8 @@ $matrix = [ordered]@{
   taskbar_border = @{ drive = $false; kinds = @('border_on_taskbar') }
   skip_step      = @{ drive = $false; kinds = @('content_skipped') }
   no_holes       = @{ drive = $true;  kinds = @('privileged_covered') }
+  no_park_wait   = @{ drive = $true;  kinds = @('stand_in_torn', 'stand_in_misplaced') }
+  wrong_border   = @{ drive = $true;  kinds = @('border_mismatch') }
 }
 if (-not $NoBuild) {
   cargo build --release --bin planor -p planor-rec --bin planor-rec 2>&1 | Select-Object -Last 2

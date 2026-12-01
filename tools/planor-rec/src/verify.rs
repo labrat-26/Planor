@@ -36,12 +36,16 @@ pub const WALLPAPER: [u8; 3] = [0, 0, 90];
 /// Planor's default border colours (focused, stacked, pinned) as RGB: none may appear on the taskbar.
 pub const BORDER_COLOURS: [[u8; 3]; 3] =
     [[0x3B, 0x82, 0xF6], [0xA8, 0x55, 0xF7], [0xF5, 0x9E, 0x0B]];
-const GEN: usize = 14;
+const GEN: usize = 16;
 const STRIDE: usize = 21;
 /// Most stand-ins (one per window per candidate Planor frame) the shader takes per captured frame.
 const MAX_PROXIES: usize = 24;
 /// Most candidate Planor frames per captured frame (slot bits in the shader).
 const MAX_SLOTS: usize = 3;
+/// Most expected borders (per monitor across the candidate frames) the shader verifies per captured frame (#124).
+const MAX_BORDERS: usize = 12;
+/// Rects of foreign Planor overlay content (the user's daemon) masked per frame.
+const MAX_FOREIGN: usize = 12;
 const SLOTS: usize = GEN + 8 * STRIDE;
 /// Most 64x64 pixel groups per monitor (up to 7680x7680); one dirty bit each in `Params::gd`.
 const MAX_GROUPS: usize = 2304;
@@ -66,10 +70,17 @@ cbuffer P : register(b0) {
   int4 pr;
   uint ngx; uint gpad0; uint gpad1; uint gpad2;
   uint4 gd[18];
+  int4 wp[8];
+  uint nfm; uint fpad0; uint fpad1; uint fpad2;
+  int4 fm[12];
+  uint nbdr; uint bpad0; uint bpad1; uint bpad2;
+  int4 br[12];
+  int4 bcl[12];
+  uint4 bc[12];
 };
 Texture2D<float4> F : register(t0);
 RWByteAddressBuffer O : register(u0);
-#define GEN 14
+#define GEN 16
 #define STRIDE 21
 #define SLOTS (GEN + 8 * STRIDE)
 #define BIAS 16384
@@ -84,6 +95,14 @@ bool inring(int x, int y, int4 r) {
   bool band = !inr(x, y, int4(r.x + ring.x, r.y + ring.x, r.z - ring.x, r.w - ring.x));
   bool corner = (x < r.x + ring.y || x >= r.z - ring.y) && (y < r.y + ring.y || y >= r.w - ring.y);
   return band || corner;
+}
+bool in_solid_border(int x, int y, int4 r, int4 cl, int sw, int inset) {
+  if (!inr(x, y, cl) || !inr(x, y, r)) return false;
+  bool h_mid = x >= r.x + inset && x < r.z - inset;
+  bool v_mid = y >= r.y + inset && y < r.w - inset;
+  if (h_mid && (y < r.y + sw || y >= r.w - sw)) return true;
+  if (v_mid && (x < r.x + sw || x >= r.z - sw)) return true;
+  return false;
 }
 uint m1024(int v) { return uint((v % 1024 + 1024) % 1024); }
 int2 tomon(uint nx, uint ny) {
@@ -123,7 +142,7 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 grp : SV_GroupID, uint gi : SV_
   if (((gd[gw >> 2][gw & 3] >> (gid & 31)) & 1u) == 0u) return;
   for (uint i = gi; i < SLOTS; i += 64) g[i] = 0;
   GroupMemoryBarrierWithGroupSync();
-  uint nchk = 0, nmask = 0, nbord = 0, nwall = 0, nun = 0, nhid = 0, ntb = 0, npriv = 0, nmiss = 0;
+  uint nchk = 0, nmask = 0, nbord = 0, nwall = 0, nun = 0, nhid = 0, ntb = 0, npriv = 0, nmiss = 0, nbok = 0, nbbad = 0, nbstray = 0;
   uint4 ub = uint4(0xFFFFFFFF, 0xFFFFFFFF, 0, 0);
   uint cw = 99;
   Acc a = fresh();
@@ -138,6 +157,15 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 grp : SV_GroupID, uint gi : SV_
     have[po[q0].z & 7] |= 1u << uint(po[q0].w);
     if (r.x - 2 < blk.z && blk.x < r.z + 2 && r.y - 2 < blk.w && blk.y < r.w + 2) near |= 1u << q0;
   }
+  uint near_b = 0;
+  for (uint b0 = 0; b0 < nbdr; b0++) {
+    int4 r = br[b0];
+    if (r.x - 2 < blk.z && blk.x < r.z + 2 && r.y - 2 < blk.w && blk.y < r.w + 2) {
+      int4 inner = int4(r.x + ring.y, r.y + ring.y, r.z - ring.y, r.w - ring.y);
+      bool all_inner = blk.x >= inner.x && blk.z <= inner.z && blk.y >= inner.y && blk.w <= inner.w;
+      if (!all_inner) near_b |= 1u << b0;
+    }
+  }
   for (uint k = 0; k < BLK * BLK; k++) {
     uint nx = tid.x * BLK + (k % BLK), ny = tid.y * BLK + (k / BLK);
     if (nx >= nw || ny >= nh) continue;
@@ -147,6 +175,7 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 grp : SV_GroupID, uint gi : SV_
     bool ontask = false;
     for (uint t = 0; t < ntask; t++) ontask = ontask || inr(sx, sy, task[t]);
     masked = masked || ontask;
+    for (uint q = 0; q < nfm; q++) masked = masked || inr(sx, sy, fm[q]);
     if (masked) {
       nmask++;
       // The taskbar is masked, but a Planor border or cue colour on it is still a finding.
@@ -159,19 +188,53 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 grp : SV_GroupID, uint gi : SV_
     }
     nchk++;
     // Inside the always-on-top (privileged) window nothing may cover it: no border zone, every pixel its pattern.
-    if (privid != 0 && inr(sx, sy, pr)) {
+    bool in_priv = privid != 0 && inr(sx, sy, pr);
+    if (in_priv) {
       uint3 pc3 = uint3(round(saturate(F.Load(int3(nx, ny, 0)).rgb) * 255.0));
       bool own = ((pc3.b & 0xF8) == 0x40 && (pc3.b & 7) == privid) || ((pc3.b & 0x80) != 0 && ((pc3.b >> 4) & 7) == privid);
       if (!own) { npriv++; continue; }
     }
     bool border = false;
-    for (uint w = 1; w <= 6 && !border; w++) {
-      if (w != privid && ((openmask >> w) & 1) != 0 && inring(sx, sy, wr[w])) border = true;
+    if (!in_priv) {
+      for (uint w = 1; w <= 6 && !border; w++) {
+        if (w != privid && ((openmask >> w) & 1) != 0 && inring(sx, sy, wr[w])) border = true;
+      }
+      for (uint m = near; m != 0 && !border; m &= m - 1) { uint q = firstbitlow(m);
+        if (inring(sx, sy, pc[q])) border = true;
+      }
+      for (uint bm = near_b; bm != 0 && !border; bm &= bm - 1) { uint bq = firstbitlow(bm);
+        if (inr(sx, sy, bcl[bq]) && inring(sx, sy, br[bq])) border = true;
+      }
     }
-    for (uint m = near; m != 0 && !border; m &= m - 1) { uint q = firstbitlow(m);
-      if (inring(sx, sy, pc[q])) border = true;
+    if (border) {
+      if (slotmask != 0) {
+        uint3 bc3 = uint3(round(saturate(F.Load(int3(nx, ny, 0)).rgb) * 255.0));
+        uint bv = bc3.r | (bc3.g << 8) | (bc3.b << 16);
+        uint exp_slots = 0;
+        bool bmatch = false;
+        bool near_exp = false;
+        for (uint bm = near_b; bm != 0; bm &= bm - 1) {
+          uint bq = firstbitlow(bm);
+          if (in_solid_border(sx, sy, br[bq], bcl[bq], int(bc[bq].z), int(bc[bq].w))) {
+            exp_slots |= 1u << bc[bq].y;
+            if (bv == bc[bq].x) bmatch = true;
+          }
+          if (inr(sx, sy, bcl[bq]) && inring(sx, sy, br[bq])) near_exp = true;
+        }
+        if (exp_slots == slotmask) {
+          if (bmatch) nbok++;
+          else nbbad++;
+        } else {
+          nbord++;
+          if (!near_exp) {
+            for (uint u = 0; u < ncue; u++) if (bv == cue[u]) nbstray++;
+          }
+        }
+      } else {
+        nbord++;
+      }
+      continue;
     }
-    if (border) { nbord++; continue; }
     uint3 c = uint3(round(saturate(F.Load(int3(nx, ny, 0)).rgb) * 255.0));
     uint w2 = 99; bool counter = false;
     if ((c.b & 0xF8) == 0x40) { w2 = c.b & 7; counter = true; }
@@ -236,6 +299,8 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 grp : SV_GroupID, uint gi : SV_
     // A pixel exactly where the window itself is (its OS rect) is the window: it shows through gaps between stand-ins
     // or has already landed. It is judged as the window, against Planor's placements.
     if (inpx && at_os) inpx = false;
+    // Outside its stand-ins, the window still composed at its previous rect for one composition after it moved.
+    if (!inpx && !at_os && inr(sx, sy, wp[w2]) && m1024(sx - wp[w2].x) == px && m1024(sy - wp[w2].y) == py) at_os = true;
     bool bad;
     if (inpx) {
       a.np++;
@@ -252,7 +317,7 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 grp : SV_GroupID, uint gi : SV_
     }
   }
   if (cw != 99) flushw(cw, a);
-  gadd(0, nchk); gadd(1, nmask); gadd(2, nbord); gadd(3, nwall); gadd(9, nhid); gadd(10, ntb); gadd(11, npriv); gadd(12, nmiss);
+  gadd(0, nchk); gadd(1, nmask); gadd(2, nbord); gadd(3, nwall); gadd(9, nhid); gadd(10, ntb); gadd(11, npriv); gadd(12, nmiss); gadd(13, nbok); gadd(14, nbbad); gadd(15, nbstray);
   if (nun > 0) { gadd(4, nun); gmin(5, ub.x); gmin(6, ub.y); gmax(7, ub.z); gmax(8, ub.w); }
   GroupMemoryBarrierWithGroupSync();
   // Per-group result into the persistent output buffer: the CPU merges groups (sum slots add, min/max slots
@@ -296,6 +361,19 @@ struct Params {
     ngx: u32,
     gpad: [u32; 3],
     gd: [[u32; 4]; GDW4],
+    /// Per window: its previous rect `[x0, y0, x1, y1)` for 25 ms after it moved, else empty.
+    wp: [[i32; 4]; 8],
+    /// Rects another Planor instance (the user's own daemon) draws its overlay in: peeks and borders. Masked.
+    nfm: u32,
+    fpad: [u32; 3],
+    fm: [[i32; 4]; MAX_FOREIGN],
+    /// Expected Planor borders on this monitor across the candidate frames (#124).
+    nbdr: u32,
+    bpad: [u32; 3],
+    br: [[i32; 4]; MAX_BORDERS],
+    bcl: [[i32; 4]; MAX_BORDERS],
+    /// `[rgb_packed, slot, solid_w_px, corner_inset_px]`.
+    bc: [[u32; 4]; MAX_BORDERS],
 }
 
 /// Whether output slot `j` merges across groups by addition (else by max; min slots store `0xFFFFFFFF - min`).
@@ -394,6 +472,11 @@ fn mark_plan_changes(p: &mut Params, prev: &Params) {
                 mark_desk(p, PAD, b);
             }
         }
+        if p.wp[w] != prev.wp[w] {
+            let (c, d) = (p.wp[w], prev.wp[w]);
+            mark_desk(p, PAD, c);
+            mark_desk(p, PAD, d);
+        }
     }
     let n = (p.npx as usize).min(MAX_PROXIES);
     let m = (prev.npx as usize).min(MAX_PROXIES);
@@ -415,6 +498,13 @@ fn mark_plan_changes(p: &mut Params, prev: &Params) {
         mark_desk(p, 0, a);
         mark_desk(p, 0, b);
     }
+    if p.nfm != prev.nfm || p.fm != prev.fm {
+        for q in 0..MAX_FOREIGN {
+            let (a, b) = (p.fm[q], prev.fm[q]);
+            mark_desk(p, 0, a);
+            mark_desk(p, 0, b);
+        }
+    }
     if p.pr != prev.pr {
         let (a, b) = (p.pr, prev.pr);
         mark_desk(p, PAD, a);
@@ -425,6 +515,29 @@ fn mark_plan_changes(p: &mut Params, prev: &Params) {
             let (a, b) = (p.task[t], prev.task[t]);
             mark_desk(p, 0, a);
             mark_desk(p, 0, b);
+        }
+    }
+    let bn = (p.nbdr as usize).min(MAX_BORDERS);
+    let bm = (prev.nbdr as usize).min(MAX_BORDERS);
+    if bn != bm
+        || p.slotmask != prev.slotmask
+        || p.br[..bn] != prev.br[..bm]
+        || p.bcl[..bn] != prev.bcl[..bm]
+        || p.bc[..bn] != prev.bc[..bm]
+    {
+        for q in 0..bn {
+            let r = p.br[q];
+            mark_desk(p, PAD, r);
+        }
+        for q in 0..bm {
+            mark_desk(p, PAD, prev.br[q]);
+        }
+        // If borders changed, unfocused window rings may also change stray-border classification.
+        for w in 0..8 {
+            if ((p.openmask >> w) & 1) != 0 {
+                let r = p.wr[w];
+                mark_desk(p, PAD, r);
+            }
         }
     }
 }
@@ -462,7 +575,7 @@ unsafe fn collect_dirty(
         if !all {
             let mut need = 0u32;
             match dupl.GetFrameDirtyRects(
-                (drects.len() * std::mem::size_of::<windows::Win32::Foundation::RECT>()) as u32,
+                std::mem::size_of_val(drects) as u32,
                 drects.as_mut_ptr(),
                 &mut need,
             ) {
@@ -480,7 +593,7 @@ unsafe fn collect_dirty(
         if !all {
             let mut need = 0u32;
             match dupl.GetFrameMoveRects(
-                (mrects.len() * std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>()) as u32,
+                std::mem::size_of_val(mrects) as u32,
                 mrects.as_mut_ptr(),
                 &mut need,
             ) {
@@ -576,6 +689,15 @@ pub struct FrameAgg {
     pub privileged_covered: u32,
     /// Wallpaper pixels inside an on-screen window's rect, outside every stand-in (the window is not shown).
     pub window_missing: u32,
+    /// Straight solid border pixels matching the planned border colour (certified, #124).
+    #[serde(default)]
+    pub border_ok: u32,
+    /// Straight solid border pixels where every candidate frame expected a border but the colour did not match (#124).
+    #[serde(default)]
+    pub border_bad: u32,
+    /// Planor border-coloured pixels inside a window ring where no candidate frame drew a border (#124).
+    #[serde(default)]
+    pub border_stray: u32,
     pub windows: Vec<WindowAgg>,
 }
 
@@ -628,6 +750,9 @@ pub fn decode_slots(s: &[u32; SLOTS]) -> FrameAgg {
         border_on_taskbar: s[10],
         privileged_covered: s[11],
         window_missing: s[12],
+        border_ok: s[13],
+        border_bad: s[14],
+        border_stray: s[15],
         windows,
     }
 }
@@ -651,6 +776,9 @@ pub struct PatternWindow {
     pub hwnd: AtomicI32,
     /// Screen rect `[x, y, w, h]` after the last WM_WINDOWPOSCHANGED.
     pub rect: Mutex<[i32; 4]>,
+    /// The rect before the last change and the QPC µs of the change: DWM may compose the window there for one more
+    /// composition after GetWindowRect already reports the new rect.
+    pub prev_rect: Mutex<([i32; 4], i64)>,
     pub presents: AtomicU32,
     /// (counter, PresentRefreshCount) per present, for attributing repeats to the window itself.
     pub stats: Mutex<Vec<(u32, u32)>>,
@@ -671,6 +799,7 @@ impl PatternWindow {
             id,
             hwnd: AtomicI32::new(0),
             rect: Mutex::new([0; 4]),
+            prev_rect: Mutex::new(([0; 4], 0)),
             presents: AtomicU32::new(0),
             stats: Mutex::new(Vec::new()),
             present_times: Mutex::new(Vec::new()),
@@ -834,7 +963,14 @@ fn run_pattern_window(
             let mut rc = std::mem::zeroed();
             GetWindowRect(h, &mut rc);
             let now = (rc.right - rc.left, rc.bottom - rc.top);
-            *w.rect.lock().unwrap() = [rc.left, rc.top, now.0, now.1];
+            {
+                let mut r = w.rect.lock().unwrap();
+                let nr = [rc.left, rc.top, now.0, now.1];
+                if *r != nr {
+                    *w.prev_rect.lock().unwrap() = (*r, util::qpc_us());
+                    *r = nr;
+                }
+            }
             let now = (
                 now.0.clamp(16, pattern::MAX_SIZE),
                 now.1.clamp(16, pattern::MAX_SIZE),
@@ -903,7 +1039,7 @@ fn run_pattern_window(
             let sc = sc.as_ref().unwrap();
             counter = counter.wrapping_add(1);
             // Injected fault `skip_step`: every window skips one counter value every 120 presents (a lost step).
-            if SKIP_STEP.load(Ordering::Relaxed) && counter % 120 == 0 {
+            if SKIP_STEP.load(Ordering::Relaxed) && counter.is_multiple_of(120) {
                 counter = counter.wrapping_add(1);
                 // The skipped value was never presented: a sentinel time far in the past (never "superseded").
                 w.present_times.lock().unwrap().push(i64::MIN / 4);
@@ -1017,12 +1153,26 @@ fn keep_below_patterns(
         let mut h = GetTopWindow(std::ptr::null_mut());
         let mut lowest = std::ptr::null_mut();
         let mut misplaced = false;
+        // A backdrop above a pattern window (it was inserted below a window that stopped being the lowest): fixed by
+        // moving the backdrops (this thread's own windows, instant), never by raising the pattern windows.
+        let mut backdrop_high = false;
         let mut reached_backdrop = false;
         while !h.is_null() {
             if ids.contains(&(h as isize)) {
                 lowest = h;
                 if reached_backdrop {
-                    misplaced = true;
+                    backdrop_high = true;
+                    // The harness's own backdrop covered a pattern window: an environment event, never Planor's fault.
+                    if let Ok(mut b) = Z_BROKEN.lock() {
+                        let mut r: windows_sys::Win32::Foundation::RECT = std::mem::zeroed();
+                        GetWindowRect(h, &mut r);
+                        b.push((util::qpc_us(), [r.left, r.top, r.right, r.bottom]));
+                    }
+                    if let Ok(mut s) = Z_WHO.lock()
+                        && s.len() < 20
+                    {
+                        s.push("verifier backdrop above a pattern window".into());
+                    }
                     if let Ok(mut z) = Z_FIX.lock() {
                         z.push((util::qpc_us(), 2));
                     }
@@ -1112,7 +1262,7 @@ fn keep_below_patterns(
             }
         }
         let below = GetWindow(lowest, GW_HWNDNEXT);
-        if !misplaced && backdrops.contains(&below) {
+        if !misplaced && !backdrop_high && backdrops.contains(&below) {
             Z_OK.store(true, Ordering::Release);
             return;
         }
@@ -1253,6 +1403,8 @@ pub struct Shared {
     pub id_of: BTreeMap<isize, u32>,
     /// Planor border colours as 0x00BBGGRR.
     pub cue: Vec<u32>,
+    /// Overlay rects of the user's own Planor daemon (read from its state, never changed), masked.
+    pub foreign: Mutex<Vec<[i32; 4]>>,
 }
 
 fn cursor_pos() -> [i32; 2] {
@@ -1312,6 +1464,13 @@ fn params(
             p.pr = [x, y, x + ww, y + hh];
         }
     }
+    {
+        let fr = sh.foreign.lock().unwrap();
+        for r in fr.iter().take(MAX_FOREIGN) {
+            p.fm[p.nfm as usize] = *r;
+            p.nfm += 1;
+        }
+    }
     if !sh.include_taskbar {
         for t in sh.taskbars.iter().take(4) {
             p.task[p.ntask as usize] = [t.x, t.y, t.x + t.w, t.y + t.h];
@@ -1324,6 +1483,10 @@ fn params(
         if ww > 0 && hh > 0 && w.hwnd.load(Ordering::Relaxed) != 0 {
             p.openmask |= 1 << w.id;
             p.wr[w.id as usize] = [x, y, x + ww, y + hh];
+            let (pr, at) = *w.prev_rect.lock().unwrap();
+            if pr[2] > 0 && util::qpc_us() - at < 25_000 {
+                p.wp[w.id as usize] = [pr[0], pr[1], pr[0] + pr[2], pr[1] + pr[3]];
+            }
             rects.push((w.id, [x, y, x + ww, y + hh]));
         }
     }
@@ -1333,12 +1496,29 @@ fn params(
 // ------------------------------------------------------------------------------------------- live plan (stand-ins)
 
 /// One Planor render frame as the verifier needs it: when DWM may first show it and the stand-ins it drew.
+/// One border Planor drew in a render frame (desktop coordinates, #124).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PlanBorder {
+    /// `[x0, y0, x1, y1)`.
+    pub rect: [i32; 4],
+    /// Clip rect `[x0, y0, x1, y1)` (monitor work area).
+    pub clip: [i32; 4],
+    /// Expected RGB packed as `R | (G << 8) | (B << 16)` (matches shader `F.Load().rgb`).
+    pub color: u32,
+    /// Number of 100%-opaque straight-edge pixels in the stroke.
+    pub solid_w: u32,
+    /// Distance from each corner excluded from straight-edge exact checking.
+    pub inset: u32,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct PlanFrame {
     /// QPC µs when DwmFlush returned: the frame's content is committed; the next composition can show it.
     pub flushed: i64,
     /// Stand-ins `(hwnd, rect [x0, y0, x1, y1), content origin [x, y])`.
     pub proxies: Vec<(isize, [i32; 4], [i32; 2])>,
+    /// Borders drawn on the overlay in this frame (#124).
+    pub borders: Vec<PlanBorder>,
 }
 
 /// Planor's frame records, read live from the growing `obs.jsonl` (the writer flushes every 5 ms drain).
@@ -1362,6 +1542,25 @@ impl LivePlan {
             let (x, y, w, h, sx, sy) = (g(1), g(2), g(3), g(4), g(5), g(6));
             f.proxies
                 .push((g(0) as isize, [x, y, x + w, y + h], [x - sx, y - sy]));
+        }
+        for b in v["borders"].as_array().into_iter().flatten() {
+            let Some(b) = b.as_array() else { continue };
+            let g = |i: usize| b.get(i).and_then(|x| x.as_i64()).unwrap_or(0) as i32;
+            let (x, y, w, h) = (g(0), g(1), g(2), g(3));
+            let (cx, cy, cw, ch) = (g(4), g(5), g(6), g(7));
+            let rgb = b.get(8).and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+            let solid_w = b.get(9).and_then(|x| x.as_u64()).unwrap_or(2).clamp(1, 16) as u32;
+            let rad_px = b.get(10).and_then(|x| x.as_u64()).unwrap_or(8).min(64) as u32;
+            let r = (rgb >> 16) & 0xFF;
+            let g_ch = (rgb >> 8) & 0xFF;
+            let b_ch = rgb & 0xFF;
+            f.borders.push(PlanBorder {
+                rect: [x, y, x + w, y + h],
+                clip: [cx, cy, cx + cw, cy + ch],
+                color: r | (g_ch << 8) | (b_ch << 16),
+                solid_w,
+                inset: rad_px + solid_w + 2,
+            });
         }
         f
     }
@@ -1466,6 +1665,28 @@ fn fill_proxies(p: &mut Params, cands: &[PlanFrame], id_of: &BTreeMap<isize, u32
         }
     }
     p.npx = n as u32;
+    let (mw, mh) = if p.rot == 2 || p.rot == 4 {
+        (p.nh as i32, p.nw as i32)
+    } else {
+        (p.nw as i32, p.nh as i32)
+    };
+    let (mx1, my1) = (p.mx + mw, p.my + mh);
+    let mut bn = 0usize;
+    for (slot, f) in cands.iter().enumerate() {
+        for b in &f.borders {
+            if b.rect[2] <= p.mx || b.rect[0] >= mx1 || b.rect[3] <= p.my || b.rect[1] >= my1 {
+                continue;
+            }
+            if bn == MAX_BORDERS {
+                break;
+            }
+            p.br[bn] = b.rect;
+            p.bcl[bn] = b.clip;
+            p.bc[bn] = [b.color, slot as u32, b.solid_w, b.inset];
+            bn += 1;
+        }
+    }
+    p.nbdr = bn as u32;
     true
 }
 
@@ -1880,7 +2101,9 @@ fn monitor_thread(
                     row.gpu_us = gpu;
                     if (row.agg.hidden > 1000
                         || row.agg.unexpected > 1000
-                        || row.agg.window_missing > 1000)
+                        || row.agg.window_missing > 1000
+                        || row.agg.border_bad > 0
+                        || row.agg.border_stray > 0)
                         && dumped.get() < 3
                         && let Some((t, _)) = texs[k].as_ref()
                     {
@@ -2284,6 +2507,26 @@ pub fn judge(
                     ),
                 );
             }
+            if r.agg.border_bad > 0 {
+                push(
+                    "border_mismatch",
+                    None,
+                    format!(
+                        "{} expected solid border px did not match the planned border colour ({} ok)",
+                        r.agg.border_bad, r.agg.border_ok
+                    ),
+                );
+            }
+            if r.agg.border_stray > 0 {
+                push(
+                    "stray_border",
+                    None,
+                    format!(
+                        "{} Planor border-coloured px inside a window ring where no border was planned",
+                        r.agg.border_stray
+                    ),
+                );
+            }
             if r.agg.hidden > 0 {
                 push(
                     "stand_in_hole",
@@ -2476,6 +2719,73 @@ pub struct Options {
     pub privileged: bool,
 }
 
+/// Overlay rects of the user's own Planor daemon (no `PLANOR_INSTANCE`), read from `planor state --json` and never
+/// changed. Its peeks (the visible edge of a parked window) and borders sit on top of every window, so on a shared
+/// desktop they show up in the capture. They are foreign to the run under test and are masked like the pointer.
+/// Returns (tile rects clipped to their monitor and grown by the border band, count found beyond the mask table).
+pub(crate) fn foreign_overlay(
+    exe: &Path,
+    mons: &[capture::MonitorInfo],
+    own: &BTreeMap<isize, u32>,
+) -> Option<(Vec<[i32; 4]>, usize)> {
+    let o = std::process::Command::new(exe)
+        .args(["state", "--json"])
+        .env_remove("PLANOR_INSTANCE")
+        .env_remove("PLANOR_TEST_MODE")
+        .output()
+        .ok()?;
+    if !o.status.success() {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).ok()?;
+    let mut out = Vec::new();
+    for t in v["tiles"].as_array().into_iter().flatten() {
+        let id = t["id"].as_i64().unwrap_or(0) as isize;
+        if own.contains_key(&id) || t["fullscreen"].as_bool() == Some(true) {
+            continue;
+        }
+        let r = &t["expected_rect"];
+        let g = |k: &str| r[k].as_i64().unwrap_or(0) as i32;
+        let (x, y, w, h) = (g("x"), g("y"), g("w"), g("h"));
+        if w <= 0 || h <= 0 {
+            continue;
+        }
+        const PAD: i32 = 4; // border width + its anti-aliased ring
+        // A parked tile is drawn by the overlay as a peek: its expected rect clipped to the monitor. A tile with a
+        // border colour gets a ring only (the window itself sits below the verifier's backdrop).
+        let parts: Vec<[i32; 4]> = if t["parked"].as_bool() == Some(true) {
+            vec![[x - PAD, y - PAD, x + w + PAD, y + h + PAD]]
+        } else if t["color"].is_string() {
+            vec![
+                [x - PAD, y - PAD, x + w + PAD, y + PAD],
+                [x - PAD, y + h - PAD, x + w + PAD, y + h + PAD],
+                [x - PAD, y - PAD, x + PAD, y + h + PAD],
+                [x + w - PAD, y - PAD, x + w + PAD, y + h + PAD],
+            ]
+        } else {
+            Vec::new()
+        };
+        for p in parts {
+            for m in mons {
+                let b = m.rect;
+                let c = [
+                    p[0].max(b.x),
+                    p[1].max(b.y),
+                    p[2].min(b.x + b.w),
+                    p[3].min(b.y + b.h),
+                ];
+                if c[2] > c[0] && c[3] > c[1] {
+                    out.push(c);
+                }
+            }
+        }
+    }
+    // Largest first: if the table overflows, the smallest are the ones left unmasked (and reported).
+    out.sort_by_key(|r| -((r[2] - r[0]) as i64 * (r[3] - r[1]) as i64));
+    let over = out.len().saturating_sub(MAX_FOREIGN);
+    out.truncate(MAX_FOREIGN);
+    Some((out, over))
+}
 fn planor_cmd(exe: &Path, args: &[&str]) -> Result<String, String> {
     let o = std::process::Command::new(exe)
         .args(args)
@@ -2541,6 +2851,100 @@ fn stage(s: &str) {
         eprintln!("verify: {s}");
     }
 }
+/// P10 environment snapshot for one monitor: `(device, rect, dpi, refresh_hz)`.
+pub type DisplaySnap = Vec<(String, util::Rect, u32, u32)>;
+
+fn monitor_refresh_hz(device: &str) -> u32 {
+    use windows_sys::Win32::Graphics::Gdi::{
+        DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW,
+    };
+    let wide: Vec<u16> = device.encode_utf16().chain([0]).collect();
+    unsafe {
+        let mut dm: DEVMODEW = std::mem::zeroed();
+        dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+        if EnumDisplaySettingsW(wide.as_ptr(), ENUM_CURRENT_SETTINGS, &mut dm) != 0 {
+            dm.dmDisplayFrequency
+        } else {
+            0
+        }
+    }
+}
+
+/// Capture `(device, rect, dpi, refresh_hz)` for every monitor so a topology/DPI/refresh change mid-run is caught (P10).
+pub fn display_snapshot(mons: &[capture::MonitorInfo]) -> DisplaySnap {
+    mons.iter()
+        .map(|m| {
+            (
+                m.device.clone(),
+                m.rect,
+                m.dpi,
+                monitor_refresh_hz(&m.device),
+            )
+        })
+        .collect()
+}
+
+/// Return the device names of any monitors currently outputting HDR (BT.2020 PQ), where SDR pixel exactness does not hold (P10).
+pub fn hdr_monitors() -> Vec<String> {
+    let mut out = Vec::new();
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
+            return out;
+        };
+        let mut ai = 0u32;
+        while let Ok(adapter) = factory.EnumAdapters1(ai) {
+            let mut oi = 0u32;
+            while let Ok(output) = adapter.EnumOutputs(oi) {
+                if let Ok(o6) = output.cast::<IDXGIOutput6>()
+                    && let Ok(desc) = o6.GetDesc1()
+                    && desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+                {
+                    let end = desc
+                        .DeviceName
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(desc.DeviceName.len());
+                    out.push(String::from_utf16_lossy(&desc.DeviceName[..end]));
+                }
+                oi += 1;
+            }
+            ai += 1;
+        }
+    }
+    out
+}
+
+/// Parse Windows 10/11 CloudStore `bluelightreductionstate` binary `Data` blob: true when Night light is active (P10).
+pub fn parse_night_light_blob(data: &[u8]) -> bool {
+    // When Night light has never been toggled on, the blob is 13 bytes; when toggled, byte 18 is 0x15 (ON) vs 0x13 (OFF).
+    data.len() >= 25 && data[18] == 0x15
+}
+
+/// True when Windows Night light is currently active (shifts desktop colour temperature, breaking pixel-exact RGB, P10).
+pub fn night_light_active() -> bool {
+    let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\CloudStore\Store\DefaultAccount\Current\default$windows.data.bluelightreduction.bluelightreductionstate\windows.data.bluelightreduction.bluelightreductionstate";
+    let Ok(out) = std::process::Command::new("reg")
+        .args(["query", key, "/v", "Data"])
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let Some(hex) = text
+        .lines()
+        .find_map(|l| l.split("REG_BINARY").nth(1))
+        .map(str::trim)
+    else {
+        return false;
+    };
+    let bytes: Vec<u8> = (0..hex.len() / 2)
+        .filter_map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok())
+        .collect();
+    parse_night_light_blob(&bytes)
+}
 
 pub fn run(o: Options) -> std::io::Result<()> {
     capture::dpi_aware();
@@ -2589,6 +2993,18 @@ pub fn run(o: Options) -> std::io::Result<()> {
     ready.wait();
     std::thread::sleep(Duration::from_millis(1500)); // Planor tiles them and settles
     let mut reasons = Vec::new();
+    // P10 environment guards: HDR, Night light, and mid-run topology/DPI/refresh changes invalidate pixel-exact claims.
+    let env_before = display_snapshot(&mons);
+    let hdr = hdr_monitors();
+    if !hdr.is_empty() {
+        reasons.push(format!(
+            "HDR active on {} (pixel values are not SDR)",
+            hdr.join(", ")
+        ));
+    }
+    if night_light_active() {
+        reasons.push("Windows Night light is active (display colours are shifted)".into());
+    }
     let obs_started = match &o.planor {
         Some(exe) => match planor_cmd(exe, &["obs", "start", &o.out.display().to_string()]) {
             Ok(_) => true,
@@ -2625,6 +3041,38 @@ pub fn run(o: Options) -> std::io::Result<()> {
             .iter()
             .map(|&[r, g, b]| r as u32 | (g as u32) << 8 | (b as u32) << 16)
             .collect(),
+        foreign: Mutex::new(Vec::new()),
+    });
+    // The user's own daemon shares the desktop: mask its peeks and borders, refreshed every second.
+    let foreign_over = Arc::new(AtomicU32::new(0));
+    let foreign_seen = Arc::new(AtomicBool::new(false));
+    let foreign_poll = o.planor.clone().map(|exe| {
+        let (sh2, s, mons2, over, seen) = (
+            sh.clone(),
+            stop.clone(),
+            mons.clone(),
+            foreign_over.clone(),
+            foreign_seen.clone(),
+        );
+        let read = move || {
+            if let Some((r, n)) = foreign_overlay(&exe, &mons2, &sh2.id_of) {
+                seen.store(true, Ordering::Relaxed);
+                over.fetch_max(n as u32, Ordering::Relaxed);
+                *sh2.foreign.lock().unwrap() = r;
+            }
+        };
+        read();
+        std::thread::spawn(move || {
+            while !s.load(Ordering::Relaxed) {
+                for _ in 0..10 {
+                    if s.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                read();
+            }
+        })
     });
     let rows = Arc::new(Mutex::new(Vec::new()));
     let start = Arc::new(Barrier::new(mons.len() + 1));
@@ -2711,6 +3159,15 @@ pub fn run(o: Options) -> std::io::Result<()> {
     stop.store(true, Ordering::Relaxed);
     if let Some(d) = driver {
         let _ = d.join();
+    }
+    if let Some(p) = foreign_poll {
+        let _ = p.join();
+    }
+    let over = foreign_over.load(Ordering::Relaxed);
+    if over > 0 {
+        reasons.push(format!(
+            "the user's own Planor daemon drew {over} overlay rects beyond the mask table: not all masked"
+        ));
     }
     if obs_started && let Err(e) = planor_cmd(o.planor.as_ref().unwrap(), &["obs", "stop"]) {
         reasons.push(format!("observation stream stop failed: {e}"));
@@ -2804,6 +3261,12 @@ pub fn run(o: Options) -> std::io::Result<()> {
     // the run is unverified (never a pass) when it happened.
     let broken = Z_BROKEN.lock().unwrap().clone();
     let mut notes = Vec::new();
+    if foreign_seen.load(Ordering::Relaxed) {
+        notes.push(
+            "the user's own Planor daemon was running: its peeks and borders were masked"
+                .to_string(),
+        );
+    }
     {
         let z = Z_FIX.lock().unwrap().clone();
         if !z.is_empty() {
@@ -2848,6 +3311,22 @@ pub fn run(o: Options) -> std::io::Result<()> {
             reasons.push(line);
         } else {
             notes.push(line);
+        }
+        if who.iter().any(|w| {
+            w.starts_with("Windows.UI.Core.CoreWindow") || w.starts_with("NotifyIconOverflowWindow")
+        }) {
+            reasons.push(format!(
+                "Windows notification/flyout appeared during run: {}",
+                who.join("; ")
+            ));
+        }
+    }
+    if let Ok(mons_after) = capture::monitors() {
+        let env_after = display_snapshot(&mons_after);
+        if env_after != env_before {
+            reasons.push(format!(
+                "display topology, DPI, or refresh rate changed during run ({env_before:?} -> {env_after:?})"
+            ));
         }
     }
     let mut by_kind = BTreeMap::new();
@@ -3218,6 +3697,7 @@ mod tests {
         PlanFrame {
             flushed,
             proxies: proxies.to_vec(),
+            borders: Vec::new(),
         }
     }
 
@@ -3457,6 +3937,83 @@ mod tests {
         assert_eq!(
             parse_expect("EXPECT id=1 rect=0,0,1,1 monitor=m kind=parked hidden=0 animate_ms=0"),
             None
+        );
+    }
+
+    #[test]
+    fn gpu_border_exact_mismatch_and_stray() {
+        let mut c = classifier();
+        let w1 = [20, 20, 120, 100];
+        let w2 = [140, 20, 240, 100];
+        let mut base = p_for(&[(1, w1), (2, w2)]);
+        base.ring = [4, 12, 0, 0];
+        base.ncue = BORDER_COLOURS.len() as u32;
+        for (i, rgb) in BORDER_COLOURS.iter().enumerate() {
+            base.cue[i] = rgb[0] as u32 | ((rgb[1] as u32) << 8) | ((rgb[2] as u32) << 16);
+        }
+        let blue = BORDER_COLOURS[0];
+        let blue_packed = blue[0] as u32 | ((blue[1] as u32) << 8) | ((blue[2] as u32) << 16);
+        let mut pf = frame(0, &[]);
+        pf.borders.push(PlanBorder {
+            rect: w1,
+            clip: [0, 0, W as i32, H as i32],
+            color: blue_packed,
+            solid_w: 2,
+            inset: 12,
+        });
+        let p = with_proxies(base, &[pf], &[(11, 1), (22, 2)]);
+        let paint_border = |img: &mut [u8], r: [i32; 4], rgb: [u8; 3]| {
+            for y in r[1]..r[3] {
+                for x in r[0]..r[2] {
+                    let edge = x < r[0] + 2 || x >= r[2] - 2 || y < r[1] + 2 || y >= r[3] - 2;
+                    if edge {
+                        let o = ((y as u32 * W + x as u32) * 4) as usize;
+                        img[o] = rgb[2];
+                        img[o + 1] = rgb[1];
+                        img[o + 2] = rgb[0];
+                        img[o + 3] = 255;
+                    }
+                }
+            }
+        };
+        // 1. Exact planned border on w1, no border on w2 -> certified ok, 0 bad, 0 stray.
+        let mut img = image(&[(1, w1, 5), (2, w2, 5)]);
+        paint_border(&mut img, w1, blue);
+        let a = c.classify_image(&p, &img, W, H).unwrap();
+        assert!(a.border_ok > 400, "expected solid border certified: {a:?}");
+        assert_eq!(a.border_bad, 0, "{a:?}");
+        assert_eq!(a.border_stray, 0, "{a:?}");
+        // 2. Wrong border colour on w1 -> caught as border_bad.
+        let mut wrong = image(&[(1, w1, 5), (2, w2, 5)]);
+        paint_border(&mut wrong, w1, [0xFF, 0x20, 0x20]);
+        let a2 = c.classify_image(&p, &wrong, W, H).unwrap();
+        assert!(a2.border_bad > 400, "expected wrong border caught: {a2:?}");
+        // 3. Stray border on unfocused w2 -> caught as border_stray.
+        let mut stray = img.clone();
+        paint_border(&mut stray, w2, BORDER_COLOURS[1]);
+        let a3 = c.classify_image(&p, &stray, W, H).unwrap();
+        assert!(
+            a3.border_stray > 400,
+            "expected stray border caught: {a3:?}"
+        );
+    }
+
+    #[test]
+    fn p10_night_light_blob_and_display_snapshot() {
+        assert!(!parse_night_light_blob(&[]));
+        assert!(!parse_night_light_blob(&[0u8; 13]));
+        let mut off = vec![0u8; 41];
+        off[18] = 0x13;
+        assert!(!parse_night_light_blob(&off));
+        let mut on = vec![0u8; 43];
+        on[18] = 0x15;
+        assert!(parse_night_light_blob(&on));
+        let mons = capture::monitors().unwrap();
+        let snap = display_snapshot(&mons);
+        assert_eq!(snap.len(), mons.len());
+        assert!(
+            snap.iter().all(|(_, _, dpi, hz)| *dpi >= 96 && *hz > 0),
+            "{snap:?}"
         );
     }
 }

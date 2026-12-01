@@ -254,8 +254,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) {
 fn copy_daemon_evidence(planor_dir: &Path, dest_dir: &Path) {
     let _ = fs::create_dir_all(dest_dir);
     for name in [
-        "trace.log",
-        "trace.prev.log",
+        "obs.jsonl",
         "crash.log",
         "frames.0.log",
         "recovery.json",
@@ -272,19 +271,26 @@ fn copy_recording_evidence(rec_dir: &Path, dest_dir: &Path) {
     let dst = dest_dir.join("rec");
     let _ = fs::create_dir_all(&dst);
     for name in [
-        "report.md",
-        "report.json",
+        "watch.json",
+        "run.db",
         "recorder.log",
         "events.jsonl",
         "meta.json",
-        "trace.log",
     ] {
         let src = rec_dir.join(name);
         if src.is_file() {
             let _ = fs::copy(&src, dst.join(name));
         }
     }
-    copy_dir_recursive(&rec_dir.join("suspects"), &dst.join("suspects"));
+    if let Ok(entries) = fs::read_dir(rec_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if s.starts_with("evidence-") && s.ends_with(".png") {
+                let _ = fs::copy(entry.path(), dst.join(&name));
+            }
+        }
+    }
 }
 
 struct Daemon {
@@ -929,27 +935,17 @@ impl Capture {
 
 // ---- Optional screen recording of a scenario (PLANOR_RECORD=1) ---------------------------------------------
 //
-// `Recording::start(test, daemon_label)` starts `planor-rec record` as a child process for the duration of a
-// scenario and, on drop, stops it and runs `planor-rec analyze`, printing the report summary. Without
-// PLANOR_RECORD=1 every call is a no-op, so normal runs are unchanged. `assert_recording_clean` fails the test
-// on any `fail` finding (never on `unmeasurable`). See docs/TEST_PLAN.md ("Recording a scenario").
+// `Recording::start(test, daemon_label)` starts `planor-rec watch` as a child process for the duration of a
+// scenario: every checkpoint opens a live contract segment checked pixel-exactly against DXGI frames, and on drop
+// `watch` writes `watch.json` + `run.db`. Without PLANOR_RECORD=1 every call is a no-op, so normal runs are unchanged.
 
 /// The directory the test daemon uses as APPDATA/LOCALAPPDATA (and `Daemon::new` creates).
 fn daemon_dir(label: &str) -> PathBuf {
     std::env::temp_dir().join(format!("planor-live-{label}-{}", std::process::id()))
 }
 
-/// Where a test daemon started with `Daemon::new(label)` writes its diagnostics trace.
-fn daemon_trace_path(label: &str) -> PathBuf {
-    daemon_dir(label).join("planor").join("trace.log")
-}
-
 fn recording_enabled() -> bool {
     std::env::var("PLANOR_RECORD").as_deref() == Ok("1")
-}
-
-fn strict_recording_enabled() -> bool {
-    recording_enabled() && std::env::var("PLANOR_STRICT_FRAMES").as_deref() == Ok("1")
 }
 
 fn replace_section_flag(base: &str, section: &str, from: &str, to: &str) -> String {
@@ -1011,12 +1007,11 @@ struct RecSummary {
 }
 
 struct RecInner {
-    steps: Vec<ContractStep>,
+    segments: usize,
     child: Option<Child>,
     exe: PathBuf,
     dir: PathBuf,
     pipe: String,
-    trace: PathBuf,
     name: String,
     summary: Option<Result<RecSummary, String>>,
     /// Solid wallpaper-coloured windows over every monitor's work area, below the test's windows (see `Backdrop`).
@@ -1025,6 +1020,42 @@ struct RecInner {
 
 /// Where `recording_mark_global` sends a marker: the active recording's recorder binary and pipe name.
 static REC_MARK_TARGET: std::sync::Mutex<Option<(PathBuf, String)>> = std::sync::Mutex::new(None);
+
+/// One command to a recorder's named pipe (`\\.\pipe\planor-rec-<pipe>`); returns its reply.
+fn pipe_send(pipe: &str, command: &str) -> std::io::Result<String> {
+    use std::io::{Read, Write};
+    let path = format!(r"\\.\pipe\planor-rec-{pipe}");
+    let mut last = None;
+    for _ in 0..50 {
+        match fs::OpenOptions::new().read(true).write(true).open(&path) {
+            Ok(mut f) => {
+                f.write_all(format!("{command}\n").as_bytes())?;
+                // Read the one-line reply. The server disconnects right after it, which a read reports as
+                // "pipe not connected" (233) or "broken pipe" (109): that is the end of the reply, not an error.
+                let mut reply = Vec::new();
+                let mut buf = [0u8; 512];
+                loop {
+                    match f.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            reply.extend_from_slice(&buf[..n]);
+                            if reply.contains(&b'\n') {
+                                break;
+                            }
+                        }
+                        Err(e) if matches!(e.raw_os_error(), Some(109 | 233)) => break,
+                        Err(e) => return Err(e),
+                    }
+                }
+                return Ok(String::from_utf8_lossy(&reply).trim().to_string());
+            }
+            // The server re-creates the pipe instance between clients: busy or not found for a moment.
+            Err(e) => last = Some(e),
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("pipe unavailable")))
+}
 
 /// Add a marker to the active recording from anywhere (a no-op when nothing is being recorded). The daemon
 /// helper uses it to mark `daemon-stopped`, after which the analyzer expects no tiles.
@@ -1139,10 +1170,9 @@ struct Recording {
 }
 
 impl Recording {
-    /// Start recording all monitors. `daemon_label` is the label the scenario passes to `Daemon::new`
-    /// (its trace file is what the analyzer compares the pixels with). The recording folder is
+    /// Start live contract checking (`planor-rec watch`) on all monitors. The output folder is
     /// `<temp>/planor-rec-<test>-<pid>` and is kept.
-    fn start(test: &str, daemon_label: &str) -> Recording {
+    fn start(test: &str, _daemon_label: &str) -> Recording {
         if !recording_enabled() {
             return Recording {
                 inner: std::cell::RefCell::new(None),
@@ -1161,42 +1191,15 @@ impl Recording {
         let dir = std::env::temp_dir().join(format!("planor-rec-{safe}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let strict = strict_recording_enabled();
-        if strict {
-            let mut config = String::from(
-                "strict_frames = true\nstrict_ignore_pacing = true\nposition_tolerance_px = 0\n",
-            );
-            if let Some(expected) = std::env::var_os("PLANOR_EXPECTED_FRAMES_DIR") {
-                let quoted =
-                    toml::Value::String(PathBuf::from(expected).display().to_string()).to_string();
-                config.push_str(&format!("expected_frames_dir = {quoted}\n"));
-            }
-            fs::write(dir.join("planor-rec.toml"), config).unwrap();
-        }
         let pipe = format!("t{}-{safe}", std::process::id());
-        let trace = daemon_trace_path(daemon_label);
         let log = fs::File::create(dir.join("recorder.log")).unwrap();
         let mut command = Command::new(&exe);
+        // Live contract check: every composition inside a checkpoint is compared pixel-exactly as it arrives.
         command
-            .args(["record", "--out"])
+            .args(["watch", "--out"])
             .arg(&dir)
-            .args([
-                "--pipe",
-                &pipe,
-                "--no-hotkeys",
-                "--mark",
-                &safe,
-                "--max-minutes",
-                "10",
-                "--trace",
-            ])
-            .arg(&trace);
-        if strict {
-            command.arg("--lossless").args([
-                "--fps",
-                &std::env::var("PLANOR_STRICT_FPS").unwrap_or_else(|_| "30".into()),
-            ]);
-        }
+            .args(["--pipe", &pipe, "--max-seconds", "600", "--planor"])
+            .arg(EXE);
         let child = command
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
@@ -1233,15 +1236,14 @@ impl Recording {
         );
         Recording {
             inner: std::cell::RefCell::new(Some(RecInner {
+                segments: 0,
                 child: Some(child),
                 exe,
                 dir,
                 pipe,
-                trace,
                 name: safe,
                 summary: None,
                 backdrop: Some(backdrop),
-                steps: Vec::new(),
             })),
         }
     }
@@ -1265,6 +1267,69 @@ impl Recording {
                     .status();
             }
         }
+    }
+
+    /// Strict mode: open a live contract segment (desktop coordinates) on `planor-rec watch`. Panics when the
+    /// recorder refuses it: a contract the checker never saw would certify nothing.
+    fn seg_begin(&self, seg: serde_json::Value) {
+        if let Some(r) = self.inner.borrow().as_ref().filter(|r| r.child.is_some()) {
+            let reply = pipe_send(&r.pipe, &format!("seg-begin {seg}"));
+            assert!(
+                reply.as_deref().is_ok_and(|t| t.starts_with("ok")),
+                "planor-rec watch refused the contract segment: {reply:?}"
+            );
+        }
+    }
+
+    fn seg_end(&self) {
+        if let Some(r) = self.inner.borrow().as_ref().filter(|r| r.child.is_some()) {
+            let reply = pipe_send(&r.pipe, "seg-end");
+            assert!(
+                reply.as_deref().is_ok_and(|t| t.starts_with("ok")),
+                "planor-rec watch could not close the contract segment: {reply:?}"
+            );
+        }
+    }
+
+    /// `watch.json` in the summary shape `assert_recording_clean` reads. A run with nothing measurable fails.
+    fn read_watch(r: &RecInner) -> Result<RecSummary, String> {
+        let text = fs::read_to_string(r.dir.join("watch.json")).map_err(|e| {
+            format!(
+                "watch.json: {e} (see {})",
+                r.dir.join("recorder.log").display()
+            )
+        })?;
+        let v: serde_json::Value =
+            serde_json::from_str(&text).map_err(|e| format!("watch.json: {e}"))?;
+        let s = &v["summary"];
+        let count = |k: &str| s[k].as_u64().unwrap_or(0) as usize;
+        let failures: Vec<RecCheck> = v["checks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|c| c["verdict"] != "pass")
+            .map(|c| RecCheck {
+                kind: c["kind"].as_str().unwrap_or("?").to_string(),
+                verdict: c["verdict"].as_str().unwrap_or("?").to_string(),
+                monitor: c["monitor"].as_i64().unwrap_or(-1),
+                time_ms: c["time_ms"].as_i64().unwrap_or(0),
+                detail: c["detail"].as_str().unwrap_or("").to_string(),
+            })
+            .collect();
+        let mut fail = count("fail");
+        if r.segments > 0 && count("checks") == 0 {
+            return Err("planor-rec watch judged no frame of any checkpoint".into());
+        }
+        // Strict mode is fail-closed: a checkpoint the capture could not fully see does not pass.
+        fail += count("unmeasurable");
+        Ok(RecSummary {
+            dir: r.dir.clone(),
+            checks: count("checks"),
+            fail,
+            unmeasurable: count("unmeasurable"),
+            pass: count("pass"),
+            failures,
+        })
     }
 
     /// Stop the recorder, analyze the recording, print the summary. Runs once; later calls return the
@@ -1294,7 +1359,9 @@ impl Recording {
                         s.fail,
                         s.unmeasurable,
                         s.pass,
-                        s.dir.join("report.md").display()
+                        s.dir
+                            .join("watch.json")
+                            .display()
                     );
                     for c in &s.failures {
                         println!(
@@ -1354,55 +1421,7 @@ impl Recording {
         }
         // The recorder has stopped: the backdrops stayed up to the last frame; now they can go.
         r.backdrop = None;
-        if strict_recording_enabled() && !r.steps.is_empty() {
-            Self::write_contract(r)?;
-        }
-        let mut analyze = Command::new(&r.exe);
-        analyze.arg("analyze").arg(&r.dir);
-        // The daemon's folder may be gone already; the recorder kept its own copy of the trace.
-        if r.trace.is_file() {
-            analyze.arg("--trace").arg(&r.trace);
-        }
-        let out = analyze
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .output()
-            .map_err(|e| format!("could not run planor-rec analyze: {e}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "planor-rec analyze failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
-        let text = fs::read_to_string(r.dir.join("report.json"))
-            .map_err(|e| format!("report.json: {e}"))?;
-        let v: serde_json::Value =
-            serde_json::from_str(&text).map_err(|e| format!("report.json: {e}"))?;
-        let s = &v["summary"];
-        let count = |k: &str| s[k].as_u64().unwrap_or(0) as usize;
-        let failures = v["checks"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter(|c| c["verdict"] == "fail")
-                    .map(|c| RecCheck {
-                        kind: c["kind"].as_str().unwrap_or("?").to_string(),
-                        verdict: "fail".into(),
-                        monitor: c["monitor"].as_i64().unwrap_or(-1),
-                        time_ms: c["time_ms"].as_i64().unwrap_or(0),
-                        detail: c["detail"].as_str().unwrap_or("").to_string(),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        Ok(RecSummary {
-            dir: r.dir.clone(),
-            checks: count("checks"),
-            fail: count("fail"),
-            unmeasurable: count("unmeasurable"),
-            pass: count("pass"),
-            failures,
-        })
+        Self::read_watch(r)
     }
 }
 
@@ -1436,28 +1455,12 @@ fn assert_recording_clean(rec: &Recording) {
                 panic!(
                     "the recording has {} failing finding(s) (report: {}):\n{}",
                     s.fail,
-                    s.dir.join("report.md").display(),
+                    s.dir.join("watch.json").display(),
                     lines.join("\n")
                 );
             }
         }
     }
-}
-/// One settled interval of a scenario for the visual contract: the intended on-screen content (the sentinels'
-/// client areas, read from the OS window state, never from the video) between two recorder markers.
-struct ContractStep {
-    from_mark: String,
-    to_mark: String,
-    /// (world rect = [x, y, w, h], rgb) of every visible solid element, and the world rects around them
-    /// (title bar, frame, shadow, Planor border) that the author excludes.
-    elements: Vec<([i32; 4], [u8; 3])>,
-    masks: Vec<[i32; 4]>,
-    /// A hover/drag interval: the picture is animated, so it is excluded wholesale and only the predicates run.
-    mask_all: bool,
-    /// (world rect, rgb, tolerance, min pixels): at least that many pixels of the rect are within tolerance of rgb.
-    must_contain: Vec<([i32; 4], [u8; 3], u8, u64)>,
-    /// (world rect, rgb, tolerance): no pixel of the rect may be within tolerance of rgb.
-    must_differ: Vec<([i32; 4], [u8; 3], u8)>,
 }
 
 /// Pixels of a window edge the Planor border may cover, and the width of the excluded ring around the interior.
@@ -1500,7 +1503,7 @@ impl Recording {
     /// border ring around each window and the taskbars are excluded. Frames between steps (animations) are
     /// excluded explicitly. Nothing here reads the video.
     fn checkpoint(&self, name: &str, ws: &[Sentinel], peek: bool) {
-        if !strict_recording_enabled() || !self.enabled() {
+        if !self.enabled() {
             return;
         }
         thread::sleep(Duration::from_millis(700));
@@ -1508,7 +1511,7 @@ impl Recording {
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
             .collect();
-        let n = self.inner.borrow().as_ref().map_or(0, |r| r.steps.len());
+        let n = self.inner.borrow().as_ref().map_or(0, |r| r.segments);
         let from = format!("{safe}-{n}-settled");
         let to = format!("{safe}-{n}-end");
         self.mark(&from);
@@ -1557,132 +1560,56 @@ impl Recording {
                 }
             }
         }
+        let json_elems: Vec<_> = elements
+            .iter()
+            .map(|(rect, rgb)| serde_json::json!({"rect": rect, "rgb": rgb}))
+            .collect();
+        self.seg_begin(serde_json::json!({
+            "name": from, "background": [0, 0, 90], "elements": json_elems, "masks": masks
+        }));
         thread::sleep(Duration::from_millis(350));
+        self.seg_end();
         self.mark(&to);
         if let Some(r) = self.inner.borrow_mut().as_mut() {
-            r.steps.push(ContractStep {
-                from_mark: from,
-                to_mark: to,
-                elements,
-                masks,
-                mask_all: false,
-                must_contain: vec![],
-                must_differ: vec![],
-            });
+            r.segments += 1;
         }
     }
 
     /// Certify a hover over a drop target. `zone` is the world rect Planor draws its purple drop zone in (the target
     /// tile before the drag, from the OS window state); `under` are the sentinel colours below the zone: the target's
-    /// and the dragged window's. The zone is a 35% purple fill drawn above everything, so: no pixel of the zone's
-    /// interior may still show a bare sentinel colour, and the interior must show purple blended over each of them.
-    /// The picture inside is animated (window preview, chevrons), so only these predicates run in the interval.
+    /// and the dragged window's. The zone is an 18% purple fill (`src/cue.rs`: `CueKind::DropBox`, alpha 0.18) drawn
+    /// above everything, so: no pixel of the zone's interior may still show a bare sentinel colour, and the interior
+    /// must show purple blended over the target.
+    /// The picture inside may also show an inset slot card, so only these predicates run in the interval.
     fn hover_zone(&self, name: &str, zone: [i32; 4], target_rgb: [u8; 3], dragged_rgb: [u8; 3]) {
-        if !strict_recording_enabled() || !self.enabled() {
+        if !self.enabled() {
             return;
         }
         let safe: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
-        let n = self.inner.borrow().as_ref().map_or(0, |r| r.steps.len());
+        let n = self.inner.borrow().as_ref().map_or(0, |r| r.segments);
         let (from, to) = (format!("{safe}-{n}-start"), format!("{safe}-{n}-end"));
         let inset = 24;
         let interior = [zone[0] + inset, zone[1] + inset, zone[2] - 2 * inset, zone[3] - 2 * inset];
         let blend = |under: [u8; 3]| -> [u8; 3] {
             let purple = [168.0f32, 85.0, 247.0];
-            [0, 1, 2].map(|i| (purple[i] * 0.35 + under[i] as f32 * 0.65).round() as u8)
+            [0, 1, 2].map(|i| (purple[i] * 0.18 + under[i] as f32 * 0.82).round() as u8)
         };
         let area = interior[2].max(0) as u64 * interior[3].max(0) as u64;
         self.mark(&from);
+        let contain = (interior, blend(target_rgb), 12u8, area / 10);
+        self.seg_begin(serde_json::json!({
+            "name": from, "mask_all": true,
+            "must_contain": [{"rect": contain.0, "rgb": contain.1, "tolerance": contain.2, "min_pixels": contain.3}],
+            "must_differ": [
+                {"rect": interior, "rgb": target_rgb, "tolerance": 0},
+                {"rect": interior, "rgb": dragged_rgb, "tolerance": 0}
+            ]
+        }));
         thread::sleep(Duration::from_millis(500));
+        self.seg_end();
         self.mark(&to);
         if let Some(r) = self.inner.borrow_mut().as_mut() {
-            r.steps.push(ContractStep {
-                from_mark: from,
-                to_mark: to,
-                elements: vec![],
-                masks: vec![],
-                mask_all: true,
-                must_contain: vec![
-                    (interior, blend(target_rgb), 12, area / 10),
-                ],
-                must_differ: vec![(interior, target_rgb, 0), (interior, dragged_rgb, 0)],
-            });
+            r.segments += 1;
         }
-    }
-
-    /// Write `contract.json` from the recorded steps and the monitor layout in `meta.json`.
-    fn write_contract(r: &RecInner) -> Result<(), String> {
-        let meta: serde_json::Value = serde_json::from_str(
-            &fs::read_to_string(r.dir.join("meta.json")).map_err(|e| format!("meta.json: {e}"))?,
-        )
-        .map_err(|e| format!("meta.json: {e}"))?;
-        let mut monitors = serde_json::Map::new();
-        let taskbars: Vec<[i32; 4]> = meta["taskbars"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .map(|t| ["x", "y", "w", "h"].map(|k| t[k].as_i64().unwrap_or(0) as i32))
-                    .collect()
-            })
-            .unwrap_or_default();
-        for m in meta["monitors"].as_array().cloned().unwrap_or_default() {
-            let mr = ["x", "y", "w", "h"].map(|k| m["rect"][k].as_i64().unwrap_or(0) as i32);
-            let local =
-                |w: [i32; 4]| rect_isect(w, mr).map(|i| [i[0] - mr[0], i[1] - mr[1], i[2], i[3]]);
-            let mut segs: Vec<serde_json::Value> = vec![];
-            let mut prev_end: Option<&str> = None;
-            for s in &r.steps {
-                let mut gap = serde_json::json!({"mask_all": true, "to_mark": s.from_mark});
-                if let Some(p) = prev_end {
-                    gap["from_mark"] = p.into();
-                }
-                segs.push(gap);
-                let elements: Vec<_> = s
-                    .elements
-                    .iter()
-                    .filter_map(|(w, rgb)| {
-                        local(*w).map(|l| serde_json::json!({"rect": l, "rgb": rgb}))
-                    })
-                    .collect();
-                let masks: Vec<_> = s
-                    .masks
-                    .iter()
-                    .chain(taskbars.iter())
-                    .filter_map(|w| local(*w))
-                    .collect();
-                let contain: Vec<_> = s
-                    .must_contain
-                    .iter()
-                    .filter_map(|(w, rgb, tol, min)| {
-                        local(*w).map(|l| serde_json::json!({"rect": l, "rgb": rgb, "tolerance": tol, "min_pixels": min}))
-                    })
-                    .collect();
-                let differ: Vec<_> = s
-                    .must_differ
-                    .iter()
-                    .filter_map(|(w, rgb, tol)| local(*w).map(|l| serde_json::json!({"rect": l, "rgb": rgb, "tolerance": tol})))
-                    .collect();
-                if s.mask_all {
-                    segs.push(serde_json::json!({
-                        "from_mark": s.from_mark, "to_mark": s.to_mark, "mask_all": true,
-                        "must_contain": contain, "must_differ": differ
-                    }));
-                } else {
-                    segs.push(serde_json::json!({
-                        "from_mark": s.from_mark, "to_mark": s.to_mark, "background": [0, 0, 90],
-                        "elements": elements, "masks": masks
-                    }));
-                }
-                prev_end = Some(&s.to_mark);
-            }
-            let mut tail = serde_json::json!({"mask_all": true});
-            if let Some(p) = prev_end {
-                tail["from_mark"] = p.into();
-            }
-            segs.push(tail);
-            monitors.insert(m["index"].as_i64().unwrap_or(0).to_string(), segs.into());
-        }
-        let text =
-            serde_json::to_string_pretty(&serde_json::json!({ "monitors": monitors })).unwrap();
-        fs::write(r.dir.join("contract.json"), text).map_err(|e| format!("contract.json: {e}"))
     }
 }

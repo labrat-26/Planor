@@ -150,7 +150,7 @@ impl GpuTimer {
 }
 
 /// One GPU sample for the counters ring.
-#[derive(Clone, Copy, Default, Debug, serde::Serialize)]
+#[derive(Clone, Copy, Default, Debug, serde::Serialize, serde::Deserialize)]
 pub struct GpuSample {
     /// Busiest engine type of this process (3D, Copy, VideoDecode ...), percent. `None`: PDH unavailable.
     pub engine_pct: Option<f64>,

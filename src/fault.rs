@@ -10,6 +10,8 @@
 //! - `stall`: every 30th render frame sleeps 40 ms before drawing.
 //! - `drop_handoff`: scroll landings drop their stand-ins in the frame of the placement (the #121 bug).
 //! - `no_holes`: the overlay never cuts holes (privileged windows get painted over).
+//! - `no_park_wait`: a keyboard scroll opens its gaps before the parked windows left the screen (the #123 bug).
+//! - `wrong_border`: borders are painted red instead of the planned colour (the #124 border check).
 
 use std::sync::OnceLock;
 
@@ -21,6 +23,8 @@ pub enum Fault {
     Stall,
     DropHandoff,
     NoHoles,
+    NoParkWait,
+    WrongBorder,
 }
 
 pub fn parse(v: &str) -> Fault {
@@ -30,6 +34,8 @@ pub fn parse(v: &str) -> Fault {
         "stall" => Fault::Stall,
         "drop_handoff" => Fault::DropHandoff,
         "no_holes" => Fault::NoHoles,
+        "no_park_wait" => Fault::NoParkWait,
+        "wrong_border" => Fault::WrongBorder,
         _ => Fault::None,
     }
 }
@@ -63,6 +69,8 @@ mod tests {
         assert_eq!(parse("stall"), Fault::Stall);
         assert_eq!(parse("drop_handoff"), Fault::DropHandoff);
         assert_eq!(parse("no_holes"), Fault::NoHoles);
+        assert_eq!(parse("no_park_wait"), Fault::NoParkWait);
+        assert_eq!(parse("wrong_border"), Fault::WrongBorder);
         assert_eq!(parse(""), Fault::None);
         assert_eq!(parse("rm -rf"), Fault::None);
     }

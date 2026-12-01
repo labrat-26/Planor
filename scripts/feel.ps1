@@ -10,9 +10,9 @@
   Scenarios: open apps, keyboard scroll, touchpad scroll, group + roll + ungroup, four-finger drags, move,
   dialog pop-up, maximize, fullscreen, mouse edge resize, close apps.
 
-  Output: build\feel\<stamp>\  - rec\ (video, frames csv, events, report.md, suspects\), perf-<scenario>.json,
+  Output: build\feel\<stamp>\  - rec\ (video, frames csv, events, obs.jsonl, run.db), perf-<scenario>.json,
   feel.md (one table: per scenario animation frames, late %, dropped, worst frame, DWM compose fps, JANK and
-  SLOW/STALL counts, analyzer failures), review\ (frames for the Haiku review).
+  SLOW/STALL counts, plus run.db QPC correlation).
   Do not use the machine while it runs (about 2 minutes).
 
 .EXAMPLE
@@ -147,10 +147,11 @@ if ($want) { $run = @($scenarios.Keys | Where-Object { $k = $_; $want | Where-Ob
 if ($run -notcontains "open_apps") { $run = @("open_apps") + $run }
 if ($run -notcontains "close_apps") { $run += "close_apps" }
 
-Planor @("diag", "on") | Out-Null       # EXPECT / SCENE trace lines for the analyzer
 $recProc = $null
+$recDir = Join-Path $out "rec"
 if (-not $NoRecord) {
-  $recDir = Join-Path $out "rec"
+  New-Item -ItemType Directory -Force $recDir | Out-Null
+  Planor @("obs", "start", $recDir) | Out-Null
   $recProc = Start-Process -FilePath $rec -ArgumentList @("record", "--out", "`"$recDir`"", "--monitors", "all", "--no-hotkeys") -WindowStyle Hidden -PassThru
   Start-Sleep -Seconds 3
 }
@@ -181,11 +182,10 @@ Mark "feel done"
 if ($recProc) {
   & $rec stop 2>&1 | Out-Null
   $recProc.WaitForExit(30000) | Out-Null
-  Write-Host "== analyzing recording"
-  & $rec analyze $recDir 2>&1 | Select-Object -Last 3 | ForEach-Object { Write-Host "   $_" }
-  & $rec review-pack $recDir --max-images 16 2>&1 | Select-Object -Last 2 | ForEach-Object { Write-Host "   $_" }
+  Planor @("obs", "stop") | Out-Null
+  Write-Host "== building run.db & QPC correlation"
+  & $rec rundb $recDir --correlate 2>&1 | Select-Object -Last 10 | ForEach-Object { Write-Host "   $_" }
 }
-Planor @("diag", "off") | Out-Null
 
 $md = [System.Collections.Generic.List[string]]::new()
 $md.Add("# Feel suite $stamp")
@@ -193,13 +193,11 @@ $md.Add("")
 $md.Add("| scenario | s | anim frames | late (>1.5 refresh) | dropped (>2.5) | p95 ms | worst ms | DWM fps | stalls | slow spans | late/frames per action |")
 $md.Add("|---|---|---|---|---|---|---|---|---|---|---|")
 foreach ($r in $rows) { $md.Add("| $($r.scenario) | $($r.seconds) | $($r.frames) | $($r.late) ($($r.late_pct)%) | $($r.dropped) | $($r.p95_ms) | $($r.worst_ms) | $($r.dwm_fps) | $($r.stalls) | $($r.slow) | $($r.per_action) |") }
-if ($recProc -and (Test-Path (Join-Path $recDir "report.json"))) {
-  $rep = Get-Content (Join-Path $recDir "report.json") -Raw | ConvertFrom-Json
-  $checks = @($rep.checks); if (-not $checks) { $checks = @($rep.findings) }
+if ($recProc -and (Test-Path (Join-Path $recDir "run.db"))) {
   $md.Add("")
-  $md.Add("## Recording analysis (pixels)")
+  $md.Add("## Recording QPC correlation (run.db)")
   $md.Add("")
-  $checks | Group-Object { "$($_.kind) $($_.verdict)" } | Sort-Object Count -Descending | ForEach-Object { $md.Add("- $($_.Name): $($_.Count)") }
+  & $rec rundb $recDir --correlate 2>&1 | ForEach-Object { $md.Add("- $_") }
 }
 $md -join "`n" | Set-Content (Join-Path $out "feel.md") -Encoding UTF8
 Write-Host ""

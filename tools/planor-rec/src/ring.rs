@@ -9,7 +9,7 @@ use crate::{
     capture::{self, Duplicator, DxgiOpener, MonitorInfo},
     events::{self, EventWriter},
     pipe::{self, CommandHandler},
-    record::{CaptureStats, ENCODER_QUEUE_FRAMES, Meta, default_trace_path, select_monitors},
+    record::{CaptureStats, ENCODER_QUEUE_FRAMES, Meta, select_monitors},
     timeline::{
         self, CSV_HEADER, FrameSink, FrameSource, Opener, Push, RealClock, Row, TimelineCfg,
     },
@@ -41,7 +41,6 @@ use windows_sys::Win32::{
 };
 
 const SEGMENT_BYTES_PACKET: usize = 188;
-const DEFAULT_TRACE_TAIL_LINES: usize = 4000;
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
@@ -209,7 +208,6 @@ pub struct RingArgs {
     pub preset: String,
     pub encoder_threads: u32,
     pub pipe: Option<String>,
-    pub trace: Option<PathBuf>,
     pub dir: Option<PathBuf>,
     pub source: RingSource,
     pub synthetic_size: (u32, u32),
@@ -375,51 +373,6 @@ impl FrameSink for RingFrameSink {
     }
 }
 
-// ---- Rolling trace tail ------------------------------------------------------------------------
-
-struct TraceTail {
-    source: Option<PathBuf>,
-    lines: VecDeque<String>,
-    last_len: u64,
-}
-
-impl TraceTail {
-    fn new(source: Option<PathBuf>) -> Self {
-        Self {
-            source,
-            lines: VecDeque::new(),
-            last_len: 0,
-        }
-    }
-
-    fn refresh(&mut self) {
-        let Some(src) = self.source.clone().or_else(default_trace_path) else {
-            return;
-        };
-        let Ok(meta) = fs::metadata(&src) else {
-            return;
-        };
-        if meta.len() == self.last_len && !self.lines.is_empty() {
-            return;
-        }
-        if let Ok(raw) = fs::read_to_string(&src) {
-            self.last_len = meta.len();
-            self.lines.clear();
-            for line in raw.lines() {
-                if self.lines.len() >= DEFAULT_TRACE_TAIL_LINES {
-                    self.lines.pop_front();
-                }
-                self.lines.push_back(line.to_string());
-            }
-        }
-    }
-
-    fn snapshot(&mut self) -> Vec<String> {
-        self.refresh();
-        self.lines.iter().cloned().collect()
-    }
-}
-
 // ---- Segment parsing & selection ---------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq)]
@@ -568,7 +521,6 @@ struct RingCoordinator {
     taskbars: Vec<Rect>,
     monitors: Vec<Arc<MonitorRingHandle>>,
     writer: Arc<EventWriter>,
-    trace_tail: Arc<Mutex<TraceTail>>,
     topology_log: Arc<Mutex<Vec<Value>>>,
     dumps_count: AtomicU64,
     dump_lock: Mutex<()>,
@@ -798,13 +750,6 @@ impl RingCoordinator {
                 let _ = bw.write_all(b"\n");
             }
             let _ = bw.flush();
-        }
-
-        if let Ok(mut tail) = self.trace_tail.lock() {
-            let lines = tail.snapshot();
-            if !lines.is_empty() {
-                let _ = fs::write(out.join("trace.log"), lines.join("\n"));
-            }
         }
 
         let topo = self
@@ -1124,7 +1069,6 @@ pub fn run(args: RingArgs) -> util::anyhow_lite::Result<()> {
         "qpc_frequency": qpc_freq,
     }));
 
-    let trace_tail = Arc::new(Mutex::new(TraceTail::new(args.trace.clone())));
     let max_rows = ((seconds + 6) * fps) as usize;
     let mut monitor_handles = Vec::new();
     for &idx in &selected {
@@ -1157,7 +1101,6 @@ pub fn run(args: RingArgs) -> util::anyhow_lite::Result<()> {
         taskbars,
         monitors: monitor_handles.clone(),
         writer: writer.clone(),
-        trace_tail: trace_tail.clone(),
         topology_log: topology_log.clone(),
         dumps_count: AtomicU64::new(0),
         dump_lock: Mutex::new(()),
@@ -1201,22 +1144,6 @@ pub fn run(args: RingArgs) -> util::anyhow_lite::Result<()> {
     } else {
         None
     };
-
-    let trace_stop = stop.clone();
-    let trace_tail_bg = trace_tail.clone();
-    let trace_thread = thread::spawn(move || {
-        while !trace_stop.load(Ordering::Relaxed) {
-            if let Ok(mut t) = trace_tail_bg.lock() {
-                t.refresh();
-            }
-            for _ in 0..6 {
-                if trace_stop.load(Ordering::Relaxed) {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(50));
-            }
-        }
-    });
 
     let mut mon_threads = Vec::new();
     let source_kind = args.source;
@@ -1264,7 +1191,6 @@ pub fn run(args: RingArgs) -> util::anyhow_lite::Result<()> {
     if let Some(t) = topology {
         let _ = t.join();
     }
-    let _ = trace_thread.join();
     thread::sleep(Duration::from_millis(60));
     drop(pipe_thread);
     let _ = fs::remove_dir_all(&scratch_dir);

@@ -61,12 +61,8 @@ fn write_stall_bundle(thread_name: &'static str, stalled_ms: i64, span_name: &'s
             perf::qpc_us()
         ),
     );
-    let trace_src = dir.join("trace.log");
-    if let Ok(raw) = std::fs::read_to_string(&trace_src) {
-        let lines: Vec<&str> = raw.lines().collect();
-        let start = lines.len().saturating_sub(400);
-        let _ = std::fs::write(bundle_dir.join("trace.tail.log"), lines[start..].join("\n"));
-    }
+    let obs_jsonl = perf::export_obs_snapshot(&bundle_dir, Some(30));
+    let _ = std::fs::write(bundle_dir.join("obs.jsonl"), obs_jsonl);
     if let Ok(json) = serde_json::to_string_pretty(&perf::build_report(None)) {
         let _ = std::fs::write(bundle_dir.join("perf.json"), json);
     }

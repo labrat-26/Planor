@@ -2235,6 +2235,8 @@ struct FrameScratch {
     deferred_thumbs: Vec<isize>,
     /// Stand-ins drawn this frame (obs frame records): (hwnd, screen dst, source rect, kind 0 = DWM thumbnail, 1 = picture).
     proxies: Vec<(isize, Rect, Rect, u8)>,
+    /// Borders drawn this frame (obs frame records): desktop rect, desktop clip, RGB color, solid stroke width, radius.
+    obs_borders: Vec<(i32, i32, i32, i32, i32, i32, i32, i32, u32, u8, u8)>,
 }
 
 struct RenderState {
@@ -2266,6 +2268,9 @@ struct RenderState {
     begin: Instant,
     last: Instant,
     frame_of_scene: u32,
+    /// When the current scene started, and whether its parked windows have been confirmed off-screen (#123).
+    scene_started: Instant,
+    park_clear: bool,
     settled: i64,
     gesture_recorded: bool,
     parked_checked_epoch: u64,
@@ -2317,6 +2322,8 @@ impl RenderState {
             begin,
             last: begin,
             frame_of_scene: 0,
+            scene_started: begin,
+            park_clear: false,
             settled: 0,
             gesture_recorded: false,
             parked_checked_epoch: 0,
@@ -2811,6 +2818,8 @@ impl RenderState {
         self.begin = Instant::now();
         self.last = self.begin;
         self.frame_of_scene = 0;
+        self.scene_started = self.begin;
+        self.park_clear = false;
         self.scene = Some(s);
     }
 
@@ -2874,6 +2883,7 @@ impl RenderState {
             scratch.placements.clear();
             scratch.cover_placements.clear();
             scratch.proxies.clear();
+            scratch.obs_borders.clear();
             scratch.settled_tiles.clear();
             scratch.hits.clear();
             scratch.next.clear();
@@ -3310,6 +3320,30 @@ impl RenderState {
                     }
                 } else {
                     host.want_visible = true;
+                    if crate::obs::active() {
+                        let solid_w = (width.floor() as i32).clamp(1, 16) as u8;
+                        let rad_px = (radius.ceil() as i32).clamp(0, 64) as u8;
+                        for l in &scratch.lines {
+                            scratch.obs_borders.push((
+                                l.rect.x + host.b.x,
+                                l.rect.y + host.b.y,
+                                l.rect.w,
+                                l.rect.h,
+                                l.clip.x + host.b.x,
+                                l.clip.y + host.b.y,
+                                l.clip.w,
+                                l.clip.h,
+                                l.color,
+                                solid_w,
+                                rad_px,
+                            ));
+                        }
+                    }
+                    if crate::fault::is(crate::fault::Fault::WrongBorder) {
+                        for l in &mut scratch.lines {
+                            l.color = 0xFF2020;
+                        }
+                    }
                     // Try recreating a lost GPU surface before drawing (do NOT reset recovery
                     // backoff until a full normal draw succeeds).
                     let now = Instant::now();
@@ -3670,8 +3704,34 @@ impl RenderState {
                     });
                     placed_async_landing = true;
                 }
-                if retries == 0 {
-                    win32::place_async(&scratch.parking);
+                // A keyboard scroll's first frame only draws the stand-ins (over the windows, still in place). The
+                // windows are parked from the next frame on, after this frame's DwmFlush: parking in the same frame
+                // let DWM compose the moving windows a composition before the overlay commit, with nothing covering
+                // them (#129).
+                let defer_park = s.action == "scroll"
+                    && !s.live
+                    && s.duration > 0
+                    && t < 1.
+                    && self.frame_of_scene == 0
+                    && !crate::fault::is(crate::fault::Fault::NoParkWait);
+                if retries == 0 && defer_park {
+                    if !placed_async_landing && !scratch.async_landing.is_empty() {
+                        win32::place_async(&scratch.async_landing);
+                    }
+                } else if retries == 0 {
+                    if crate::fault::is(crate::fault::Fault::NoParkWait)
+                        && !scratch.parking.is_empty()
+                    {
+                        // Injected fault `no_park_wait` (test mode only): the parked windows leave 40 ms late, so
+                        // the scroll's gaps open over them every time (the #123 bug, made deterministic).
+                        let late = scratch.parking.clone();
+                        std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_millis(40));
+                            win32::place_async(&late);
+                        });
+                    } else {
+                        win32::place_async(&scratch.parking);
+                    }
                     if !placed_async_landing && !scratch.async_landing.is_empty() {
                         win32::place_async(&scratch.async_landing);
                     }
@@ -3825,6 +3885,7 @@ impl RenderState {
                         .collect(),
                     holes_age_us: s.holes_age_us,
                     retries,
+                    borders: self.scratch.obs_borders.clone(),
                 }));
             }
             if s.diagnostics {
@@ -4142,6 +4203,33 @@ pub fn start() -> crossbeam_channel::Sender<Message> {
             let time = Instant::now();
             crate::obs::next_frame();
             state.obs_frame_start = crate::perf::qpc_us();
+            let park = s.monitors.iter().map(|m| m.2.x + m.2.w).max().unwrap_or(0) + 1024;
+            // A keyboard scroll opens gaps between its stand-ins from the second frame on. A window parked in the
+            // first frame (asynchronously) may still be on screen then and show through the gap for a composition
+            // (#123). Hold the animation at t = 0 (no gaps yet) until every parked window has left, at most 100 ms.
+            if s.action == "scroll"
+                && !s.live
+                && s.duration > 0
+                && state.frame_of_scene > 0
+                && !state.park_clear
+            {
+                let waiting = !crate::fault::is(crate::fault::Fault::NoParkWait)
+                    && state
+                        .scratch
+                        .parking
+                        .iter()
+                        .any(|&(id, _)| win32::frame(id).is_some_and(|r| r.x < park - 2));
+                if waiting && state.scene_started.elapsed() < Duration::from_millis(100) {
+                    state.begin = Instant::now();
+                } else {
+                    if waiting {
+                        diag::trace(
+                            "SLOW park: scroll started before parked windows left (100 ms)",
+                        );
+                    }
+                    state.park_clear = true;
+                }
+            }
             let t = if s.duration == 0 {
                 1.
             } else {
@@ -4150,7 +4238,6 @@ pub fn start() -> crossbeam_channel::Sender<Message> {
                     s.spring,
                 )
             };
-            let park = s.monitors.iter().map(|m| m.2.x + m.2.w).max().unwrap_or(0) + 1024;
             let open_handoff =
                 handoff_action(s.action) && t >= 1. && state.open_landed != Some(s.epoch);
             let any_cover_active = state.build_all_hosts(&s, t, park, open_handoff);
