@@ -43,7 +43,7 @@ $cfg = (Get-Content -Raw (Join-Path $root 'planor.example.toml')) + "`n[[rules]]
 Set-Content -Path (Join-Path $cfgDir 'planor\planor.toml') -Value $cfg
 $envBlock = @{ PLANOR_INSTANCE = $inst; PLANOR_TEST_MODE = '1'; APPDATA = $cfgDir; LOCALAPPDATA = $cfgDir }
 if ($Privileged) { $envBlock.PLANOR_HOLES = 'VVPrivilegedPattern' }
-if ($Inject -in @('offset', 'proxy_offset', 'stall', 'drop_handoff', 'no_holes')) { $envBlock.PLANOR_FAULT = $Inject }
+if ($Inject -in @('offset', 'proxy_offset', 'stall', 'drop_handoff', 'no_holes', 'no_park_wait')) { $envBlock.PLANOR_FAULT = $Inject }
 foreach ($k in $envBlock.Keys) { Set-Item "env:$k" $envBlock[$k] }
 $daemon = Start-Process -FilePath $exe -ArgumentList 'start' -PassThru -WindowStyle Hidden
 try {

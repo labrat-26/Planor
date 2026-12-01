@@ -66,6 +66,7 @@ cbuffer P : register(b0) {
   int4 pr;
   uint ngx; uint gpad0; uint gpad1; uint gpad2;
   uint4 gd[18];
+  int4 wp[8];
 };
 Texture2D<float4> F : register(t0);
 RWByteAddressBuffer O : register(u0);
@@ -236,6 +237,8 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 grp : SV_GroupID, uint gi : SV_
     // A pixel exactly where the window itself is (its OS rect) is the window: it shows through gaps between stand-ins
     // or has already landed. It is judged as the window, against Planor's placements.
     if (inpx && at_os) inpx = false;
+    // Outside its stand-ins, the window still composed at its previous rect for one composition after it moved.
+    if (!inpx && !at_os && inr(sx, sy, wp[w2]) && m1024(sx - wp[w2].x) == px && m1024(sy - wp[w2].y) == py) at_os = true;
     bool bad;
     if (inpx) {
       a.np++;
@@ -296,6 +299,8 @@ struct Params {
     ngx: u32,
     gpad: [u32; 3],
     gd: [[u32; 4]; GDW4],
+    /// Per window: its previous rect `[x0, y0, x1, y1)` for 25 ms after it moved, else empty.
+    wp: [[i32; 4]; 8],
 }
 
 /// Whether output slot `j` merges across groups by addition (else by max; min slots store `0xFFFFFFFF - min`).
@@ -393,6 +398,11 @@ fn mark_plan_changes(p: &mut Params, prev: &Params) {
             if was == 1 {
                 mark_desk(p, PAD, b);
             }
+        }
+        if p.wp[w] != prev.wp[w] {
+            let (c, d) = (p.wp[w], prev.wp[w]);
+            mark_desk(p, PAD, c);
+            mark_desk(p, PAD, d);
         }
     }
     let n = (p.npx as usize).min(MAX_PROXIES);
@@ -651,6 +661,9 @@ pub struct PatternWindow {
     pub hwnd: AtomicI32,
     /// Screen rect `[x, y, w, h]` after the last WM_WINDOWPOSCHANGED.
     pub rect: Mutex<[i32; 4]>,
+    /// The rect before the last change and the QPC µs of the change: DWM may compose the window there for one more
+    /// composition after GetWindowRect already reports the new rect.
+    pub prev_rect: Mutex<([i32; 4], i64)>,
     pub presents: AtomicU32,
     /// (counter, PresentRefreshCount) per present, for attributing repeats to the window itself.
     pub stats: Mutex<Vec<(u32, u32)>>,
@@ -671,6 +684,7 @@ impl PatternWindow {
             id,
             hwnd: AtomicI32::new(0),
             rect: Mutex::new([0; 4]),
+            prev_rect: Mutex::new(([0; 4], 0)),
             presents: AtomicU32::new(0),
             stats: Mutex::new(Vec::new()),
             present_times: Mutex::new(Vec::new()),
@@ -834,7 +848,14 @@ fn run_pattern_window(
             let mut rc = std::mem::zeroed();
             GetWindowRect(h, &mut rc);
             let now = (rc.right - rc.left, rc.bottom - rc.top);
-            *w.rect.lock().unwrap() = [rc.left, rc.top, now.0, now.1];
+            {
+                let mut r = w.rect.lock().unwrap();
+                let nr = [rc.left, rc.top, now.0, now.1];
+                if *r != nr {
+                    *w.prev_rect.lock().unwrap() = (*r, util::qpc_us());
+                    *r = nr;
+                }
+            }
             let now = (
                 now.0.clamp(16, pattern::MAX_SIZE),
                 now.1.clamp(16, pattern::MAX_SIZE),
@@ -1338,6 +1359,10 @@ fn params(
         if ww > 0 && hh > 0 && w.hwnd.load(Ordering::Relaxed) != 0 {
             p.openmask |= 1 << w.id;
             p.wr[w.id as usize] = [x, y, x + ww, y + hh];
+            let (pr, at) = *w.prev_rect.lock().unwrap();
+            if pr[2] > 0 && util::qpc_us() - at < 25_000 {
+                p.wp[w.id as usize] = [pr[0], pr[1], pr[0] + pr[2], pr[1] + pr[3]];
+            }
             rects.push((w.id, [x, y, x + ww, y + hh]));
         }
     }
