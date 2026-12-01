@@ -1304,6 +1304,9 @@ impl<B: WindowBackend> Engine<B> {
     }
     fn holes(&self) -> Vec<Rect> {
         let _span = perf::SpanGuard::new(perf::SpanKind::DaemonHoles);
+        if crate::fault::is(crate::fault::Fault::NoHoles) {
+            return vec![];
+        }
         let Some(only) = self.backend.holes_class_filter() else {
             return vec![];
         };

@@ -36,7 +36,7 @@ pub const WALLPAPER: [u8; 3] = [0, 0, 90];
 /// Planor's default border colours (focused, stacked, pinned) as RGB: none may appear on the taskbar.
 pub const BORDER_COLOURS: [[u8; 3]; 3] =
     [[0x3B, 0x82, 0xF6], [0xA8, 0x55, 0xF7], [0xF5, 0x9E, 0x0B]];
-const GEN: usize = 11;
+const GEN: usize = 13;
 const STRIDE: usize = 21;
 /// Most stand-ins (one per window per candidate Planor frame) the shader takes per captured frame.
 const MAX_PROXIES: usize = 24;
@@ -57,12 +57,13 @@ cbuffer P : register(b0) {
   int4 ring;
   int4 pc[24];
   int4 po[24];
-  uint npx; uint slotmask; uint ncue; uint pad1;
+  uint npx; uint slotmask; uint ncue; uint privid;
   uint4 cue;
+  int4 pr;
 };
 Texture2D<float4> F : register(t0);
 RWByteAddressBuffer O : register(u0);
-#define GEN 11
+#define GEN 13
 #define STRIDE 21
 #define SLOTS (GEN + 8 * STRIDE)
 #define BIAS 16384
@@ -111,7 +112,7 @@ void flushw(uint w, Acc a) {
 void main(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
   for (uint i = gi; i < SLOTS; i += 64) g[i] = 0;
   GroupMemoryBarrierWithGroupSync();
-  uint nchk = 0, nmask = 0, nbord = 0, nwall = 0, nun = 0, nhid = 0, ntb = 0;
+  uint nchk = 0, nmask = 0, nbord = 0, nwall = 0, nun = 0, nhid = 0, ntb = 0, npriv = 0, nmiss = 0;
   uint4 ub = uint4(0xFFFFFFFF, 0xFFFFFFFF, 0, 0);
   uint cw = 99;
   Acc a = fresh();
@@ -146,9 +147,15 @@ void main(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
       continue;
     }
     nchk++;
+    // Inside the always-on-top (privileged) window nothing may cover it: no border zone, every pixel its pattern.
+    if (privid != 0 && inr(sx, sy, pr)) {
+      uint3 pc3 = uint3(round(saturate(F.Load(int3(nx, ny, 0)).rgb) * 255.0));
+      bool own = ((pc3.b & 0xF8) == 0x40 && (pc3.b & 7) == privid) || ((pc3.b & 0x80) != 0 && ((pc3.b >> 4) & 7) == privid);
+      if (!own) { npriv++; continue; }
+    }
     bool border = false;
     for (uint w = 1; w <= 6 && !border; w++) {
-      if (((openmask >> w) & 1) != 0 && inring(sx, sy, wr[w])) border = true;
+      if (w != privid && ((openmask >> w) & 1) != 0 && inring(sx, sy, wr[w])) border = true;
     }
     for (uint m = near; m != 0 && !border; m &= m - 1) { uint q = firstbitlow(m);
       if (inring(sx, sy, pc[q])) border = true;
@@ -162,6 +169,14 @@ void main(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (w2 == 99) {
       if ((c.r | (c.g << 8) | (c.b << 16)) == wall) {
         nwall++;
+        // Wallpaper inside an on-screen window's own rect, outside every stand-in: the window is missing.
+        bool instand = false;
+        for (uint m = near; m != 0 && !instand; m &= m - 1) { uint q = firstbitlow(m); instand = inr(sx, sy, pc[q]); }
+        if (!instand) {
+          bool inwin = false;
+          for (uint w = 1; w <= 6 && !inwin; w++) inwin = w != privid && ((openmask >> w) & 1) != 0 && inr(sx, sy, wr[w]);
+          if (inwin) nmiss++;
+        }
         // Wallpaper inside a window's stand-in in every candidate Planor frame: a hole in the picture.
         if (near != 0) {
           uint inside[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
@@ -207,7 +222,9 @@ void main(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     bool at_os = m1024(sx - wr[w2].x) == px && m1024(sy - wr[w2].y) == py;
     // The window itself, at its OS rect, showing where a stand-in was planned: the window already landed (it is
     // judged as the window, against Planor's placements), not a misplaced stand-in.
-    if (inpx && okmask == 0 && at_os) inpx = false;
+    // A pixel exactly where the window itself is (its OS rect) is the window: it shows through gaps between stand-ins
+    // or has already landed. It is judged as the window, against Planor's placements.
+    if (inpx && at_os) inpx = false;
     bool bad;
     if (inpx) {
       a.np++;
@@ -224,7 +241,7 @@ void main(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     }
   }
   if (cw != 99) flushw(cw, a);
-  gadd(0, nchk); gadd(1, nmask); gadd(2, nbord); gadd(3, nwall); gadd(9, nhid); gadd(10, ntb);
+  gadd(0, nchk); gadd(1, nmask); gadd(2, nbord); gadd(3, nwall); gadd(9, nhid); gadd(10, ntb); gadd(11, npriv); gadd(12, nmiss);
   if (nun > 0) { gadd(4, nun); gmin(5, ub.x); gmin(6, ub.y); gmax(7, ub.z); gmax(8, ub.w); }
   GroupMemoryBarrierWithGroupSync();
   for (uint j = gi; j < SLOTS; j += 64) {
@@ -261,9 +278,12 @@ struct Params {
     /// Bit k set: candidate slot k exists (a Planor frame that may be on screen).
     slotmask: u32,
     ncue: u32,
-    pad: u32,
+    /// Pattern id of the always-on-top (privileged) test window, 0 if none.
+    privid: u32,
     /// Planor border/cue colours (0x00BBGGRR as read from the frame), searched for on the masked taskbar.
     cue: [u32; 4],
+    /// Its rect `[x0, y0, x1, y1)`.
+    pr: [i32; 4],
 }
 
 /// Per-window aggregate of one captured frame.
@@ -304,6 +324,10 @@ pub struct FrameAgg {
     pub hidden: u32,
     /// Planor border/cue-coloured pixels on the (masked) taskbar.
     pub border_on_taskbar: u32,
+    /// Pixels inside the always-on-top test window that are not its own content (something drew over it).
+    pub privileged_covered: u32,
+    /// Wallpaper pixels inside an on-screen window's rect, outside every stand-in (the window is not shown).
+    pub window_missing: u32,
     pub windows: Vec<WindowAgg>,
 }
 
@@ -354,6 +378,8 @@ pub fn decode_slots(s: &[u32; SLOTS]) -> FrameAgg {
         unexpected_box: bx(5),
         hidden: s[9],
         border_on_taskbar: s[10],
+        privileged_covered: s[11],
+        window_missing: s[12],
         windows,
     }
 }
@@ -382,11 +408,18 @@ pub struct PatternWindow {
     pub stats: Mutex<Vec<(u32, u32)>>,
     /// QPC µs after each Present returned, index = counter - 1.
     pub present_times: Mutex<Vec<i64>>,
+    /// Always-on-top, not tiled, class `PRIVILEGED_CLASS`: stands in for a third-party privileged window (PiP,
+    /// Always On Top, Task Manager) that Planor must never paint over.
+    pub privileged: bool,
 }
+
+/// Class of the privileged test window. Deliberately not `Planor*`: Planor exempts its own classes from holes.
+pub const PRIVILEGED_CLASS: &str = "VVPrivilegedPattern";
 
 impl PatternWindow {
     pub fn new(id: u32) -> Self {
         Self {
+            privileged: false,
             id,
             hwnd: AtomicI32::new(0),
             rect: Mutex::new([0; 4]),
@@ -505,7 +538,12 @@ fn run_pattern_window(
     let mut ready = Some(ready);
     let r: windows::core::Result<()> = (|| unsafe {
         let hinst = GetModuleHandleW(std::ptr::null());
-        let class: Vec<u16> = pattern_class().encode_utf16().chain([0]).collect();
+        let name = if w.privileged {
+            PRIVILEGED_CLASS.to_string()
+        } else {
+            pattern_class()
+        };
+        let class: Vec<u16> = name.encode_utf16().chain([0]).collect();
         let wc = WNDCLASSW {
             lpfnWndProc: Some(wnd::proc),
             hInstance: hinst,
@@ -514,7 +552,7 @@ fn run_pattern_window(
         };
         RegisterClassW(&wc);
         let h = CreateWindowExW(
-            WS_EX_NOREDIRECTIONBITMAP,
+            WS_EX_NOREDIRECTIONBITMAP | if w.privileged { WS_EX_TOPMOST } else { 0 },
             class.as_ptr(),
             class.as_ptr(),
             WS_POPUP | WS_THICKFRAME | WS_VISIBLE,
@@ -651,6 +689,36 @@ fn run_pattern_window(
                     .unwrap()
                     .push((counter, st.PresentRefreshCount));
             }
+            // The case holes exist for (#106): the always-on-top app sits *below* Planor's topmost overlay hosts, so
+            // only a hole keeps borders off it. Keep the privileged window directly under the lowest
+            // `Planor.Composition` host (still above every normal window).
+            if w.privileged && counter % 30 == 1 {
+                let mut cur = GetTopWindow(std::ptr::null_mut());
+                let mut lowest_host = std::ptr::null_mut();
+                let host: Vec<u16> = "Planor.Composition".encode_utf16().collect();
+                while !cur.is_null() {
+                    if GetWindowLongW(cur, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST == 0 {
+                        break;
+                    }
+                    let mut c = [0u16; 64];
+                    let n = GetClassNameW(cur, c.as_mut_ptr(), 64).max(0) as usize;
+                    if c[..n] == host[..] {
+                        lowest_host = cur;
+                    }
+                    cur = GetWindow(cur, GW_HWNDNEXT);
+                }
+                if !lowest_host.is_null() {
+                    SetWindowPos(
+                        h,
+                        lowest_host,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
+            }
             if let Some(r) = ready.take() {
                 r.wait();
             }
@@ -681,8 +749,11 @@ fn keep_below_patterns(
     windows: &[Arc<PatternWindow>],
 ) {
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    // The privileged window is topmost: it sits above every normal window by itself, and re-inserting a topmost
+    // window into the normal band from another thread deadlocked its thread at shutdown.
     let ids: Vec<isize> = windows
         .iter()
+        .filter(|w| !w.privileged)
         .map(|w| w.hwnd.load(Ordering::Relaxed) as isize)
         .filter(|&h| h != 0)
         .collect();
@@ -966,6 +1037,13 @@ fn params(
         },
         ..Default::default()
     };
+    if let Some(w) = sh.windows.iter().find(|w| w.privileged) {
+        let [x, y, ww, hh] = *w.rect.lock().unwrap();
+        if ww > 0 && hh > 0 {
+            p.privid = w.id;
+            p.pr = [x, y, x + ww, y + hh];
+        }
+    }
     if !sh.include_taskbar {
         for t in sh.taskbars.iter().take(4) {
             p.task[p.ntask as usize] = [t.x, t.y, t.x + t.w, t.y + t.h];
@@ -1858,6 +1936,26 @@ pub fn judge(
                     format!("{} px, bbox {:?}", r.agg.unexpected, r.agg.unexpected_box),
                 );
             }
+            if r.agg.window_missing > 0 {
+                push(
+                    "window_missing",
+                    None,
+                    format!(
+                        "{} wallpaper px inside on-screen windows' rects",
+                        r.agg.window_missing
+                    ),
+                );
+            }
+            if r.agg.privileged_covered > 0 {
+                push(
+                    "privileged_covered",
+                    None,
+                    format!(
+                        "{} px over the always-on-top window are not its content",
+                        r.agg.privileged_covered
+                    ),
+                );
+            }
             if r.agg.border_on_taskbar > 0 {
                 push(
                     "border_on_taskbar",
@@ -2056,6 +2154,8 @@ pub struct Options {
     pub inject: Option<String>,
     /// Baseline run: no capture (only Planor's own marks and spans are judged).
     pub no_capture: bool,
+    /// Add an always-on-top pattern window over the tiles (privileged-app check).
+    pub privileged: bool,
 }
 
 fn planor_cmd(exe: &Path, args: &[&str]) -> Result<String, String> {
@@ -2114,14 +2214,27 @@ const NOT_PLANOR: &[&str] = &[
     "render_stall_minor",
 ];
 
+/// Shutdown progress on stderr when PLANOR_VV_TRACE is set (diagnosing a hang).
+fn stage(s: &str) {
+    if std::env::var_os("PLANOR_VV_TRACE").is_some() {
+        eprintln!("verify: {s}");
+    }
+}
+
 pub fn run(o: Options) -> std::io::Result<()> {
     capture::dpi_aware();
     util::run_at_full_speed();
     std::fs::create_dir_all(&o.out)?;
     let mons = capture::monitors().map_err(|e| std::io::Error::other(e.to_string()))?;
-    let n = o.windows.clamp(1, 6);
-    let windows: Vec<Arc<PatternWindow>> =
+    let n = o.windows.clamp(1, if o.privileged { 5 } else { 6 });
+    let mut windows: Vec<Arc<PatternWindow>> =
         (1..=n).map(|id| Arc::new(PatternWindow::new(id))).collect();
+    if o.privileged {
+        // One more pattern window, always on top: Planor must hole it, never paint over it.
+        let mut p = PatternWindow::new(n + 1);
+        p.privileged = true;
+        windows.push(Arc::new(p));
+    }
     let stop = Arc::new(AtomicBool::new(false));
     let bd_ready = Arc::new(Barrier::new(2));
     let bd = {
@@ -2134,16 +2247,21 @@ pub fn run(o: Options) -> std::io::Result<()> {
         std::thread::spawn(move || run_backdrop(areas, ws, r, s))
     };
     bd_ready.wait();
-    let ready = Arc::new(Barrier::new(n as usize + 1));
+    let ready = Arc::new(Barrier::new(windows.len() + 1));
     let primary = mons.iter().find(|m| m.primary).unwrap_or(&mons[0]).work;
     let mut wins = Vec::new();
     for w in &windows {
-        let at = [
-            primary.x + 40 * w.id as i32,
-            primary.y + 40 * w.id as i32,
-            640,
-            480,
-        ];
+        // The privileged window floats over the seam between the first two tiles (where borders are drawn).
+        let at = if w.privileged {
+            [primary.x + primary.w / 2 - 160, primary.y + 200, 320, 240]
+        } else {
+            [
+                primary.x + 40 * w.id as i32,
+                primary.y + 40 * w.id as i32,
+                640,
+                480,
+            ]
+        };
         let (w2, r, s) = (w.clone(), ready.clone(), stop.clone());
         wins.push(std::thread::spawn(move || run_pattern_window(w2, at, r, s)));
     }
@@ -2268,6 +2386,7 @@ pub fn run(o: Options) -> std::io::Result<()> {
             errors.insert(m.index, e);
         }
     }
+    stage("captures joined");
     stop.store(true, Ordering::Relaxed);
     if let Some(d) = driver {
         let _ = d.join();
@@ -2275,10 +2394,13 @@ pub fn run(o: Options) -> std::io::Result<()> {
     if obs_started && let Err(e) = planor_cmd(o.planor.as_ref().unwrap(), &["obs", "stop"]) {
         reasons.push(format!("observation stream stop failed: {e}"));
     }
+    stage("obs stopped");
     for w in wins {
         let _ = w.join();
     }
+    stage("pattern windows joined");
     let _ = bd.join();
+    stage("backdrop joined");
     if let Some(t) = tailer {
         let _ = t.join();
     }

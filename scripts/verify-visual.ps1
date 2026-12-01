@@ -18,7 +18,9 @@ param(
   # Self-test: a fault this run must catch. Planor-side (via PLANOR_FAULT, test mode only): offset, proxy_offset,
   # stall, drop_handoff. Verifier-side: stray_border, taskbar_border, skip_step.
   [string]$Inject,
-  [switch]$NoCapture
+  [switch]$NoCapture,
+  # Add an always-on-top pattern window; the isolated Planor holes it (PLANOR_HOLES = its class).
+  [switch]$Privileged
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -40,7 +42,8 @@ $class = "PlanorSentinelVerify_p"   # prefix; the full class carries planor-rec'
 $cfg = (Get-Content -Raw (Join-Path $root 'planor.example.toml')) + "`n[[rules]]`nprocess=`"planor-rec.exe`"`naction=`"tile`"`n[[rules]]`nclass=`"*`"`naction=`"ignore`"`n"
 Set-Content -Path (Join-Path $cfgDir 'planor\planor.toml') -Value $cfg
 $envBlock = @{ PLANOR_INSTANCE = $inst; PLANOR_TEST_MODE = '1'; APPDATA = $cfgDir; LOCALAPPDATA = $cfgDir }
-if ($Inject -in @('offset', 'proxy_offset', 'stall', 'drop_handoff')) { $envBlock.PLANOR_FAULT = $Inject }
+if ($Privileged) { $envBlock.PLANOR_HOLES = 'VVPrivilegedPattern' }
+if ($Inject -in @('offset', 'proxy_offset', 'stall', 'drop_handoff', 'no_holes')) { $envBlock.PLANOR_FAULT = $Inject }
 foreach ($k in $envBlock.Keys) { Set-Item "env:$k" $envBlock[$k] }
 $daemon = Start-Process -FilePath $exe -ArgumentList 'start' -PassThru -WindowStyle Hidden
 try {
@@ -49,6 +52,7 @@ try {
   $args = @('verify', '--out', $Out, '--seconds', $Seconds, '--windows', $Windows, '--planor', $exe)
   if ($Drive) { $args += '--drive' }
   if ($NoCapture) { $args += '--no-capture' }
+  if ($Privileged) { $args += '--privileged' }
   if ($IncludePointer) { $args += '--include-pointer' }
   if ($IncludeTaskbar) { $args += '--include-taskbar' }
   if ($Inject -in @('stray_border', 'taskbar_border', 'skip_step')) { $args += @('--inject', $Inject) }

@@ -9,6 +9,7 @@
 //! - `proxy_offset`: stand-in pictures are drawn 3 px right of where the frame record says.
 //! - `stall`: every 30th render frame sleeps 40 ms before drawing.
 //! - `drop_handoff`: scroll landings drop their stand-ins in the frame of the placement (the #121 bug).
+//! - `no_holes`: the overlay never cuts holes (privileged windows get painted over).
 
 use std::sync::OnceLock;
 
@@ -19,6 +20,7 @@ pub enum Fault {
     ProxyOffset,
     Stall,
     DropHandoff,
+    NoHoles,
 }
 
 pub fn parse(v: &str) -> Fault {
@@ -27,6 +29,7 @@ pub fn parse(v: &str) -> Fault {
         "proxy_offset" => Fault::ProxyOffset,
         "stall" => Fault::Stall,
         "drop_handoff" => Fault::DropHandoff,
+        "no_holes" => Fault::NoHoles,
         _ => Fault::None,
     }
 }
@@ -59,6 +62,7 @@ mod tests {
         assert_eq!(parse("proxy_offset"), Fault::ProxyOffset);
         assert_eq!(parse("stall"), Fault::Stall);
         assert_eq!(parse("drop_handoff"), Fault::DropHandoff);
+        assert_eq!(parse("no_holes"), Fault::NoHoles);
         assert_eq!(parse(""), Fault::None);
         assert_eq!(parse("rm -rf"), Fault::None);
     }

@@ -26,6 +26,7 @@ $matrix = [ordered]@{
   stray_border   = @{ drive = $false; kinds = @('unexpected_pixels') }
   taskbar_border = @{ drive = $false; kinds = @('border_on_taskbar') }
   skip_step      = @{ drive = $false; kinds = @('content_skipped') }
+  no_holes       = @{ drive = $true;  kinds = @('privileged_covered') }
 }
 if (-not $NoBuild) {
   cargo build --release --bin planor -p planor-rec --bin planor-rec 2>&1 | Select-Object -Last 2
@@ -41,6 +42,8 @@ function Run-One([string]$name, [string]$inject, [bool]$drive) {
   $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $root 'scripts\verify-visual.ps1'),
     '-Seconds', $Seconds, '-NoBuild', '-Out', $out)
   if ($drive) { $a += '-Drive' }
+  # Every run carries the always-on-top pattern window: privileged-app coverage is checked in all of them.
+  $a += '-Privileged'
   if ($inject) { $a += @('-Inject', $inject) }
   & powershell @a | Out-Null
   $r = Get-Content -Raw (Join-Path $out 'verify.json') | ConvertFrom-Json
