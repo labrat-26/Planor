@@ -824,6 +824,130 @@ impl PatternWindow {
     }
 }
 
+/// Whether this process runs elevated (high integrity token).
+pub fn self_elevated() -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut tok = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok) == 0 {
+            return false;
+        }
+        let mut e = TOKEN_ELEVATION::default();
+        let mut n = 0u32;
+        let ok = GetTokenInformation(
+            tok,
+            TokenElevation,
+            &mut e as *mut _ as _,
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut n,
+        );
+        CloseHandle(tok);
+        ok != 0 && e.TokenIsElevated != 0
+    }
+}
+
+/// `planor-rec priv-window`: hosts only the always-on-top privileged pattern window in this (elevated) process so the
+/// non-elevated verifier and isolated Planor face a real elevated window (P11). Writes `<info>` once the window exists
+/// and exits when `<info>.stop` appears or after `seconds`.
+pub fn run_priv_window(info: &Path, id: u32, at: [i32; 4], seconds: u64) -> std::io::Result<()> {
+    capture::dpi_aware();
+    let mut p = PatternWindow::new(id);
+    p.privileged = true;
+    let w = Arc::new(p);
+    let stop = Arc::new(AtomicBool::new(false));
+    let ready = Arc::new(Barrier::new(2));
+    let t = {
+        let (w2, r, s) = (w.clone(), ready.clone(), stop.clone());
+        std::thread::spawn(move || run_pattern_window(w2, at, r, s))
+    };
+    ready.wait();
+    let hwnd = w.hwnd.load(Ordering::Relaxed);
+    let _ = std::fs::remove_file(info);
+    let tmp = info.with_extension("tmp");
+    std::fs::write(
+        &tmp,
+        serde_json::json!({"hwnd": hwnd, "pid": std::process::id(), "elevated": self_elevated(), "id": id}).to_string(),
+    )?;
+    std::fs::rename(&tmp, info)?;
+    let stop_file = info.with_extension("stop");
+    let t0 = Instant::now();
+    while !stop_file.exists() && t0.elapsed() < Duration::from_secs(seconds) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    stop.store(true, Ordering::Relaxed);
+    let _ = t.join();
+    Ok(())
+}
+
+/// Launch the elevated helper through `sudo` (inline mode) and mirror its window as a remote privileged pattern window.
+fn spawn_elevated_priv(
+    out: &Path,
+    id: u32,
+    at: [i32; 4],
+    seconds: u64,
+) -> std::io::Result<(std::process::Child, Arc<PatternWindow>, [i32; 2])> {
+    let info = out.join("priv-window.json");
+    let exe = std::env::current_exe()?;
+    let child = std::process::Command::new("sudo")
+        .arg(exe)
+        .arg("priv-window")
+        .args(["--info".as_ref(), info.as_os_str()])
+        .args(["--id", &id.to_string()])
+        .args([
+            "--rect",
+            &format!("{},{},{},{}", at[0], at[1], at[2], at[3]),
+        ])
+        .args(["--seconds", &seconds.to_string()])
+        .stdin(std::process::Stdio::null())
+        .spawn()?;
+    let t0 = Instant::now();
+    let v = loop {
+        if let Ok(s) = std::fs::read_to_string(&info)
+            && let Ok(v) = serde_json::from_str::<serde_json::Value>(&s)
+        {
+            break v;
+        }
+        if t0.elapsed() > Duration::from_secs(20) {
+            return Err(std::io::Error::other(
+                "elevated priv-window did not start (sudo failed or UAC refused)",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let mut p = PatternWindow::new(id);
+    p.privileged = true;
+    p.hwnd
+        .store(v["hwnd"].as_i64().unwrap_or(0) as i32, Ordering::Relaxed);
+    let elevated = v["elevated"].as_bool().unwrap_or(false);
+    Ok((
+        child,
+        Arc::new(p),
+        [elevated as i32, v["pid"].as_i64().unwrap_or(0) as i32],
+    ))
+}
+
+/// Follow a remote window's rect with `GetWindowRect` (the owning process is elevated; reading a rect is allowed).
+fn mirror_remote_rect(w: Arc<PatternWindow>, stop: Arc<AtomicBool>) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    while !stop.load(Ordering::Relaxed) {
+        let h = w.hwnd.load(Ordering::Relaxed) as isize as *mut core::ffi::c_void;
+        let mut rc = unsafe { std::mem::zeroed() };
+        if unsafe { GetWindowRect(h, &mut rc) } != 0 {
+            let mut r = w.rect.lock().unwrap();
+            let nr = [rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top];
+            if *r != nr {
+                *w.prev_rect.lock().unwrap() = (*r, util::qpc_us());
+                *r = nr;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 pub fn pattern_class() -> String {
     format!("PlanorSentinelVerify_p{}", std::process::id())
 }
@@ -2734,6 +2858,8 @@ pub struct Options {
     pub no_capture: bool,
     /// Add an always-on-top pattern window over the tiles (privileged-app check).
     pub privileged: bool,
+    /// Host that window in an elevated helper started through `sudo` (P11); implies `privileged`.
+    pub elevated: bool,
 }
 
 /// Overlay rects of the user's own Planor daemon (no `PLANOR_INSTANCE`), read from `planor state --json` and never
@@ -2971,11 +3097,35 @@ pub fn run(o: Options) -> std::io::Result<()> {
     let n = o.windows.clamp(1, if o.privileged { 5 } else { 6 });
     let mut windows: Vec<Arc<PatternWindow>> =
         (1..=n).map(|id| Arc::new(PatternWindow::new(id))).collect();
-    if o.privileged {
+    let primary0 = mons.iter().find(|m| m.primary).unwrap_or(&mons[0]).work;
+    let priv_at = [
+        primary0.x + primary0.w / 2 - 160,
+        primary0.y + 200,
+        320,
+        240,
+    ];
+    let mut elevated_child = None;
+    let mut elevated_notes: Vec<String> = Vec::new();
+    if o.privileged || o.elevated {
         // One more pattern window, always on top: Planor must hole it, never paint over it.
-        let mut p = PatternWindow::new(n + 1);
-        p.privileged = true;
-        windows.push(Arc::new(p));
+        if o.elevated {
+            let (child, w, info) = spawn_elevated_priv(&o.out, n + 1, priv_at, o.seconds + 60)?;
+            if info[0] == 0 {
+                return Err(std::io::Error::other(
+                    "priv-window is not elevated (is sudo in inline mode?)",
+                ));
+            }
+            elevated_notes.push(format!(
+                "privileged window is hosted by an ELEVATED process (pid {}, high integrity)",
+                info[1]
+            ));
+            elevated_child = Some(child);
+            windows.push(w);
+        } else {
+            let mut p = PatternWindow::new(n + 1);
+            p.privileged = true;
+            windows.push(Arc::new(p));
+        }
     }
     let stop = Arc::new(AtomicBool::new(false));
     let bd_ready = Arc::new(Barrier::new(2));
@@ -2989,7 +3139,7 @@ pub fn run(o: Options) -> std::io::Result<()> {
         std::thread::spawn(move || run_backdrop(areas, ws, r, s))
     };
     bd_ready.wait();
-    let ready = Arc::new(Barrier::new(windows.len() + 1));
+    let ready = Arc::new(Barrier::new(windows.len() + 1 - o.elevated as usize));
     let primary = mons.iter().find(|m| m.primary).unwrap_or(&mons[0]).work;
     let mut wins = Vec::new();
     for w in &windows {
@@ -3005,6 +3155,10 @@ pub fn run(o: Options) -> std::io::Result<()> {
             ]
         };
         let (w2, r, s) = (w.clone(), ready.clone(), stop.clone());
+        if o.elevated && w.privileged {
+            wins.push(std::thread::spawn(move || mirror_remote_rect(w2, s)));
+            continue;
+        }
         wins.push(std::thread::spawn(move || run_pattern_window(w2, at, r, s)));
     }
     ready.wait();
@@ -3190,6 +3344,10 @@ pub fn run(o: Options) -> std::io::Result<()> {
         reasons.push(format!("observation stream stop failed: {e}"));
     }
     stage("obs stopped");
+    if let Some(mut c) = elevated_child.take() {
+        let _ = std::fs::write(o.out.join("priv-window.stop"), b"1");
+        let _ = c.wait();
+    }
     for w in wins {
         let _ = w.join();
     }
@@ -3277,7 +3435,7 @@ pub fn run(o: Options) -> std::io::Result<()> {
     // not Planor: findings from a refresh before it was seen until 100 ms after it was pushed back are re-labelled, and
     // the run is unverified (never a pass) when it happened.
     let broken = Z_BROKEN.lock().unwrap().clone();
-    let mut notes = Vec::new();
+    let mut notes = elevated_notes;
     if foreign_seen.load(Ordering::Relaxed) {
         notes.push(
             "the user's own Planor daemon was running: its peeks and borders were masked"

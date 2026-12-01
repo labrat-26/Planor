@@ -141,6 +141,21 @@ enum Command {
         /// Add an always-on-top pattern window over the tiles: Planor must never paint over it.
         #[arg(long)]
         privileged: bool,
+        /// Host the privileged window in an elevated helper started through `sudo` (inline sudo; P11).
+        #[arg(long)]
+        elevated: bool,
+    },
+    /// Internal (P11): host only the always-on-top privileged window in this process.
+    PrivWindow {
+        #[arg(long)]
+        info: PathBuf,
+        #[arg(long, default_value_t = 99)]
+        id: u32,
+        /// x,y,w,h
+        #[arg(long)]
+        rect: String,
+        #[arg(long, default_value_t = 120)]
+        seconds: u64,
     },
     /// Delete the oldest recordings in a folder, keeping the newest N.
     Prune {
@@ -350,6 +365,7 @@ fn main() {
             inject,
             no_capture,
             privileged,
+            elevated,
         } => planor_rec::verify::run(planor_rec::verify::Options {
             out,
             seconds,
@@ -363,8 +379,26 @@ fn main() {
             inject,
             no_capture,
             privileged,
+            elevated,
         })
         .map_err(|e| util::fmt_err(e.to_string())),
+        Command::PrivWindow {
+            info,
+            id,
+            rect,
+            seconds,
+        } => {
+            let v: Vec<i32> = rect
+                .split(',')
+                .filter_map(|x| x.trim().parse().ok())
+                .collect();
+            if v.len() == 4 {
+                planor_rec::verify::run_priv_window(&info, id, [v[0], v[1], v[2], v[3]], seconds)
+                    .map_err(|e| util::fmt_err(e.to_string()))
+            } else {
+                Err(util::fmt_err("--rect needs x,y,w,h"))
+            }
+        }
         Command::Prune { dir, keep, dry_run } => prune::run(&dir, keep, dry_run),
         Command::Ring {
             seconds,

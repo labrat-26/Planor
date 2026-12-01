@@ -20,7 +20,11 @@ param(
   [string]$Inject,
   [switch]$NoCapture,
   # Add an always-on-top pattern window; the isolated Planor holes it (PLANOR_HOLES = its class).
-  [switch]$Privileged
+  [switch]$Privileged,
+  # P8: replay a recorded touchpad fixture into the isolated daemon in a loop for the whole run (touchpad flood).
+  [switch]$Flood,
+  # P11: host the always-on-top window in an elevated process started through inline `sudo`.
+  [switch]$Elevated
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -43,22 +47,23 @@ $class = "PlanorSentinelVerify_p"   # prefix; the full class carries planor-rec'
 $cfg = (Get-Content -Raw (Join-Path $root 'planor.example.toml')) + "`n[[rules]]`nprocess=`"planor-rec.exe`"`naction=`"tile`"`n[[rules]]`nclass=`"*`"`naction=`"ignore`"`n"
 Set-Content -Path (Join-Path $cfgDir 'planor\planor.toml') -Value $cfg
 $envBlock = @{ PLANOR_INSTANCE = $inst; PLANOR_TEST_MODE = '1'; APPDATA = $cfgDir; LOCALAPPDATA = $cfgDir }
-if ($Privileged) { $envBlock.PLANOR_HOLES = 'VVPrivilegedPattern' }
+if ($Privileged -or $Elevated) { $envBlock.PLANOR_HOLES = 'VVPrivilegedPattern' }
 if ($Inject -in @('offset', 'proxy_offset', 'stall', 'drop_handoff', 'no_holes', 'no_park_wait', 'wrong_border')) { $envBlock.PLANOR_FAULT = $Inject }
 foreach ($k in $envBlock.Keys) { Set-Item "env:$k" $envBlock[$k] }
 $daemon = Start-Process -FilePath $exe -ArgumentList 'start' -PassThru -WindowStyle Hidden
 try {
   Start-Sleep -Milliseconds 1200
   if ($daemon.HasExited) { throw "isolated planor exited (code $($daemon.ExitCode))" }
-  $flood = $null
+  $floodJob = $null
   if ($Flood) {
     $fx = Join-Path $root 'tests\fixtures\gestures\recorded\owner-guided-full-range.jsonl'
-    $flood = Start-Job -ArgumentList $exe, $fx, $inst -ScriptBlock { param($e, $f, $i) $env:PLANOR_INSTANCE = $i; while ($true) { & $e gestures replay $f --gap-ms 0 2>&1 | Out-Null; Start-Sleep -Milliseconds 50 } }
+    $floodJob = Start-Job -ArgumentList $exe, $fx, $inst -ScriptBlock { param($e, $f, $i) $env:PLANOR_INSTANCE = $i; while ($true) { & $e gestures replay $f --gap-ms 0 2>&1 | Out-Null; Start-Sleep -Milliseconds 50 } }
   }
   $args = @('verify', '--out', $Out, '--seconds', $Seconds, '--windows', $Windows, '--planor', $exe)
   if ($Drive) { $args += '--drive' }
   if ($NoCapture) { $args += '--no-capture' }
   if ($Privileged) { $args += '--privileged' }
+  if ($Elevated) { $args += '--elevated' }
   if ($IncludePointer) { $args += '--include-pointer' }
   if ($IncludeTaskbar) { $args += '--include-taskbar' }
   if ($Inject -in @('stray_border', 'taskbar_border', 'skip_step')) { $args += @('--inject', $Inject) }
