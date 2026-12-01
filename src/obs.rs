@@ -87,6 +87,9 @@ pub struct FrameRecord {
     pub holes: Vec<(i32, i32, i32, i32)>,
     pub holes_age_us: i64,
     pub retries: u32,
+    /// Borders drawn on the overlay this frame (desktop coordinates):
+    /// `(x, y, w, h, clip_x, clip_y, clip_w, clip_h, color_rgb, solid_w_px, radius_px)`.
+    pub borders: Vec<(i32, i32, i32, i32, i32, i32, i32, i32, u32, u8, u8)>,
 }
 
 #[inline]

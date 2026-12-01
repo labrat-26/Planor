@@ -2235,6 +2235,8 @@ struct FrameScratch {
     deferred_thumbs: Vec<isize>,
     /// Stand-ins drawn this frame (obs frame records): (hwnd, screen dst, source rect, kind 0 = DWM thumbnail, 1 = picture).
     proxies: Vec<(isize, Rect, Rect, u8)>,
+    /// Borders drawn this frame (obs frame records): desktop rect, desktop clip, RGB color, solid stroke width, radius.
+    obs_borders: Vec<(i32, i32, i32, i32, i32, i32, i32, i32, u32, u8, u8)>,
 }
 
 struct RenderState {
@@ -2881,6 +2883,7 @@ impl RenderState {
             scratch.placements.clear();
             scratch.cover_placements.clear();
             scratch.proxies.clear();
+            scratch.obs_borders.clear();
             scratch.settled_tiles.clear();
             scratch.hits.clear();
             scratch.next.clear();
@@ -3317,6 +3320,30 @@ impl RenderState {
                     }
                 } else {
                     host.want_visible = true;
+                    if crate::obs::active() {
+                        let solid_w = (width.floor() as i32).clamp(1, 16) as u8;
+                        let rad_px = (radius.ceil() as i32).clamp(0, 64) as u8;
+                        for l in &scratch.lines {
+                            scratch.obs_borders.push((
+                                l.rect.x + host.b.x,
+                                l.rect.y + host.b.y,
+                                l.rect.w,
+                                l.rect.h,
+                                l.clip.x + host.b.x,
+                                l.clip.y + host.b.y,
+                                l.clip.w,
+                                l.clip.h,
+                                l.color,
+                                solid_w,
+                                rad_px,
+                            ));
+                        }
+                    }
+                    if crate::fault::is(crate::fault::Fault::WrongBorder) {
+                        for l in &mut scratch.lines {
+                            l.color = 0xFF2020;
+                        }
+                    }
                     // Try recreating a lost GPU surface before drawing (do NOT reset recovery
                     // backoff until a full normal draw succeeds).
                     let now = Instant::now();
@@ -3858,6 +3885,7 @@ impl RenderState {
                         .collect(),
                     holes_age_us: s.holes_age_us,
                     retries,
+                    borders: self.scratch.obs_borders.clone(),
                 }));
             }
             if s.diagnostics {
