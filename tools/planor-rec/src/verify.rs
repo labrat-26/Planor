@@ -1052,14 +1052,18 @@ fn dump_png(
             );
         }
         ctx.Unmap(&t, 0);
-        let _ = crate::image::write_png(
-            path,
-            &crate::image::Image {
-                w: w as i32,
-                h: h as i32,
-                bgra,
-            },
-        );
+        // Encode off the capture thread: PNG compression of a 4 MP frame takes tens of ms.
+        let path = path.to_path_buf();
+        std::thread::spawn(move || {
+            let _ = crate::image::write_png(
+                &path,
+                &crate::image::Image {
+                    w: w as i32,
+                    h: h as i32,
+                    bgra,
+                },
+            );
+        });
         Ok(())
     }
 }
@@ -1842,8 +1846,14 @@ pub fn judge(
                                 let b = *p.get(hi as usize - 1)?; // present of counter hi
                                 Some(b - a < period_us)
                             });
+                            // Compositions the capture missed (AccumulatedFrames > 1) carried the skipped presents: the
+                            // capture's gap, already making the run unverified, not a Planor fault.
                             let kind = if own == Some(true) {
                                 "test_window_skip"
+                            } else if r.accumulated as i32 > 1
+                                && step as i32 <= r.accumulated as i32
+                            {
+                                "capture_gap_skip"
                             } else {
                                 "content_skipped"
                             };
@@ -1950,6 +1960,8 @@ pub struct MonitorSummary {
 pub struct Report {
     pub verdict: &'static str,
     pub reasons: Vec<String>,
+    /// Environment events that touched no captured frame (reported, not blocking).
+    pub notes: Vec<String>,
     pub seconds: u64,
     /// Share of screen pixels checked exactly (not masked, not in a border zone).
     pub certified_share: f64,
@@ -1963,7 +1975,7 @@ pub struct Report {
 }
 
 /// Kinds that are not Planor's fault and do not fail a run (they are still reported).
-const NOT_PLANOR: &[&str] = &["test_window_skip", "foreign_window"];
+const NOT_PLANOR: &[&str] = &["test_window_skip", "foreign_window", "capture_gap_skip"];
 
 pub fn run(o: Options) -> std::io::Result<()> {
     capture::dpi_aware();
@@ -2127,13 +2139,10 @@ pub fn run(o: Options) -> std::io::Result<()> {
     // not Planor: findings from a refresh before it was seen until 100 ms after it was pushed back are re-labelled, and
     // the run is unverified (never a pass) when it happened.
     let broken = Z_BROKEN.lock().unwrap().clone();
+    let mut notes = Vec::new();
     if !broken.is_empty() {
         let who = Z_WHO.lock().unwrap().clone();
-        reasons.push(format!(
-            "a foreign window rose above the test scene {} times: {}",
-            broken.len(),
-            who.join("; ")
-        ));
+        let mut hit = 0;
         for f in findings.iter_mut() {
             if broken
                 .iter()
@@ -2141,7 +2150,21 @@ pub fn run(o: Options) -> std::io::Result<()> {
             {
                 f.detail = format!("{} ({})", f.kind, f.detail);
                 f.kind = "foreign_window";
+                hit += 1;
             }
+        }
+        // Every pixel of every frame is checked: a foreign window that never reached a captured frame changed
+        // nothing on screen. Only one that did (its frames re-labelled above) makes the run unverified.
+        let line = format!(
+            "a foreign window rose above the test scene {} times ({} findings in its window): {}",
+            broken.len(),
+            hit,
+            who.join("; ")
+        );
+        if hit > 0 {
+            reasons.push(line);
+        } else {
+            notes.push(line);
         }
     }
     let mut by_kind = BTreeMap::new();
@@ -2206,6 +2229,7 @@ pub fn run(o: Options) -> std::io::Result<()> {
     let report = Report {
         verdict,
         reasons,
+        notes,
         seconds: o.seconds,
         certified_share: if total > 0 { certified as f64 / total as f64 } else { 0.0 },
         monitors,

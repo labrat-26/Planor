@@ -350,7 +350,10 @@ mod tests {
         // Header + footer + written records; the writer's heartbeat ticks are not records.
         let records = lines.iter().filter(|l| l["k"] != "tick").count() as u64;
         assert_eq!(records, written + 2);
-        assert!(lines.iter().any(|l| l["k"] == "tick"), "the writer emits heartbeats");
+        assert!(
+            lines.iter().any(|l| l["k"] == "tick"),
+            "the writer emits heartbeats"
+        );
         assert_eq!(summary["dropped"].as_u64().unwrap(), dropped);
         let _ = std::fs::remove_dir_all(&dir);
     }
