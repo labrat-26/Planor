@@ -3,11 +3,13 @@ mod config_watch;
 mod cue;
 mod daemon;
 mod diag;
+mod fault;
 mod gpu;
 mod guide;
 mod input;
 mod install;
 mod note;
+mod obs;
 mod perf;
 mod render;
 mod settings_model;
@@ -203,6 +205,12 @@ enum Command {
     Autostart {
         mode: Switch,
     },
+    /// Observation stream for verification runs: every trace line, span, counter and render frame on the QPC
+    /// clock into <dir>/obs.jsonl (see docs/VISUAL_VERIFICATION_PLAN.md).
+    Obs {
+        #[command(subcommand)]
+        action: ObsAction,
+    },
     Diag {
         #[command(subcommand)]
         action: Diagnostic,
@@ -216,6 +224,12 @@ enum Command {
     Settings,
     /// Same as `settings` (kept so older habits and scripts keep working).
     Config,
+}
+#[derive(Subcommand, Serialize, Deserialize, Debug)]
+enum ObsAction {
+    Start { dir: PathBuf },
+    Stop,
+    Status,
 }
 #[derive(Subcommand, Serialize, Deserialize, Debug)]
 enum GestureAction {

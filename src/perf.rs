@@ -555,6 +555,22 @@ impl Drop for SpanGuard {
 #[inline]
 fn push_span(kind: SpanKind, start_qpc_us: i64, dur_us: u64, arg: u64) {
     let tid = current_tid();
+    if crate::obs::active() {
+        let frame = if kind.is_render_thread() || matches!(kind, SpanKind::GpuDraw) {
+            crate::obs::frame_id()
+        } else {
+            0
+        };
+        crate::obs::emit(crate::obs::Record::Span {
+            t: start_qpc_us,
+            dur: dur_us,
+            name: kind.name(),
+            cat: kind.category(),
+            tid,
+            arg,
+            frame,
+        });
+    }
     let _ = store().queue.force_push(SpanRecord {
         kind,
         start_qpc_us,
@@ -604,6 +620,16 @@ pub fn mark_first_place_done() {
 }
 
 pub fn record_instant(name: &'static str, cat: &'static str, detail: impl Into<String>) {
+    let detail = detail.into();
+    if crate::obs::active() {
+        crate::obs::emit(crate::obs::Record::Mark {
+            t: qpc_us(),
+            name,
+            cat,
+            tid: current_tid(),
+            detail: detail.clone(),
+        });
+    }
     if !PERF_ENABLED.load(Ordering::Relaxed) {
         return;
     }
@@ -612,7 +638,7 @@ pub fn record_instant(name: &'static str, cat: &'static str, detail: impl Into<S
         cat,
         qpc_us: qpc_us(),
         tid: current_tid(),
-        detail: detail.into(),
+        detail,
     });
 }
 
@@ -669,7 +695,7 @@ pub fn sample_counters() {
     if agg.counters.len() == COUNTER_CAP {
         agg.counters.pop_front();
     }
-    agg.counters.push_back(CounterSample {
+    let sample = CounterSample {
         qpc_us: now,
         uptime_ms,
         cpu_pct,
@@ -679,7 +705,13 @@ pub fn sample_counters() {
         user_objects: user_objs,
         os_handles: handles,
         gpu,
-    });
+    };
+    if crate::obs::active()
+        && let Ok(v) = serde_json::to_value(&sample)
+    {
+        crate::obs::emit(crate::obs::Record::Counters { t: now, sample: v });
+    }
+    agg.counters.push_back(sample);
 }
 
 fn read_os_counters() -> (f64, f64, f64, f64, u32, u32, u32) {

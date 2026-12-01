@@ -10,14 +10,17 @@ pub mod capture;
 pub mod config;
 pub mod events;
 pub mod image;
+pub mod pattern;
 pub mod pipe;
 pub mod prune;
 pub mod record;
 pub mod review;
 pub mod ring;
+pub mod rundb;
 pub mod timeline;
 pub mod trace;
 pub mod unexpected;
 pub mod util;
+pub mod verify;
 
 pub use util::Rect;

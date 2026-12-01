@@ -190,3 +190,51 @@ day 2 P6, P7, P8 (small Planor hooks behind `PLANOR_TEST_MODE`); day 3 P9 and `d
 - **P6:** exact off-screen reproduction of D2D anti-aliasing. Fallback is structural border comparison.
 - **P11:** UIPI and secure desktop limit what can be observed; a UAC prompt is always unverified.
 - Whatever falls back is stated in every report; nothing claims 100% outside what was certified.
+
+## Status and usage (2026-12-01)
+
+**Corrections to the assumptions above.**
+- The hardware tops out at 60 Hz (DISPLAY1) and 75 Hz (DISPLAY2/3), so the 120 Hz targets do not apply. Everything was measured at 60 Hz; 75 Hz is untested.
+- The mouse pointer **is** composited into the DXGI image (P3). Runs park the cursor, and the verifier masks a box around it widened for its shadow.
+
+**Run it.**
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\verify-visual.ps1 -Seconds 10 -Drive -Privileged   # one run
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\verify-visual-faults.ps1 -Seconds 8 -Clean 5       # self-test
+```
+
+Each run starts an isolated test-mode Planor that tiles only the pattern windows and never touches the user's daemon. It writes to `build\visual\<stamp>\`:
+
+- `verify.json`: the verdict (`pass` / `fail` / `unverified`), reasons, notes, the certified share and the findings
+- `frames.jsonl`: one row per captured frame per monitor
+- `obs.jsonl`: Planor's trace, spans, marks, counters and frame records, all on the QPC µs clock
+- `run.db`: everything above in SQLite, with a `latency` view
+- `evidence-*.png`: the first frames that showed a hole or unexpected pixels
+
+**Finding kinds.**
+
+| Fails the run | Reported only |
+|---|---|
+| `off_plan`, `interior_mixed`, `torn`, `content_skipped`, `content_backwards`, `unexpected_pixels`, `window_missing`, `stand_in_misplaced`, `stand_in_torn`, `stand_in_hole`, `stand_in_content_torn`, `border_on_taskbar`, `privileged_covered`, `render_stall` (> 2.5 refresh periods), `plan_late`, `proxy_overflow` | `test_window_skip`, `capture_gap_skip`, `foreign_window`, `render_stall_minor` |
+
+A missed composition (`missed_frame`), a foreign window that reaches a checked frame, or a capture error makes the run `unverified`, never `pass`.
+
+**Injected faults** (each one must be caught):
+- Planor side, through `PLANOR_FAULT` (test mode only): `offset`, `proxy_offset`, `stall`, `drop_handoff`, `no_holes`
+- Verifier side, through `--inject`: `stray_border`, `taskbar_border`, `skip_step`
+
+**Not yet done** (FEASIBILITY.md has the evidence):
+- exact border bands, P6 (#124)
+- elevated (UAC) privileged windows
+- notifications / Night light / HDR / DPI guards
+- a 5 min touchpad flood
+
+Zero missed compositions while comparing (#125) is done: the classifier re-checks only changed 64×64 groups, and 5/5 clean runs pass.
+
+The old stack stays for now, because `verify` does not yet cover what it does:
+- the live scenario tests (`Recording::start` in `tests/common/helpers.rs`, used by `scn_drag`, `scn_focus` and `scn_taskbar`) record real apps and judge them with `planor-rec analyze`;
+- `verify.ps1` re-runs failures with `PLANOR_RECORD=1`;
+- `planor perf`, the Win+W bundles and the perf budgets read `perf.rs` and `trace.log`.
+
+Retiring it needs three things: a real-app mode in `verify` (the weaker check, labelled as weaker), the scenario tests moved onto it, and `planor perf` / bundles reading from obs. That is tracked as its own issue.

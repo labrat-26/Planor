@@ -111,7 +111,7 @@ impl Watchdog {
                     break;
                 }
                 ticks += 1;
-                if ticks.is_multiple_of(5) {
+                if ticks.is_multiple_of(5) || crate::obs::active() {
                     perf::sample_counters();
                 }
                 let now = perf::qpc_us();

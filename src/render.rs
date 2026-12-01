@@ -52,6 +52,8 @@ pub struct Scene {
     pub radius: f32,
     /// Rectangles of unmanaged app windows (desktop coordinates): cut out of the overlay.
     pub holes: std::sync::Arc<[Rect]>,
+    /// How long ago `holes` was computed, µs (holes refresh at most every 150 ms during live scrolls).
+    pub holes_age_us: i64,
     /// Non-interactive animated SVG guidance cue shown during drag gestures (#112, #113, #115).
     pub cue: Option<crate::cue::GestureCue>,
     /// Border of the window being carried (screen rect of its live frame, colour): it is a real window with a hole
@@ -1137,6 +1139,8 @@ struct ThumbState {
     clip: Rect,
     source_size: (i32, i32),
     visible: bool,
+    /// The last (source, host-local destination) the thumbnail was set to (obs frame records).
+    blit: Option<(Rect, Rect)>,
 }
 struct Host {
     generation: u64,
@@ -1304,6 +1308,7 @@ impl Host {
                     clip,
                     source_size: (0, 0),
                     visible: false,
+                    blit: None,
                 }
             });
             let t = state.handle;
@@ -1380,6 +1385,7 @@ impl Host {
             state.tile = r;
             state.clip = clip;
             state.source_size = (size.cx, size.cy);
+            state.blit = Some((src, dst));
             state.visible |= show;
             true
         }
@@ -1845,13 +1851,25 @@ pub(crate) fn partition_landing_placements(
 /// (`sync_landing` + `async_landing`) that should be placed asynchronously and tracked by
 /// `open_landing` until arrival (or the 350 ms handoff timeout). Returns `None` for non-open/close
 /// actions, mid-animation frames (`t < 1.0`), or when both landing lists are empty.
+/// Actions whose last frame hands stand-ins over to the landed windows (kept until they arrive and DWM had time to
+/// compose them). Without it a scroll's landing frame dropped the stand-ins before the moved windows were on screen:
+/// one composition showed only wallpaper and the borders (#121).
+pub(crate) fn handoff_action(action: &str) -> bool {
+    match action {
+        "open_close" => true,
+        // Injected fault `drop_handoff` (test mode only) restores the #121 bug.
+        "scroll" => !crate::fault::is(crate::fault::Fault::DropHandoff),
+        _ => false,
+    }
+}
+
 pub(crate) fn open_landing_items(
     action: &str,
     t: f64,
     sync_landing: &[Placement],
     async_landing: &[Placement],
 ) -> Option<Vec<Placement>> {
-    if action != "open_close" || t < 1. || (sync_landing.is_empty() && async_landing.is_empty()) {
+    if !handoff_action(action) || t < 1. || (sync_landing.is_empty() && async_landing.is_empty()) {
         return None;
     }
     let mut items = Vec::with_capacity(sync_landing.len() + async_landing.len());
@@ -2130,6 +2148,9 @@ struct OpenLanding {
     started: Instant,
     items: Vec<(isize, Rect, Rect)>,
     stable: HashMap<isize, (Rect, u8)>,
+    /// DWM composition count when every item was first seen arrived: the landed windows are only on screen a
+    /// composition or two later, so the stand-ins stay until then (#121).
+    arrived_frame: Option<u64>,
 }
 struct VerifyState {
     epoch: u64,
@@ -2212,6 +2233,8 @@ struct FrameScratch {
     rgn_holes: Vec<Rect>,
     /// Thumbnails positioned hidden during motion that no picture replaced: shown after the region holes (#110).
     deferred_thumbs: Vec<isize>,
+    /// Stand-ins drawn this frame (obs frame records): (hwnd, screen dst, source rect, kind 0 = DWM thumbnail, 1 = picture).
+    proxies: Vec<(isize, Rect, Rect, u8)>,
 }
 
 struct RenderState {
@@ -2231,6 +2254,8 @@ struct RenderState {
     cover_sent: HashSet<(u64, isize)>,
     cover_timed_out_ids: HashSet<isize>,
     live_refresh_us: f64,
+    /// QPC µs when the current render frame started (obs frame records).
+    obs_frame_start: i64,
     refresh_checked: Instant,
     last_thumb_refresh: Instant,
     device_health_checked: Instant,
@@ -2281,6 +2306,7 @@ impl RenderState {
             cover_sent: HashSet::new(),
             cover_timed_out_ids: HashSet::new(),
             live_refresh_us: win32::dwm_refresh_period_us().unwrap_or(16_666.7),
+            obs_frame_start: 0,
             refresh_checked: begin,
             last_thumb_refresh: begin,
             device_health_checked: begin,
@@ -2593,7 +2619,12 @@ impl RenderState {
                     })
                 });
                 let timed_out = ol.started.elapsed() >= Duration::from_millis(350);
-                (current && (arrived || timed_out)).then_some((ol.epoch, !arrived))
+                let composed = arrived && {
+                    let now = win32::dwm_frame_counters().map(|c| c.0);
+                    let first = *ol.arrived_frame.get_or_insert(now.unwrap_or(0));
+                    now.is_none_or(|n| n >= first + LANDING_COMPOSITIONS)
+                };
+                (current && (composed || timed_out)).then_some((ol.epoch, !arrived))
             });
             if let Some((epoch, timed_out)) = async_landed {
                 self.open_landed = Some(epoch);
@@ -2842,6 +2873,7 @@ impl RenderState {
             let scratch = &mut self.scratch;
             scratch.placements.clear();
             scratch.cover_placements.clear();
+            scratch.proxies.clear();
             scratch.settled_tiles.clear();
             scratch.hits.clear();
             scratch.next.clear();
@@ -3108,7 +3140,25 @@ impl RenderState {
                                     open_handoff,
                                     thumb_ok,
                                 ) {
-                                    scratch.backing.push((dst_r, src_r, bitmap.clone()));
+                                    // Injected fault `proxy_offset` (test mode only): draw 3 px right of the record.
+                                    let drawn =
+                                        if crate::fault::is(crate::fault::Fault::ProxyOffset) {
+                                            Rect {
+                                                x: dst_r.x + 3,
+                                                ..dst_r
+                                            }
+                                        } else {
+                                            dst_r
+                                        };
+                                    scratch.backing.push((drawn, src_r, bitmap.clone()));
+                                    if crate::obs::active() {
+                                        let d = Rect {
+                                            x: dst_r.x + host.b.x,
+                                            y: dst_r.y + host.b.y,
+                                            ..dst_r
+                                        };
+                                        scratch.proxies.push((tile.id, d, src_r, 1));
+                                    }
                                     drew_backing = true;
                                 }
                             }
@@ -3118,6 +3168,17 @@ impl RenderState {
                                 host.hide_thumbnail(tile.id);
                             } else {
                                 scratch.thumb_rects.push(c);
+                                if crate::obs::active()
+                                    && let Some((src_r, dst_r)) =
+                                        host.thumbs.get(&tile.id).and_then(|t| t.blit)
+                                {
+                                    let d = Rect {
+                                        x: dst_r.x + host.b.x,
+                                        y: dst_r.y + host.b.y,
+                                        ..dst_r
+                                    };
+                                    scratch.proxies.push((tile.id, d, src_r, 0));
+                                }
                                 if defer_show {
                                     scratch.deferred_thumbs.push(tile.id);
                                 }
@@ -3573,7 +3634,7 @@ impl RenderState {
                 // Parking never waits for the app. The last on-screen move of an open/close animation is
                 // asynchronous too: its thumbnail remains above it until `open_landed` confirms arrival.
                 let mut placed_async_landing = false;
-                let moved_landing: Vec<(isize, Rect, Rect)> = if s.action == "open_close" && t >= 1.
+                let moved_landing: Vec<(isize, Rect, Rect)> = if handoff_action(s.action) && t >= 1.
                 {
                     open_landing_items(s.action, t, &scratch.landing, &scratch.async_landing)
                         .into_iter()
@@ -3605,6 +3666,7 @@ impl RenderState {
                         started: Instant::now(),
                         items: moved_landing,
                         stable: HashMap::new(),
+                        arrived_frame: None,
                     });
                     placed_async_landing = true;
                 }
@@ -3733,6 +3795,38 @@ impl RenderState {
                 let _fspan = crate::perf::SpanGuard::new(crate::perf::SpanKind::RenderDwmFlush);
                 DwmFlush();
             }
+            if crate::obs::active() {
+                let (dwm_frame, dwm_refresh, dwm_compose_qpc_us, dwm_missed, dwm_dropped) =
+                    win32::dwm_frame_counters().unwrap_or_default();
+                crate::obs::emit(crate::obs::Record::Frame(crate::obs::FrameRecord {
+                    t: crate::perf::qpc_us(),
+                    frame: crate::obs::frame_id(),
+                    scene_epoch: s.epoch,
+                    start: self.obs_frame_start,
+                    flushed: crate::perf::qpc_us(),
+                    dwm_frame,
+                    dwm_refresh,
+                    dwm_compose_qpc_us,
+                    dwm_missed,
+                    dwm_dropped,
+                    placed: self
+                        .scratch
+                        .placements
+                        .iter()
+                        .chain(self.scratch.cover_placements.iter())
+                        .map(|&(id, r)| (id, r.x, r.y, r.w, r.h))
+                        .collect(),
+                    holes: s.holes.iter().map(|r| (r.x, r.y, r.w, r.h)).collect(),
+                    proxies: self
+                        .scratch
+                        .proxies
+                        .iter()
+                        .map(|&(id, d, src, kind)| (id, d.x, d.y, d.w, d.h, src.x, src.y, kind))
+                        .collect(),
+                    holes_age_us: s.holes_age_us,
+                    retries,
+                }));
+            }
             if s.diagnostics {
                 win32::emit(win32::Event::Frame(diag::Frame {
                     input_to_present_us: s.input.map(|v| v.elapsed().as_micros() as u64),
@@ -3832,6 +3926,8 @@ impl RenderState {
         }
     }
 }
+/// Compositions after a landing's windows reached their rects before its stand-ins are dropped (#121).
+const LANDING_COMPOSITIONS: u64 = 2;
 pub static EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub fn start() -> crossbeam_channel::Sender<Message> {
     let (tx, rx) = crossbeam_channel::unbounded();
@@ -4039,7 +4135,13 @@ pub fn start() -> crossbeam_channel::Sender<Message> {
                 state.live_refresh_us =
                     planor::pacing::effective_refresh_us(win32::dwm_refresh_period_us(), None);
             }
+            // Injected fault `stall` (test mode only): every 30th animation frame is 40 ms late.
+            if crate::fault::is(crate::fault::Fault::Stall) && crate::obs::frame_id() % 30 == 29 {
+                std::thread::sleep(Duration::from_millis(40));
+            }
             let time = Instant::now();
+            crate::obs::next_frame();
+            state.obs_frame_start = crate::perf::qpc_us();
             let t = if s.duration == 0 {
                 1.
             } else {
@@ -4050,7 +4152,7 @@ pub fn start() -> crossbeam_channel::Sender<Message> {
             };
             let park = s.monitors.iter().map(|m| m.2.x + m.2.w).max().unwrap_or(0) + 1024;
             let open_handoff =
-                s.action == "open_close" && t >= 1. && state.open_landed != Some(s.epoch);
+                handoff_action(s.action) && t >= 1. && state.open_landed != Some(s.epoch);
             let any_cover_active = state.build_all_hosts(&s, t, park, open_handoff);
             let place_start = Instant::now();
             let (retries, placement_us, did_place) =
@@ -5792,6 +5894,7 @@ mod tests {
             width: 2.0,
             radius: 8.0,
             holes: std::sync::Arc::from([]),
+            holes_age_us: 0,
             cue: None,
             drag_border: None,
             action: "open_close",
@@ -5872,6 +5975,7 @@ mod tests {
             width: 2.0,
             radius: 8.0,
             holes: std::sync::Arc::from([]),
+            holes_age_us: 0,
             cue: Some(crate::cue::GestureCue {
                 slot: None,
                 zone_trailing: false,
@@ -5942,6 +6046,7 @@ mod tests {
             width: 2.0,
             radius: 8.0,
             holes: std::sync::Arc::from([]),
+            holes_age_us: 0,
             cue: None,
             drag_border: None,
             action: "scroll",
