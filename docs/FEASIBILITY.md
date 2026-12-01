@@ -51,10 +51,10 @@ The rotated monitor was compared in native orientation with no CPU rotation.
 Planor during the driven run: render.scene p99 39 µs (max 77 µs), daemon.layout p99 2.3 ms, 0 stalls. No
 baseline without the probe was taken, so the probe's effect on Planor is **not measured** yet.
 
-## Not yet run
+## Probe status (updated 2026-12-01)
 
-P3-P11. Open questions raised: whether DWM composes DISPLAY2/3 on the primary's clock (gaps only appear there), and
-the 32-pixel extra mismatch on 76 frames (cursor or another window; to be identified in P3/P10).
+P1–P5 were run as separate probes (below). P6–P11 were folded into the build as gates of `planor-rec verify`; their
+results are in "P6–P11 as build gates" at the end of this file.
 
 ## P2 addendum — effect on Planor (9 paired runs)
 
@@ -120,3 +120,28 @@ Window 0 jumps 64 px every 10 presents (52 moves in 8 s). 48 of 52 observed (4 a
 10 for 1 (that is the window's own present queue depth, not DWM). Rule for the verifier: a window move is visible
 from the frame that carries the window's next presented content; no "one of two frames" fallback needed.
 For Planor's moves the equivalent anchor is the frame_id/present link (P7).
+
+## P6–P11 as build gates (2026-12-01, branch `feature/visual-verify`)
+
+All numbers come from `scripts/verify-visual-faults.ps1 -Seconds 8 -Clean 5` (8 faults, then 5 clean driven runs, each
+with the always-on-top pattern window) and from single `scripts/verify-visual.ps1` runs. Reports are in
+`build/visual/faults-<stamp>.json`.
+
+| Probe | Status | Evidence |
+|---|---|---|
+| P6 exact overlay | **Not done.** Border bands (≈4.6 % of the screen) stay masked from exact checks. Border colour outside a band, on the taskbar or over a privileged window is caught. | #124 |
+| P7 frame id ↔ captured frame | **Done.** Each obs `frame` record carries the frame id, flush time, DWM counters, placements and stand-ins. Every captured frame is judged against the frames flushed between one refresh before and one refresh after its `LastPresentTime`. `run.db` has a `latency` view joining a captured frame to its render frame and spans. | `rundb::tests` |
+| P8 profiler stream | **Done in part.** `obs.jsonl` holds trace, spans, marks and counters on one QPC clock, with a writer heartbeat every 5 ms. 0 dropped records in every run. The 5 min touchpad flood was not run. | obs footer |
+| P9 fault injection | **Done.** 8 of 8 faults caught: offset, proxy_offset, stall, drop_handoff, stray_border, taskbar_border, skip_step, no_holes. 4 of 5 clean runs had 0 Planor findings; the 5th had one `stand_in_torn` (#123). | faults-20261201-023024.json |
+| P10 environment guard | **Done in part.** A foreign window above the test scene is detected through the z-order. Findings overlapping it are re-labelled `foreign_window` and make the run unverified. Not covered: notifications, Night light, HDR, refresh-rate change, DPI 125/150 %. | `keep_below_patterns` |
+| P11 privileged windows | **Done in the non-elevated form.** An always-on-top pattern window sits under Planor's overlay; every pixel over it must be its own content. A clean run gives 0 `privileged_covered`, and the `no_holes` fault is caught. An elevated (UAC) pattern window was not tested: this session has no admin rights. | `--privileged` |
+
+Findings in Planor raised by the verifier:
+
+- **#121 (fixed on this branch):** at scroll end one composition showed wallpaper with only the border; the stand-ins were dropped before the landed windows were composed. The fix keeps stand-ins until the windows arrive plus 2 compositions. `drop_handoff` restores the bug and is caught every time.
+- **#122:** the capture load costs Planor about one missed refresh, 2–4 times per 8 s driven run; with `--no-capture`, 0. Stalls up to 2.5 refresh periods are reported as `render_stall_minor` (non-blocking); longer ones fail the run.
+- **#123:** a 2 px column of the previous stand-in picture survives one composition at a moving edge (1 in 5 runs).
+
+Clean runs are usually **unverified** rather than pass: DISPLAY1 loses 1–5 compositions per 8 s while the GPU compare
+runs, and a missed composition can never be a pass. Reducing the capture's GPU cost (skip unchanged blocks using
+DXGI dirty rects) is the next lever, and it would also remove #122.
