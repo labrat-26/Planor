@@ -230,6 +230,10 @@ A missed composition (`missed_frame`), a foreign window or Windows notification/
 - P10 environment guards: HDR (`IDXGIOutput6`), Windows Night light (CloudStore blob), mid-run display topology/DPI/refresh-rate changes, and Windows toast notifications/flyouts.
 - Live scenario-test contract verifier (`planor-rec watch`), `planor-rec rundb <dir> [--obs <path>] --correlate`, `scripts/digest.ps1 -Verify <dir>`, and full #127 retirement: `Recording::start` runs `planor-rec watch` unconditionally for all 6 recorded scenario tests, `diag::trace` / Win+W / watchdog / `planor perf --bundle` write `obs.jsonl` (no `trace.log` on disk), `planor perf --from-obs <obs.jsonl>` computes reports and Chrome traces offline, and legacy `analyze.rs` / `review.rs` / `trace.rs` / `unexpected.rs` / `config.rs` / `correlate.ps1` / `planor-feas*` have been removed.
 
+**Completed follow-ups:**
+- P6 rounded corners: the fully covered core of each corner arc is certified (shader `in_solid_corner`); only the anti-aliased fringe stays masked.
+- P8: `verify-visual.ps1 -Flood` replays a recorded touchpad fixture for the whole run; 300 s: 18746 frames, 0 missed, obs 53275 emitted/written, 0 dropped.
+- P11: `verify-visual.ps1 -Elevated` hosts the always-on-top window in an elevated `planor-rec priv-window` process started with inline `sudo` (needs Windows sudo in Inline mode). Clean run passes; `-Inject no_holes` fails with `privileged_covered`.
+
 **Remaining for follow-up:**
-- elevated (UAC) privileged windows (requires admin session)
-- 5 min touchpad flood
+- none

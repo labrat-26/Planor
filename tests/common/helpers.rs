@@ -1359,9 +1359,7 @@ impl Recording {
                         s.fail,
                         s.unmeasurable,
                         s.pass,
-                        s.dir
-                            .join("watch.json")
-                            .display()
+                        s.dir.join("watch.json").display()
                     );
                     for c in &s.failures {
                         println!(
@@ -1585,11 +1583,19 @@ impl Recording {
         if !self.enabled() {
             return;
         }
-        let safe: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+        let safe: String = name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
         let n = self.inner.borrow().as_ref().map_or(0, |r| r.segments);
         let (from, to) = (format!("{safe}-{n}-start"), format!("{safe}-{n}-end"));
         let inset = 24;
-        let interior = [zone[0] + inset, zone[1] + inset, zone[2] - 2 * inset, zone[3] - 2 * inset];
+        let interior = [
+            zone[0] + inset,
+            zone[1] + inset,
+            zone[2] - 2 * inset,
+            zone[3] - 2 * inset,
+        ];
         let blend = |under: [u8; 3]| -> [u8; 3] {
             let purple = [168.0f32, 85.0, 247.0];
             [0, 1, 2].map(|i| (purple[i] * 0.18 + under[i] as f32 * 0.82).round() as u8)
