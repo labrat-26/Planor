@@ -298,7 +298,28 @@ fn main() {
                 .map(|reply| println!("{reply}"))
                 .map_err(|e| unreachable_recorder(&pipe, e))
         }
-        Command::Verify { out, seconds, windows, planor, drive, border_px, radius_px, include_pointer, include_taskbar } => planor_rec::verify::run(planor_rec::verify::Options { out, seconds, windows, planor, drive, border_px, radius_px, include_pointer, include_taskbar }).map_err(|e| util::fmt_err(e.to_string())),
+        Command::Verify {
+            out,
+            seconds,
+            windows,
+            planor,
+            drive,
+            border_px,
+            radius_px,
+            include_pointer,
+            include_taskbar,
+        } => planor_rec::verify::run(planor_rec::verify::Options {
+            out,
+            seconds,
+            windows,
+            planor,
+            drive,
+            border_px,
+            radius_px,
+            include_pointer,
+            include_taskbar,
+        })
+        .map_err(|e| util::fmt_err(e.to_string())),
         Command::Analyze { dir, trace } => analyze::run(&dir, trace.as_deref()),
         Command::ReviewPack {
             dir,

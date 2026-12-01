@@ -1687,12 +1687,12 @@ impl<'a> Runner<'a> {
                     .iter()
                     .filter(|p| p.hwnd == e.hwnd && p.t_us < e.t_us)
                     .max_by_key(|p| p.t_us)
-                {
-                    let r = self.local(prev.rect);
-                    if r.overlap_area(mon_local) > 0 {
-                        out.push(r.expand(12));
-                    }
+            {
+                let r = self.local(prev.rect);
+                if r.overlap_area(mon_local) > 0 {
+                    out.push(r.expand(12));
                 }
+            }
         }
         for e in active_expectations(self.exps, t_us).filter(|e| !e.hidden && e.kind != "parked") {
             out.push(self.local(e.rect).expand(12));
@@ -1704,9 +1704,9 @@ impl<'a> Runner<'a> {
                         p.hwnd == e.hwnd && p.t_us < e.t_us && !p.hidden && p.kind != "parked"
                     })
                     .max_by_key(|p| p.t_us)
-                {
-                    out.push(self.local(prev.rect).expand(12));
-                }
+            {
+                out.push(self.local(prev.rect).expand(12));
+            }
         }
         // A managed window the scene does not list (held by a drag, being moved), or one that moved in the last 200 ms
         // (a drag starts moving it before the trace says so), is shown where the OS says it is.

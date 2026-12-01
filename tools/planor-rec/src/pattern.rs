@@ -31,7 +31,11 @@ pub const MAX_SIZE: i32 = 4096;
 pub fn expected(id: u32, x: i32, y: i32, counter: u32) -> [u8; 3] {
     debug_assert!(id <= MAX_ID && (0..MAX_SIZE).contains(&x) && (0..MAX_SIZE).contains(&y));
     if x < COUNTER_COLUMN {
-        [(counter & 0xFF) as u8, ((counter >> 8) & 0xFF) as u8, COUNTER_MARK | id as u8]
+        [
+            (counter & 0xFF) as u8,
+            ((counter >> 8) & 0xFF) as u8,
+            COUNTER_MARK | id as u8,
+        ]
     } else {
         [
             (x & 0xFF) as u8,
@@ -56,7 +60,10 @@ pub enum Decoded {
 pub fn decode(rgb: [u8; 3]) -> Decoded {
     let [r, g, b] = rgb;
     if b & 0xF8 == COUNTER_MARK && IDS.contains(&((b & 7) as u32)) {
-        return Decoded::Counter { id: (b & 7) as u32, counter: r as u16 | (g as u16) << 8 };
+        return Decoded::Counter {
+            id: (b & 7) as u32,
+            counter: r as u16 | (g as u16) << 8,
+        };
     }
     if b & 0x80 == 0 {
         return Decoded::Foreign;
@@ -94,7 +101,10 @@ pub fn fill_bgra(id: u32, width: i32, height: i32, counter: u32, out: &mut [u8])
 /// Fill only the counter column (BGRA, `COUNTER_COLUMN * height * 4`) for `counter`.
 pub fn fill_counter_bgra(id: u32, height: i32, counter: u32, out: &mut [u8]) {
     let [r, g, b] = expected(id, 0, 0, counter);
-    for p in out[..(COUNTER_COLUMN * height * 4) as usize].as_chunks_mut::<4>().0 {
+    for p in out[..(COUNTER_COLUMN * height * 4) as usize]
+        .as_chunks_mut::<4>()
+        .0
+    {
         p.copy_from_slice(&[b, g, r, 255]);
     }
 }
@@ -175,7 +185,14 @@ mod tests {
         for id in IDS {
             for y in (0..MAX_SIZE).step_by(7) {
                 for x in (COUNTER_COLUMN..MAX_SIZE).step_by(5) {
-                    assert_eq!(decode(expected(id, x, y, 123)), Decoded::Pattern { id, x: x % PERIOD, y: y % PERIOD });
+                    assert_eq!(
+                        decode(expected(id, x, y, 123)),
+                        Decoded::Pattern {
+                            id,
+                            x: x % PERIOD,
+                            y: y % PERIOD
+                        }
+                    );
                 }
             }
         }
@@ -190,7 +207,11 @@ mod tests {
                     _ => unreachable!(),
                 };
                 let lx = lx.max(COUNTER_COLUMN);
-                assert_eq!(resolve_local(origin + lx, d, hint), lx, "origin {origin} hint {hint}");
+                assert_eq!(
+                    resolve_local(origin + lx, d, hint),
+                    lx,
+                    "origin {origin} hint {hint}"
+                );
             }
         }
     }
@@ -198,19 +219,36 @@ mod tests {
     #[test]
     fn counter_column_decodes_low_16_bits() {
         for c in [0u32, 1, 255, 256, 65535, 65536, 70_000] {
-            assert_eq!(decode(expected(3, 2, 9, c)), Decoded::Counter { id: 3, counter: c as u16 });
+            assert_eq!(
+                decode(expected(3, 2, 9, c)),
+                Decoded::Counter {
+                    id: 3,
+                    counter: c as u16
+                }
+            );
         }
     }
 
     #[test]
     fn wallpaper_and_border_colours_are_foreign() {
         // Planor's wallpaper and border colours must never be mistaken for pattern pixels.
-        for rgb in [[0, 0, 90], [0x3B, 0x82, 0xF6], [0xA8, 0x55, 0xF7], [0xF5, 0x9E, 0x0B], [0x10, 0xB9, 0x81], [0x93, 0xC5, 0xFD]] {
+        for rgb in [
+            [0, 0, 90],
+            [0x3B, 0x82, 0xF6],
+            [0xA8, 0x55, 0xF7],
+            [0xF5, 0x9E, 0x0B],
+            [0x10, 0xB9, 0x81],
+            [0x93, 0xC5, 0xFD],
+        ] {
             assert!(
                 !matches!(decode(rgb), Decoded::Counter { .. }),
                 "{rgb:?} decodes as a counter pixel"
             );
-            assert_eq!(decode(rgb), Decoded::Foreign, "{rgb:?} must not decode as a pattern window");
+            assert_eq!(
+                decode(rgb),
+                Decoded::Foreign,
+                "{rgb:?} must not decode as a pattern window"
+            );
         }
         assert_eq!(decode([0, 0, 90]), Decoded::Foreign);
     }
@@ -240,7 +278,13 @@ mod tests {
         let (w, h) = (64, 48);
         let img = render(2, w, h, 41);
         // Content shifted right by one pixel (window moved, content did not).
-        let r = check_window(2, w, h, |x, y| img[(y * w + (x - 1).max(0)) as usize], |_, _| false);
+        let r = check_window(
+            2,
+            w,
+            h,
+            |x, y| img[(y * w + (x - 1).max(0)) as usize],
+            |_, _| false,
+        );
         assert!(r.mismatched > 0 && r.displaced > 0, "{r:?}");
     }
 
@@ -249,7 +293,19 @@ mod tests {
         let (w, h) = (32, 32);
         let mine = render(1, w, h, 5);
         let other = render(4, w, h, 5);
-        let r = check_window(1, w, h, |x, y| if x > 20 { other[(y * w + x) as usize] } else { mine[(y * w + x) as usize] }, |_, _| false);
+        let r = check_window(
+            1,
+            w,
+            h,
+            |x, y| {
+                if x > 20 {
+                    other[(y * w + x) as usize]
+                } else {
+                    mine[(y * w + x) as usize]
+                }
+            },
+            |_, _| false,
+        );
         assert!(r.foreign_pattern > 0);
         assert_eq!(r.bad_box.unwrap()[0], 21);
     }
@@ -259,9 +315,24 @@ mod tests {
         let (w, h) = (32, 32);
         let a = render(1, w, h, 10);
         let b = render(1, w, h, 11);
-        let r = check_window(1, w, h, |x, y| if y >= 16 { b[(y * w + x) as usize] } else { a[(y * w + x) as usize] }, |_, _| false);
+        let r = check_window(
+            1,
+            w,
+            h,
+            |x, y| {
+                if y >= 16 {
+                    b[(y * w + x) as usize]
+                } else {
+                    a[(y * w + x) as usize]
+                }
+            },
+            |_, _| false,
+        );
         assert!(r.torn);
-        assert_eq!(r.mismatched, 0, "only the counter differs between the two presents");
+        assert_eq!(
+            r.mismatched, 0,
+            "only the counter differs between the two presents"
+        );
     }
 
     #[test]

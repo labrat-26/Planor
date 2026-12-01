@@ -2264,7 +2264,10 @@ impl<B: WindowBackend> Engine<B> {
                 r.x, r.y, r.w, r.h
             ));
         }
-        if (self.diag.enabled || crate::obs::active()) && drag_border.is_none() && self.last_drag_border.is_some() {
+        if (self.diag.enabled || crate::obs::active())
+            && drag_border.is_none()
+            && self.last_drag_border.is_some()
+        {
             let why = self.drag.as_ref().map(|d| {
                 format!(
                     "moved={} resizing={} cleared={} focused={} active_ok={}",

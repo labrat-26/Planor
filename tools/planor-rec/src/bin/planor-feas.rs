@@ -121,7 +121,9 @@ struct MonitorSummary {
 
 fn arg(name: &str) -> Option<String> {
     let a: Vec<String> = std::env::args().collect();
-    a.iter().position(|x| x == name).and_then(|i| a.get(i + 1).cloned())
+    a.iter()
+        .position(|x| x == name)
+        .and_then(|i| a.get(i + 1).cloned())
 }
 fn flag(name: &str) -> bool {
     std::env::args().any(|x| x == name)
@@ -225,14 +227,23 @@ fn drive(stop: &AtomicBool) {
     };
     let mut i = 0u32;
     while !stop.load(Ordering::Relaxed) {
-        tap(if (i / 3).is_multiple_of(2) { 0x27 } else { 0x25 });
+        tap(if (i / 3).is_multiple_of(2) {
+            0x27
+        } else {
+            0x25
+        });
         i += 1;
         std::thread::sleep(Duration::from_millis(300));
     }
 }
 
 // ---------------------------------------------------------------- capture + compare per monitor
-fn hr_getdata(ctx: &ID3D11DeviceContext, q: &ID3D11Query, out: *mut core::ffi::c_void, size: u32) -> bool {
+fn hr_getdata(
+    ctx: &ID3D11DeviceContext,
+    q: &ID3D11Query,
+    out: *mut core::ffi::c_void,
+    size: u32,
+) -> bool {
     // S_FALSE (not ready) is a success code in windows-rs, so call the vtable to see it.
     unsafe {
         let hr = (Interface::vtable(ctx).GetData)(ctx.as_raw(), q.as_raw(), out, size, 1);
@@ -290,7 +301,9 @@ fn monitor_thread(
             }
             i += 1;
         }
-        let out1: IDXGIOutput1 = output.ok_or_else(|| windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL))?.cast()?;
+        let out1: IDXGIOutput1 = output
+            .ok_or_else(|| windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL))?
+            .cast()?;
         let dupl = out1.DuplicateOutput(&dev)?;
         let dd = dupl.GetDesc();
         rotation = dd.Rotation.0;
@@ -315,12 +328,19 @@ fn monitor_thread(
         );
         if let Err(e) = c {
             let msg = err
-                .map(|b| String::from_utf8_lossy(std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize())).to_string())
+                .map(|b| {
+                    String::from_utf8_lossy(std::slice::from_raw_parts(
+                        b.GetBufferPointer() as *const u8,
+                        b.GetBufferSize(),
+                    ))
+                    .to_string()
+                })
                 .unwrap_or_default();
             return Err(windows::core::Error::new(e.code(), msg));
         }
         let blob = blob.unwrap();
-        let bytes = std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize());
+        let bytes =
+            std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize());
         let mut cs = None;
         dev.CreateComputeShader(bytes, None, Some(&mut cs))?;
         let cs = cs.unwrap();
@@ -346,7 +366,11 @@ fn monitor_thread(
                 Format: DXGI_FORMAT_R32_TYPELESS,
                 ViewDimension: D3D11_UAV_DIMENSION_BUFFER,
                 Anonymous: D3D11_UNORDERED_ACCESS_VIEW_DESC_0 {
-                    Buffer: D3D11_BUFFER_UAV { FirstElement: 0, NumElements: 8, Flags: D3D11_BUFFER_UAV_FLAG_RAW.0 as u32 },
+                    Buffer: D3D11_BUFFER_UAV {
+                        FirstElement: 0,
+                        NumElements: 8,
+                        Flags: D3D11_BUFFER_UAV_FLAG_RAW.0 as u32,
+                    },
                 },
             }),
             Some(&mut uav),
@@ -355,7 +379,13 @@ fn monitor_thread(
 
         let q = |kind: D3D11_QUERY| -> windows::core::Result<ID3D11Query> {
             let mut o = None;
-            dev.CreateQuery(&D3D11_QUERY_DESC { Query: kind, MiscFlags: 0 }, Some(&mut o))?;
+            dev.CreateQuery(
+                &D3D11_QUERY_DESC {
+                    Query: kind,
+                    MiscFlags: 0,
+                },
+                Some(&mut o),
+            )?;
             Ok(o.unwrap())
         };
         let mut slots = Vec::new();
@@ -381,7 +411,10 @@ fn monitor_thread(
                     MipLevels: 1,
                     ArraySize: 1,
                     Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
                     Usage: D3D11_USAGE_STAGING,
                     BindFlags: 0,
                     CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
@@ -403,49 +436,65 @@ fn monitor_thread(
         let mut cur: Option<(ID3D11Texture2D, ID3D11ShaderResourceView)> = None;
         let mut reference: Option<(ID3D11Texture2D, ID3D11ShaderResourceView)> = None;
 
-        let read_slot = |slot: &mut Slot, recs: &mut Vec<FrameRec>, wait: bool, late: &mut u64| -> bool {
-            let Some(seq) = slot.seq else { return true };
-            let mut dj = D3D11_QUERY_DATA_TIMESTAMP_DISJOINT::default();
-            let (mut a, mut b, mut c) = (0u64, 0u64, 0u64);
-            loop {
-                let ok = hr_getdata(&ctx, &slot.disjoint, &mut dj as *mut _ as _, std::mem::size_of_val(&dj) as u32)
-                    && hr_getdata(&ctx, &slot.t0, &mut a as *mut _ as _, 8)
-                    && hr_getdata(&ctx, &slot.t1, &mut b as *mut _ as _, 8)
-                    && hr_getdata(&ctx, &slot.t2, &mut c as *mut _ as _, 8);
-                if ok {
-                    break;
+        let read_slot =
+            |slot: &mut Slot, recs: &mut Vec<FrameRec>, wait: bool, late: &mut u64| -> bool {
+                let Some(seq) = slot.seq else { return true };
+                let mut dj = D3D11_QUERY_DATA_TIMESTAMP_DISJOINT::default();
+                let (mut a, mut b, mut c) = (0u64, 0u64, 0u64);
+                loop {
+                    let ok = hr_getdata(
+                        &ctx,
+                        &slot.disjoint,
+                        &mut dj as *mut _ as _,
+                        std::mem::size_of_val(&dj) as u32,
+                    ) && hr_getdata(&ctx, &slot.t0, &mut a as *mut _ as _, 8)
+                        && hr_getdata(&ctx, &slot.t1, &mut b as *mut _ as _, 8)
+                        && hr_getdata(&ctx, &slot.t2, &mut c as *mut _ as _, 8);
+                    if ok {
+                        break;
+                    }
+                    if !wait {
+                        *late += 1;
+                        return false;
+                    }
+                    std::thread::sleep(Duration::from_micros(200));
                 }
-                if !wait {
-                    *late += 1;
-                    return false;
+                let r = &mut recs[seq];
+                if !dj.Disjoint.as_bool() && dj.Frequency > 0 {
+                    let f = dj.Frequency as f64;
+                    r.gpu_copy_us = Some(b.saturating_sub(a) as f64 * 1e6 / f);
+                    if compare {
+                        r.gpu_compare_us = Some(c.saturating_sub(b) as f64 * 1e6 / f);
+                    }
                 }
-                std::thread::sleep(Duration::from_micros(200));
-            }
-            let r = &mut recs[seq];
-            if !dj.Disjoint.as_bool() && dj.Frequency > 0 {
-                let f = dj.Frequency as f64;
-                r.gpu_copy_us = Some(b.saturating_sub(a) as f64 * 1e6 / f);
-                if compare {
-                    r.gpu_compare_us = Some(c.saturating_sub(b) as f64 * 1e6 / f);
+                let flags = if wait {
+                    0
+                } else {
+                    D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32
+                };
+                let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+                if compare
+                    && ctx
+                        .Map(&slot.result, 0, D3D11_MAP_READ, flags, Some(&mut m))
+                        .is_ok()
+                {
+                    r.mismatch = Some(*(m.pData as *const u32));
+                    ctx.Unmap(&slot.result, 0);
                 }
-            }
-            let flags = if wait { 0 } else { D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32 };
-            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
-            if compare && ctx.Map(&slot.result, 0, D3D11_MAP_READ, flags, Some(&mut m)).is_ok() {
-                r.mismatch = Some(*(m.pData as *const u32));
-                ctx.Unmap(&slot.result, 0);
-            }
-            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
-            if ctx.Map(&slot.pixel, 0, D3D11_MAP_READ, flags, Some(&mut m)).is_ok() {
-                let p = std::slice::from_raw_parts(m.pData as *const u8, 4); // B G R A
-                if p[0] == 0xC0 {
-                    r.counter = Some(p[2] as u32 | (p[1] as u32) << 8);
+                let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+                if ctx
+                    .Map(&slot.pixel, 0, D3D11_MAP_READ, flags, Some(&mut m))
+                    .is_ok()
+                {
+                    let p = std::slice::from_raw_parts(m.pData as *const u8, 4); // B G R A
+                    if p[0] == 0xC0 {
+                        r.counter = Some(p[2] as u32 | (p[1] as u32) << 8);
+                    }
+                    ctx.Unmap(&slot.pixel, 0);
                 }
-                ctx.Unmap(&slot.pixel, 0);
-            }
-            slot.seq = None;
-            true
-        };
+                slot.seq = None;
+                true
+            };
 
         start.wait();
         let t_end = Instant::now() + Duration::from_secs(seconds);
@@ -470,24 +519,28 @@ fn monitor_thread(
             tex.GetDesc(&mut desc);
             native = [desc.Width, desc.Height];
             if cur.is_none() {
-                let mk = || -> windows::core::Result<(ID3D11Texture2D, ID3D11ShaderResourceView)> {
-                    let d = D3D11_TEXTURE2D_DESC {
-                        Usage: D3D11_USAGE_DEFAULT,
-                        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-                        CPUAccessFlags: 0,
-                        MiscFlags: 0,
-                        MipLevels: 1,
-                        ArraySize: 1,
-                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                        ..desc
+                let mk =
+                    || -> windows::core::Result<(ID3D11Texture2D, ID3D11ShaderResourceView)> {
+                        let d = D3D11_TEXTURE2D_DESC {
+                            Usage: D3D11_USAGE_DEFAULT,
+                            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                            CPUAccessFlags: 0,
+                            MiscFlags: 0,
+                            MipLevels: 1,
+                            ArraySize: 1,
+                            SampleDesc: DXGI_SAMPLE_DESC {
+                                Count: 1,
+                                Quality: 0,
+                            },
+                            ..desc
+                        };
+                        let mut t = None;
+                        dev.CreateTexture2D(&d, None, Some(&mut t))?;
+                        let t = t.unwrap();
+                        let mut v = None;
+                        dev.CreateShaderResourceView(&t, None, Some(&mut v))?;
+                        Ok((t, v.unwrap()))
                     };
-                    let mut t = None;
-                    dev.CreateTexture2D(&d, None, Some(&mut t))?;
-                    let t = t.unwrap();
-                    let mut v = None;
-                    dev.CreateShaderResourceView(&t, None, Some(&mut v))?;
-                    Ok((t, v.unwrap()))
-                };
                 cur = Some(mk()?);
                 reference = Some(mk()?);
                 ctx.CopyResource(&reference.as_ref().unwrap().0, &tex);
@@ -510,13 +563,26 @@ fn monitor_thread(
                 0,
                 &tex,
                 0,
-                Some(&D3D11_BOX { left: desc.Width / 2, top: desc.Height / 2, front: 0, right: desc.Width / 2 + 1, bottom: desc.Height / 2 + 1, back: 1 }),
+                Some(&D3D11_BOX {
+                    left: desc.Width / 2,
+                    top: desc.Height / 2,
+                    front: 0,
+                    right: desc.Width / 2 + 1,
+                    bottom: desc.Height / 2 + 1,
+                    back: 1,
+                }),
             );
             ctx.End(&slot.t1);
             if compare {
                 ctx.ClearUnorderedAccessViewUint(&uav, &[0; 4]);
                 ctx.CSSetShader(&cs, None);
-                ctx.CSSetShaderResources(0, Some(&[Some(cv.clone()), Some(reference.as_ref().unwrap().1.clone())]));
+                ctx.CSSetShaderResources(
+                    0,
+                    Some(&[
+                        Some(cv.clone()),
+                        Some(reference.as_ref().unwrap().1.clone()),
+                    ]),
+                );
                 ctx.CSSetUnorderedAccessViews(0, 1, Some(&Some(uav.clone())), None);
                 ctx.Dispatch(desc.Width.div_ceil(16), desc.Height.div_ceil(16), 1);
                 ctx.CSSetShaderResources(0, Some(&[None, None]));
@@ -531,7 +597,10 @@ fn monitor_thread(
             recs.push(FrameRec {
                 seq: n as u64,
                 acquire_qpc_us: t1,
-                last_present_qpc_us: planor_rec::util::ticks_to_us(fi.LastPresentTime, planor_rec::util::qpc_frequency()),
+                last_present_qpc_us: planor_rec::util::ticks_to_us(
+                    fi.LastPresentTime,
+                    planor_rec::util::qpc_frequency(),
+                ),
                 accumulated: fi.AccumulatedFrames,
                 acquire_wait_us: t1 - t0,
                 cpu_submit_us: t2 - t1,
@@ -553,7 +622,11 @@ fn monitor_thread(
     if let Err(e) = res {
         errors.push(format!("{e} [0x{:08X}]", e.code().0 as u32));
     }
-    let period_ms = if refresh_hz > 0.0 { 1000.0 / refresh_hz } else { 16.67 };
+    let period_ms = if refresh_hz > 0.0 {
+        1000.0 / refresh_hz
+    } else {
+        16.67
+    };
     let gaps: Vec<f64> = recs
         .windows(2)
         .map(|w| (w[1].last_present_qpc_us - w[0].last_present_qpc_us) as f64 / 1000.0)
@@ -579,15 +652,36 @@ fn monitor_thread(
         pointer_only,
         // The first two acquisitions carry the backlog since DuplicateOutput: warm-up, not misses.
         presents_total: recs.iter().skip(2).map(|r| r.accumulated as u64).sum(),
-        missed_frames: recs.iter().skip(2).map(|r| r.accumulated.saturating_sub(1) as u64).sum(),
-        max_accumulated: recs.iter().skip(2).map(|r| r.accumulated).max().unwrap_or(0),
+        missed_frames: recs
+            .iter()
+            .skip(2)
+            .map(|r| r.accumulated.saturating_sub(1) as u64)
+            .sum(),
+        max_accumulated: recs
+            .iter()
+            .skip(2)
+            .map(|r| r.accumulated)
+            .max()
+            .unwrap_or(0),
         gaps_over_1_5x: gaps.iter().filter(|g| **g > period_ms * 1.5).count(),
         present_gap_ms: pct(gaps),
         counter_steps: steps,
-        acquire_wait_ms: pct(recs.iter().map(|r| r.acquire_wait_us as f64 / 1000.0).collect()),
-        cpu_submit_ms: pct(recs.iter().map(|r| r.cpu_submit_us as f64 / 1000.0).collect()),
-        gpu_copy_ms: pct(recs.iter().filter_map(|r| r.gpu_copy_us.map(|v| v / 1000.0)).collect()),
-        gpu_compare_ms: pct(recs.iter().filter_map(|r| r.gpu_compare_us.map(|v| v / 1000.0)).collect()),
+        acquire_wait_ms: pct(recs
+            .iter()
+            .map(|r| r.acquire_wait_us as f64 / 1000.0)
+            .collect()),
+        cpu_submit_ms: pct(recs
+            .iter()
+            .map(|r| r.cpu_submit_us as f64 / 1000.0)
+            .collect()),
+        gpu_copy_ms: pct(recs
+            .iter()
+            .filter_map(|r| r.gpu_copy_us.map(|v| v / 1000.0))
+            .collect()),
+        gpu_compare_ms: pct(recs
+            .iter()
+            .filter_map(|r| r.gpu_compare_us.map(|v| v / 1000.0))
+            .collect()),
         readbacks_late: late,
         readbacks_missing: recs.iter().filter(|r| r.gpu_copy_us.is_none()).count(),
         painter_frames: painter_frames.load(Ordering::Relaxed),
@@ -595,7 +689,6 @@ fn monitor_thread(
     };
     (summary, recs)
 }
-
 
 fn capture_name(buf: &[u16]) -> String {
     let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
@@ -636,11 +729,18 @@ fn main() {
     for m in &monitors {
         let frames = Arc::new(AtomicU64::new(0));
         let size = 256;
-        let (x, y) = (m.rect.x + m.rect.w / 2 - size / 2, m.rect.y + m.rect.h / 2 - size / 2);
+        let (x, y) = (
+            m.rect.x + m.rect.w / 2 - size / 2,
+            m.rect.y + m.rect.h / 2 - size / 2,
+        );
         let (s2, f2) = (stop.clone(), frames.clone());
-        painters.push(std::thread::spawn(move || painter::run(x, y, size, &s2, &f2)));
+        painters.push(std::thread::spawn(move || {
+            painter::run(x, y, size, &s2, &f2)
+        }));
         let (info, st, sp, fr) = (m.clone(), start.clone(), stop.clone(), frames.clone());
-        threads.push(std::thread::spawn(move || monitor_thread(info, seconds, compare, st, sp, fr)));
+        threads.push(std::thread::spawn(move || {
+            monitor_thread(info, seconds, compare, st, sp, fr)
+        }));
     }
     std::thread::sleep(Duration::from_millis(500)); // painters visible before capture starts
     let driver = drive_on.then(|| {
@@ -652,7 +752,9 @@ fn main() {
     let csv_base = out.trim_end_matches(".json").to_string();
     for t in threads {
         let (s, recs) = t.join().unwrap();
-        let mut csv = String::from("seq,acquire_qpc_us,last_present_qpc_us,accumulated,acquire_wait_us,cpu_submit_us,gpu_copy_us,gpu_compare_us,mismatch,counter\n");
+        let mut csv = String::from(
+            "seq,acquire_qpc_us,last_present_qpc_us,accumulated,acquire_wait_us,cpu_submit_us,gpu_copy_us,gpu_compare_us,mismatch,counter\n",
+        );
         for r in &recs {
             csv += &format!(
                 "{},{},{},{},{},{},{},{},{},{}\n",
@@ -663,7 +765,9 @@ fn main() {
                 r.acquire_wait_us,
                 r.cpu_submit_us,
                 r.gpu_copy_us.map(|v| format!("{v:.1}")).unwrap_or_default(),
-                r.gpu_compare_us.map(|v| format!("{v:.1}")).unwrap_or_default(),
+                r.gpu_compare_us
+                    .map(|v| format!("{v:.1}"))
+                    .unwrap_or_default(),
                 r.mismatch.map(|v| v.to_string()).unwrap_or_default(),
                 r.counter.map(|v| v.to_string()).unwrap_or_default()
             );
@@ -678,7 +782,12 @@ fn main() {
     if let Some(d) = driver {
         let _ = d.join();
     }
-    let report = Report { seconds, compare, drive: drive_on, monitors: sums };
+    let report = Report {
+        seconds,
+        compare,
+        drive: drive_on,
+        monitors: sums,
+    };
     let json = serde_json::to_string_pretty(&report).unwrap();
     std::fs::write(&out, &json).unwrap();
     println!("{json}");

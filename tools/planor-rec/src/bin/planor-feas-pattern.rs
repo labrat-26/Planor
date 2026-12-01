@@ -46,7 +46,9 @@ fn qpc_us() -> i64 {
 }
 fn arg(name: &str) -> Option<String> {
     let a: Vec<String> = std::env::args().collect();
-    a.iter().position(|x| x == name).and_then(|i| a.get(i + 1).cloned())
+    a.iter()
+        .position(|x| x == name)
+        .and_then(|i| a.get(i + 1).cloned())
 }
 fn flag(name: &str) -> bool {
     std::env::args().any(|x| x == name)
@@ -105,7 +107,13 @@ mod win {
     }
 }
 
-fn pattern_window(id: u32, sh: Arc<Shared>, moving: bool, ready: Arc<Barrier>, stop: Arc<AtomicBool>) {
+fn pattern_window(
+    id: u32,
+    sh: Arc<Shared>,
+    moving: bool,
+    ready: Arc<Barrier>,
+    stop: Arc<AtomicBool>,
+) {
     use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -113,7 +121,12 @@ fn pattern_window(id: u32, sh: Arc<Shared>, moving: bool, ready: Arc<Barrier>, s
     let r: windows::core::Result<()> = (|| unsafe {
         let hinst = GetModuleHandleW(std::ptr::null());
         let class: Vec<u16> = "PlanorSentinelFeasPattern\0".encode_utf16().collect();
-        let wc = WNDCLASSW { lpfnWndProc: Some(win::proc), hInstance: hinst, lpszClassName: class.as_ptr(), ..std::mem::zeroed() };
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(win::proc),
+            hInstance: hinst,
+            lpszClassName: class.as_ptr(),
+            ..std::mem::zeroed()
+        };
         RegisterClassW(&wc);
         let (x0, y0) = (sh.x.load(Ordering::Relaxed), sh.y.load(Ordering::Relaxed));
         let h = CreateWindowExW(
@@ -140,7 +153,10 @@ fn pattern_window(id: u32, sh: Arc<Shared>, moving: bool, ready: Arc<Barrier>, s
             Width: SIZE as u32,
             Height: SIZE as u32,
             Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
             BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
             BufferCount: 2,
             Scaling: DXGI_SCALING_NONE,
@@ -165,13 +181,20 @@ fn pattern_window(id: u32, sh: Arc<Shared>, moving: bool, ready: Arc<Barrier>, s
             MipLevels: 1,
             ArraySize: 1,
             Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
             Usage: D3D11_USAGE_DEFAULT,
             BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
             CPUAccessFlags: 0,
             MiscFlags: 0,
         };
-        let init = D3D11_SUBRESOURCE_DATA { pSysMem: px.as_ptr() as _, SysMemPitch: (SIZE * 4) as u32, SysMemSlicePitch: 0 };
+        let init = D3D11_SUBRESOURCE_DATA {
+            pSysMem: px.as_ptr() as _,
+            SysMemPitch: (SIZE * 4) as u32,
+            SysMemSlicePitch: 0,
+        };
         let mut pat = None;
         dev.CreateTexture2D(&td, Some(&init), Some(&mut pat))?;
         let pat = pat.unwrap();
@@ -188,7 +211,15 @@ fn pattern_window(id: u32, sh: Arc<Shared>, moving: bool, ready: Arc<Barrier>, s
             counter = counter.wrapping_add(1);
             if moving && counter.is_multiple_of(10) {
                 let nx = alt[((counter / 10) % 2) as usize];
-                SetWindowPos(h, HWND_TOPMOST as _, nx, y0, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER);
+                SetWindowPos(
+                    h,
+                    HWND_TOPMOST as _,
+                    nx,
+                    y0,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+                );
                 sh.x.store(nx, Ordering::Relaxed);
                 sh.moves.lock().unwrap().push((counter, qpc_us(), nx));
             }
@@ -201,7 +232,14 @@ fn pattern_window(id: u32, sh: Arc<Shared>, moving: bool, ready: Arc<Barrier>, s
             ctx.UpdateSubresource(
                 &bb,
                 0,
-                Some(&D3D11_BOX { left: 0, top: 0, front: 0, right: COL as u32, bottom: SIZE as u32, back: 1 }),
+                Some(&D3D11_BOX {
+                    left: 0,
+                    top: 0,
+                    front: 0,
+                    right: COL as u32,
+                    bottom: SIZE as u32,
+                    back: 1,
+                }),
                 col.as_ptr() as _,
                 (COL * 4) as u32,
                 0,
@@ -220,7 +258,11 @@ fn pattern_window(id: u32, sh: Arc<Shared>, moving: bool, ready: Arc<Barrier>, s
                 present_count: if ok { st.PresentCount } else { 0 },
                 present_refresh_count: if ok { st.PresentRefreshCount } else { 0 },
                 sync_refresh_count: if ok { st.SyncRefreshCount } else { 0 },
-                sync_qpc_us: if ok { planor_rec::util::ticks_to_us(st.SyncQPCTime, planor_rec::util::qpc_frequency()) } else { 0 },
+                sync_qpc_us: if ok {
+                    planor_rec::util::ticks_to_us(st.SyncQPCTime, planor_rec::util::qpc_frequency())
+                } else {
+                    0
+                },
             });
         }
         DestroyWindow(h);
@@ -277,7 +319,14 @@ struct CapOut {
     error: Option<String>,
 }
 
-fn capture_thread(id: u32, info: capture::MonitorInfo, sh: Arc<Shared>, moving: bool, seconds: u64, start: Arc<Barrier>) -> CapOut {
+fn capture_thread(
+    id: u32,
+    info: capture::MonitorInfo,
+    sh: Arc<Shared>,
+    moving: bool,
+    seconds: u64,
+    start: Arc<Barrier>,
+) -> CapOut {
     capture::dpi_aware();
     planor_rec::util::raise_current_thread_priority();
     let mut frames = Vec::new();
@@ -295,7 +344,10 @@ fn capture_thread(id: u32, info: capture::MonitorInfo, sh: Arc<Shared>, moving: 
             }
             i += 1;
         }
-        let dupl = output.unwrap().cast::<IDXGIOutput1>()?.DuplicateOutput(&dev)?;
+        let dupl = output
+            .unwrap()
+            .cast::<IDXGIOutput1>()?
+            .DuplicateOutput(&dev)?;
         let dd = dupl.GetDesc();
         rotation = dd.Rotation.0;
         // Read a strip wide enough to contain both P5 positions.
@@ -316,7 +368,12 @@ fn capture_thread(id: u32, info: capture::MonitorInfo, sh: Arc<Shared>, moving: 
             }
             let t1 = qpc_us();
             let cur = unsafe {
-                let mut ci = windows_sys::Win32::UI::WindowsAndMessaging::CURSORINFO { cbSize: std::mem::size_of::<windows_sys::Win32::UI::WindowsAndMessaging::CURSORINFO>() as u32, ..std::mem::zeroed() };
+                let mut ci = windows_sys::Win32::UI::WindowsAndMessaging::CURSORINFO {
+                    cbSize: std::mem::size_of::<
+                        windows_sys::Win32::UI::WindowsAndMessaging::CURSORINFO,
+                    >() as u32,
+                    ..std::mem::zeroed()
+                };
                 windows_sys::Win32::UI::WindowsAndMessaging::GetCursorInfo(&mut ci);
                 ([ci.ptScreenPos.x, ci.ptScreenPos.y], ci.flags & 1 != 0)
             };
@@ -327,7 +384,15 @@ fn capture_thread(id: u32, info: capture::MonitorInfo, sh: Arc<Shared>, moving: 
             let tex: ID3D11Texture2D = res.unwrap().cast()?;
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             tex.GetDesc(&mut desc);
-            let (bl, bt, br, bb) = native_box(rotation, desc.Width, desc.Height, span_l, span_t, span_r, span_b);
+            let (bl, bt, br, bb) = native_box(
+                rotation,
+                desc.Width,
+                desc.Height,
+                span_l,
+                span_t,
+                span_r,
+                span_b,
+            );
             if staging.is_none() {
                 let mut s = None;
                 dev.CreateTexture2D(
@@ -337,7 +402,10 @@ fn capture_thread(id: u32, info: capture::MonitorInfo, sh: Arc<Shared>, moving: 
                         MipLevels: 1,
                         ArraySize: 1,
                         Format: desc.Format,
-                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
                         Usage: D3D11_USAGE_STAGING,
                         BindFlags: 0,
                         CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
@@ -349,7 +417,23 @@ fn capture_thread(id: u32, info: capture::MonitorInfo, sh: Arc<Shared>, moving: 
                 staging = s;
             }
             let st = staging.as_ref().unwrap();
-            ctx.CopySubresourceRegion(st, 0, 0, 0, 0, &tex, 0, Some(&D3D11_BOX { left: bl, top: bt, front: 0, right: br, bottom: bb, back: 1 }));
+            ctx.CopySubresourceRegion(
+                st,
+                0,
+                0,
+                0,
+                0,
+                &tex,
+                0,
+                Some(&D3D11_BOX {
+                    left: bl,
+                    top: bt,
+                    front: 0,
+                    right: br,
+                    bottom: bb,
+                    back: 1,
+                }),
+            );
             dupl.ReleaseFrame()?;
             let mut m = D3D11_MAPPED_SUBRESOURCE::default();
             ctx.Map(st, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
@@ -360,7 +444,10 @@ fn capture_thread(id: u32, info: capture::MonitorInfo, sh: Arc<Shared>, moving: 
                 // invert to_desktop for the box: search is cheap enough by mapping the four rotations
                 let (nx, ny) = match rotation {
                     2 => (dy as u32, (desc.Height as i32 - 1 - dx) as u32),
-                    3 => ((desc.Width as i32 - 1 - dx) as u32, (desc.Height as i32 - 1 - dy) as u32),
+                    3 => (
+                        (desc.Width as i32 - 1 - dx) as u32,
+                        (desc.Height as i32 - 1 - dy) as u32,
+                    ),
                     4 => ((desc.Width as i32 - 1 - dy) as u32, dx as u32),
                     _ => (dx as u32, dy as u32),
                 };
@@ -373,14 +460,20 @@ fn capture_thread(id: u32, info: capture::MonitorInfo, sh: Arc<Shared>, moving: 
             let row = span_t + SIZE / 2;
             let mut found = None;
             for dx in span_l..span_r - COL {
-                if at(dx, row)[2] == 0x55 && (dx == span_l || at(dx - 1, row)[2] != 0x55) && at(dx + COL - 1, row)[2] == 0x55 {
+                if at(dx, row)[2] == 0x55
+                    && (dx == span_l || at(dx - 1, row)[2] != 0x55)
+                    && at(dx + COL - 1, row)[2] == 0x55
+                {
                     found = Some(dx);
                     break;
                 }
             }
             let mut rec = FrameRec {
                 acquire_qpc_us: t1,
-                last_present_qpc_us: planor_rec::util::ticks_to_us(fi.LastPresentTime, planor_rec::util::qpc_frequency()),
+                last_present_qpc_us: planor_rec::util::ticks_to_us(
+                    fi.LastPresentTime,
+                    planor_rec::util::qpc_frequency(),
+                ),
                 accumulated: fi.AccumulatedFrames,
                 found_x: found.map(|v| v + mx).unwrap_or(i32::MIN),
                 dxgi_ptr_visible: fi.PointerPosition.Visible.as_bool(),
@@ -399,16 +492,29 @@ fn capture_thread(id: u32, info: capture::MonitorInfo, sh: Arc<Shared>, moving: 
                         let got = at(wx + lx, span_t + ly);
                         let want = expected(id, lx, ly, c);
                         if got != want {
-                            let d = (0..3).map(|k| (got[k] as i32 - want[k] as i32).unsigned_abs() as u8).max().unwrap();
+                            let d = (0..3)
+                                .map(|k| (got[k] as i32 - want[k] as i32).unsigned_abs() as u8)
+                                .max()
+                                .unwrap();
                             rec.mismatched += 1;
                             rec.max_diff = rec.max_diff.max(d);
                             rec.first_bad.get_or_insert([lx, ly]);
                             let (sx, sy) = (wx + lx + mx, span_t + ly + my);
                             let b = rec.bad_box.get_or_insert([sx, sy, sx + 1, sy + 1]);
-                            b[0] = b[0].min(sx); b[1] = b[1].min(sy); b[2] = b[2].max(sx + 1); b[3] = b[3].max(sy + 1);
+                            b[0] = b[0].min(sx);
+                            b[1] = b[1].min(sy);
+                            b[2] = b[2].max(sx + 1);
+                            b[3] = b[3].max(sy + 1);
                             // cursor box: hotspot-relative 64x64 at most (cursor size up to 2x at 96 dpi)
                             let (cx, cy) = (rec.cursor[0], rec.cursor[1]);
-                            if !(rec.cursor_showing && sx >= cx - 32 && sx < cx + 64 && sy >= cy - 32 && sy < cy + 64) { rec.bad_outside_cursor += 1; }
+                            if !(rec.cursor_showing
+                                && sx >= cx - 32
+                                && sx < cx + 64
+                                && sy >= cy - 32
+                                && sy < cy + 64)
+                            {
+                                rec.bad_outside_cursor += 1;
+                            }
                         }
                     }
                 }
@@ -420,7 +526,14 @@ fn capture_thread(id: u32, info: capture::MonitorInfo, sh: Arc<Shared>, moving: 
         }
         Ok(())
     })();
-    CapOut { device: info.device, rotation, frames, error: r.err().map(|e| format!("{e} [0x{:08X}]", e.code().0 as u32)) }
+    CapOut {
+        device: info.device,
+        rotation,
+        frames,
+        error: r
+            .err()
+            .map(|e| format!("{e} [0x{:08X}]", e.code().0 as u32)),
+    }
 }
 
 // ------------------------------------------------------------------------------------------- report
@@ -482,14 +595,18 @@ fn main() {
         shared.push(sh.clone());
         let (r, s) = (ready.clone(), stop.clone());
         let mv = moving && k == 0;
-        wins.push(std::thread::spawn(move || pattern_window(k as u32, sh, mv, r, s)));
+        wins.push(std::thread::spawn(move || {
+            pattern_window(k as u32, sh, mv, r, s)
+        }));
     }
     ready.wait();
     std::thread::sleep(Duration::from_millis(700));
     for (k, m) in mons.iter().enumerate() {
         let (sh, st, info) = (shared[k].clone(), start.clone(), m.clone());
         let mv = moving && k == 0;
-        caps.push(std::thread::spawn(move || capture_thread(k as u32, info, sh, mv, seconds, st)));
+        caps.push(std::thread::spawn(move || {
+            capture_thread(k as u32, info, sh, mv, seconds, st)
+        }));
     }
     let driver = flag("--drive").then(|| {
         let s = stop.clone();
@@ -499,7 +616,10 @@ fn main() {
     // Pointer: park it inside window 0 from 4 s to 7 s.
     let t0 = qpc_us();
     let mut ptr_window = (0i64, 0i64);
-    let (wx, wy) = (shared[0].x.load(Ordering::Relaxed), shared[0].y.load(Ordering::Relaxed));
+    let (wx, wy) = (
+        shared[0].x.load(Ordering::Relaxed),
+        shared[0].y.load(Ordering::Relaxed),
+    );
     if seconds >= 9 {
         let mut old = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
         unsafe {
@@ -507,7 +627,10 @@ fn main() {
             windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut old);
             ptr_window.0 = qpc_us();
             for i in 0..30 {
-                windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos(wx + 200 + i * 3, wy + 200 + i * 2);
+                windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos(
+                    wx + 200 + i * 3,
+                    wy + 200 + i * 2,
+                );
                 std::thread::sleep(Duration::from_millis(100));
             }
             windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos(old.x, old.y);
@@ -533,7 +656,9 @@ fn main() {
         for r in f.iter().skip(skip) {
             if let Some(c) = r.counter {
                 if let Some(p) = prev {
-                    *steps.entry(c.wrapping_sub(p) as u16 as i16 as i64).or_insert(0) += 1;
+                    *steps
+                        .entry(c.wrapping_sub(p) as u16 as i16 as i64)
+                        .or_insert(0) += 1;
                 }
                 prev = Some(c);
             }
@@ -542,36 +667,72 @@ fn main() {
         let mut prs = BTreeMap::new();
         let mut pcs = BTreeMap::new();
         for w in pres.windows(2) {
-            *prs.entry(w[1].present_refresh_count as i64 - w[0].present_refresh_count as i64).or_insert(0) += 1;
-            *pcs.entry(w[1].present_count as i64 - w[0].present_count as i64).or_insert(0) += 1;
+            *prs.entry(w[1].present_refresh_count as i64 - w[0].present_refresh_count as i64)
+                .or_insert(0) += 1;
+            *pcs.entry(w[1].present_count as i64 - w[0].present_count as i64)
+                .or_insert(0) += 1;
         }
         let mut checks: Vec<i64> = f.iter().map(|r| r.check_us).collect();
         checks.sort();
-        let in_ptr = |r: &FrameRec| k == 0 && r.acquire_qpc_us >= ptr_window.0 && r.acquire_qpc_us <= ptr_window.1 + 50_000;
+        let in_ptr = |r: &FrameRec| {
+            k == 0 && r.acquire_qpc_us >= ptr_window.0 && r.acquire_qpc_us <= ptr_window.1 + 50_000
+        };
         let p5 = (moving && k == 0).then(|| {
             let moves = shared[0].moves.lock().unwrap().clone();
             let mut fac = BTreeMap::new();
             let mut pas = BTreeMap::new();
             let mut observed = 0;
             for (c, t, nx) in &moves {
-                let Some(ci) = f.iter().position(|r| r.counter.is_some_and(|v| v as u16 >= *c as u16 && (v as u16).wrapping_sub(*c as u16) < 1000)) else { continue };
-                let Some(xi) = f.iter().position(|r| r.last_present_qpc_us >= *t - 100_000 && r.found_x == *nx && r.counter.is_some_and(|v| (v as u16).wrapping_sub(*c as u16) < 10)) else { continue };
+                let Some(ci) = f.iter().position(|r| {
+                    r.counter.is_some_and(|v| {
+                        v as u16 >= *c as u16 && (v as u16).wrapping_sub(*c as u16) < 1000
+                    })
+                }) else {
+                    continue;
+                };
+                let Some(xi) = f.iter().position(|r| {
+                    r.last_present_qpc_us >= *t - 100_000
+                        && r.found_x == *nx
+                        && r.counter
+                            .is_some_and(|v| (v as u16).wrapping_sub(*c as u16) < 10)
+                }) else {
+                    continue;
+                };
                 observed += 1;
                 *fac.entry(xi as i64 - ci as i64).or_insert(0) += 1;
-                *pas.entry(((f[xi].last_present_qpc_us - t) as f64 / period_us).round() as i64).or_insert(0) += 1;
+                *pas.entry(((f[xi].last_present_qpc_us - t) as f64 / period_us).round() as i64)
+                    .or_insert(0) += 1;
             }
-            MoveReport { moves: moves.len(), observed, frames_after_counter: fac, periods_after_setwindowpos: pas }
+            MoveReport {
+                moves: moves.len(),
+                observed,
+                frames_after_counter: fac,
+                periods_after_setwindowpos: pas,
+            }
         });
         reports.push(MonitorReport {
             device: o.device,
             rotation: o.rotation,
-            window: [shared[k].x.load(Ordering::Relaxed), shared[k].y.load(Ordering::Relaxed)],
+            window: [
+                shared[k].x.load(Ordering::Relaxed),
+                shared[k].y.load(Ordering::Relaxed),
+            ],
             frames: f.len(),
             frames_found: f.iter().filter(|r| r.counter.is_some()).count(),
-            missed_capture: f.iter().skip(skip).map(|r| r.accumulated.saturating_sub(1) as u64).sum(),
-            exact_frames: f.iter().filter(|r| r.counter.is_some() && r.mismatched == 0).count(),
+            missed_capture: f
+                .iter()
+                .skip(skip)
+                .map(|r| r.accumulated.saturating_sub(1) as u64)
+                .sum(),
+            exact_frames: f
+                .iter()
+                .filter(|r| r.counter.is_some() && r.mismatched == 0)
+                .count(),
             mismatched_frames: f.iter().filter(|r| r.mismatched > 0).count(),
-            mismatched_in_pointer_window: f.iter().filter(|r| r.mismatched > 0 && in_ptr(r)).count(),
+            mismatched_in_pointer_window: f
+                .iter()
+                .filter(|r| r.mismatched > 0 && in_ptr(r))
+                .count(),
             mismatched_outside_cursor_box: f.iter().filter(|r| r.bad_outside_cursor > 0).count(),
             dxgi_pointer_visible_frames: f.iter().filter(|r| r.dxgi_ptr_visible).count(),
             max_diff: f.iter().map(|r| r.max_diff).max().unwrap_or(0),
@@ -585,7 +746,9 @@ fn main() {
             p5,
             error: o.error,
         });
-        let mut csv = String::from("acquire_qpc_us,last_present_qpc_us,accumulated,found_x,counter,torn,mismatched,max_diff\n");
+        let mut csv = String::from(
+            "acquire_qpc_us,last_present_qpc_us,accumulated,found_x,counter,torn,mismatched,max_diff\n",
+        );
         for r in f {
             csv += &format!(
                 "{},{},{},{},{},{},{},{},{},{},{},{}\n",
@@ -597,7 +760,9 @@ fn main() {
                 r.torn as u8,
                 r.mismatched,
                 r.max_diff,
-                r.bad_box.map(|b| format!("{} {} {} {}", b[0], b[1], b[2], b[3])).unwrap_or_default(),
+                r.bad_box
+                    .map(|b| format!("{} {} {} {}", b[0], b[1], b[2], b[3]))
+                    .unwrap_or_default(),
                 format!("{} {}", r.cursor[0], r.cursor[1]),
                 r.dxgi_ptr_visible as u8,
                 r.bad_outside_cursor
@@ -620,7 +785,11 @@ fn drive(stop: &AtomicBool) {
     };
     let mut i = 0u32;
     while !stop.load(Ordering::Relaxed) {
-        tap(if (i / 3).is_multiple_of(2) { 0x27 } else { 0x25 });
+        tap(if (i / 3).is_multiple_of(2) {
+            0x27
+        } else {
+            0x25
+        });
         i += 1;
         std::thread::sleep(Duration::from_millis(300));
     }
