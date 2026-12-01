@@ -26,7 +26,8 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 if (-not $NoBuild) {
-  cargo build --release --bin planor -p planor-rec --bin planor-rec 2>&1 | Select-Object -Last 3
+  cargo build --release --bin planor 2>&1 | Select-Object -Last 3
+  if ($LASTEXITCODE -eq 0) { cargo build --release -p planor-rec 2>&1 | Select-Object -Last 3 }
   if ($LASTEXITCODE -ne 0) { throw "build failed" }
 }
 $exe = Join-Path $root 'target\release\planor.exe'
@@ -49,6 +50,11 @@ $daemon = Start-Process -FilePath $exe -ArgumentList 'start' -PassThru -WindowSt
 try {
   Start-Sleep -Milliseconds 1200
   if ($daemon.HasExited) { throw "isolated planor exited (code $($daemon.ExitCode))" }
+  $flood = $null
+  if ($Flood) {
+    $fx = Join-Path $root 'tests\fixtures\gestures\recorded\owner-guided-full-range.jsonl'
+    $flood = Start-Job -ArgumentList $exe, $fx, $inst -ScriptBlock { param($e, $f, $i) $env:PLANOR_INSTANCE = $i; while ($true) { & $e gestures replay $f --gap-ms 0 2>&1 | Out-Null; Start-Sleep -Milliseconds 50 } }
+  }
   $args = @('verify', '--out', $Out, '--seconds', $Seconds, '--windows', $Windows, '--planor', $exe)
   if ($Drive) { $args += '--drive' }
   if ($NoCapture) { $args += '--no-capture' }

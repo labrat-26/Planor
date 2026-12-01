@@ -104,6 +104,22 @@ bool in_solid_border(int x, int y, int4 r, int4 cl, int sw, int inset) {
   if (v_mid && (x < r.x + sw || x >= r.z - sw)) return true;
   return false;
 }
+// Rounded corner arcs: the stroke is centred on a circle of radius (inset - sw - 2) whose centre sits sw/2 + radius in from
+// both edges. Pixels within sw/2 - 0.75 of that circle are fully covered, so they are exact; the anti-aliased fringe on
+// either side stays uncertified.
+bool in_solid_corner(int x, int y, int4 r, int4 cl, int sw, int inset) {
+  if (sw < 2 || !inr(x, y, cl) || !inr(x, y, r)) return false;
+  float rad = float(inset - sw - 2);
+  if (rad < 1.0) return false;
+  bool left = x < r.x + inset, right = x >= r.z - inset, top = y < r.y + inset, bot = y >= r.w - inset;
+  if (!((left || right) && (top || bot))) return false;
+  float hw = 0.5 * float(sw);
+  float2 c = float2(left ? float(r.x) + hw + rad : float(r.z) - hw - rad, top ? float(r.y) + hw + rad : float(r.w) - hw - rad);
+  float2 p = float2(float(x) + 0.5, float(y) + 0.5);
+  bool in_quad = (left ? p.x <= c.x : p.x >= c.x) && (top ? p.y <= c.y : p.y >= c.y);
+  if (!in_quad) return false;
+  return abs(length(p - c) - rad) <= hw - 0.75;
+}
 uint m1024(int v) { return uint((v % 1024 + 1024) % 1024); }
 int2 tomon(uint nx, uint ny) {
   int lx = int(nx), ly = int(ny);
@@ -215,7 +231,8 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 grp : SV_GroupID, uint gi : SV_
         bool near_exp = false;
         for (uint bm = near_b; bm != 0; bm &= bm - 1) {
           uint bq = firstbitlow(bm);
-          if (in_solid_border(sx, sy, br[bq], bcl[bq], int(bc[bq].z), int(bc[bq].w))) {
+          int bsw = int(bc[bq].z), bin = int(bc[bq].w);
+          if (in_solid_border(sx, sy, br[bq], bcl[bq], bsw, bin) || in_solid_corner(sx, sy, br[bq], bcl[bq], bsw, bin)) {
             exp_slots |= 1u << bc[bq].y;
             if (bv == bc[bq].x) bmatch = true;
           }
@@ -3940,6 +3957,45 @@ mod tests {
         );
     }
 
+    /// Mirror of the shader's certified solid-border pixel set: straight edges plus the fully covered core of each
+    /// rounded corner arc (stroke `sw`, corner `inset` = radius + sw + 2).
+    fn solid_border_px(r: [i32; 4], sw: i32, inset: i32, x: i32, y: i32) -> bool {
+        let (h_mid, v_mid) = (
+            x >= r[0] + inset && x < r[2] - inset,
+            y >= r[1] + inset && y < r[3] - inset,
+        );
+        if (h_mid && (y < r[1] + sw || y >= r[3] - sw))
+            || (v_mid && (x < r[0] + sw || x >= r[2] - sw))
+        {
+            return true;
+        }
+        let rad = (inset - sw - 2) as f32;
+        let hw = sw as f32 / 2.0;
+        let (left, right, top, bot) = (
+            x < r[0] + inset,
+            x >= r[2] - inset,
+            y < r[1] + inset,
+            y >= r[3] - inset,
+        );
+        if sw < 2 || rad < 1.0 || !((left || right) && (top || bot)) {
+            return false;
+        }
+        let cx = if left {
+            r[0] as f32 + hw + rad
+        } else {
+            r[2] as f32 - hw - rad
+        };
+        let cy = if top {
+            r[1] as f32 + hw + rad
+        } else {
+            r[3] as f32 - hw - rad
+        };
+        let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+        let in_quad =
+            (if left { px <= cx } else { px >= cx }) && (if top { py <= cy } else { py >= cy });
+        in_quad && (((px - cx).powi(2) + (py - cy).powi(2)).sqrt() - rad).abs() <= hw - 0.75
+    }
+
     #[test]
     fn gpu_border_exact_mismatch_and_stray() {
         let mut c = classifier();
@@ -3965,7 +4021,7 @@ mod tests {
         let paint_border = |img: &mut [u8], r: [i32; 4], rgb: [u8; 3]| {
             for y in r[1]..r[3] {
                 for x in r[0]..r[2] {
-                    let edge = x < r[0] + 2 || x >= r[2] - 2 || y < r[1] + 2 || y >= r[3] - 2;
+                    let edge = solid_border_px(r, 2, 12, x, y);
                     if edge {
                         let o = ((y as u32 * W + x as u32) * 4) as usize;
                         img[o] = rgb[2];
@@ -3998,6 +4054,58 @@ mod tests {
         );
     }
 
+    #[test]
+    fn gpu_border_corner_arcs_exact() {
+        let mut c = classifier();
+        let w1 = [20, 20, 120, 100];
+        let w2 = [140, 20, 240, 100];
+        let mut base = p_for(&[(1, w1), (2, w2)]);
+        base.ring = [6, 6 + 8 + 4 + 2, 0, 0];
+        base.ncue = BORDER_COLOURS.len() as u32;
+        for (i, rgb) in BORDER_COLOURS.iter().enumerate() {
+            base.cue[i] = rgb[0] as u32 | ((rgb[1] as u32) << 8) | ((rgb[2] as u32) << 16);
+        }
+        let blue = BORDER_COLOURS[0];
+        let blue_packed = blue[0] as u32 | ((blue[1] as u32) << 8) | ((blue[2] as u32) << 16);
+        let (sw, rad) = (4i32, 8i32);
+        let mut pf = frame(0, &[]);
+        pf.borders.push(PlanBorder {
+            rect: w1,
+            clip: [0, 0, W as i32, H as i32],
+            color: blue_packed,
+            solid_w: sw as u32,
+            inset: (rad + sw + 2) as u32,
+        });
+        let p = with_proxies(base, &[pf], &[(11, 1), (22, 2)]);
+        let paint = |img: &mut [u8], rgb: [u8; 3]| {
+            for y in w1[1]..w1[3] {
+                for x in w1[0]..w1[2] {
+                    if solid_border_px(w1, sw, rad + sw + 2, x, y) {
+                        let o = ((y as u32 * W + x as u32) * 4) as usize;
+                        img[o] = rgb[2];
+                        img[o + 1] = rgb[1];
+                        img[o + 2] = rgb[0];
+                        img[o + 3] = 255;
+                    }
+                }
+            }
+        };
+        let mut img = image(&[(1, w1, 5), (2, w2, 5)]);
+        paint(&mut img, blue);
+        let a = c.classify_image(&p, &img, W, H).unwrap();
+        assert!(a.border_ok >= 10, "corner arc certified: {a:?}");
+        assert_eq!(a.border_bad, 0, "{a:?}");
+        let mut wrong = image(&[(1, w1, 5), (2, w2, 5)]);
+        paint(&mut wrong, [0xFF, 0x20, 0x20]);
+        let a2 = c.classify_image(&p, &wrong, W, H).unwrap();
+        assert!(a2.border_bad >= 10, "wrong corner colour caught: {a2:?}");
+        // A pixel missing from the arc is caught too.
+        let mut hole = img.clone();
+        let o = ((w1[1] + 1) as u32 * W + (w1[0] + 8) as u32) as usize * 4;
+        hole[o..o + 3].copy_from_slice(&[0, 0, 0]);
+        let a3 = c.classify_image(&p, &hole, W, H).unwrap();
+        assert!(a3.border_bad >= 1, "missing arc pixel caught: {a3:?}");
+    }
     #[test]
     fn p10_night_light_blob_and_display_snapshot() {
         assert!(!parse_night_light_blob(&[]));
