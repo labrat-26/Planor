@@ -1017,12 +1017,26 @@ fn keep_below_patterns(
         let mut h = GetTopWindow(std::ptr::null_mut());
         let mut lowest = std::ptr::null_mut();
         let mut misplaced = false;
+        // A backdrop above a pattern window (it was inserted below a window that stopped being the lowest): fixed by
+        // moving the backdrops (this thread's own windows, instant), never by raising the pattern windows.
+        let mut backdrop_high = false;
         let mut reached_backdrop = false;
         while !h.is_null() {
             if ids.contains(&(h as isize)) {
                 lowest = h;
                 if reached_backdrop {
-                    misplaced = true;
+                    backdrop_high = true;
+                    // The harness's own backdrop covered a pattern window: an environment event, never Planor's fault.
+                    if let Ok(mut b) = Z_BROKEN.lock() {
+                        let mut r: windows_sys::Win32::Foundation::RECT = std::mem::zeroed();
+                        GetWindowRect(h, &mut r);
+                        b.push((util::qpc_us(), [r.left, r.top, r.right, r.bottom]));
+                    }
+                    if let Ok(mut s) = Z_WHO.lock()
+                        && s.len() < 20
+                    {
+                        s.push("verifier backdrop above a pattern window".into());
+                    }
                     if let Ok(mut z) = Z_FIX.lock() {
                         z.push((util::qpc_us(), 2));
                     }
@@ -1112,7 +1126,7 @@ fn keep_below_patterns(
             }
         }
         let below = GetWindow(lowest, GW_HWNDNEXT);
-        if !misplaced && backdrops.contains(&below) {
+        if !misplaced && !backdrop_high && backdrops.contains(&below) {
             Z_OK.store(true, Ordering::Release);
             return;
         }
