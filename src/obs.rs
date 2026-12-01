@@ -41,9 +41,23 @@ pub enum Record {
     /// A diag trace line (the same text `trace.log` gets).
     Trace { t: i64, tid: u32, line: String },
     /// A profiler span. `frame` is the render frame it belongs to (0: not frame-bound).
-    Span { t: i64, dur: u64, name: &'static str, cat: &'static str, tid: u32, arg: u64, frame: u64 },
+    Span {
+        t: i64,
+        dur: u64,
+        name: &'static str,
+        cat: &'static str,
+        tid: u32,
+        arg: u64,
+        frame: u64,
+    },
     /// An instant marker (SLOW, INVARIANT, STALL, JANK).
-    Mark { t: i64, name: &'static str, cat: &'static str, tid: u32, detail: String },
+    Mark {
+        t: i64,
+        name: &'static str,
+        cat: &'static str,
+        tid: u32,
+        detail: String,
+    },
     /// Process + GPU + compositor counters.
     Counters { t: i64, sample: serde_json::Value },
     /// One overlay render frame: what was drawn and when it was handed to DWM.
@@ -66,6 +80,9 @@ pub struct FrameRecord {
     pub dwm_dropped: u64,
     /// Every window Planor placed or kept for this frame: (hwnd, x, y, w, h).
     pub placed: Vec<(isize, i32, i32, i32, i32)>,
+    /// Stand-ins Planor drew for windows this frame: (hwnd, screen x, y, w, h, source x, y, kind) where kind 0 = DWM
+    /// thumbnail, 1 = captured picture. The screen pixel (x + i, y + j) shows source pixel (sx + i, sy + j) of the window.
+    pub proxies: Vec<(isize, i32, i32, i32, i32, i32, i32, u8)>,
     /// Hole rects the overlay masked out this frame (screen coordinates), with their age in µs.
     pub holes: Vec<(i32, i32, i32, i32)>,
     pub holes_age_us: i64,
@@ -109,7 +126,11 @@ pub fn now_us() -> i64 {
 
 pub fn trace(line: &str) {
     if active() {
-        emit(Record::Trace { t: now_us(), tid: crate::perf::current_tid(), line: line.to_string() });
+        emit(Record::Trace {
+            t: now_us(),
+            tid: crate::perf::current_tid(),
+            line: line.to_string(),
+        });
     }
 }
 
@@ -141,7 +162,9 @@ struct Footer {
 pub fn start(dir: &Path) -> std::io::Result<String> {
     let mut run = RUN.lock().unwrap_or_else(|e| e.into_inner());
     if run.is_some() {
-        return Err(std::io::Error::other("an observation run is already active"));
+        return Err(std::io::Error::other(
+            "an observation run is already active",
+        ));
     }
     std::fs::create_dir_all(dir)?;
     let path = dir.join("obs.jsonl");
@@ -154,7 +177,9 @@ pub fn start(dir: &Path) -> std::io::Result<String> {
             t,
             qpc_frequency: crate::perf::qpc_frequency(),
             pid: std::process::id(),
-            exe: std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default(),
+            exe: std::env::current_exe()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
             dir,
             queue_cap: QUEUE_CAP,
         },
@@ -168,43 +193,52 @@ pub fn start(dir: &Path) -> std::io::Result<String> {
     let stop = std::sync::Arc::new(AtomicBool::new(false));
     let s2 = stop.clone();
     let start_frame = frame_id();
-    let writer = std::thread::Builder::new().name("planor-obs".into()).spawn(move || {
-        crate::perf::register_thread("obs");
-        let mut busy_us = 0u64;
-        loop {
-            let done = s2.load(Ordering::Acquire);
-            let t0 = now_us();
-            let mut n = 0u64;
-            while let Some(r) = queue().pop() {
-                serde_json::to_writer(&mut file, &r)?;
-                file.write_all(b"\n")?;
-                n += 1;
+    let writer = std::thread::Builder::new()
+        .name("planor-obs".into())
+        .spawn(move || {
+            crate::perf::register_thread("obs");
+            let mut busy_us = 0u64;
+            loop {
+                let done = s2.load(Ordering::Acquire);
+                let t0 = now_us();
+                let mut n = 0u64;
+                while let Some(r) = queue().pop() {
+                    serde_json::to_writer(&mut file, &r)?;
+                    file.write_all(b"\n")?;
+                    n += 1;
+                }
+                if n > 0 {
+                    // Flushed every drain: a live reader (`planor-rec verify`) tails the file to judge stand-ins.
+                    file.flush()?;
+                    WRITTEN.fetch_add(n, Ordering::Relaxed);
+                    busy_us += (now_us() - t0).max(0) as u64;
+                }
+                if done {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            if n > 0 {
-                WRITTEN.fetch_add(n, Ordering::Relaxed);
-                busy_us += (now_us() - t0).max(0) as u64;
-            }
-            if done {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        let footer = Footer {
-            k: "obs.end",
-            t: now_us(),
-            emitted: EMITTED.load(Ordering::Relaxed),
-            written: WRITTEN.load(Ordering::Relaxed),
-            dropped: DROPPED.load(Ordering::Relaxed),
-            writer_busy_us: busy_us,
-            frames: frame_id().saturating_sub(start_frame),
-        };
-        serde_json::to_writer(&mut file, &footer)?;
-        file.write_all(b"\n")?;
-        file.flush()?;
-        Ok(footer.dropped)
-    })?;
+            let footer = Footer {
+                k: "obs.end",
+                t: now_us(),
+                emitted: EMITTED.load(Ordering::Relaxed),
+                written: WRITTEN.load(Ordering::Relaxed),
+                dropped: DROPPED.load(Ordering::Relaxed),
+                writer_busy_us: busy_us,
+                frames: frame_id().saturating_sub(start_frame),
+            };
+            serde_json::to_writer(&mut file, &footer)?;
+            file.write_all(b"\n")?;
+            file.flush()?;
+            Ok(footer.dropped)
+        })?;
     ACTIVE.store(true, Ordering::Release);
-    *run = Some(Run { dir: dir.to_path_buf(), stop, writer, started_qpc_us: t });
+    *run = Some(Run {
+        dir: dir.to_path_buf(),
+        stop,
+        writer,
+        started_qpc_us: t,
+    });
     Ok(serde_json::json!({"started": path, "qpc_us": t}).to_string())
 }
 
@@ -216,7 +250,10 @@ pub fn stop() -> std::io::Result<String> {
     };
     ACTIVE.store(false, Ordering::Release);
     run.stop.store(true, Ordering::Release);
-    let dropped = run.writer.join().map_err(|_| std::io::Error::other("obs writer panicked"))??;
+    let dropped = run
+        .writer
+        .join()
+        .map_err(|_| std::io::Error::other("obs writer panicked"))??;
     Ok(serde_json::json!({
         "stopped": run.dir.join("obs.jsonl"),
         "written": WRITTEN.load(Ordering::Relaxed),
@@ -248,21 +285,47 @@ mod tests {
     fn run_lifecycle_writes_header_records_footer_and_counts_drops() {
         let dir = std::env::temp_dir().join(format!("planor-obs-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        emit(Record::Trace { t: 1, tid: 1, line: "before".into() }); // inactive: ignored
+        emit(Record::Trace {
+            t: 1,
+            tid: 1,
+            line: "before".into(),
+        }); // inactive: ignored
         assert!(start(&dir).is_ok());
         assert!(start(&dir).is_err(), "a second run must be refused");
         let f = next_frame();
         trace("EXPECT id=1 rect=0,0,10,10");
-        emit(Record::Span { t: 5, dur: 7, name: "render.draw", cat: "render", tid: 2, arg: 0, frame: f });
-        emit(Record::Frame(FrameRecord { t: 9, frame: f, placed: vec![(1, 0, 0, 10, 10)], ..Default::default() }));
+        emit(Record::Span {
+            t: 5,
+            dur: 7,
+            name: "render.draw",
+            cat: "render",
+            tid: 2,
+            arg: 0,
+            frame: f,
+        });
+        emit(Record::Frame(FrameRecord {
+            t: 9,
+            frame: f,
+            placed: vec![(1, 0, 0, 10, 10)],
+            ..Default::default()
+        }));
         // Overfill the queue faster than the writer can drain: drops must be counted, not hidden.
         for i in 0..(QUEUE_CAP * 3) {
-            emit(Record::Mark { t: i as i64, name: "flood", cat: "test", tid: 0, detail: String::new() });
+            emit(Record::Mark {
+                t: i as i64,
+                name: "flood",
+                cat: "test",
+                tid: 0,
+                detail: String::new(),
+            });
         }
         let summary: serde_json::Value = serde_json::from_str(&stop().unwrap()).unwrap();
         assert!(stop().is_err());
         let text = std::fs::read_to_string(dir.join("obs.jsonl")).unwrap();
-        let lines: Vec<serde_json::Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let lines: Vec<serde_json::Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
         assert_eq!(lines[0]["k"], "obs.start");
         let last = lines.last().unwrap();
         assert_eq!(last["k"], "obs.end");
@@ -275,7 +338,11 @@ mod tests {
         // Other tests in this process may emit spans while the run is active: compare with what the stream counted.
         let emitted = last["emitted"].as_u64().unwrap();
         assert!(emitted >= 3 + (QUEUE_CAP * 3) as u64);
-        assert_eq!(written + dropped, emitted, "every record is either written or counted");
+        assert_eq!(
+            written + dropped,
+            emitted,
+            "every record is either written or counted"
+        );
         assert!(dropped > 0, "the flood must overflow the queue");
         assert_eq!(lines.len() as u64, written + 2);
         assert_eq!(summary["dropped"].as_u64().unwrap(), dropped);

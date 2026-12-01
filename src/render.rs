@@ -1139,6 +1139,8 @@ struct ThumbState {
     clip: Rect,
     source_size: (i32, i32),
     visible: bool,
+    /// The last (source, host-local destination) the thumbnail was set to (obs frame records).
+    blit: Option<(Rect, Rect)>,
 }
 struct Host {
     generation: u64,
@@ -1306,6 +1308,7 @@ impl Host {
                     clip,
                     source_size: (0, 0),
                     visible: false,
+                    blit: None,
                 }
             });
             let t = state.handle;
@@ -1382,6 +1385,7 @@ impl Host {
             state.tile = r;
             state.clip = clip;
             state.source_size = (size.cx, size.cy);
+            state.blit = Some((src, dst));
             state.visible |= show;
             true
         }
@@ -2214,6 +2218,8 @@ struct FrameScratch {
     rgn_holes: Vec<Rect>,
     /// Thumbnails positioned hidden during motion that no picture replaced: shown after the region holes (#110).
     deferred_thumbs: Vec<isize>,
+    /// Stand-ins drawn this frame (obs frame records): (hwnd, screen dst, source rect, kind 0 = DWM thumbnail, 1 = picture).
+    proxies: Vec<(isize, Rect, Rect, u8)>,
 }
 
 struct RenderState {
@@ -2847,6 +2853,7 @@ impl RenderState {
             let scratch = &mut self.scratch;
             scratch.placements.clear();
             scratch.cover_placements.clear();
+            scratch.proxies.clear();
             scratch.settled_tiles.clear();
             scratch.hits.clear();
             scratch.next.clear();
@@ -3114,6 +3121,14 @@ impl RenderState {
                                     thumb_ok,
                                 ) {
                                     scratch.backing.push((dst_r, src_r, bitmap.clone()));
+                                    if crate::obs::active() {
+                                        let d = Rect {
+                                            x: dst_r.x + host.b.x,
+                                            y: dst_r.y + host.b.y,
+                                            ..dst_r
+                                        };
+                                        scratch.proxies.push((tile.id, d, src_r, 1));
+                                    }
                                     drew_backing = true;
                                 }
                             }
@@ -3123,6 +3138,17 @@ impl RenderState {
                                 host.hide_thumbnail(tile.id);
                             } else {
                                 scratch.thumb_rects.push(c);
+                                if crate::obs::active()
+                                    && let Some((src_r, dst_r)) =
+                                        host.thumbs.get(&tile.id).and_then(|t| t.blit)
+                                {
+                                    let d = Rect {
+                                        x: dst_r.x + host.b.x,
+                                        y: dst_r.y + host.b.y,
+                                        ..dst_r
+                                    };
+                                    scratch.proxies.push((tile.id, d, src_r, 0));
+                                }
                                 if defer_show {
                                     scratch.deferred_thumbs.push(tile.id);
                                 }
@@ -3760,6 +3786,12 @@ impl RenderState {
                         .map(|&(id, r)| (id, r.x, r.y, r.w, r.h))
                         .collect(),
                     holes: s.holes.iter().map(|r| (r.x, r.y, r.w, r.h)).collect(),
+                    proxies: self
+                        .scratch
+                        .proxies
+                        .iter()
+                        .map(|&(id, d, src, kind)| (id, d.x, d.y, d.w, d.h, src.x, src.y, kind))
+                        .collect(),
                     holes_age_us: s.holes_age_us,
                     retries,
                 }));

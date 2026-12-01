@@ -21,7 +21,7 @@ use crate::util;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HMODULE, HWND};
@@ -33,13 +33,16 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows::core::{Interface, PCSTR, s};
 
 pub const WALLPAPER: [u8; 3] = [0, 0, 90];
-const GEN: usize = 9;
-const STRIDE: usize = 13;
+const GEN: usize = 10;
+const STRIDE: usize = 21;
+/// Most stand-ins (one per window per candidate Planor frame) the shader takes per captured frame.
+const MAX_PROXIES: usize = 24;
+/// Most candidate Planor frames per captured frame (slot bits in the shader).
+const MAX_SLOTS: usize = 3;
 const SLOTS: usize = GEN + 8 * STRIDE;
 const COORD_BIAS: i32 = 16384;
 const BLK: u32 = 8;
 const RING: usize = 8;
-const LAG: usize = 3;
 
 const SHADER: &str = r#"
 cbuffer P : register(b0) {
@@ -49,57 +52,91 @@ cbuffer P : register(b0) {
   int4 task[4];
   int4 wr[8];
   int4 ring;
+  int4 pc[24];
+  int4 po[24];
+  uint npx; uint slotmask; uint pad0; uint pad1;
 };
 Texture2D<float4> F : register(t0);
 RWByteAddressBuffer O : register(u0);
-#define GEN 9
-#define STRIDE 13
+#define GEN 10
+#define STRIDE 21
 #define SLOTS (GEN + 8 * STRIDE)
 #define BIAS 16384
 #define BLK 8
 groupshared uint g[SLOTS];
 void gmin(uint s, uint v) { uint o; InterlockedMax(g[s], 0xFFFFFFFF - v, o); }
 void gmax(uint s, uint v) { uint o; InterlockedMax(g[s], v, o); }
-void gadd(uint s, uint v) { uint o; InterlockedAdd(g[s], v, o); }
+void gadd(uint s, uint v) { uint o; if (v > 0) InterlockedAdd(g[s], v, o); }
 bool inr(int x, int y, int4 r) { return x >= r.x && y >= r.y && x < r.z && y < r.w; }
-void flushw(uint w, uint n, uint nm, uint4 mo, uint4 bb, uint nc, uint2 cr) {
-  if (n == 0) return;
+bool inring(int x, int y, int4 r) {
+  if (!inr(x, y, int4(r.x - 2, r.y - 2, r.z + 2, r.w + 2))) return false;
+  bool band = !inr(x, y, int4(r.x + ring.x, r.y + ring.x, r.z - ring.x, r.w - ring.x));
+  bool corner = (x < r.x + ring.y || x >= r.z - ring.y) && (y < r.y + ring.y || y >= r.w - ring.y);
+  return band || corner;
+}
+uint m1024(int v) { return uint((v % 1024 + 1024) % 1024); }
+int2 tomon(uint nx, uint ny) {
+  int lx = int(nx), ly = int(ny);
+  if (rot == 2) { lx = int(nh) - 1 - int(ny); ly = int(nx); }
+  else if (rot == 3) { lx = int(nw) - 1 - int(nx); ly = int(nh) - 1 - int(ny); }
+  else if (rot == 4) { lx = int(ny); ly = int(nw) - 1 - int(nx); }
+  return int2(mx + lx, my + ly);
+}
+struct Acc { uint n, nm, nc, np, npm, npc; uint3 ms; uint4 mo; uint4 bb; uint2 cr; uint2 pcr; };
+Acc fresh() {
+  Acc a; a.n = 0; a.nm = 0; a.nc = 0; a.np = 0; a.npm = 0; a.npc = 0; a.ms = uint3(0, 0, 0);
+  a.mo = uint4(0xFFFFFFFF, 0, 0xFFFFFFFF, 0); a.bb = uint4(0xFFFFFFFF, 0xFFFFFFFF, 0, 0); a.cr = uint2(0xFFFFFFFF, 0);
+  a.pcr = uint2(0xFFFFFFFF, 0);
+  return a;
+}
+// Per-window slots: 0 pixels, 1 mismatched (outside stand-ins), 2-5 their implied origin range, 6-9 bbox,
+// 10 counter pixels (outside stand-ins), 11-12 their counter range, 13 pixels inside stand-ins, 14 of those matching
+// no candidate stand-in, 15-17 of those matching candidate slot 0/1/2, 18-19 counter range inside stand-ins, 20 counter
+// pixels inside stand-ins.
+void flushw(uint w, Acc a) {
+  if (a.n == 0) return;
   uint b = GEN + w * STRIDE;
-  gadd(b + 0, n);
-  if (nm > 0) { gadd(b + 1, nm); gmin(b + 2, mo.x); gmax(b + 3, mo.y); gmin(b + 4, mo.z); gmax(b + 5, mo.w); }
-  gmin(b + 6, bb.x); gmin(b + 7, bb.y); gmax(b + 8, bb.z); gmax(b + 9, bb.w);
-  if (nc > 0) { gadd(b + 10, nc); gmin(b + 11, cr.x); gmax(b + 12, cr.y); }
+  gadd(b + 0, a.n);
+  if (a.nm > 0) { gadd(b + 1, a.nm); gmin(b + 2, a.mo.x); gmax(b + 3, a.mo.y); gmin(b + 4, a.mo.z); gmax(b + 5, a.mo.w); }
+  gmin(b + 6, a.bb.x); gmin(b + 7, a.bb.y); gmax(b + 8, a.bb.z); gmax(b + 9, a.bb.w);
+  if (a.nc > 0) { gadd(b + 10, a.nc); gmin(b + 11, a.cr.x); gmax(b + 12, a.cr.y); }
+  gadd(b + 13, a.np); gadd(b + 14, a.npm); gadd(b + 15, a.ms.x); gadd(b + 16, a.ms.y); gadd(b + 17, a.ms.z);
+  if (a.npc > 0) { gadd(b + 20, a.npc); gmin(b + 18, a.pcr.x); gmax(b + 19, a.pcr.y); }
 }
 [numthreads(8,8,1)]
 void main(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
   for (uint i = gi; i < SLOTS; i += 64) g[i] = 0;
   GroupMemoryBarrierWithGroupSync();
-  uint nchk = 0, nmask = 0, nbord = 0, nwall = 0, nun = 0;
+  uint nchk = 0, nmask = 0, nbord = 0, nwall = 0, nun = 0, nhid = 0;
   uint4 ub = uint4(0xFFFFFFFF, 0xFFFFFFFF, 0, 0);
-  uint cw = 99, n = 0, nm = 0, nc = 0;
-  uint4 mo = uint4(0xFFFFFFFF, 0, 0xFFFFFFFF, 0);
-  uint4 bb = uint4(0xFFFFFFFF, 0xFFFFFFFF, 0, 0);
-  uint2 cr = uint2(0xFFFFFFFF, 0);
+  uint cw = 99;
+  Acc a = fresh();
+  // Cull per block: only stand-ins (and their border rings) touching this 8x8 block are tested per pixel.
+  int2 c0 = tomon(tid.x * BLK, tid.y * BLK), c1 = tomon(tid.x * BLK + BLK - 1, tid.y * BLK + BLK - 1);
+  int4 blk = int4(min(c0.x, c1.x), min(c0.y, c1.y), max(c0.x, c1.x) + 1, max(c0.y, c1.y) + 1);
+  uint near = 0;
+  // have[w]: candidate slots that drew a stand-in for window w (constant per dispatch).
+  uint have[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+  for (uint q0 = 0; q0 < npx; q0++) {
+    int4 r = pc[q0];
+    have[po[q0].z & 7] |= 1u << uint(po[q0].w);
+    if (r.x - 2 < blk.z && blk.x < r.z + 2 && r.y - 2 < blk.w && blk.y < r.w + 2) near |= 1u << q0;
+  }
   for (uint k = 0; k < BLK * BLK; k++) {
     uint nx = tid.x * BLK + (k % BLK), ny = tid.y * BLK + (k / BLK);
     if (nx >= nw || ny >= nh) continue;
-    int lx = int(nx), ly = int(ny);
-    if (rot == 2) { lx = int(nh) - 1 - int(ny); ly = int(nx); }
-    else if (rot == 3) { lx = int(nw) - 1 - int(nx); ly = int(nh) - 1 - int(ny); }
-    else if (rot == 4) { lx = int(ny); ly = int(nw) - 1 - int(nx); }
-    int sx = mx + lx, sy = my + ly;
+    int2 s2 = tomon(nx, ny);
+    int sx = s2.x, sy = s2.y;
     bool masked = inr(sx, sy, cur);
     for (uint t = 0; t < ntask; t++) masked = masked || inr(sx, sy, task[t]);
     if (masked) { nmask++; continue; }
     nchk++;
     bool border = false;
-    for (uint w = 1; w <= 6; w++) {
-      if (((openmask >> w) & 1) == 0) continue;
-      int4 r = wr[w];
-      if (!inr(sx, sy, int4(r.x - 2, r.y - 2, r.z + 2, r.w + 2))) continue;
-      bool band = !inr(sx, sy, int4(r.x + ring.x, r.y + ring.x, r.z - ring.x, r.w - ring.x));
-      bool corner = (sx < r.x + ring.y || sx >= r.z - ring.y) && (sy < r.y + ring.y || sy >= r.w - ring.y);
-      if (band || corner) { border = true; break; }
+    for (uint w = 1; w <= 6 && !border; w++) {
+      if (((openmask >> w) & 1) != 0 && inring(sx, sy, wr[w])) border = true;
+    }
+    for (uint m = near; m != 0 && !border; m &= m - 1) { uint q = firstbitlow(m);
+      if (inring(sx, sy, pc[q])) border = true;
     }
     if (border) { nbord++; continue; }
     uint3 c = uint3(round(saturate(F.Load(int3(nx, ny, 0)).rgb) * 255.0));
@@ -108,8 +145,20 @@ void main(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     else if ((c.b & 0x80) != 0) { w2 = (c.b >> 4) & 7; }
     if (w2 != 99 && ((openmask >> w2) & 1) == 0) w2 = 99;
     if (w2 == 99) {
-      if ((c.r | (c.g << 8) | (c.b << 16)) == wall) { nwall++; }
-      else {
+      if ((c.r | (c.g << 8) | (c.b << 16)) == wall) {
+        nwall++;
+        // Wallpaper inside a window's stand-in in every candidate Planor frame: a hole in the picture.
+        if (near != 0) {
+          uint inside[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+          for (uint m = near; m != 0; m &= m - 1) {
+            uint q = firstbitlow(m);
+            if (inr(sx, sy, pc[q])) inside[po[q].z & 7] |= 1u << uint(po[q].w);
+          }
+          bool hid = false;
+          for (uint w = 1; w <= 6; w++) hid = hid || (have[w] != 0 && have[w] == slotmask && inside[w] == have[w]);
+          if (hid) nhid++;
+        }
+      } else {
         nun++;
         uint ux = uint(sx + BIAS), uy = uint(sy + BIAS);
         ub = uint4(min(ub.x, ux), min(ub.y, uy), max(ub.z, ux + 1), max(ub.w, uy + 1));
@@ -117,31 +166,50 @@ void main(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
       continue;
     }
     if (w2 != cw) {
-      if (cw != 99) flushw(cw, n, nm, mo, bb, nc, cr);
-      cw = w2; n = 0; nm = 0; nc = 0;
-      mo = uint4(0xFFFFFFFF, 0, 0xFFFFFFFF, 0);
-      bb = uint4(0xFFFFFFFF, 0xFFFFFFFF, 0, 0);
-      cr = uint2(0xFFFFFFFF, 0);
+      if (cw != 99) flushw(cw, a);
+      cw = w2; a = fresh();
     }
-    n++;
+    a.n++;
     uint vx = uint(sx + BIAS), vy = uint(sy + BIAS);
-    bb = uint4(min(bb.x, vx), min(bb.y, vy), max(bb.z, vx + 1), max(bb.w, vy + 1));
+    a.bb = uint4(min(a.bb.x, vx), min(a.bb.y, vy), max(a.bb.z, vx + 1), max(a.bb.w, vy + 1));
     if (counter) {
-      nc++;
       uint cv = c.r | (c.g << 8);
-      cr = uint2(min(cr.x, cv), max(cr.y, cv));
+      // A counter inside one of this window's stand-ins is captured content (it may lag): tracked apart.
+      bool cin = false;
+      for (uint m = near; m != 0 && !cin; m &= m - 1) { uint q = firstbitlow(m); cin = uint(po[q].z) == w2 && inr(sx, sy, pc[q]); }
+      if (cin) { a.npc++; a.pcr = uint2(min(a.pcr.x, cv), max(a.pcr.y, cv)); }
+      else { a.nc++; a.cr = uint2(min(a.cr.x, cv), max(a.cr.y, cv)); }
+      continue;
+    }
+    uint px = (((c.b >> 2) & 3) << 8) | c.r, py = ((c.b & 3) << 8) | c.g;
+    // Inside a stand-in Planor drew for this window: the pixel must sit where one of those stand-ins puts it.
+    bool inpx = false; uint okmask = 0;
+    for (uint m = near; m != 0; m &= m - 1) { uint q = firstbitlow(m);
+      if (uint(po[q].z) != w2 || !inr(sx, sy, pc[q])) continue;
+      inpx = true;
+      if (m1024(sx - po[q].x) == px && m1024(sy - po[q].y) == py) okmask |= 1u << uint(po[q].w);
+    }
+    bool at_os = m1024(sx - wr[w2].x) == px && m1024(sy - wr[w2].y) == py;
+    // The window itself, at its OS rect, showing where a stand-in was planned: the window already landed (it is
+    // judged as the window, against Planor's placements), not a misplaced stand-in.
+    if (inpx && okmask == 0 && at_os) inpx = false;
+    bool bad;
+    if (inpx) {
+      a.np++;
+      bad = okmask == 0;
+      if (bad) a.npm++;
+      a.ms += uint3(okmask & 1, (okmask >> 1) & 1, (okmask >> 2) & 1);
     } else {
-      int px = int((((c.b >> 2) & 3) << 8) | c.r), py = int(((c.b & 3) << 8) | c.g);
-      int ex = ((sx - wr[w2].x) % 1024 + 1024) % 1024, ey = ((sy - wr[w2].y) % 1024 + 1024) % 1024;
-      if (px != ex || py != ey) {
-        nm++;
-        uint ox = uint(((sx - px) % 1024 + 1024) % 1024), oy = uint(((sy - py) % 1024 + 1024) % 1024);
-        mo = uint4(min(mo.x, ox), max(mo.y, ox), min(mo.z, oy), max(mo.w, oy));
-      }
+      bad = !at_os;
+      if (bad) a.nm++;
+    }
+    if (bad && !inpx) {
+      uint ox = m1024(sx - int(px)), oy = m1024(sy - int(py));
+      a.mo = uint4(min(a.mo.x, ox), max(a.mo.y, ox), min(a.mo.z, oy), max(a.mo.w, oy));
     }
   }
-  if (cw != 99) flushw(cw, n, nm, mo, bb, nc, cr);
-  gadd(0, nchk); gadd(1, nmask); gadd(2, nbord); gadd(3, nwall);
+  if (cw != 99) flushw(cw, a);
+  gadd(0, nchk); gadd(1, nmask); gadd(2, nbord); gadd(3, nwall); gadd(9, nhid);
   if (nun > 0) { gadd(4, nun); gmin(5, ub.x); gmin(6, ub.y); gmax(7, ub.z); gmax(8, ub.w); }
   GroupMemoryBarrierWithGroupSync();
   for (uint j = gi; j < SLOTS; j += 64) {
@@ -149,7 +217,7 @@ void main(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (v == 0) continue;
     uint o;
     uint s = j < GEN ? j : (j - GEN) % STRIDE;
-    bool isadd = j < GEN ? (j <= 4) : (s == 0 || s == 1 || s == 10);
+    bool isadd = j < GEN ? (j <= 4 || j == 9) : (s <= 1 || s == 10 || (s >= 13 && s <= 17) || s == 20);
     if (isadd) O.InterlockedAdd(j * 4, v, o); else O.InterlockedMax(j * 4, v, o);
   }
 }
@@ -170,6 +238,14 @@ struct Params {
     task: [[i32; 4]; 4],
     wr: [[i32; 4]; 8],
     ring: [i32; 4],
+    /// Stand-in rects `[x0, y0, x1, y1)` Planor drew in the candidate frames.
+    pc: [[i32; 4]; MAX_PROXIES],
+    /// Per stand-in: content origin `(x, y)` (where window pixel (0, 0) would land), pattern id, candidate slot.
+    po: [[i32; 4]; MAX_PROXIES],
+    npx: u32,
+    /// Bit k set: candidate slot k exists (a Planor frame that may be on screen).
+    slotmask: u32,
+    pad: [u32; 2],
 }
 
 /// Per-window aggregate of one captured frame.
@@ -185,8 +261,16 @@ pub struct WindowAgg {
     /// Screen bounding box of the window's pixels `[x0, y0, x1, y1)`.
     pub bbox: Option<[i32; 4]>,
     pub counter_pixels: u32,
-    /// Counter min..max over its counter pixels; min != max: torn.
+    /// Counter min..max over its counter pixels outside stand-ins; min != max: torn.
     pub counter: Option<[u32; 2]>,
+    /// Pattern pixels inside a stand-in Planor drew for this window, how many sit where no candidate stand-in puts
+    /// them, and how many match candidate slot 0 / 1 / 2.
+    pub proxy_pixels: u32,
+    pub proxy_mismatched: u32,
+    pub proxy_slot_hits: [u32; 3],
+    /// Counter range inside stand-ins (captured content; may lag the window).
+    pub proxy_counter: Option<[u32; 2]>,
+    pub proxy_counter_pixels: u32,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -197,6 +281,9 @@ pub struct FrameAgg {
     pub wallpaper: u32,
     pub unexpected: u32,
     pub unexpected_box: Option<[i32; 4]>,
+    /// Wallpaper pixels where a window must show: inside an open window's OS rect, or inside its stand-in in every
+    /// candidate frame (a hole in the picture).
+    pub hidden: u32,
     pub windows: Vec<WindowAgg>,
 }
 
@@ -226,10 +313,16 @@ pub fn decode_slots(s: &[u32; SLOTS]) -> FrameAgg {
             id,
             pixels: s[b],
             mismatched: s[b + 1],
-            mismatch_origin: (s[b + 1] > 0).then(|| [inv(s[b + 2]), s[b + 3], inv(s[b + 4]), s[b + 5]]),
+            mismatch_origin: (s[b + 1] > 0)
+                .then(|| [inv(s[b + 2]), s[b + 3], inv(s[b + 4]), s[b + 5]]),
             bbox: bx(b + 6),
             counter_pixels: s[b + 10],
             counter: (s[b + 10] > 0).then(|| [inv(s[b + 11]), s[b + 12]]),
+            proxy_pixels: s[b + 13],
+            proxy_mismatched: s[b + 14],
+            proxy_slot_hits: [s[b + 15], s[b + 16], s[b + 17]],
+            proxy_counter_pixels: s[b + 20],
+            proxy_counter: (s[b + 20] > 0).then(|| [inv(s[b + 18]), s[b + 19]]),
         });
     }
     FrameAgg {
@@ -239,6 +332,7 @@ pub fn decode_slots(s: &[u32; SLOTS]) -> FrameAgg {
         wallpaper: s[3],
         unexpected: s[4],
         unexpected_box: bx(5),
+        hidden: s[9],
         windows,
     }
 }
@@ -246,7 +340,11 @@ pub fn decode_slots(s: &[u32; SLOTS]) -> FrameAgg {
 /// The coordinate congruent to `v_mod` (mod 1024) nearest to `hint`.
 pub fn nearest_mod(v_mod: u32, hint: i32) -> i32 {
     let d = (v_mod as i32 - hint).rem_euclid(pattern::PERIOD);
-    if d >= pattern::PERIOD / 2 { hint + d - pattern::PERIOD } else { hint + d }
+    if d >= pattern::PERIOD / 2 {
+        hint + d - pattern::PERIOD
+    } else {
+        hint + d
+    }
 }
 
 // ------------------------------------------------------------------------------------------- pattern windows
@@ -267,7 +365,14 @@ pub struct PatternWindow {
 
 impl PatternWindow {
     pub fn new(id: u32) -> Self {
-        Self { id, hwnd: AtomicI32::new(0), rect: Mutex::new([0; 4]), presents: AtomicU32::new(0), stats: Mutex::new(Vec::new()), present_times: Mutex::new(Vec::new()) }
+        Self {
+            id,
+            hwnd: AtomicI32::new(0),
+            rect: Mutex::new([0; 4]),
+            presents: AtomicU32::new(0),
+            stats: Mutex::new(Vec::new()),
+            present_times: Mutex::new(Vec::new()),
+        }
     }
 }
 
@@ -309,7 +414,12 @@ fn d3d() -> windows::core::Result<(ID3D11Device, ID3D11DeviceContext)> {
     }
 }
 
-fn run_pattern_window(w: Arc<PatternWindow>, at: [i32; 4], ready: Arc<Barrier>, stop: Arc<AtomicBool>) {
+fn run_pattern_window(
+    w: Arc<PatternWindow>,
+    at: [i32; 4],
+    ready: Arc<Barrier>,
+    stop: Arc<AtomicBool>,
+) {
     use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -318,7 +428,12 @@ fn run_pattern_window(w: Arc<PatternWindow>, at: [i32; 4], ready: Arc<Barrier>, 
     let r: windows::core::Result<()> = (|| unsafe {
         let hinst = GetModuleHandleW(std::ptr::null());
         let class: Vec<u16> = pattern_class().encode_utf16().chain([0]).collect();
-        let wc = WNDCLASSW { lpfnWndProc: Some(wnd::proc), hInstance: hinst, lpszClassName: class.as_ptr(), ..std::mem::zeroed() };
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(wnd::proc),
+            hInstance: hinst,
+            lpszClassName: class.as_ptr(),
+            ..std::mem::zeroed()
+        };
         RegisterClassW(&wc);
         let h = CreateWindowExW(
             WS_EX_NOREDIRECTIONBITMAP,
@@ -356,14 +471,20 @@ fn run_pattern_window(w: Arc<PatternWindow>, at: [i32; 4], ready: Arc<Barrier>, 
             GetWindowRect(h, &mut rc);
             let now = (rc.right - rc.left, rc.bottom - rc.top);
             *w.rect.lock().unwrap() = [rc.left, rc.top, now.0, now.1];
-            let now = (now.0.clamp(16, pattern::MAX_SIZE), now.1.clamp(16, pattern::MAX_SIZE));
+            let now = (
+                now.0.clamp(16, pattern::MAX_SIZE),
+                now.1.clamp(16, pattern::MAX_SIZE),
+            );
             if now != size {
                 size = now;
                 let desc = DXGI_SWAP_CHAIN_DESC1 {
                     Width: size.0 as u32,
                     Height: size.1 as u32,
                     Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
                     BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                     BufferCount: 2,
                     Scaling: DXGI_SCALING_NONE,
@@ -372,8 +493,22 @@ fn run_pattern_window(w: Arc<PatternWindow>, at: [i32; 4], ready: Arc<Barrier>, 
                     ..Default::default()
                 };
                 match &sc {
-                    Some(s) => s.ResizeBuffers(2, size.0 as u32, size.1 as u32, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(0))?,
-                    None => sc = Some(factory.CreateSwapChainForHwnd(&dev, HWND(h as _), &desc, None, None)?),
+                    Some(s) => s.ResizeBuffers(
+                        2,
+                        size.0 as u32,
+                        size.1 as u32,
+                        DXGI_FORMAT_B8G8R8A8_UNORM,
+                        DXGI_SWAP_CHAIN_FLAG(0),
+                    )?,
+                    None => {
+                        sc = Some(factory.CreateSwapChainForHwnd(
+                            &dev,
+                            HWND(h as _),
+                            &desc,
+                            None,
+                            None,
+                        )?)
+                    }
                 }
                 let mut px = vec![0u8; (size.0 * size.1 * 4) as usize];
                 pattern::fill_bgra(w.id, size.0, size.1, 0, &mut px);
@@ -383,12 +518,19 @@ fn run_pattern_window(w: Arc<PatternWindow>, at: [i32; 4], ready: Arc<Barrier>, 
                     MipLevels: 1,
                     ArraySize: 1,
                     Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
                     Usage: D3D11_USAGE_DEFAULT,
                     BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
                     ..Default::default()
                 };
-                let init = D3D11_SUBRESOURCE_DATA { pSysMem: px.as_ptr() as _, SysMemPitch: (size.0 * 4) as u32, SysMemSlicePitch: 0 };
+                let init = D3D11_SUBRESOURCE_DATA {
+                    pSysMem: px.as_ptr() as _,
+                    SysMemPitch: (size.0 * 4) as u32,
+                    SysMemSlicePitch: 0,
+                };
                 let mut t = None;
                 dev.CreateTexture2D(&td, Some(&init), Some(&mut t))?;
                 pat = t;
@@ -402,7 +544,14 @@ fn run_pattern_window(w: Arc<PatternWindow>, at: [i32; 4], ready: Arc<Barrier>, 
             ctx.UpdateSubresource(
                 &bb,
                 0,
-                Some(&D3D11_BOX { left: 0, top: 0, front: 0, right: pattern::COUNTER_COLUMN as u32, bottom: size.1 as u32, back: 1 }),
+                Some(&D3D11_BOX {
+                    left: 0,
+                    top: 0,
+                    front: 0,
+                    right: pattern::COUNTER_COLUMN as u32,
+                    bottom: size.1 as u32,
+                    back: 1,
+                }),
                 col.as_ptr() as _,
                 (pattern::COUNTER_COLUMN * 4) as u32,
                 0,
@@ -413,7 +562,10 @@ fn run_pattern_window(w: Arc<PatternWindow>, at: [i32; 4], ready: Arc<Barrier>, 
             w.presents.fetch_add(1, Ordering::Relaxed);
             let mut st = DXGI_FRAME_STATISTICS::default();
             if sc.GetFrameStatistics(&mut st).is_ok() {
-                w.stats.lock().unwrap().push((counter, st.PresentRefreshCount));
+                w.stats
+                    .lock()
+                    .unwrap()
+                    .push((counter, st.PresentRefreshCount));
             }
             if let Some(r) = ready.take() {
                 r.wait();
@@ -439,17 +591,50 @@ fn run_backdrop(areas: Vec<crate::Rect>, ready: Arc<Barrier>, stop: Arc<AtomicBo
     capture::dpi_aware();
     unsafe {
         let hinst = GetModuleHandleW(std::ptr::null());
-        let class: Vec<u16> = format!("PlanorSentinelVerifyBackdrop_p{}\0", std::process::id()).encode_utf16().collect();
-        let brush = CreateSolidBrush(WALLPAPER[0] as u32 | (WALLPAPER[1] as u32) << 8 | (WALLPAPER[2] as u32) << 16);
-        let wc = WNDCLASSW { lpfnWndProc: Some(DefWindowProcW), hInstance: hinst, hbrBackground: brush, lpszClassName: class.as_ptr(), ..std::mem::zeroed() };
+        let class: Vec<u16> = format!("PlanorSentinelVerifyBackdrop_p{}\0", std::process::id())
+            .encode_utf16()
+            .collect();
+        let brush = CreateSolidBrush(
+            WALLPAPER[0] as u32 | (WALLPAPER[1] as u32) << 8 | (WALLPAPER[2] as u32) << 16,
+        );
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(DefWindowProcW),
+            hInstance: hinst,
+            hbrBackground: brush,
+            lpszClassName: class.as_ptr(),
+            ..std::mem::zeroed()
+        };
         RegisterClassW(&wc);
         let mut hs = Vec::new();
         for a in &areas {
-            let h = CreateWindowExW(WS_EX_NOACTIVATE, class.as_ptr(), class.as_ptr(), WS_POPUP, a.x, a.y, a.w, a.h, std::ptr::null_mut(), std::ptr::null_mut(), hinst, std::ptr::null());
+            let h = CreateWindowExW(
+                WS_EX_NOACTIVATE,
+                class.as_ptr(),
+                class.as_ptr(),
+                WS_POPUP,
+                a.x,
+                a.y,
+                a.w,
+                a.h,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                hinst,
+                std::ptr::null(),
+            );
             let none: u32 = 0xFFFF_FFFE;
-            windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute(h, 34, &none as *const _ as _, 4);
+            windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute(
+                h,
+                34,
+                &none as *const _ as _,
+                4,
+            );
             let pref: u32 = 1;
-            windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute(h, 33, &pref as *const _ as _, 4);
+            windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute(
+                h,
+                33,
+                &pref as *const _ as _,
+                4,
+            );
             ShowWindow(h, SW_SHOWNOACTIVATE);
             hs.push(h);
         }
@@ -479,22 +664,32 @@ pub struct FrameRow {
     /// The OS rect `[x0, y0, x1, y1)` of each open pattern window the frame was checked against (index = id).
     pub rects: Vec<(u32, [i32; 4])>,
     pub gpu_us: Option<f64>,
+    /// Candidate Planor frames this frame was checked against (stand-ins), and whether the live plan was late.
+    pub plan_frames: u32,
+    pub plan_late: bool,
+    pub proxy_overflow: bool,
     pub agg: FrameAgg,
 }
 
 pub struct Shared {
+    pub out: PathBuf,
     pub windows: Vec<Arc<PatternWindow>>,
     pub border_px: i32,
     pub radius_px: i32,
     pub taskbars: Vec<crate::Rect>,
     pub include_pointer: bool,
     pub include_taskbar: bool,
+    /// Planor's frame records read live (stand-ins); `None` without an observation stream.
+    pub plan: Option<Arc<LivePlan>>,
+    /// Pattern window hwnd -> id.
+    pub id_of: BTreeMap<isize, u32>,
 }
 
 fn cursor_pos() -> [i32; 2] {
     unsafe {
         let mut ci = windows_sys::Win32::UI::WindowsAndMessaging::CURSORINFO {
-            cbSize: std::mem::size_of::<windows_sys::Win32::UI::WindowsAndMessaging::CURSORINFO>() as u32,
+            cbSize: std::mem::size_of::<windows_sys::Win32::UI::WindowsAndMessaging::CURSORINFO>()
+                as u32,
             ..std::mem::zeroed()
         };
         windows_sys::Win32::UI::WindowsAndMessaging::GetCursorInfo(&mut ci);
@@ -505,10 +700,22 @@ fn cursor_pos() -> [i32; 2] {
 /// The masked cursor box: the arrow (up to 48x56 at 200 %) and its shadow (a few px left/above the hotspot),
 /// covering both the previous and the current sampled position because the sample lags the composed frame (P3).
 pub fn cursor_box(now: [i32; 2], prev: [i32; 2]) -> [i32; 4] {
-    [now[0].min(prev[0]) - 16, now[1].min(prev[1]) - 16, now[0].max(prev[0]) + 64, now[1].max(prev[1]) + 72]
+    [
+        now[0].min(prev[0]) - 16,
+        now[1].min(prev[1]) - 16,
+        now[0].max(prev[0]) + 64,
+        now[1].max(prev[1]) + 72,
+    ]
 }
 
-fn params(sh: &Shared, info: &capture::MonitorInfo, rot: u32, nw: u32, nh: u32, cur: Option<[i32; 4]>) -> (Params, Vec<(u32, [i32; 4])>) {
+fn params(
+    sh: &Shared,
+    info: &capture::MonitorInfo,
+    rot: u32,
+    nw: u32,
+    nh: u32,
+    cur: Option<[i32; 4]>,
+) -> (Params, Vec<(u32, [i32; 4])>) {
     let mut p = Params {
         rot,
         nw,
@@ -538,7 +745,193 @@ fn params(sh: &Shared, info: &capture::MonitorInfo, rot: u32, nw: u32, nh: u32, 
     (p, rects)
 }
 
-fn hr_ready(ctx: &ID3D11DeviceContext, q: &ID3D11Query, out: *mut core::ffi::c_void, size: u32) -> bool {
+// ------------------------------------------------------------------------------------------- live plan (stand-ins)
+
+/// One Planor render frame as the verifier needs it: when DWM may first show it and the stand-ins it drew.
+#[derive(Clone, Debug, Default)]
+pub struct PlanFrame {
+    /// QPC µs when DwmFlush returned: the frame's content is committed; the next composition can show it.
+    pub flushed: i64,
+    /// Stand-ins `(hwnd, rect [x0, y0, x1, y1), content origin [x, y])`.
+    pub proxies: Vec<(isize, [i32; 4], [i32; 2])>,
+}
+
+/// Planor's frame records, read live from the growing `obs.jsonl` (the writer flushes every 5 ms drain).
+#[derive(Default)]
+pub struct LivePlan {
+    frames: Mutex<Vec<PlanFrame>>,
+    /// QPC µs of the newest record of any kind read so far: everything flushed before it has been read.
+    seen_us: AtomicI64,
+}
+
+impl LivePlan {
+    /// Parse one frame record line.
+    pub fn parse_frame(v: &serde_json::Value) -> PlanFrame {
+        let mut f = PlanFrame {
+            flushed: v["flushed"].as_i64().unwrap_or(0),
+            ..Default::default()
+        };
+        for p in v["proxies"].as_array().into_iter().flatten() {
+            let Some(p) = p.as_array() else { continue };
+            let g = |i: usize| p.get(i).and_then(|x| x.as_i64()).unwrap_or(0) as i32;
+            let (x, y, w, h, sx, sy) = (g(1), g(2), g(3), g(4), g(5), g(6));
+            f.proxies
+                .push((g(0) as isize, [x, y, x + w, y + h], [x - sx, y - sy]));
+        }
+        f
+    }
+
+    /// Tail `path` until `stop`: append frame records, advance `seen_us`.
+    pub fn tail(
+        self: &Arc<Self>,
+        path: PathBuf,
+        stop: Arc<AtomicBool>,
+    ) -> std::thread::JoinHandle<()> {
+        let me = self.clone();
+        std::thread::spawn(move || {
+            use std::io::{BufRead, Seek};
+            let mut pos = 0u64;
+            let mut partial = String::new();
+            while !stop.load(Ordering::Relaxed) {
+                if let Ok(mut file) = std::fs::File::open(&path)
+                    && file.seek(std::io::SeekFrom::Start(pos)).is_ok()
+                {
+                    let mut r = std::io::BufReader::new(file);
+                    let mut line = String::new();
+                    while let Ok(n) = r.read_line(&mut line) {
+                        if n == 0 {
+                            break;
+                        }
+                        pos += n as u64;
+                        if !line.ends_with('\n') {
+                            partial.push_str(&line);
+                            line.clear();
+                            continue;
+                        }
+                        let full = std::mem::take(&mut partial) + &line;
+                        line.clear();
+                        let Ok(v) = serde_json::from_str::<serde_json::Value>(&full) else {
+                            continue;
+                        };
+                        if v["k"].as_str() == Some("frame") {
+                            me.frames.lock().unwrap().push(Self::parse_frame(&v));
+                        }
+                        if let Some(t) = v["t"].as_i64() {
+                            me.seen_us.fetch_max(t, Ordering::Relaxed);
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        })
+    }
+
+    /// Whether every frame Planor flushed before `t` has been read (records arrive in time order per writer drain;
+    /// the watchdog's counter samples keep `seen_us` moving while Planor is idle).
+    pub fn covers(&self, t: i64) -> bool {
+        self.seen_us.load(Ordering::Relaxed) >= t
+    }
+
+    /// The Planor frames a composition may show; see `candidates_in`.
+    pub fn candidates(&self, present: i64, period_us: i64) -> Vec<PlanFrame> {
+        let frames = self.frames.lock().unwrap();
+        candidates_in(&frames, present, period_us)
+    }
+}
+
+/// The Planor frames the composition carrying `present` may show. `LastPresentTime` is the last present DWM took
+/// into the image, not the composition: the composition follows within a refresh, and a Planor frame flushed in
+/// between can still make it (seen live: the image showed a frame flushed 2 ms after `LastPresentTime`). So: the
+/// newest frame flushed at least one refresh before `present` (certainly committed), and every frame flushed up to
+/// one refresh after it. At most `MAX_SLOTS`, newest kept.
+pub fn candidates_in(frames: &[PlanFrame], present: i64, period_us: i64) -> Vec<PlanFrame> {
+    let end = frames.partition_point(|f| f.flushed <= present + period_us);
+    let settled = frames[..end]
+        .iter()
+        .rposition(|f| f.flushed <= present - period_us);
+    let from = settled.unwrap_or(0);
+    let mut out: Vec<PlanFrame> = frames[from..end].to_vec();
+    while out.len() > MAX_SLOTS {
+        out.remove(0);
+    }
+    out
+}
+
+/// Fill the shader's stand-in table from the candidate frames. Returns false when the table overflowed (the frame is
+/// then judged without stand-ins and reported).
+fn fill_proxies(p: &mut Params, cands: &[PlanFrame], id_of: &BTreeMap<isize, u32>) -> bool {
+    let mut n = 0usize;
+    for (slot, f) in cands.iter().enumerate() {
+        p.slotmask |= 1 << slot;
+        for &(hwnd, rect, origin) in &f.proxies {
+            let Some(&id) = id_of.get(&hwnd) else {
+                continue;
+            };
+            if n == MAX_PROXIES {
+                p.npx = n as u32;
+                return false;
+            }
+            p.pc[n] = rect;
+            p.po[n] = [origin[0], origin[1], id as i32, slot as i32];
+            n += 1;
+        }
+    }
+    p.npx = n as u32;
+    true
+}
+
+/// Copy a monitor-sized texture to the CPU and write it as PNG (native orientation).
+fn dump_png(
+    dev: &ID3D11Device,
+    ctx: &ID3D11DeviceContext,
+    src: &ID3D11Texture2D,
+    w: u32,
+    h: u32,
+    path: &Path,
+) -> windows::core::Result<()> {
+    unsafe {
+        let mut d = D3D11_TEXTURE2D_DESC::default();
+        src.GetDesc(&mut d);
+        let sd = D3D11_TEXTURE2D_DESC {
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+            ..d
+        };
+        let mut t = None;
+        dev.CreateTexture2D(&sd, None, Some(&mut t))?;
+        let t = t.unwrap();
+        ctx.CopyResource(&t, src);
+        let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+        ctx.Map(&t, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
+        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h as usize {
+            std::ptr::copy_nonoverlapping(
+                (m.pData as *const u8).add(y * m.RowPitch as usize),
+                bgra.as_mut_ptr().add(y * w as usize * 4),
+                w as usize * 4,
+            );
+        }
+        ctx.Unmap(&t, 0);
+        let _ = crate::image::write_png(
+            path,
+            &crate::image::Image {
+                w: w as i32,
+                h: h as i32,
+                bgra,
+            },
+        );
+        Ok(())
+    }
+}
+
+fn hr_ready(
+    ctx: &ID3D11DeviceContext,
+    q: &ID3D11Query,
+    out: *mut core::ffi::c_void,
+    size: u32,
+) -> bool {
     unsafe { (Interface::vtable(ctx).GetData)(ctx.as_raw(), q.as_raw(), out, size, 1).0 == 0 }
 }
 
@@ -553,12 +946,35 @@ fn compile(src: &str) -> windows::core::Result<Vec<u8>> {
     unsafe {
         let mut blob: Option<ID3DBlob> = None;
         let mut err: Option<ID3DBlob> = None;
-        if let Err(e) = D3DCompile(src.as_ptr() as _, src.len(), PCSTR::null(), None, None, s!("main"), s!("cs_5_0"), 0, 0, &mut blob, Some(&mut err)) {
-            let msg = err.map(|b| String::from_utf8_lossy(std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize())).to_string()).unwrap_or_default();
+        if let Err(e) = D3DCompile(
+            src.as_ptr() as _,
+            src.len(),
+            PCSTR::null(),
+            None,
+            None,
+            s!("main"),
+            s!("cs_5_0"),
+            0,
+            0,
+            &mut blob,
+            Some(&mut err),
+        ) {
+            let msg = err
+                .map(|b| {
+                    String::from_utf8_lossy(std::slice::from_raw_parts(
+                        b.GetBufferPointer() as *const u8,
+                        b.GetBufferSize(),
+                    ))
+                    .to_string()
+                })
+                .unwrap_or_default();
             return Err(windows::core::Error::new(e.code(), msg));
         }
         let blob = blob.unwrap();
-        Ok(std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize()).to_vec())
+        Ok(
+            std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize())
+                .to_vec(),
+        )
     }
 }
 
@@ -580,27 +996,67 @@ impl Classifier {
             let code = compile(SHADER)?;
             let mut cs = None;
             dev.CreateComputeShader(&code, None, Some(&mut cs))?;
-            let mk_buf = |bytes: u32, usage: D3D11_USAGE, bind: u32, cpu: u32, misc: u32| -> windows::core::Result<ID3D11Buffer> {
+            let mk_buf = |bytes: u32,
+                          usage: D3D11_USAGE,
+                          bind: u32,
+                          cpu: u32,
+                          misc: u32|
+             -> windows::core::Result<ID3D11Buffer> {
                 let mut b = None;
-                dev.CreateBuffer(&D3D11_BUFFER_DESC { ByteWidth: bytes, Usage: usage, BindFlags: bind, CPUAccessFlags: cpu, MiscFlags: misc, StructureByteStride: 0 }, None, Some(&mut b))?;
+                dev.CreateBuffer(
+                    &D3D11_BUFFER_DESC {
+                        ByteWidth: bytes,
+                        Usage: usage,
+                        BindFlags: bind,
+                        CPUAccessFlags: cpu,
+                        MiscFlags: misc,
+                        StructureByteStride: 0,
+                    },
+                    None,
+                    Some(&mut b),
+                )?;
                 Ok(b.unwrap())
             };
             let out_bytes = (SLOTS * 4) as u32;
-            let uav_buf = mk_buf(out_bytes, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS.0 as u32, 0, D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS.0 as u32)?;
+            let uav_buf = mk_buf(
+                out_bytes,
+                D3D11_USAGE_DEFAULT,
+                D3D11_BIND_UNORDERED_ACCESS.0 as u32,
+                0,
+                D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS.0 as u32,
+            )?;
             let mut uav = None;
             dev.CreateUnorderedAccessView(
                 &uav_buf,
                 Some(&D3D11_UNORDERED_ACCESS_VIEW_DESC {
                     Format: DXGI_FORMAT_R32_TYPELESS,
                     ViewDimension: D3D11_UAV_DIMENSION_BUFFER,
-                    Anonymous: D3D11_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D11_BUFFER_UAV { FirstElement: 0, NumElements: SLOTS as u32, Flags: D3D11_BUFFER_UAV_FLAG_RAW.0 as u32 } },
+                    Anonymous: D3D11_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Buffer: D3D11_BUFFER_UAV {
+                            FirstElement: 0,
+                            NumElements: SLOTS as u32,
+                            Flags: D3D11_BUFFER_UAV_FLAG_RAW.0 as u32,
+                        },
+                    },
                 }),
                 Some(&mut uav),
             )?;
-            let cb = mk_buf(std::mem::size_of::<Params>().next_multiple_of(16) as u32, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER.0 as u32, D3D11_CPU_ACCESS_WRITE.0 as u32, 0)?;
+            let cb = mk_buf(
+                std::mem::size_of::<Params>().next_multiple_of(16) as u32,
+                D3D11_USAGE_DYNAMIC,
+                D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                D3D11_CPU_ACCESS_WRITE.0 as u32,
+                0,
+            )?;
             let q = |k: D3D11_QUERY| -> windows::core::Result<ID3D11Query> {
                 let mut o = None;
-                dev.CreateQuery(&D3D11_QUERY_DESC { Query: k, MiscFlags: 0 }, Some(&mut o))?;
+                dev.CreateQuery(
+                    &D3D11_QUERY_DESC {
+                        Query: k,
+                        MiscFlags: 0,
+                    },
+                    Some(&mut o),
+                )?;
                 Ok(o.unwrap())
             };
             let mut slots = Vec::new();
@@ -609,20 +1065,45 @@ impl Classifier {
                     dj: q(D3D11_QUERY_TIMESTAMP_DISJOINT)?,
                     t0: q(D3D11_QUERY_TIMESTAMP)?,
                     t1: q(D3D11_QUERY_TIMESTAMP)?,
-                    result: mk_buf(out_bytes, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ.0 as u32, 0)?,
+                    result: mk_buf(
+                        out_bytes,
+                        D3D11_USAGE_STAGING,
+                        0,
+                        D3D11_CPU_ACCESS_READ.0 as u32,
+                        0,
+                    )?,
                 });
             }
-            Ok(Self { dev: dev.clone(), ctx: ctx.clone(), cs: cs.unwrap(), cb, uav_buf, uav: uav.unwrap(), slots })
+            Ok(Self {
+                dev: dev.clone(),
+                ctx: ctx.clone(),
+                cs: cs.unwrap(),
+                cb,
+                uav_buf,
+                uav: uav.unwrap(),
+                slots,
+            })
         }
     }
 
     /// Queue the classification of `srv` (a monitor-sized texture already holding the frame) into slot `k`.
-    fn dispatch(&self, k: usize, p: &Params, srv: &ID3D11ShaderResourceView, nw: u32, nh: u32) -> windows::core::Result<()> {
+    fn dispatch(
+        &self,
+        k: usize,
+        p: &Params,
+        srv: &ID3D11ShaderResourceView,
+        nw: u32,
+        nh: u32,
+    ) -> windows::core::Result<()> {
         unsafe {
             let ctx = &self.ctx;
             let mut m = D3D11_MAPPED_SUBRESOURCE::default();
             ctx.Map(&self.cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m))?;
-            std::ptr::copy_nonoverlapping(p as *const Params as *const u8, m.pData as *mut u8, std::mem::size_of::<Params>());
+            std::ptr::copy_nonoverlapping(
+                p as *const Params as *const u8,
+                m.pData as *mut u8,
+                std::mem::size_of::<Params>(),
+            );
             ctx.Unmap(&self.cb, 0);
             let slot = &self.slots[k];
             ctx.End(&slot.t0);
@@ -649,8 +1130,12 @@ impl Classifier {
             let mut dj = D3D11_QUERY_DATA_TIMESTAMP_DISJOINT::default();
             let (mut a, mut b) = (0u64, 0u64);
             loop {
-                if hr_ready(&self.ctx, &slot.dj, &mut dj as *mut _ as _, std::mem::size_of_val(&dj) as u32)
-                    && hr_ready(&self.ctx, &slot.t0, &mut a as *mut _ as _, 8)
+                if hr_ready(
+                    &self.ctx,
+                    &slot.dj,
+                    &mut dj as *mut _ as _,
+                    std::mem::size_of_val(&dj) as u32,
+                ) && hr_ready(&self.ctx, &slot.t0, &mut a as *mut _ as _, 8)
                     && hr_ready(&self.ctx, &slot.t1, &mut b as *mut _ as _, 8)
                 {
                     break;
@@ -660,10 +1145,15 @@ impl Classifier {
                 }
                 std::thread::sleep(Duration::from_micros(200));
             }
-            let gpu = (!dj.Disjoint.as_bool() && dj.Frequency > 0).then(|| b.saturating_sub(a) as f64 * 1e6 / dj.Frequency as f64);
+            let gpu = (!dj.Disjoint.as_bool() && dj.Frequency > 0)
+                .then(|| b.saturating_sub(a) as f64 * 1e6 / dj.Frequency as f64);
             let mut m = D3D11_MAPPED_SUBRESOURCE::default();
             let mut s = [0u32; SLOTS];
-            if self.ctx.Map(&slot.result, 0, D3D11_MAP_READ, 0, Some(&mut m)).is_ok() {
+            if self
+                .ctx
+                .Map(&slot.result, 0, D3D11_MAP_READ, 0, Some(&mut m))
+                .is_ok()
+            {
                 std::ptr::copy_nonoverlapping(m.pData as *const u32, s.as_mut_ptr(), SLOTS);
                 self.ctx.Unmap(&slot.result, 0);
             }
@@ -673,7 +1163,13 @@ impl Classifier {
 
     /// Classify a CPU-side BGRA image (tests): upload, dispatch, wait.
     #[cfg(test)]
-    fn classify_image(&mut self, p: &Params, bgra: &[u8], w: u32, h: u32) -> windows::core::Result<FrameAgg> {
+    fn classify_image(
+        &mut self,
+        p: &Params,
+        bgra: &[u8],
+        w: u32,
+        h: u32,
+    ) -> windows::core::Result<FrameAgg> {
         unsafe {
             let td = D3D11_TEXTURE2D_DESC {
                 Width: w,
@@ -681,16 +1177,24 @@ impl Classifier {
                 MipLevels: 1,
                 ArraySize: 1,
                 Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
                 Usage: D3D11_USAGE_DEFAULT,
                 BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
                 ..Default::default()
             };
-            let init = D3D11_SUBRESOURCE_DATA { pSysMem: bgra.as_ptr() as _, SysMemPitch: w * 4, SysMemSlicePitch: 0 };
+            let init = D3D11_SUBRESOURCE_DATA {
+                pSysMem: bgra.as_ptr() as _,
+                SysMemPitch: w * 4,
+                SysMemSlicePitch: 0,
+            };
             let mut t = None;
             self.dev.CreateTexture2D(&td, Some(&init), Some(&mut t))?;
             let mut v = None;
-            self.dev.CreateShaderResourceView(&t.unwrap(), None, Some(&mut v))?;
+            self.dev
+                .CreateShaderResourceView(&t.unwrap(), None, Some(&mut v))?;
             self.ctx.Begin(&self.slots[0].dj);
             self.dispatch(0, p, &v.unwrap(), w, h)?;
             Ok(self.read(0, true).unwrap().0)
@@ -698,7 +1202,24 @@ impl Classifier {
     }
 }
 
-fn monitor_thread(info: capture::MonitorInfo, sh: Arc<Shared>, seconds: u64, start: Arc<Barrier>, rows: Arc<Mutex<Vec<FrameRow>>>) -> Result<(), String> {
+/// A captured frame copied into a ring texture, waiting for Planor's records of the frames it may show.
+struct Held {
+    slot: usize,
+    row: FrameRow,
+    params: Params,
+    at: Instant,
+}
+
+/// How long a captured frame waits for the live plan before it is judged without it (`plan_late`).
+const PLAN_WAIT: Duration = Duration::from_millis(80);
+
+fn monitor_thread(
+    info: capture::MonitorInfo,
+    sh: Arc<Shared>,
+    seconds: u64,
+    start: Arc<Barrier>,
+    rows: Arc<Mutex<Vec<FrameRow>>>,
+) -> Result<(), String> {
     capture::dpi_aware();
     util::raise_current_thread_priority();
     let res: windows::core::Result<()> = (|| unsafe {
@@ -714,18 +1235,24 @@ fn monitor_thread(info: capture::MonitorInfo, sh: Arc<Shared>, seconds: u64, sta
             }
             i += 1;
         }
-        let output = output.ok_or_else(|| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, "output not found"))?;
+        let output = output.ok_or_else(|| {
+            windows::core::Error::new(windows::Win32::Foundation::E_FAIL, "output not found")
+        })?;
         let dupl = output.cast::<IDXGIOutput1>()?.DuplicateOutput(&dev)?;
         let rot = dupl.GetDesc().Rotation.0 as u32;
-        let mut cls = Classifier::new(&dev, &ctx)?;
-        let mut rows_pending: Vec<Option<FrameRow>> = vec![None; RING];
-        let finish = |cls: &mut Classifier, pending: &mut Vec<Option<FrameRow>>, k: usize, wait: bool| -> bool {
-            if pending[k].is_none() {
+        let cls = Classifier::new(&dev, &ctx)?;
+        // Ring slot k: a frame texture, and the row whose classification is in flight on it.
+        let mut texs: Vec<Option<(ID3D11Texture2D, ID3D11ShaderResourceView)>> = vec![None; RING];
+        let mut tex_size = (0u32, 0u32);
+        let mut in_flight: Vec<Option<FrameRow>> = vec![None; RING];
+        let mut held: std::collections::VecDeque<Held> = std::collections::VecDeque::new();
+        let finish = |in_flight: &mut Vec<Option<FrameRow>>, k: usize, wait: bool| -> bool {
+            if in_flight[k].is_none() {
                 return true;
             }
             match cls.read(k, wait) {
                 Some((agg, gpu)) => {
-                    let mut row = pending[k].take().unwrap();
+                    let mut row = in_flight[k].take().unwrap();
                     row.agg = agg;
                     row.gpu_us = gpu;
                     rows.lock().unwrap().push(row);
@@ -734,15 +1261,60 @@ fn monitor_thread(info: capture::MonitorInfo, sh: Arc<Shared>, seconds: u64, sta
                 None => false,
             }
         };
-        let mut srv: Option<(ID3D11Texture2D, ID3D11ShaderResourceView, u32, u32)> = None;
+        let period_us = (1e6 / 60.0) as i64;
+        // Dispatch held frames in order while the plan covers them (or they waited too long).
+        let release = |held: &mut std::collections::VecDeque<Held>,
+                       in_flight: &mut Vec<Option<FrameRow>>,
+                       texs: &Vec<Option<(ID3D11Texture2D, ID3D11ShaderResourceView)>>,
+                       all: bool|
+         -> windows::core::Result<()> {
+            while let Some(h) = held.front() {
+                let ready = match &sh.plan {
+                    None => true,
+                    Some(lp) => lp.covers(h.row.present_us + period_us + 2_000),
+                };
+                if !(ready || all || h.at.elapsed() >= PLAN_WAIT) {
+                    break;
+                }
+                let mut h = held.pop_front().unwrap();
+                if let Some(lp) = &sh.plan {
+                    if !ready {
+                        h.row.plan_late = true;
+                    }
+                    let cands = lp.candidates(h.row.present_us, period_us);
+                    h.row.plan_frames = cands.len() as u32;
+                    if !fill_proxies(&mut h.params, &cands, &sh.id_of) {
+                        h.row.proxy_overflow = true;
+                    }
+                }
+                let (_, sv) = texs[h.slot].as_ref().unwrap();
+                ctx.Begin(&cls.slots[h.slot].dj);
+                cls.dispatch(h.slot, &h.params, sv, h.params.nw, h.params.nh)?;
+                in_flight[h.slot] = Some(h.row);
+            }
+            Ok(())
+        };
+        // PLANOR_VV_DUMP="m:seq,m:seq": save those captured frames as PNG (debugging).
+        let dump: Vec<(u32, u64)> = std::env::var("PLANOR_VV_DUMP")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|s| {
+                let (m, q) = s.split_once(':')?;
+                Some((m.parse().ok()?, q.parse().ok()?))
+            })
+            .collect();
         let mut prev_cursor = cursor_pos();
         start.wait();
         let t_end = Instant::now() + Duration::from_secs(seconds);
         let mut n = 0usize;
         while Instant::now() < t_end {
+            release(&mut held, &mut in_flight, &texs, false)?;
+            for k in 0..RING {
+                finish(&mut in_flight, k, false);
+            }
             let mut fi = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut resource = None;
-            match dupl.AcquireNextFrame(100, &mut fi, &mut resource) {
+            match dupl.AcquireNextFrame(5, &mut fi, &mut resource) {
                 Ok(()) => {}
                 Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => continue,
                 Err(e) => return Err(e),
@@ -755,43 +1327,82 @@ fn monitor_thread(info: capture::MonitorInfo, sh: Arc<Shared>, seconds: u64, sta
             let tex: ID3D11Texture2D = resource.unwrap().cast()?;
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             tex.GetDesc(&mut desc);
-            if srv.as_ref().is_none_or(|s| s.2 != desc.Width || s.3 != desc.Height) {
-                let d = D3D11_TEXTURE2D_DESC { Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32, CPUAccessFlags: 0, MiscFlags: 0, MipLevels: 1, ArraySize: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, ..desc };
-                let mut t = None;
-                dev.CreateTexture2D(&d, None, Some(&mut t))?;
-                let t = t.unwrap();
-                let mut v = None;
-                dev.CreateShaderResourceView(&t, None, Some(&mut v))?;
-                srv = Some((t, v.unwrap(), desc.Width, desc.Height));
+            if tex_size != (desc.Width, desc.Height) {
+                // A mode change: judge what is held with the old textures, then rebuild the ring.
+                release(&mut held, &mut in_flight, &texs, true)?;
+                for k in 0..RING {
+                    finish(&mut in_flight, k, true);
+                }
+                let d = D3D11_TEXTURE2D_DESC {
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                    CPUAccessFlags: 0,
+                    MiscFlags: 0,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    ..desc
+                };
+                for t in texs.iter_mut() {
+                    let mut tx = None;
+                    dev.CreateTexture2D(&d, None, Some(&mut tx))?;
+                    let tx = tx.unwrap();
+                    let mut v = None;
+                    dev.CreateShaderResourceView(&tx, None, Some(&mut v))?;
+                    *t = Some((tx, v.unwrap()));
+                }
+                tex_size = (desc.Width, desc.Height);
             }
             let k = n % RING;
-            if rows_pending[k].is_some() {
-                finish(&mut cls, &mut rows_pending, k, true);
+            // The slot is free once its held frame was dispatched and its result read back.
+            if held.iter().any(|h| h.slot == k) {
+                release(&mut held, &mut in_flight, &texs, true)?;
             }
+            finish(&mut in_flight, k, true);
             let cur = (!sh.include_pointer).then(|| cursor_box(cursor, prev_cursor));
             prev_cursor = cursor;
             let (p, rects) = params(&sh, &info, rot, desc.Width, desc.Height, cur);
-            let (st, sv, _, _) = srv.as_ref().unwrap();
-            ctx.Begin(&cls.slots[k].dj);
+            let (st, _) = texs[k].as_ref().unwrap();
             ctx.CopyResource(st, &tex);
             dupl.ReleaseFrame()?;
-            cls.dispatch(k, &p, sv, desc.Width, desc.Height)?;
-            rows_pending[k] = Some(FrameRow {
-                monitor: info.index,
-                seq: n as u64,
-                present_us: util::ticks_to_us(fi.LastPresentTime, util::qpc_frequency()),
-                accumulated: fi.AccumulatedFrames,
-                cursor,
-                rects,
-                ..Default::default()
-            });
-            if n >= LAG {
-                finish(&mut cls, &mut rows_pending, (n - LAG) % RING, false);
+            if dump.contains(&(info.index, n as u64)) {
+                let _ = dump_png(
+                    &dev,
+                    &ctx,
+                    st,
+                    desc.Width,
+                    desc.Height,
+                    &sh.out.join(format!("frame-m{}-s{n}.png", info.index)),
+                );
             }
+            held.push_back(Held {
+                slot: k,
+                row: FrameRow {
+                    monitor: info.index,
+                    seq: n as u64,
+                    present_us: util::ticks_to_us(fi.LastPresentTime, util::qpc_frequency()),
+                    accumulated: fi.AccumulatedFrames,
+                    cursor,
+                    rects,
+                    ..Default::default()
+                },
+                params: p,
+                at: Instant::now(),
+            });
             n += 1;
         }
+        // Give the plan its last records before judging the tail.
+        let tail_end = Instant::now() + PLAN_WAIT;
+        while !held.is_empty() && Instant::now() < tail_end {
+            release(&mut held, &mut in_flight, &texs, false)?;
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        release(&mut held, &mut in_flight, &texs, true)?;
         for k in 0..RING {
-            finish(&mut cls, &mut rows_pending, k, true);
+            finish(&mut in_flight, k, true);
         }
         Ok(())
     })();
@@ -832,7 +1443,10 @@ fn parse_expect(line: &str) -> Option<(isize, [i32; 4], i64)> {
                 rect = Some([p[0], p[1], p[2], p[3]]);
             }
         } else if let Some(v) = kv.strip_prefix("animate_ms=") {
-            anim = v.trim_end_matches(|c: char| !c.is_ascii_digit()).parse().unwrap_or(0);
+            anim = v
+                .trim_end_matches(|c: char| !c.is_ascii_digit())
+                .parse()
+                .unwrap_or(0);
         } else if kv == "hidden=1" || kv == "kind=parked" {
             hidden = true;
         }
@@ -845,9 +1459,13 @@ fn parse_expect(line: &str) -> Option<(isize, [i32; 4], i64)> {
 
 pub fn read_plan(path: &Path) -> Plan {
     let mut plan = Plan::default();
-    let Ok(text) = std::fs::read_to_string(path) else { return plan };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return plan;
+    };
     for line in text.lines() {
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
         match v["k"].as_str() {
             Some("frame") => {
                 plan.frames += 1;
@@ -855,14 +1473,28 @@ pub fn read_plan(path: &Path) -> Plan {
                 for p in v["placed"].as_array().into_iter().flatten() {
                     let Some(p) = p.as_array() else { continue };
                     let g = |i: usize| p.get(i).and_then(|x| x.as_i64());
-                    if let (Some(h), Some(x), Some(y), Some(w), Some(hh)) = (g(0), g(1), g(2), g(3), g(4)) {
-                        plan.events.push(PlanEvent { t, hwnd: h as isize, rect: [x as i32, y as i32, w as i32, hh as i32], source: "frame", animate_ms: 0 });
+                    if let (Some(h), Some(x), Some(y), Some(w), Some(hh)) =
+                        (g(0), g(1), g(2), g(3), g(4))
+                    {
+                        plan.events.push(PlanEvent {
+                            t,
+                            hwnd: h as isize,
+                            rect: [x as i32, y as i32, w as i32, hh as i32],
+                            source: "frame",
+                            animate_ms: 0,
+                        });
                     }
                 }
             }
             Some("trace") => {
                 if let Some((h, rect, anim)) = v["line"].as_str().and_then(parse_expect) {
-                    plan.events.push(PlanEvent { t: v["t"].as_i64().unwrap_or(0), hwnd: h, rect, source: "expect", animate_ms: anim });
+                    plan.events.push(PlanEvent {
+                        t: v["t"].as_i64().unwrap_or(0),
+                        hwnd: h,
+                        rect,
+                        source: "expect",
+                        animate_ms: anim,
+                    });
                 }
             }
             Some("obs.end") => plan.footer = Some(v),
@@ -902,7 +1534,13 @@ pub fn shown_origin(w: &WindowAgg, os: [i32; 4]) -> Option<[i32; 2]> {
 /// - `hwnd_of`: pattern id -> hwnd (for plan lookups);
 /// - `presents`: per pattern id, QPC µs after each Present returned, indexed by counter - 1 (attributes skips to the
 ///   test window when it presented twice within one refresh).
-pub fn judge(rows: &[FrameRow], plan: &Plan, hwnd_of: &BTreeMap<u32, isize>, presents: &BTreeMap<u32, Vec<i64>>, period_us: i64) -> Vec<Finding> {
+pub fn judge(
+    rows: &[FrameRow],
+    plan: &Plan,
+    hwnd_of: &BTreeMap<u32, isize>,
+    presents: &BTreeMap<u32, Vec<i64>>,
+    period_us: i64,
+) -> Vec<Finding> {
     let mut f = Vec::new();
     let mut by_mon: BTreeMap<u32, Vec<&FrameRow>> = BTreeMap::new();
     for r in rows {
@@ -912,29 +1550,131 @@ pub fn judge(rows: &[FrameRow], plan: &Plan, hwnd_of: &BTreeMap<u32, isize>, pre
         rs.sort_by_key(|r| r.seq);
         let mut last_counter: BTreeMap<u32, u32> = BTreeMap::new();
         for (i, r) in rs.iter().enumerate() {
-            let mut push = |kind, window, detail: String| f.push(Finding { kind, monitor: mon, seq: r.seq, present_us: r.present_us, window, detail });
+            let mut push = |kind, window, detail: String| {
+                f.push(Finding {
+                    kind,
+                    monitor: mon,
+                    seq: r.seq,
+                    present_us: r.present_us,
+                    window,
+                    detail,
+                })
+            };
             if i >= 2 && r.accumulated > 1 {
-                push("missed_frame", None, format!("{} compositions since the previous captured frame", r.accumulated));
+                push(
+                    "missed_frame",
+                    None,
+                    format!(
+                        "{} compositions since the previous captured frame",
+                        r.accumulated
+                    ),
+                );
             }
             if r.agg.unexpected > 0 {
-                push("unexpected_pixels", None, format!("{} px, bbox {:?}", r.agg.unexpected, r.agg.unexpected_box));
+                push(
+                    "unexpected_pixels",
+                    None,
+                    format!("{} px, bbox {:?}", r.agg.unexpected, r.agg.unexpected_box),
+                );
+            }
+            if r.agg.hidden > 0 {
+                push(
+                    "stand_in_hole",
+                    None,
+                    format!(
+                        "{} wallpaper px inside a stand-in every candidate frame drew",
+                        r.agg.hidden
+                    ),
+                );
+            }
+            if r.plan_late {
+                push(
+                    "plan_late",
+                    None,
+                    "Planor's frame records arrived too late to judge stand-ins".into(),
+                );
+            }
+            if r.proxy_overflow {
+                push(
+                    "proxy_overflow",
+                    None,
+                    format!("more than {MAX_PROXIES} stand-ins in the candidate frames"),
+                );
             }
             for w in &r.agg.windows {
-                let os = r.rects.iter().find(|(id, _)| *id == w.id).map(|(_, rc)| *rc);
+                let os = r
+                    .rects
+                    .iter()
+                    .find(|(id, _)| *id == w.id)
+                    .map(|(_, rc)| *rc);
+                if w.proxy_pixels > 0 {
+                    let pattern_px = w.proxy_pixels;
+                    if w.proxy_mismatched > 0 {
+                        push(
+                            "stand_in_misplaced",
+                            Some(w.id),
+                            format!(
+                                "{} of {} px inside its stand-ins sit where no candidate stand-in puts them (slot hits {:?}, {} candidate frames)",
+                                w.proxy_mismatched, pattern_px, w.proxy_slot_hits, r.plan_frames
+                            ),
+                        );
+                    } else if !w.proxy_slot_hits.iter().any(|&h| h == pattern_px) {
+                        // Every pixel matches some candidate, but no single candidate frame explains all of them.
+                        push(
+                            "stand_in_torn",
+                            Some(w.id),
+                            format!(
+                                "{pattern_px} px inside its stand-ins match candidate frames {:?} but none alone",
+                                w.proxy_slot_hits
+                            ),
+                        );
+                    }
+                    if let Some([lo, hi]) = w.proxy_counter
+                        && lo != hi
+                    {
+                        push(
+                            "stand_in_content_torn",
+                            Some(w.id),
+                            format!("stand-in counter {lo}..{hi} in one frame"),
+                        );
+                    }
+                    if w.counter.is_none() {
+                        // Shown only through a stand-in: the window's own presents are not on screen, so the next
+                        // direct sighting starts a new counter run.
+                        last_counter.remove(&w.id);
+                    }
+                }
                 let shown = os.and_then(|os| shown_origin(w, os));
-                if os.is_some() && shown.is_none() {
-                    push("interior_mixed", Some(w.id), format!("{} of {} pattern px disagree, implied origins (mod 1024) x {:?}", w.mismatched, w.pixels - w.counter_pixels, w.mismatch_origin));
+                if os.is_some() && shown.is_none() && w.mismatched > 0 {
+                    push(
+                        "interior_mixed",
+                        Some(w.id),
+                        format!(
+                            "{} of {} pattern px disagree, implied origins (mod 1024) x {:?}",
+                            w.mismatched,
+                            w.pixels - w.counter_pixels,
+                            w.mismatch_origin
+                        ),
+                    );
                 }
                 if let Some([lo, hi]) = w.counter {
                     if lo != hi {
-                        push("torn", Some(w.id), format!("counter {lo}..{hi} in one frame"));
+                        push(
+                            "torn",
+                            Some(w.id),
+                            format!("counter {lo}..{hi} in one frame"),
+                        );
                     }
                     if i >= 2
                         && let Some(&prev) = last_counter.get(&w.id)
                     {
                         let step = (hi as u16).wrapping_sub(prev as u16) as i16;
                         if step < 0 {
-                            push("content_backwards", Some(w.id), format!("counter {prev} -> {hi}"));
+                            push(
+                                "content_backwards",
+                                Some(w.id),
+                                format!("counter {prev} -> {hi}"),
+                            );
                         } else if step > 1 {
                             // The window superseded its own presents within one refresh: DWM only ever had the last.
                             let own = presents.get(&w.id).and_then(|p| {
@@ -942,32 +1682,60 @@ pub fn judge(rows: &[FrameRow], plan: &Plan, hwnd_of: &BTreeMap<u32, isize>, pre
                                 let b = *p.get(hi as usize - 1)?; // present of counter hi
                                 Some(b - a < period_us)
                             });
-                            let kind = if own == Some(true) { "test_window_skip" } else { "content_skipped" };
-                            push(kind, Some(w.id), format!("counter {prev} -> {hi} ({} presents not shown)", step - 1));
+                            let kind = if own == Some(true) {
+                                "test_window_skip"
+                            } else {
+                                "content_skipped"
+                            };
+                            push(
+                                kind,
+                                Some(w.id),
+                                format!("counter {prev} -> {hi} ({} presents not shown)", step - 1),
+                            );
                         }
                     }
                     last_counter.insert(w.id, hi);
                 }
                 // Plan vs result: the shown origin must be one of the positions Planor had decided for this window by
                 // the time of the composition (the last one before the previous refresh, or one decided since).
-                if let (Some(os), Some([sx, sy]), Some(&hwnd)) = (os, shown, hwnd_of.get(&w.id)) {
-                    let mine: Vec<&PlanEvent> = plan.events.iter().filter(|e| e.hwnd == hwnd).collect();
+                // Only the pixels outside stand-ins say where the window itself is shown.
+                let direct = w.pixels > w.proxy_pixels + w.proxy_counter_pixels;
+                if direct
+                    && let (Some(os), Some([sx, sy]), Some(&hwnd)) = (os, shown, hwnd_of.get(&w.id))
+                {
+                    let mine: Vec<&PlanEvent> =
+                        plan.events.iter().filter(|e| e.hwnd == hwnd).collect();
                     if mine.is_empty() {
                         continue;
                     }
-                    let settled = mine.iter().rev().find(|e| e.t <= r.present_us - 2 * period_us);
-                    let recent = mine.iter().filter(|e| e.t > r.present_us - 2 * period_us && e.t <= r.present_us);
+                    let settled = mine
+                        .iter()
+                        .rev()
+                        .find(|e| e.t <= r.present_us - 2 * period_us);
+                    let recent = mine
+                        .iter()
+                        .filter(|e| e.t > r.present_us - 2 * period_us && e.t <= r.present_us);
                     let mut allowed: Vec<&PlanEvent> = settled.into_iter().copied().collect();
                     allowed.extend(recent.copied());
                     if allowed.is_empty() {
                         continue; // nothing planned yet at this time
                     }
                     // Mid-animation EXPECT targets are destinations, not per-frame positions: frame events carry those.
-                    let animating = mine.iter().any(|e| e.source == "expect" && e.animate_ms > 0 && r.present_us >= e.t && r.present_us <= e.t + (e.animate_ms + 100) * 1000);
+                    let animating = mine.iter().any(|e| {
+                        e.source == "expect"
+                            && e.animate_ms > 0
+                            && r.present_us >= e.t
+                            && r.present_us <= e.t + (e.animate_ms + 100) * 1000
+                    });
                     let hit = allowed.iter().any(|e| e.rect[0] == sx && e.rect[1] == sy);
                     if !hit && !animating {
-                        let want: Vec<[i32; 2]> = allowed.iter().map(|e| [e.rect[0], e.rect[1]]).collect();
-                        push("off_plan", Some(w.id), format!("shown at {sx},{sy}, planned {want:?} (OS rect {os:?})"));
+                        let want: Vec<[i32; 2]> =
+                            allowed.iter().map(|e| [e.rect[0], e.rect[1]]).collect();
+                        push(
+                            "off_plan",
+                            Some(w.id),
+                            format!("shown at {sx},{sy}, planned {want:?} (OS rect {os:?})"),
+                        );
                     }
                 }
             }
@@ -989,9 +1757,19 @@ pub struct Options {
 }
 
 fn planor_cmd(exe: &Path, args: &[&str]) -> Result<String, String> {
-    let o = std::process::Command::new(exe).args(args).output().map_err(|e| format!("{}: {e}", exe.display()))?;
+    let o = std::process::Command::new(exe)
+        .args(args)
+        .output()
+        .map_err(|e| format!("{}: {e}", exe.display()))?;
     let text = String::from_utf8_lossy(&o.stdout).trim().to_string();
-    if o.status.success() { Ok(text) } else { Err(format!("planor {args:?}: {text} {}", String::from_utf8_lossy(&o.stderr).trim())) }
+    if o.status.success() {
+        Ok(text)
+    } else {
+        Err(format!(
+            "planor {args:?}: {text} {}",
+            String::from_utf8_lossy(&o.stderr).trim()
+        ))
+    }
 }
 
 #[derive(Serialize, Default)]
@@ -1033,11 +1811,16 @@ pub fn run(o: Options) -> std::io::Result<()> {
     std::fs::create_dir_all(&o.out)?;
     let mons = capture::monitors().map_err(|e| std::io::Error::other(e.to_string()))?;
     let n = o.windows.clamp(1, 6);
-    let windows: Vec<Arc<PatternWindow>> = (1..=n).map(|id| Arc::new(PatternWindow::new(id))).collect();
+    let windows: Vec<Arc<PatternWindow>> =
+        (1..=n).map(|id| Arc::new(PatternWindow::new(id))).collect();
     let stop = Arc::new(AtomicBool::new(false));
     let bd_ready = Arc::new(Barrier::new(2));
     let bd = {
-        let (areas, r, s) = (mons.iter().map(|m| m.work).collect(), bd_ready.clone(), stop.clone());
+        let (areas, r, s) = (
+            mons.iter().map(|m| m.work).collect(),
+            bd_ready.clone(),
+            stop.clone(),
+        );
         std::thread::spawn(move || run_backdrop(areas, r, s))
     };
     bd_ready.wait();
@@ -1045,7 +1828,12 @@ pub fn run(o: Options) -> std::io::Result<()> {
     let primary = mons.iter().find(|m| m.primary).unwrap_or(&mons[0]).work;
     let mut wins = Vec::new();
     for w in &windows {
-        let at = [primary.x + 40 * w.id as i32, primary.y + 40 * w.id as i32, 640, 480];
+        let at = [
+            primary.x + 40 * w.id as i32,
+            primary.y + 40 * w.id as i32,
+            640,
+            480,
+        ];
         let (w2, r, s) = (w.clone(), ready.clone(), stop.clone());
         wins.push(std::thread::spawn(move || run_pattern_window(w2, at, r, s)));
     }
@@ -1066,27 +1854,50 @@ pub fn run(o: Options) -> std::io::Result<()> {
         }
     };
     std::thread::sleep(Duration::from_millis(300)); // the re-layout obs start triggers lands in the plan
+    let plan_live = obs_started.then(|| Arc::new(LivePlan::default()));
+    let tailer = plan_live
+        .as_ref()
+        .map(|lp| lp.tail(o.out.join("obs.jsonl"), stop.clone()));
+    let id_of: BTreeMap<isize, u32> = windows
+        .iter()
+        .map(|w| (w.hwnd.load(Ordering::Relaxed) as isize, w.id))
+        .collect();
     let sh = Arc::new(Shared {
+        out: o.out.clone(),
         windows: windows.clone(),
         border_px: o.border_px,
         radius_px: o.radius_px,
         taskbars: capture::taskbar_rects(),
         include_pointer: o.include_pointer,
         include_taskbar: o.include_taskbar,
+        plan: plan_live.clone(),
+        id_of,
     });
     let rows = Arc::new(Mutex::new(Vec::new()));
     let start = Arc::new(Barrier::new(mons.len() + 1));
     let mut caps = Vec::new();
     for m in &mons {
-        let (info, sh2, st, rw, secs) = (m.clone(), sh.clone(), start.clone(), rows.clone(), o.seconds);
-        caps.push(std::thread::spawn(move || monitor_thread(info, sh2, secs, st, rw)));
+        let (info, sh2, st, rw, secs) = (
+            m.clone(),
+            sh.clone(),
+            start.clone(),
+            rows.clone(),
+            o.seconds,
+        );
+        caps.push(std::thread::spawn(move || {
+            monitor_thread(info, sh2, secs, st, rw)
+        }));
     }
     let driver = (o.drive && o.planor.is_some()).then(|| {
         let (exe, s) = (o.planor.clone().unwrap(), stop.clone());
         std::thread::spawn(move || {
             let mut i = 0u32;
             while !s.load(Ordering::Relaxed) {
-                let key = if (i / 3) % 2 == 0 { "focus_right" } else { "focus_left" };
+                let key = if (i / 3) % 2 == 0 {
+                    "focus_right"
+                } else {
+                    "focus_left"
+                };
                 let _ = planor_cmd(&exe, &["key", key]);
                 i += 1;
                 std::thread::sleep(Duration::from_millis(400));
@@ -1096,7 +1907,10 @@ pub fn run(o: Options) -> std::io::Result<()> {
     start.wait();
     let mut errors: BTreeMap<u32, String> = BTreeMap::new();
     for (m, c) in mons.iter().zip(caps) {
-        if let Err(e) = c.join().unwrap_or_else(|_| Err("capture thread panicked".into())) {
+        if let Err(e) = c
+            .join()
+            .unwrap_or_else(|_| Err("capture thread panicked".into()))
+        {
             errors.insert(m.index, e);
         }
     }
@@ -1111,6 +1925,9 @@ pub fn run(o: Options) -> std::io::Result<()> {
         let _ = w.join();
     }
     let _ = bd.join();
+    if let Some(t) = tailer {
+        let _ = t.join();
+    }
 
     let rows = std::mem::take(&mut *rows.lock().unwrap());
     let plan = read_plan(&o.out.join("obs.jsonl"));
@@ -1121,11 +1938,18 @@ pub fn run(o: Options) -> std::io::Result<()> {
             None => reasons.push("observation stream has no end record".into()),
         }
         if plan.events.is_empty() {
-            reasons.push("observation stream holds no placements: plan-vs-result not checked".into());
+            reasons
+                .push("observation stream holds no placements: plan-vs-result not checked".into());
         }
     }
-    let hwnd_of: BTreeMap<u32, isize> = windows.iter().map(|w| (w.id, w.hwnd.load(Ordering::Relaxed) as isize)).collect();
-    let presents: BTreeMap<u32, Vec<i64>> = windows.iter().map(|w| (w.id, w.present_times.lock().unwrap().clone())).collect();
+    let hwnd_of: BTreeMap<u32, isize> = windows
+        .iter()
+        .map(|w| (w.id, w.hwnd.load(Ordering::Relaxed) as isize))
+        .collect();
+    let presents: BTreeMap<u32, Vec<i64>> = windows
+        .iter()
+        .map(|w| (w.id, w.present_times.lock().unwrap().clone()))
+        .collect();
     let period_us = (1e6 / 60.0) as i64;
     let findings = judge(&rows, &plan, &hwnd_of, &presents, period_us);
     let mut by_kind = BTreeMap::new();
@@ -1138,12 +1962,21 @@ pub fn run(o: Options) -> std::io::Result<()> {
         let rs: Vec<&FrameRow> = rows.iter().filter(|r| r.monitor == m.index).collect();
         let mut gpu: Vec<f64> = rs.iter().filter_map(|r| r.gpu_us).collect();
         gpu.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        let at = |p: f64| gpu.get(((gpu.len().max(1) - 1) as f64 * p) as usize).copied().unwrap_or(0.0) / 1000.0;
+        let at = |p: f64| {
+            gpu.get(((gpu.len().max(1) - 1) as f64 * p) as usize)
+                .copied()
+                .unwrap_or(0.0)
+                / 1000.0
+        };
         let s = MonitorSummary {
             monitor: m.index,
             device: m.device.clone(),
             frames: rs.len(),
-            missed_frames: rs.iter().skip(2).map(|r| r.accumulated.saturating_sub(1) as u64).sum(),
+            missed_frames: rs
+                .iter()
+                .skip(2)
+                .map(|r| r.accumulated.saturating_sub(1) as u64)
+                .sum(),
             pixels_checked: rs.iter().map(|r| r.agg.checked as u64).sum(),
             pixels_masked: rs.iter().map(|r| r.agg.masked as u64).sum(),
             pixels_border_zone: rs.iter().map(|r| r.agg.border_zone as u64).sum(),
@@ -1157,16 +1990,27 @@ pub fn run(o: Options) -> std::io::Result<()> {
             reasons.push(format!("{}: no frames captured", m.device));
         }
         if s.missed_frames > 0 {
-            reasons.push(format!("{}: {} compositions not captured", m.device, s.missed_frames));
+            reasons.push(format!(
+                "{}: {} compositions not captured",
+                m.device, s.missed_frames
+            ));
         }
         if let Some(e) = &s.error {
             reasons.push(format!("capture error {e}"));
         }
         monitors.push(s);
     }
-    let failing = findings.iter().any(|f| f.kind != "missed_frame" && !NOT_PLANOR.contains(&f.kind));
+    let failing = findings
+        .iter()
+        .any(|f| f.kind != "missed_frame" && !NOT_PLANOR.contains(&f.kind));
     let blocking = reasons.iter().any(|r| !r.starts_with("no --planor"));
-    let verdict = if failing { "fail" } else if blocking { "unverified" } else { "pass" };
+    let verdict = if failing {
+        "fail"
+    } else if blocking {
+        "unverified"
+    } else {
+        "pass"
+    };
     let report = Report {
         verdict,
         reasons,
@@ -1183,7 +2027,10 @@ pub fn run(o: Options) -> std::io::Result<()> {
             .map(|w| serde_json::json!({"id": w.id, "hwnd": w.hwnd.load(Ordering::Relaxed), "presents": w.presents.load(Ordering::Relaxed)}))
             .collect(),
     };
-    std::fs::write(o.out.join("verify.json"), serde_json::to_string_pretty(&report)?)?;
+    std::fs::write(
+        o.out.join("verify.json"),
+        serde_json::to_string_pretty(&report)?,
+    )?;
     let mut lines = String::new();
     for r in &rows {
         lines.push_str(&serde_json::to_string(r)?);
@@ -1199,7 +2046,11 @@ pub fn run(o: Options) -> std::io::Result<()> {
         report.plan_events,
         report.plan_frames,
         report.findings_by_kind,
-        if report.reasons.is_empty() { String::new() } else { format!(" · {}", report.reasons.join("; ")) }
+        if report.reasons.is_empty() {
+            String::new()
+        } else {
+            format!(" · {}", report.reasons.join("; "))
+        }
     );
     Ok(())
 }
@@ -1230,7 +2081,14 @@ mod tests {
     }
 
     fn p_for(wins: &[(u32, [i32; 4])]) -> Params {
-        let mut p = Params { rot: 1, nw: W, nh: H, wall: WALLPAPER[0] as u32 | (WALLPAPER[1] as u32) << 8 | (WALLPAPER[2] as u32) << 16, ring: [0, 0, 0, 0], ..Default::default() };
+        let mut p = Params {
+            rot: 1,
+            nw: W,
+            nh: H,
+            wall: WALLPAPER[0] as u32 | (WALLPAPER[1] as u32) << 8 | (WALLPAPER[2] as u32) << 16,
+            ring: [0, 0, 0, 0],
+            ..Default::default()
+        };
         for &(id, r) in wins {
             p.openmask |= 1 << id;
             p.wr[id as usize] = r;
@@ -1248,12 +2106,22 @@ mod tests {
         let mut c = classifier();
         let r1 = [10, 20, 150, 180];
         let r2 = [170, 20, 300, 180];
-        let a = c.classify_image(&p_for(&[(1, r1), (2, r2)]), &image(&[(1, r1, 41), (2, r2, 41)]), W, H).unwrap();
+        let a = c
+            .classify_image(
+                &p_for(&[(1, r1), (2, r2)]),
+                &image(&[(1, r1, 41), (2, r2, 41)]),
+                W,
+                H,
+            )
+            .unwrap();
         assert_eq!(a.unexpected, 0);
         assert_eq!(a.checked, W * H);
         // The 2 px just outside each window is border zone even with a zero ring (anti-aliased border edge).
         assert_eq!(a.wallpaper + a.border_zone, W * H - 140 * 160 - 130 * 160);
-        assert_eq!(a.border_zone, (144 * 164 - 140 * 160) + (134 * 164 - 130 * 160));
+        assert_eq!(
+            a.border_zone,
+            (144 * 164 - 140 * 160) + (134 * 164 - 130 * 160)
+        );
         assert_eq!(a.windows.len(), 2);
         for w in &a.windows {
             assert_eq!(w.mismatched, 0, "{w:?}");
@@ -1267,7 +2135,9 @@ mod tests {
         let mut c = classifier();
         let os = [10, 20, 150, 180];
         let shown = [13, 20, 153, 180]; // drawn 3 px right of its OS rect
-        let a = c.classify_image(&p_for(&[(1, os)]), &image(&[(1, shown, 5)]), W, H).unwrap();
+        let a = c
+            .classify_image(&p_for(&[(1, os)]), &image(&[(1, shown, 5)]), W, H)
+            .unwrap();
         let w = &a.windows[0];
         assert!(w.mismatched > 0);
         assert_eq!(w.mismatch_origin, Some([13, 13, 20, 20]));
@@ -1295,7 +2165,10 @@ mod tests {
         let w = &a.windows[0];
         assert!(w.mismatched > 0);
         assert_eq!(w.mismatch_origin, Some([7, 7, 20, 20]));
-        assert!(shown_origin(w, os).is_some(), "the stale half alone implies one origin: {w:?}");
+        assert!(
+            shown_origin(w, os).is_some(),
+            "the stale half alone implies one origin: {w:?}"
+        );
     }
 
     #[test]
@@ -1330,7 +2203,14 @@ mod tests {
         let mut c = classifier();
         let os = [10, 20, 150, 180];
         // Window 3 is painted but not open (a ghost of a closed window): its pixels are unexpected.
-        let a = c.classify_image(&p_for(&[(1, os)]), &image(&[(1, os, 1), (3, [200, 20, 260, 80], 1)]), W, H).unwrap();
+        let a = c
+            .classify_image(
+                &p_for(&[(1, os)]),
+                &image(&[(1, os, 1), (3, [200, 20, 260, 80], 1)]),
+                W,
+                H,
+            )
+            .unwrap();
         assert_eq!(a.unexpected, 60 * 60);
         let mut p = p_for(&[(1, os)]);
         p.ring = [4, 12, 0, 0];
@@ -1365,6 +2245,144 @@ mod tests {
         assert_eq!(a.windows[0].bbox, Some(os));
     }
 
+    /// Paint window `id`'s content as a stand-in: screen rect `r`, content origin `o` (window pixel (0, 0) lands at
+    /// `o`), counter `c` (the stand-in shows the counter column where it falls inside `r`).
+    fn paint_stand_in(img: &mut [u8], id: u32, r: [i32; 4], o: [i32; 2], c: u32) {
+        for y in r[1].max(0)..r[3].min(H as i32) {
+            for x in r[0].max(0)..r[2].min(W as i32) {
+                let e = pattern::expected(id, x - o[0], y - o[1], c);
+                let i = ((y as u32 * W + x as u32) * 4) as usize;
+                img[i..i + 4].copy_from_slice(&[e[2], e[1], e[0], 255]);
+            }
+        }
+    }
+
+    fn with_proxies(mut p: Params, cands: &[PlanFrame], ids: &[(isize, u32)]) -> Params {
+        let id_of: BTreeMap<isize, u32> = ids.iter().copied().collect();
+        assert!(fill_proxies(&mut p, cands, &id_of));
+        p
+    }
+
+    fn frame(flushed: i64, proxies: &[(isize, [i32; 4], [i32; 2])]) -> PlanFrame {
+        PlanFrame {
+            flushed,
+            proxies: proxies.to_vec(),
+        }
+    }
+
+    #[test]
+    fn gpu_stand_in_where_drawn_is_exact_and_drift_or_holes_are_caught() {
+        let mut c = classifier();
+        // The window itself is parked off screen (OS rect outside the image); Planor drew a stand-in at x 40..160
+        // showing the window's columns 30.. (content origin x = 10).
+        let os = [3584, 1712, 3584 + 200, 1712 + 160];
+        let rect = [40, 20, 160, 180];
+        let origin = [10, 20];
+        let base = p_for(&[(1, os)]);
+        let mut img = image(&[]);
+        paint_stand_in(&mut img, 1, rect, origin, 7);
+        let p = with_proxies(base, &[frame(0, &[(77, rect, origin)])], &[(77, 1)]);
+        let a = c.classify_image(&p, &img, W, H).unwrap();
+        let w = &a.windows[0];
+        assert_eq!((a.unexpected, a.hidden), (0, 0), "{a:?}");
+        assert_eq!(w.proxy_mismatched, 0, "{w:?}");
+        assert_eq!(w.proxy_slot_hits[0], w.proxy_pixels);
+        assert_eq!(w.mismatched, 0);
+        assert!(
+            w.counter.is_none(),
+            "the counter column is outside this stand-in's source span"
+        );
+
+        // Drawn 3 px left of where Planor says: every stand-in pixel is misplaced.
+        let mut drift = image(&[]);
+        paint_stand_in(&mut drift, 1, rect, [origin[0] - 3, origin[1]], 7);
+        let a = c.classify_image(&p, &drift, W, H).unwrap();
+        assert!(a.windows[0].proxy_mismatched > 0);
+        let f = judge(
+            &[FrameRow {
+                plan_frames: 1,
+                agg: a,
+                ..Default::default()
+            }],
+            &Plan::default(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            16_667,
+        );
+        assert!(f.iter().any(|x| x.kind == "stand_in_misplaced"), "{f:?}");
+
+        // A 20 px wallpaper strip inside the stand-in: a hole.
+        let mut holed = img.clone();
+        for y in 50..60u32 {
+            for x in 60..62u32 {
+                let i = ((y * W + x) * 4) as usize;
+                holed[i..i + 4].copy_from_slice(&[WALLPAPER[2], WALLPAPER[1], WALLPAPER[0], 255]);
+            }
+        }
+        let a = c.classify_image(&p, &holed, W, H).unwrap();
+        assert_eq!(a.hidden, 20);
+    }
+
+    #[test]
+    fn gpu_stand_in_between_two_candidate_frames() {
+        let mut c = classifier();
+        let os = [3584, 1712, 3784, 1872];
+        // Two candidate frames: the stand-in at x 40 (settled) or x 60 (flushed since). Either alone passes; a frame
+        // whose top half shows one and bottom half the other is torn.
+        let (r0, o0) = ([40, 20, 160, 180], [10, 20]);
+        let (r1, o1) = ([60, 20, 180, 180], [30, 20]);
+        let cands = [frame(0, &[(77, r0, o0)]), frame(10, &[(77, r1, o1)])];
+        let p = with_proxies(p_for(&[(1, os)]), &cands, &[(77, 1)]);
+        for (r, o, slot) in [(r0, o0, 0), (r1, o1, 1)] {
+            let mut img = image(&[]);
+            paint_stand_in(&mut img, 1, r, o, 3);
+            let a = c.classify_image(&p, &img, W, H).unwrap();
+            let w = &a.windows[0];
+            assert_eq!(w.proxy_mismatched, 0, "{w:?}");
+            assert_eq!(w.proxy_slot_hits[slot], w.proxy_pixels, "{w:?}");
+        }
+        let mut torn = image(&[]);
+        paint_stand_in(&mut torn, 1, [40, 20, 160, 100], o0, 3);
+        paint_stand_in(&mut torn, 1, [60, 100, 180, 180], o1, 3);
+        let a = c.classify_image(&p, &torn, W, H).unwrap();
+        let f = judge(
+            &[FrameRow {
+                plan_frames: 2,
+                agg: a,
+                ..Default::default()
+            }],
+            &Plan::default(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            16_667,
+        );
+        let kinds: Vec<_> = f.iter().map(|x| x.kind).collect();
+        assert!(
+            kinds.contains(&"stand_in_torn") || kinds.contains(&"stand_in_misplaced"),
+            "{f:?}"
+        );
+    }
+
+    #[test]
+    fn candidate_frames_are_the_settled_one_and_newer() {
+        let fr: Vec<PlanFrame> = [0, 16_000, 30_000, 40_000, 50_000]
+            .iter()
+            .map(|&t| frame(t, &[]))
+            .collect();
+        let at = |present| {
+            candidates_in(&fr, present, 16_667)
+                .iter()
+                .map(|f| f.flushed)
+                .collect::<Vec<_>>()
+        };
+        // Settled: the newest flushed by present - 16_667; then all flushed up to present + 16_667 (newest 3 kept).
+        assert_eq!(at(45_000), vec![30_000, 40_000, 50_000]);
+        assert_eq!(at(70_000), vec![50_000]);
+        assert_eq!(at(20_000), vec![0, 16_000, 30_000]);
+        assert_eq!(at(-10_000), vec![0]);
+        assert!(at(-20_000).is_empty());
+    }
+
     #[test]
     fn decode_round_trip_and_nearest_mod() {
         assert_eq!(nearest_mod(5, 1030), 1029);
@@ -1373,13 +2391,42 @@ mod tests {
     }
 
     fn row(seq: u64, present: i64, os: [i32; 4], w: WindowAgg) -> FrameRow {
-        FrameRow { monitor: 0, seq, present_us: present, accumulated: 1, rects: vec![(1, os)], agg: FrameAgg { windows: vec![w], ..Default::default() }, ..Default::default() }
+        FrameRow {
+            monitor: 0,
+            seq,
+            present_us: present,
+            accumulated: 1,
+            rects: vec![(1, os)],
+            agg: FrameAgg {
+                windows: vec![w],
+                ..Default::default()
+            },
+            ..Default::default()
+        }
     }
     fn agg(counter: u32, origin: Option<[u32; 4]>, bbox: [i32; 4]) -> WindowAgg {
-        WindowAgg { id: 1, pixels: 100, mismatched: if origin.is_some() { 90 } else { 0 }, mismatch_origin: origin, bbox: Some(bbox), counter_pixels: 10, counter: Some([counter, counter]) }
+        WindowAgg {
+            id: 1,
+            pixels: 100,
+            mismatched: if origin.is_some() { 90 } else { 0 },
+            mismatch_origin: origin,
+            bbox: Some(bbox),
+            counter_pixels: 10,
+            counter: Some([counter, counter]),
+            ..Default::default()
+        }
     }
     fn plan_at(rect: [i32; 4]) -> Plan {
-        Plan { events: vec![PlanEvent { t: 0, hwnd: 77, rect, source: "expect", animate_ms: 0 }], ..Default::default() }
+        Plan {
+            events: vec![PlanEvent {
+                t: 0,
+                hwnd: 77,
+                rect,
+                source: "expect",
+                animate_ms: 0,
+            }],
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -1387,35 +2434,78 @@ mod tests {
         let os = [-1440, 100, -240, 1000];
         let plan = plan_at([-1440, 100, 1200, 900]);
         let ids = BTreeMap::from([(1, 77)]);
-        let ok: Vec<FrameRow> = (0..4).map(|i| row(i, 50_000 + i as i64 * 16_667, os, agg(10 + i as u32, None, os))).collect();
+        let ok: Vec<FrameRow> = (0..4)
+            .map(|i| {
+                row(
+                    i,
+                    50_000 + i as i64 * 16_667,
+                    os,
+                    agg(10 + i as u32, None, os),
+                )
+            })
+            .collect();
         assert!(judge(&ok, &plan, &ids, &BTreeMap::new(), 16_667).is_empty());
         let mut bad = ok.clone();
         let shifted = (os[0] + 3).rem_euclid(1024) as u32;
-        bad[2].agg.windows[0] = agg(12, Some([shifted, shifted, 100, 100]), [os[0] + 3, os[1], os[2] + 3, os[3]]);
+        bad[2].agg.windows[0] = agg(
+            12,
+            Some([shifted, shifted, 100, 100]),
+            [os[0] + 3, os[1], os[2] + 3, os[3]],
+        );
         let f = judge(&bad, &plan, &ids, &BTreeMap::new(), 16_667);
-        assert_eq!(f.iter().filter(|x| x.kind == "off_plan").count(), 1, "{f:?}");
+        assert_eq!(
+            f.iter().filter(|x| x.kind == "off_plan").count(),
+            1,
+            "{f:?}"
+        );
     }
 
     #[test]
     fn judge_attributes_skips() {
         let os = [0, 0, 100, 100];
         let ids = BTreeMap::from([(1, 77)]);
-        let mut rows: Vec<FrameRow> = (0..4).map(|i| row(i, i as i64 * 16_667, os, agg(10 + i as u32, None, os))).collect();
+        let mut rows: Vec<FrameRow> = (0..4)
+            .map(|i| row(i, i as i64 * 16_667, os, agg(10 + i as u32, None, os)))
+            .collect();
         rows[3].agg.windows[0].counter = Some([14, 14]); // 12 -> 14: counter 13 never shown
         // Presents of counters 13 and 14 2 ms apart: the window superseded its own frame.
         let mut times: Vec<i64> = (0..20).map(|c| c * 16_667).collect();
         times[13] = times[12] + 2_000;
-        let f = judge(&rows, &Plan::default(), &ids, &BTreeMap::from([(1, times.clone())]), 16_667);
-        assert_eq!(f.iter().map(|x| x.kind).collect::<Vec<_>>(), vec!["test_window_skip"]);
+        let f = judge(
+            &rows,
+            &Plan::default(),
+            &ids,
+            &BTreeMap::from([(1, times.clone())]),
+            16_667,
+        );
+        assert_eq!(
+            f.iter().map(|x| x.kind).collect::<Vec<_>>(),
+            vec!["test_window_skip"]
+        );
         let even: Vec<i64> = (0..20).map(|c| c * 16_667).collect();
-        let f = judge(&rows, &Plan::default(), &ids, &BTreeMap::from([(1, even)]), 16_667);
-        assert_eq!(f.iter().map(|x| x.kind).collect::<Vec<_>>(), vec!["content_skipped"]);
+        let f = judge(
+            &rows,
+            &Plan::default(),
+            &ids,
+            &BTreeMap::from([(1, even)]),
+            16_667,
+        );
+        assert_eq!(
+            f.iter().map(|x| x.kind).collect::<Vec<_>>(),
+            vec!["content_skipped"]
+        );
     }
 
     #[test]
     fn expect_lines_parse() {
         let l = "EXPECT id=8523068 rect=-1440,-1859,1440,2512 monitor=\\\\?\\DISPLAY#x kind=tile hidden=0 animate_ms=180";
-        assert_eq!(parse_expect(l), Some((8523068, [-1440, -1859, 1440, 2512], 180)));
-        assert_eq!(parse_expect("EXPECT id=1 rect=0,0,1,1 monitor=m kind=parked hidden=0 animate_ms=0"), None);
+        assert_eq!(
+            parse_expect(l),
+            Some((8523068, [-1440, -1859, 1440, 2512], 180))
+        );
+        assert_eq!(
+            parse_expect("EXPECT id=1 rect=0,0,1,1 monitor=m kind=parked hidden=0 animate_ms=0"),
+            None
+        );
     }
 }
