@@ -3,6 +3,7 @@ mod config_watch;
 mod cue;
 mod daemon;
 mod diag;
+mod fault;
 mod gpu;
 mod guide;
 mod input;

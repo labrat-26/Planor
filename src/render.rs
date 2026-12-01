@@ -1855,7 +1855,12 @@ pub(crate) fn partition_landing_placements(
 /// compose them). Without it a scroll's landing frame dropped the stand-ins before the moved windows were on screen:
 /// one composition showed only wallpaper and the borders (#121).
 pub(crate) fn handoff_action(action: &str) -> bool {
-    matches!(action, "open_close" | "scroll")
+    match action {
+        "open_close" => true,
+        // Injected fault `drop_handoff` (test mode only) restores the #121 bug.
+        "scroll" => !crate::fault::is(crate::fault::Fault::DropHandoff),
+        _ => false,
+    }
 }
 
 pub(crate) fn open_landing_items(
@@ -3135,7 +3140,17 @@ impl RenderState {
                                     open_handoff,
                                     thumb_ok,
                                 ) {
-                                    scratch.backing.push((dst_r, src_r, bitmap.clone()));
+                                    // Injected fault `proxy_offset` (test mode only): draw 3 px right of the record.
+                                    let drawn =
+                                        if crate::fault::is(crate::fault::Fault::ProxyOffset) {
+                                            Rect {
+                                                x: dst_r.x + 3,
+                                                ..dst_r
+                                            }
+                                        } else {
+                                            dst_r
+                                        };
+                                    scratch.backing.push((drawn, src_r, bitmap.clone()));
                                     if crate::obs::active() {
                                         let d = Rect {
                                             x: dst_r.x + host.b.x,
@@ -4119,6 +4134,10 @@ pub fn start() -> crossbeam_channel::Sender<Message> {
                 state.refresh_checked = Instant::now();
                 state.live_refresh_us =
                     planor::pacing::effective_refresh_us(win32::dwm_refresh_period_us(), None);
+            }
+            // Injected fault `stall` (test mode only): every 30th animation frame is 40 ms late.
+            if crate::fault::is(crate::fault::Fault::Stall) && crate::obs::frame_id() % 30 == 29 {
+                std::thread::sleep(Duration::from_millis(40));
             }
             let time = Instant::now();
             crate::obs::next_frame();

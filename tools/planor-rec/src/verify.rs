@@ -33,7 +33,10 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows::core::{Interface, PCSTR, s};
 
 pub const WALLPAPER: [u8; 3] = [0, 0, 90];
-const GEN: usize = 10;
+/// Planor's default border colours (focused, stacked, pinned) as RGB: none may appear on the taskbar.
+pub const BORDER_COLOURS: [[u8; 3]; 3] =
+    [[0x3B, 0x82, 0xF6], [0xA8, 0x55, 0xF7], [0xF5, 0x9E, 0x0B]];
+const GEN: usize = 11;
 const STRIDE: usize = 21;
 /// Most stand-ins (one per window per candidate Planor frame) the shader takes per captured frame.
 const MAX_PROXIES: usize = 24;
@@ -54,11 +57,12 @@ cbuffer P : register(b0) {
   int4 ring;
   int4 pc[24];
   int4 po[24];
-  uint npx; uint slotmask; uint pad0; uint pad1;
+  uint npx; uint slotmask; uint ncue; uint pad1;
+  uint4 cue;
 };
 Texture2D<float4> F : register(t0);
 RWByteAddressBuffer O : register(u0);
-#define GEN 10
+#define GEN 11
 #define STRIDE 21
 #define SLOTS (GEN + 8 * STRIDE)
 #define BIAS 16384
@@ -107,7 +111,7 @@ void flushw(uint w, Acc a) {
 void main(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
   for (uint i = gi; i < SLOTS; i += 64) g[i] = 0;
   GroupMemoryBarrierWithGroupSync();
-  uint nchk = 0, nmask = 0, nbord = 0, nwall = 0, nun = 0, nhid = 0;
+  uint nchk = 0, nmask = 0, nbord = 0, nwall = 0, nun = 0, nhid = 0, ntb = 0;
   uint4 ub = uint4(0xFFFFFFFF, 0xFFFFFFFF, 0, 0);
   uint cw = 99;
   Acc a = fresh();
@@ -128,8 +132,19 @@ void main(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     int2 s2 = tomon(nx, ny);
     int sx = s2.x, sy = s2.y;
     bool masked = inr(sx, sy, cur);
-    for (uint t = 0; t < ntask; t++) masked = masked || inr(sx, sy, task[t]);
-    if (masked) { nmask++; continue; }
+    bool ontask = false;
+    for (uint t = 0; t < ntask; t++) ontask = ontask || inr(sx, sy, task[t]);
+    masked = masked || ontask;
+    if (masked) {
+      nmask++;
+      // The taskbar is masked, but a Planor border or cue colour on it is still a finding.
+      if (ontask && !inr(sx, sy, cur)) {
+        uint3 tc = uint3(round(saturate(F.Load(int3(nx, ny, 0)).rgb) * 255.0));
+        uint tv = tc.r | (tc.g << 8) | (tc.b << 16);
+        for (uint u = 0; u < ncue; u++) if (tv == cue[u]) ntb++;
+      }
+      continue;
+    }
     nchk++;
     bool border = false;
     for (uint w = 1; w <= 6 && !border; w++) {
@@ -209,7 +224,7 @@ void main(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     }
   }
   if (cw != 99) flushw(cw, a);
-  gadd(0, nchk); gadd(1, nmask); gadd(2, nbord); gadd(3, nwall); gadd(9, nhid);
+  gadd(0, nchk); gadd(1, nmask); gadd(2, nbord); gadd(3, nwall); gadd(9, nhid); gadd(10, ntb);
   if (nun > 0) { gadd(4, nun); gmin(5, ub.x); gmin(6, ub.y); gmax(7, ub.z); gmax(8, ub.w); }
   GroupMemoryBarrierWithGroupSync();
   for (uint j = gi; j < SLOTS; j += 64) {
@@ -217,7 +232,7 @@ void main(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (v == 0) continue;
     uint o;
     uint s = j < GEN ? j : (j - GEN) % STRIDE;
-    bool isadd = j < GEN ? (j <= 4 || j == 9) : (s <= 1 || s == 10 || (s >= 13 && s <= 17) || s == 20);
+    bool isadd = j < GEN ? (j <= 4 || j >= 9) : (s <= 1 || s == 10 || (s >= 13 && s <= 17) || s == 20);
     if (isadd) O.InterlockedAdd(j * 4, v, o); else O.InterlockedMax(j * 4, v, o);
   }
 }
@@ -245,7 +260,10 @@ struct Params {
     npx: u32,
     /// Bit k set: candidate slot k exists (a Planor frame that may be on screen).
     slotmask: u32,
-    pad: [u32; 2],
+    ncue: u32,
+    pad: u32,
+    /// Planor border/cue colours (0x00BBGGRR as read from the frame), searched for on the masked taskbar.
+    cue: [u32; 4],
 }
 
 /// Per-window aggregate of one captured frame.
@@ -284,6 +302,8 @@ pub struct FrameAgg {
     /// Wallpaper pixels where a window must show: inside an open window's OS rect, or inside its stand-in in every
     /// candidate frame (a hole in the picture).
     pub hidden: u32,
+    /// Planor border/cue-coloured pixels on the (masked) taskbar.
+    pub border_on_taskbar: u32,
     pub windows: Vec<WindowAgg>,
 }
 
@@ -333,6 +353,7 @@ pub fn decode_slots(s: &[u32; SLOTS]) -> FrameAgg {
         unexpected: s[4],
         unexpected_box: bx(5),
         hidden: s[9],
+        border_on_taskbar: s[10],
         windows,
     }
 }
@@ -413,6 +434,63 @@ fn d3d() -> windows::core::Result<(ID3D11Device, ID3D11DeviceContext)> {
         Ok((d.unwrap(), c.unwrap()))
     }
 }
+
+/// Injected fault bar: a topmost focus-blue strip shown 500 ms every 2 s at `bar` (x, y, w, h).
+fn run_fault_bar(bar: [i32; 4], stop: Arc<AtomicBool>) {
+    use windows_sys::Win32::Graphics::Gdi::CreateSolidBrush;
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    capture::dpi_aware();
+    unsafe {
+        let hinst = GetModuleHandleW(std::ptr::null());
+        let class: Vec<u16> = format!("PlanorSentinelVerifyFault_p{}", std::process::id())
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let [r, g, b] = BORDER_COLOURS[0];
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(DefWindowProcW),
+            hInstance: hinst,
+            hbrBackground: CreateSolidBrush(r as u32 | (g as u32) << 8 | (b as u32) << 16),
+            lpszClassName: class.as_ptr(),
+            ..std::mem::zeroed()
+        };
+        RegisterClassW(&wc);
+        let h = CreateWindowExW(
+            WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            class.as_ptr(),
+            class.as_ptr(),
+            WS_POPUP,
+            bar[0],
+            bar[1],
+            bar[2],
+            bar[3],
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            hinst,
+            std::ptr::null(),
+        );
+        let mut msg: MSG = std::mem::zeroed();
+        let t0 = Instant::now();
+        let mut shown = false;
+        while !stop.load(Ordering::Relaxed) {
+            while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                DispatchMessageW(&msg);
+            }
+            let phase = t0.elapsed().as_millis() % 2000;
+            let want = (1000..1500).contains(&phase);
+            if want != shown {
+                ShowWindow(h, if want { SW_SHOWNOACTIVATE } else { SW_HIDE });
+                shown = want;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        DestroyWindow(h);
+    }
+}
+
+/// Verifier-side injected fault `skip_step` (set by `--inject skip_step`).
+static SKIP_STEP: AtomicBool = AtomicBool::new(false);
 
 fn run_pattern_window(
     w: Arc<PatternWindow>,
@@ -538,6 +616,12 @@ fn run_pattern_window(
             }
             let sc = sc.as_ref().unwrap();
             counter = counter.wrapping_add(1);
+            // Injected fault `skip_step`: every window skips one counter value every 120 presents (a lost step).
+            if SKIP_STEP.load(Ordering::Relaxed) && counter % 120 == 0 {
+                counter = counter.wrapping_add(1);
+                // The skipped value was never presented: a sentinel time far in the past (never "superseded").
+                w.present_times.lock().unwrap().push(i64::MIN / 4);
+            }
             pattern::fill_counter_bgra(w.id, size.1, counter, &mut col);
             let bb: ID3D11Texture2D = sc.GetBuffer(0)?;
             ctx.CopyResource(&bb, pat.as_ref().unwrap());
@@ -589,7 +673,7 @@ fn run_pattern_window(
 /// `Z_OK` says the order was found correct on the last check; capture starts only once it is. `Z_BROKEN` holds the
 /// QPC µs (found, fixed) of every check that found a foreign window above the backdrop.
 static Z_OK: AtomicBool = AtomicBool::new(false);
-static Z_BROKEN: Mutex<Vec<(i64, i64)>> = Mutex::new(Vec::new());
+static Z_BROKEN: Mutex<Vec<(i64, [i32; 4])>> = Mutex::new(Vec::new());
 /// Class and rect of the foreign windows found above the backdrop (first 20), for the report.
 static Z_WHO: Mutex<Vec<String>> = Mutex::new(Vec::new());
 fn keep_below_patterns(
@@ -647,13 +731,26 @@ fn keep_below_patterns(
                 );
                 if cloaked == 0 {
                     misplaced = true; // a foreign window above the backdrop
+                    // Visible bounds (DWMWA_EXTENDED_FRAME_BOUNDS): GetWindowRect includes the invisible resize border,
+                    // which reaches ~7 px into a neighbouring monitor.
+                    let mut r: windows_sys::Win32::Foundation::RECT = std::mem::zeroed();
+                    if windows_sys::Win32::Graphics::Dwm::DwmGetWindowAttribute(
+                        h,
+                        9,
+                        &mut r as *mut _ as _,
+                        std::mem::size_of::<windows_sys::Win32::Foundation::RECT>() as u32,
+                    ) != 0
+                    {
+                        GetWindowRect(h, &mut r);
+                    }
+                    if let Ok(mut b) = Z_BROKEN.lock() {
+                        b.push((util::qpc_us(), [r.left, r.top, r.right, r.bottom]));
+                    }
                     if let Ok(mut s) = Z_WHO.lock()
                         && s.len() < 20
                     {
                         let mut c = [0u16; 128];
                         let n = GetClassNameW(h, c.as_mut_ptr(), 128).max(0) as usize;
-                        let mut r = std::mem::zeroed();
-                        GetWindowRect(h, &mut r);
                         s.push(format!(
                             "{} [{},{},{},{}]",
                             String::from_utf16_lossy(&c[..n]),
@@ -672,8 +769,6 @@ fn keep_below_patterns(
         }
         if misplaced {
             // Raise the pattern windows (keeping their order) above every normal window, without activating them.
-            let now = util::qpc_us();
-            Z_BROKEN.lock().unwrap().push((now, now));
             let mut after = HWND_TOP;
             for &id in &ids {
                 SetWindowPos(
@@ -817,6 +912,8 @@ pub struct Shared {
     pub plan: Option<Arc<LivePlan>>,
     /// Pattern window hwnd -> id.
     pub id_of: BTreeMap<isize, u32>,
+    /// Planor border colours as 0x00BBGGRR.
+    pub cue: Vec<u32>,
 }
 
 fn cursor_pos() -> [i32; 2] {
@@ -859,6 +956,14 @@ fn params(
         wall: WALLPAPER[0] as u32 | (WALLPAPER[1] as u32) << 8 | (WALLPAPER[2] as u32) << 16,
         cur: cur.unwrap_or([0; 4]),
         ring: [sh.border_px + 2, sh.radius_px + sh.border_px + 2, 0, 0],
+        ncue: sh.cue.len().min(4) as u32,
+        cue: {
+            let mut c = [0u32; 4];
+            for (i, v) in sh.cue.iter().take(4).enumerate() {
+                c[i] = *v;
+            }
+            c
+        },
         ..Default::default()
     };
     if !sh.include_taskbar {
@@ -1589,6 +1694,8 @@ pub struct PlanEvent {
 pub struct Plan {
     pub events: Vec<PlanEvent>,
     pub frames: usize,
+    /// Planor's JANK marks (an animation frame more than 1.5 refresh periods late): (t, detail).
+    pub janks: Vec<(i64, String)>,
     pub footer: Option<serde_json::Value>,
 }
 
@@ -1661,6 +1768,12 @@ pub fn read_plan(path: &Path) -> Plan {
                     });
                 }
             }
+            Some("mark") if v["name"].as_str() == Some("JANK") => {
+                plan.janks.push((
+                    v["t"].as_i64().unwrap_or(0),
+                    v["detail"].as_str().unwrap_or("").to_string(),
+                ));
+            }
             Some("obs.end") => plan.footer = Some(v),
             _ => {}
         }
@@ -1679,6 +1792,9 @@ pub struct Finding {
     pub present_us: i64,
     pub window: Option<u32>,
     pub detail: String,
+    /// Screen-space box the finding is about `[x0, y0, x1, y1)` when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub area: Option<[i32; 4]>,
 }
 
 /// Where a window is actually shown in a frame: its OS rect when every pattern pixel agrees with it, else the one
@@ -1722,6 +1838,7 @@ pub fn judge(
                     present_us: r.present_us,
                     window,
                     detail,
+                    area: None,
                 })
             };
             if i >= 2 && r.accumulated > 1 {
@@ -1739,6 +1856,16 @@ pub fn judge(
                     "unexpected_pixels",
                     None,
                     format!("{} px, bbox {:?}", r.agg.unexpected, r.agg.unexpected_box),
+                );
+            }
+            if r.agg.border_on_taskbar > 0 {
+                push(
+                    "border_on_taskbar",
+                    None,
+                    format!(
+                        "{} Planor border-coloured px on the taskbar",
+                        r.agg.border_on_taskbar
+                    ),
                 );
             }
             if r.agg.hidden > 0 {
@@ -1782,7 +1909,7 @@ pub fn judge(
                                 w.proxy_mismatched, pattern_px, w.proxy_slot_hits, r.plan_frames
                             ),
                         );
-                    } else if !w.proxy_slot_hits.iter().any(|&h| h == pattern_px) {
+                    } else if !w.proxy_slot_hits.contains(&pattern_px) {
                         // Every pixel matches some candidate, but no single candidate frame explains all of them.
                         push(
                             "stand_in_torn",
@@ -1924,6 +2051,9 @@ pub struct Options {
     pub radius_px: i32,
     pub include_pointer: bool,
     pub include_taskbar: bool,
+    /// Verifier-side fault to inject: `stray_border` (a focus-blue bar on another monitor), `taskbar_border`
+    /// (a focus-blue bar over the taskbar), `skip_step` (pattern window 1 skips one counter value every 2 s).
+    pub inject: Option<String>,
 }
 
 fn planor_cmd(exe: &Path, args: &[&str]) -> Result<String, String> {
@@ -2045,6 +2175,10 @@ pub fn run(o: Options) -> std::io::Result<()> {
         include_taskbar: o.include_taskbar,
         plan: plan_live.clone(),
         id_of,
+        cue: BORDER_COLOURS
+            .iter()
+            .map(|&[r, g, b]| r as u32 | (g as u32) << 8 | (b as u32) << 16)
+            .collect(),
     });
     let rows = Arc::new(Mutex::new(Vec::new()));
     let start = Arc::new(Barrier::new(mons.len() + 1));
@@ -2061,12 +2195,35 @@ pub fn run(o: Options) -> std::io::Result<()> {
             monitor_thread(info, sh2, secs, st, rw)
         }));
     }
+    let injector = match o.inject.as_deref() {
+        None => None,
+        Some("skip_step") => {
+            SKIP_STEP.store(true, Ordering::Relaxed);
+            None
+        }
+        Some(k @ ("stray_border" | "taskbar_border")) => {
+            // A focus-blue bar: on another monitor than the tiles, or over the primary taskbar.
+            let bar = if k == "stray_border" {
+                let m = mons.iter().find(|m| !m.primary).unwrap_or(&mons[0]).work;
+                [m.x + 100, m.y + 100, 400, 2]
+            } else {
+                let t = sh.taskbars.first().copied().unwrap_or(primary);
+                [t.x + 200, t.y + t.h / 2, 300, 2]
+            };
+            let s = stop.clone();
+            Some(std::thread::spawn(move || run_fault_bar(bar, s)))
+        }
+        Some(k) => {
+            reasons.push(format!("unknown --inject {k}"));
+            None
+        }
+    };
     let driver = (o.drive && o.planor.is_some()).then(|| {
         let (exe, s) = (o.planor.clone().unwrap(), stop.clone());
         std::thread::spawn(move || {
             let mut i = 0u32;
             while !s.load(Ordering::Relaxed) {
-                let key = if (i / 3) % 2 == 0 {
+                let key = if (i / 3).is_multiple_of(2) {
                     "focus_right"
                 } else {
                     "focus_left"
@@ -2111,6 +2268,9 @@ pub fn run(o: Options) -> std::io::Result<()> {
     if let Some(t) = tailer {
         let _ = t.join();
     }
+    if let Some(t) = injector {
+        let _ = t.join();
+    }
 
     let rows = std::mem::take(&mut *rows.lock().unwrap());
     let plan = read_plan(&o.out.join("obs.jsonl"));
@@ -2135,6 +2295,40 @@ pub fn run(o: Options) -> std::io::Result<()> {
         .collect();
     let period_us = (1e6 / 60.0) as i64;
     let mut findings = judge(&rows, &plan, &hwnd_of, &presents, period_us);
+    // A render frame Planor itself measured as late (JANK: > 1.5 refresh periods between animation frames) is a visible
+    // stall of the animation even when every frame that did reach the screen was exact.
+    for (t, detail) in &plan.janks {
+        findings.push(Finding {
+            kind: "render_stall",
+            monitor: 0,
+            seq: 0,
+            present_us: *t,
+            window: None,
+            detail: detail.clone(),
+            area: None,
+        });
+    }
+    // Areas: where in desktop space each finding is (unexpected box, or the window's bbox in that frame).
+    let row_of: BTreeMap<(u32, u64), &FrameRow> =
+        rows.iter().map(|r| ((r.monitor, r.seq), r)).collect();
+    for f in findings.iter_mut() {
+        let Some(r) = row_of.get(&(f.monitor, f.seq)) else {
+            continue;
+        };
+        f.area = match f.window {
+            None if f.kind == "unexpected_pixels" => r.agg.unexpected_box,
+            None if f.kind == "stand_in_hole" => {
+                Some([i32::MIN / 2, i32::MIN / 2, i32::MAX / 2, i32::MAX / 2])
+            }
+            Some(id) => r
+                .agg
+                .windows
+                .iter()
+                .find(|w| w.id == id)
+                .and_then(|w| w.bbox),
+            _ => None,
+        };
+    }
     // A foreign window raised above the test scene (the user or a notification activating an app) is the environment,
     // not Planor: findings from a refresh before it was seen until 100 ms after it was pushed back are re-labelled, and
     // the run is unverified (never a pass) when it happened.
@@ -2144,9 +2338,14 @@ pub fn run(o: Options) -> std::io::Result<()> {
         let who = Z_WHO.lock().unwrap().clone();
         let mut hit = 0;
         for f in findings.iter_mut() {
+            // Only a finding whose pixels overlap the foreign window, within 200 ms before to 100 ms after it was seen.
+            let near = |r: &[i32; 4]| match f.area {
+                Some(a) => a[0] < r[2] && r[0] < a[2] && a[1] < r[3] && r[1] < a[3],
+                None => false,
+            };
             if broken
                 .iter()
-                .any(|&(a, b)| f.present_us >= a - 200_000 && f.present_us <= b + 100_000)
+                .any(|(t, r)| f.present_us >= t - 200_000 && f.present_us <= t + 100_000 && near(r))
             {
                 f.detail = format!("{} ({})", f.kind, f.detail);
                 f.kind = "foreign_window";
@@ -2253,6 +2452,16 @@ pub fn run(o: Options) -> std::io::Result<()> {
         lines.push('\n');
     }
     std::fs::write(o.out.join("frames.jsonl"), lines)?;
+    match crate::rundb::build(&o.out) {
+        Ok(c) => println!(
+            "run.db: {}",
+            c.iter()
+                .map(|(t, n)| format!("{t}={n}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        ),
+        Err(e) => eprintln!("run.db: {e}"),
+    }
     println!(
         "{}: verdict {} · certified {:.1}% · {} frames · plan {} events / {} frames · findings {:?}{}",
         o.out.display(),

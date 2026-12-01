@@ -16,6 +16,7 @@ pub mod prune;
 pub mod record;
 pub mod review;
 pub mod ring;
+pub mod rundb;
 pub mod timeline;
 pub mod trace;
 pub mod unexpected;

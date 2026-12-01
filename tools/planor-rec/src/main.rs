@@ -123,6 +123,10 @@ enum Command {
         /// Check the taskbars too (default: masked).
         #[arg(long)]
         include_taskbar: bool,
+        /// Self-test: inject a fault the run must catch (stray_border, taskbar_border, skip_step; Planor-side faults
+        /// go through PLANOR_FAULT, see scriptsverify-visual.ps1 -Inject).
+        #[arg(long)]
+        inject: Option<String>,
     },
     /// Print where the outline fit finds a rectangle in each frame between two times (a diagnostic).
     Probe {
@@ -308,6 +312,7 @@ fn main() {
             radius_px,
             include_pointer,
             include_taskbar,
+            inject,
         } => planor_rec::verify::run(planor_rec::verify::Options {
             out,
             seconds,
@@ -318,6 +323,7 @@ fn main() {
             radius_px,
             include_pointer,
             include_taskbar,
+            inject,
         })
         .map_err(|e| util::fmt_err(e.to_string())),
         Command::Analyze { dir, trace } => analyze::run(&dir, trace.as_deref()),
