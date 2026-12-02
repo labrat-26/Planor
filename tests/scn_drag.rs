@@ -37,9 +37,9 @@ fn height(r: [i32; 4]) -> i32 {
 fn centre(r: [i32; 4]) -> (i32, i32) {
     ((r[0] + r[2]) / 2, (r[1] + r[3]) / 2)
 }
-/// A point inside the drop zone of a tile entered from its trailing (right) side: inside the last quarter.
+/// A point inside the drop zone of a tile entered from its trailing (right) side: the second quarter from that edge.
 fn zone_point(r: [i32; 4]) -> (i32, i32) {
-    (r[0] + (r[2] - r[0]) * 7 / 8, (r[1] + r[3]) / 2)
+    (r[0] + (r[2] - r[0]) * 5 / 8, (r[1] + r[3]) / 2)
 }
 fn inside(p: (i32, i32), r: &RECT) -> bool {
     p.0 >= r.left && p.0 < r.right && p.1 >= r.top && p.1 < r.bottom
@@ -509,7 +509,7 @@ fn monitor_roundtrip(mon: usize, vertical: bool, label: &str, rec: Option<&Recor
     // right (enters from the right: tile beside in the left quarter); the portrait one sits to the left (enters from
     // the left: tile beside in the right quarter).
     let ov = vis(&other);
-    let frac = if vertical { 7 } else { 1 };
+    let frac = if vertical { 5 } else { 3 };
     let to = (ov[0] + (ov[2] - ov[0]) * frac / 8, (pw.top + pw.bottom) / 2);
     m.drag(from, to);
     thread::sleep(SETTLE);
@@ -634,6 +634,9 @@ fn drop_on_center_stacks() {
         wait_settled(&d, 1, Duration::from_millis(2500)),
         "drag daemon did not settle within 2.5 s"
     );
+    // Groups are locked by default: pairing, hovering a group and the zones need group mode on.
+    assert!(d.call_args(&["key", "toggle_group_mode"]));
+    thread::sleep(Duration::from_millis(150));
     thread::sleep(Duration::from_millis(120));
     let from = grab_raised(&ws[1]).unwrap_or_else(|| {
         panic!(
@@ -647,7 +650,7 @@ fn drop_on_center_stacks() {
     // from the right), full height, on a landscape monitor.
     let tile = vis(&ws[0]);
     let w = tile[2] - tile[0];
-    let zone = [tile[0] + w * 3 / 4, tile[1], w / 4, tile[3] - tile[1]];
+    let zone = [tile[0] + w / 2, tile[1], w / 4, tile[3] - tile[1]];
     // Instrumentation: the dragged window must follow the cursor before the drop. If it does not, the drag
     // never reached the window/daemon and the stack failure below says nothing about stacking.
     let start = vis(&ws[1]);
@@ -715,6 +718,9 @@ fn before_quarter_keeps_neighbours_fixed() {
         wait_settled(&d, 1, Duration::from_millis(2500)),
         "drag daemon did not settle within 2.5 s"
     );
+    // Groups are locked by default: pairing, hovering a group and the zones need group mode on.
+    assert!(d.call_args(&["key", "toggle_group_mode"]));
+    thread::sleep(Duration::from_millis(150));
     thread::sleep(Duration::from_millis(120));
     for _ in 0..3 {
         press(&[ALT], LEFT);
@@ -732,7 +738,12 @@ fn before_quarter_keeps_neighbours_fixed() {
         describe(&ws)
     );
     let neighbours = [0usize, 2];
-    let before: Vec<[i32; 4]> = neighbours.iter().map(|&i| vis(&ws[i])).collect();
+    // The daemon's layout (a cue parks the real windows behind stand-ins drawn in the same place, so their own
+    // position is not the layout).
+    let before: Vec<Option<[i64; 4]>> = neighbours
+        .iter()
+        .map(|&i| expected_rect_of(&d, ws[i].hwnd))
+        .collect();
     // Shift held for the whole drag: reflow must stay frozen until the drop.
     m.shift(true);
     m.down(from);
@@ -740,8 +751,8 @@ fn before_quarter_keeps_neighbours_fixed() {
     for sample in 0..3 {
         thread::sleep(Duration::from_millis(200));
         for (k, &i) in neighbours.iter().enumerate() {
-            let now = vis(&ws[i]);
-            let moved = (0..4).any(|c| (now[c] - before[k][c]).abs() > 2);
+            let now = expected_rect_of(&d, ws[i].hwnd);
+            let moved = now != before[k];
             assert!(
                 !moved,
                 "before_quarter_keeps_neighbours_fixed: dragging window 1 over the left edge of window 0 (before the first quarter, Shift held); neighbour window {i} moved before the drop (sample {sample}, ~{} ms into the hold): expected {:?} (+-2px), observed {:?}",
@@ -770,6 +781,9 @@ fn drag_out_of_stack() {
         wait_settled(&d, 1, Duration::from_millis(2500)),
         "drag daemon did not settle within 2.5 s"
     );
+    // Groups are locked by default: pairing, hovering a group and the zones need group mode on.
+    assert!(d.call_args(&["key", "toggle_group_mode"]));
+    thread::sleep(Duration::from_millis(150));
     thread::sleep(Duration::from_millis(120));
     for _ in 0..3 {
         press(&[ALT], LEFT);
@@ -801,6 +815,9 @@ fn drag_out_of_stack() {
     );
     let active = if r[0] { 0 } else { 1 };
     rec.checkpoint("stacked", &ws, true);
+    // Joining ended group mode; pulling a member out of a group is a group-mode action.
+    assert!(d.call_args(&["key", "toggle_group_mode"]));
+    thread::sleep(Duration::from_millis(150));
 
     // Drag the stack's active member out, dropping it on the outer 25% left edge of window 2 (Before).
     let from = grab_raised(&ws[active]).unwrap_or_else(|| {
@@ -1140,6 +1157,9 @@ fn drag_out_of_vertical_group_by_pulling_down() {
         wait_settled(&d, 1, Duration::from_millis(2500)),
         "drag daemon did not settle within 2.5 s"
     );
+    // Groups are locked by default: pairing, hovering a group and the zones need group mode on.
+    assert!(d.call_args(&["key", "toggle_group_mode"]));
+    thread::sleep(Duration::from_millis(150));
     thread::sleep(Duration::from_millis(120));
     for _ in 0..3 {
         press(&[ALT], LEFT);
@@ -1164,6 +1184,9 @@ fn drag_out_of_vertical_group_by_pulling_down() {
     );
     let active = if reach(&ws[0]) { 0 } else { 1 };
     rec.checkpoint("stacked", &ws, true);
+    // Joining ended group mode and the group is locked: the exit needs it switched on again.
+    assert!(d.call_args(&["key", "toggle_group_mode"]));
+    thread::sleep(Duration::from_millis(150));
     let from = grab_raised(&ws[active]).expect("stack member caption");
     let (_, work) = mons()[0];
     let pull = (work.bottom - work.top) * 2 / 5;
@@ -1305,6 +1328,9 @@ fn drop_box_is_drawn_while_hovering_the_middle_of_a_neighbour() {
         wait_settled(&d, 1, Duration::from_millis(2500)),
         "drag daemon did not settle within 2.5 s"
     );
+    // Groups are locked by default: the box only shows (and a drop only pairs) while group mode is on.
+    assert!(d.call_args(&["key", "toggle_group_mode"]));
+    thread::sleep(Duration::from_millis(150));
     thread::sleep(Duration::from_millis(120));
     let from = grab_raised(&ws[1]).unwrap_or_else(|| {
         panic!(
@@ -1444,6 +1470,9 @@ fn drop_zone_shows_over_the_dragged_window() {
         wait_settled(&d, 1, Duration::from_millis(2500)),
         "drag daemon did not settle within 2.5 s"
     );
+    // Groups are locked by default: pairing, hovering a group and the zones need group mode on.
+    assert!(d.call_args(&["key", "toggle_group_mode"]));
+    thread::sleep(Duration::from_millis(150));
     thread::sleep(Duration::from_millis(120));
     let from = grab_raised(&ws[1]).unwrap_or_else(|| {
         panic!(
@@ -1453,7 +1482,7 @@ fn drop_zone_shows_over_the_dragged_window() {
     });
     let tv = vis(&ws[0]);
     // Pointer in the upper part of the target: the dragged window hangs below it and so covers the zone.
-    let to = (tv[0] + (tv[2] - tv[0]) * 7 / 8, tv[1] + 120);
+    let to = (tv[0] + (tv[2] - tv[0]) * 5 / 8, tv[1] + 120);
     m.down(from);
     m.glide(from, to);
     let mut best_inside = 0usize;
@@ -1500,6 +1529,9 @@ fn drop_over_the_strip_pairs_without_a_modifier() {
         wait_settled(&d, 1, Duration::from_millis(2500)),
         "drag daemon did not settle within 2.5 s"
     );
+    // Groups are locked by default: pairing, hovering a group and the zones need group mode on.
+    assert!(d.call_args(&["key", "toggle_group_mode"]));
+    thread::sleep(Duration::from_millis(150));
     thread::sleep(Duration::from_millis(120));
     let from = grab_raised(&ws[1]).unwrap_or_else(|| {
         panic!(
@@ -1563,7 +1595,7 @@ fn the_strip_lets_the_target_underneath_show_through() {
     let strip = [
         tile[0] + (tile[2] - tile[0]) / 4,
         tile[1],
-        tile[0] + (tile[2] - tile[0]) * 3 / 4,
+        tile[0] + (tile[2] - tile[0]) / 2,
         tile[3],
     ];
     let to = zone_point(tile);
@@ -1607,6 +1639,9 @@ fn the_incoming_cell_is_blue_and_the_bottom_slot_is_reachable() {
         wait_settled(&d, 1, Duration::from_millis(2500)),
         "drag daemon did not settle within 2.5 s"
     );
+    // Groups are locked by default: the incoming-cell outline belongs to group mode.
+    assert!(d.call_args(&["key", "toggle_group_mode"]));
+    thread::sleep(Duration::from_millis(150));
     thread::sleep(Duration::from_millis(120));
     let from = grab_raised(&ws[1]).unwrap_or_else(|| {
         panic!(
@@ -1616,16 +1651,18 @@ fn the_incoming_cell_is_blue_and_the_bottom_slot_is_reachable() {
     });
     let tile = vis(&ws[0]);
     let mid_y = (tile[1] + tile[3]) / 2;
-    // The strip is the last quarter of the tile (the window comes from the right).
-    let upper = [
-        tile[0] + (tile[2] - tile[0]) * 3 / 4,
-        tile[1],
-        tile[2],
-        mid_y,
-    ];
-    let lower = [upper[0], mid_y, upper[2], tile[3]];
-    let strip = [upper[0], tile[1], upper[2], tile[3]];
-    let to = zone_point(tile);
+    // The strip is the second quarter of the tile, counted from the side the window comes from.
+    let from_left = vis(&ws[1])[0] < tile[0];
+    let q = (tile[2] - tile[0]) / 4;
+    let (sx0, sx1) = if from_left {
+        (tile[0] + q, tile[0] + 2 * q)
+    } else {
+        (tile[2] - 2 * q, tile[2] - q)
+    };
+    let upper = [sx0, tile[1], sx1, mid_y];
+    let lower = [sx0, mid_y, sx1, tile[3]];
+    let strip = [sx0, tile[1], sx1, tile[3]];
+    let to = ((sx0 + sx1) / 2, mid_y);
     m.down(from);
     m.glide(from, to);
     // Roll the slot down: keep moving down in small steps inside the strip.
@@ -1656,6 +1693,257 @@ fn the_incoming_cell_is_blue_and_the_bottom_slot_is_reachable() {
         blue_low > blue_up,
         "the blue incoming outline reaches the bottom slot (lower half {blue_low} px vs upper {blue_up} px); {}",
         describe(&ws)
+    );
+    d.stop();
+}
+
+/// The daemon's expected rect of one tile, from `planor state --json`.
+fn expected_rect_of(d: &Daemon, hwnd: isize) -> Option<[i64; 4]> {
+    let out = d.call_output(&["state", "--json"]);
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    let t = v["tiles"]
+        .as_array()?
+        .iter()
+        .find(|t| t["id"].as_i64() == Some(hwnd as i64))?;
+    let r = &t["expected_rect"];
+    Some([
+        r["x"].as_i64()?,
+        r["y"].as_i64()?,
+        r["w"].as_i64()?,
+        r["h"].as_i64()?,
+    ])
+}
+
+/// Owner request, visual: in group mode the drop zone is on screen from the first movement of the drag (before the
+/// pointer reaches the neighbour), and the layout stays as it was.
+#[test]
+#[ignore]
+fn group_mode_zone_is_on_screen_from_the_first_movement() {
+    aware();
+    let ws: Vec<Sentinel> = (0..2).map(|i| Sentinel::new(i, 0)).collect();
+    let cap = Capture::open(0).expect("desktop duplication for the zone colour check");
+    let mut d = Daemon::new("s4-zone-first-move");
+    let mut m = Mouse::begin();
+    d.start();
+    assert!(
+        wait_settled(&d, 1, Duration::from_millis(2500)),
+        "drag daemon did not settle within 2.5 s"
+    );
+    assert!(d.call_args(&["key", "toggle_group_mode"]));
+    thread::sleep(Duration::from_millis(150));
+    let layout_before = expected_rect_of(&d, ws[0].hwnd);
+    let from = grab_raised(&ws[1]).unwrap_or_else(|| {
+        panic!(
+            "precondition: window 1 has no on-screen caption to grab; {}",
+            describe(&ws)
+        )
+    });
+    assert_eq!(
+        count_rgb(&cap, DROP_BOX_RGB_PX),
+        0,
+        "no zone colour before the drag"
+    );
+    m.down(from);
+    // A few pixels only: the pointer is nowhere near the neighbour yet.
+    let mut seen = false;
+    for i in 1..=12 {
+        m.put((from.0 - 4 * i, from.1));
+        thread::sleep(Duration::from_millis(40));
+        if count_rgb(&cap, DROP_BOX_RGB_PX) > 0 {
+            seen = true;
+            break;
+        }
+    }
+    let layout_during = expected_rect_of(&d, ws[0].hwnd);
+    m.up();
+    thread::sleep(SETTLE);
+    assert!(
+        seen,
+        "group mode: the zone colour #A855F7 must be on screen right after the drag starts; {}",
+        describe(&ws)
+    );
+    assert_eq!(
+        layout_before, layout_during,
+        "group mode holds the neighbour's layout still while the zone shows"
+    );
+    d.stop();
+}
+/// Owner request, visual: the dragged window is above every other window for the whole drag.
+#[test]
+#[ignore]
+fn the_dragged_window_stays_on_top_for_the_whole_drag() {
+    aware();
+    let ws: Vec<Sentinel> = (0..2).map(|i| Sentinel::new(i, 0)).collect();
+    let mut d = Daemon::new("s4-drag-on-top");
+    let mut m = Mouse::begin();
+    d.start();
+    assert!(
+        wait_settled(&d, 1, Duration::from_millis(2500)),
+        "drag daemon did not settle within 2.5 s"
+    );
+    thread::sleep(Duration::from_millis(120));
+    let from = grab_raised(&ws[1]).unwrap_or_else(|| {
+        panic!(
+            "precondition: window 1 has no on-screen caption to grab; {}",
+            describe(&ws)
+        )
+    });
+    let dragged = ws[1].hwnd;
+    let tv = vis(&ws[0]);
+    let to = (tv[0] + (tv[2] - tv[0]) / 2, tv[1] + 160);
+    m.down(from);
+    for step in 1..=10 {
+        m.put((
+            from.0 + (to.0 - from.0) * step / 10,
+            from.1 + (to.1 - from.1) * step / 10,
+        ));
+        thread::sleep(Duration::from_millis(40));
+        let v = vis(&ws[1]);
+        let centre = ((v[0] + v[2]) / 2, (v[1] + v[3]) / 2);
+        assert_eq!(
+            window_at(centre),
+            dragged,
+            "step {step}: the dragged window must be the topmost window at its own centre; {}",
+            describe(&ws)
+        );
+    }
+    m.up();
+    thread::sleep(SETTLE);
+    d.stop();
+}
+
+/// Owner request: outside group mode a group is one window. Pulling a member sideways must not detach it, and the
+/// whole group moves like any window.
+#[test]
+#[ignore]
+fn a_group_is_one_window_when_group_mode_is_off() {
+    aware();
+    let ws: Vec<Sentinel> = (0..3).map(|i| Sentinel::new(i, 0)).collect();
+    let mut d = Daemon::new("s4-locked-group");
+    let mut m = Mouse::begin();
+    d.start();
+    assert!(
+        wait_settled(&d, 1, Duration::from_millis(2500)),
+        "drag daemon did not settle within 2.5 s"
+    );
+    // Build a group of windows 0 and 1 (group mode on), which ends group mode again.
+    assert!(d.call_args(&["key", "toggle_group_mode"]));
+    thread::sleep(Duration::from_millis(150));
+    for _ in 0..3 {
+        press(&[ALT], LEFT);
+    }
+    let from =
+        grab_raised(&ws[1]).unwrap_or_else(|| panic!("no caption to grab; {}", describe(&ws)));
+    m.down(from);
+    m.glide(from, zone_point(vis(&ws[0])));
+    thread::sleep(HOVER);
+    m.shift(true);
+    thread::sleep(Duration::from_millis(150));
+    m.up();
+    m.shift(false);
+    thread::sleep(SETTLE);
+    let r = [reachable(&ws[0]), reachable(&ws[1])];
+    assert!(
+        r[0] ^ r[1],
+        "setup: windows 0 and 1 form one group (exactly one reachable); {}",
+        describe(&ws)
+    );
+    let active = if reachable(&ws[0]) { 0 } else { 1 };
+    let before = expected_rect_of(&d, ws[active].hwnd);
+    // Group mode is off: pull the member out by more than a quarter of its window.
+    let from = grab_raised(&ws[active]).unwrap_or_else(|| panic!("no caption; {}", describe(&ws)));
+    let v = vis(&ws[active]);
+    let pull = (v[2] - v[0]) * 3 / 5;
+    m.drag(from, (from.0 + pull, from.1));
+    thread::sleep(SETTLE);
+    let (_, work) = mons()[0];
+    let wh = work.bottom - work.top;
+    let h = height(vis(&ws[active]));
+    assert!(
+        h < wh - 3,
+        "the member stayed in its group (half height or less), not a full-height tile: height {h} vs {wh}; {}",
+        describe(&ws)
+    );
+    let _ = before;
+    d.stop();
+}
+
+/// Owner request: dragging a group (group mode off) to another monitor keeps it a group. Window 0 and 1 form a
+/// group on the primary monitor; the group's window is dragged onto the second monitor.
+#[test]
+#[ignore]
+fn a_group_dragged_to_another_monitor_stays_a_group() {
+    aware();
+    let ms = mons();
+    if ms.len() < 2 {
+        println!("SKIPPED_ONE_MONITOR");
+        return;
+    }
+    let (_, wr) = ms[1];
+    let ws = [
+        Sentinel::new(0, 0),
+        Sentinel::new(1, 0),
+        Sentinel::at(2, 0, wr.left + 100, wr.top + 100),
+    ];
+    let mut d = Daemon::new("s4-group-monitor");
+    let mut m = Mouse::begin();
+    d.start();
+    assert!(
+        wait_settled(&d, 1, Duration::from_millis(2500)),
+        "drag daemon did not settle within 2.5 s"
+    );
+    // Build the group on the primary monitor (group mode on, which a join ends again).
+    assert!(d.call_args(&["key", "toggle_group_mode"]));
+    thread::sleep(Duration::from_millis(150));
+    for _ in 0..3 {
+        press(&[ALT], LEFT);
+    }
+    let from =
+        grab_raised(&ws[1]).unwrap_or_else(|| panic!("no caption to grab; {}", describe(&ws)));
+    m.down(from);
+    m.glide(from, zone_point(vis(&ws[0])));
+    thread::sleep(HOVER);
+    m.up();
+    thread::sleep(SETTLE);
+    let r = [reachable(&ws[0]), reachable(&ws[1])];
+    assert!(
+        r[0] ^ r[1],
+        "setup: windows 0 and 1 form one group; {}",
+        describe(&ws)
+    );
+    let active = if r[0] { 0 } else { 1 };
+    // Group mode is off: drag the group to the second monitor, over the far half of its resident window.
+    let from = grab_raised(&ws[active]).unwrap_or_else(|| panic!("no caption; {}", describe(&ws)));
+    let target = vis(&ws[2]);
+    let to = (
+        target[0] + (target[2] - target[0]) * 3 / 4,
+        (target[1] + target[3]) / 2,
+    );
+    m.drag(from, to);
+    thread::sleep(SETTLE);
+    let out = d.call_output(&["state", "--json"]);
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let ids = [ws[0].hwnd as i64, ws[1].hwnd as i64];
+    let mut together = false;
+    let mut on_second = false;
+    for s in v["strips"].as_array().into_iter().flatten() {
+        for c in s["columns"].as_array().into_iter().flatten() {
+            let mem: Vec<i64> = c["members"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|x| x.as_i64())
+                .collect();
+            if ids.iter().all(|i| mem.contains(i)) {
+                together = true;
+                on_second = s["monitor"] != v["monitors"][0]["name"];
+            }
+        }
+    }
+    assert!(together, "the two windows are still one group; state: {v}");
+    assert!(
+        on_second,
+        "the group moved to the second monitor; state: {v}"
     );
     d.stop();
 }

@@ -1093,36 +1093,40 @@ fn mockup_spec_states_match_layout() {
 
 #[test]
 fn neighbour_bands_are_measured_from_the_entry_edge() {
-    // span 400 at lo 100: the first quarter from the entry edge (progress < 1/4) is the drop zone, the rest tiles beside.
+    // span 400 at lo 100. From the entry edge: the first quarter is dead space (the neighbour stays put), the second
+    // quarter is the drop zone (it pairs), past the half the window tiles beside the target.
     let c = |pos, edge| classify_neighbour_entry(pos, 100, 400, edge).1;
-    // Leading entry: zone is the left quarter [100, 200), after = true (it lands on the far side if tiled).
-    assert_eq!(
-        c(100, EntryEdge::Leading),
-        NeighbourBand::Middle { after: true }
-    );
-    assert_eq!(
-        c(199, EntryEdge::Leading),
-        NeighbourBand::Middle { after: true }
-    );
+    assert_eq!(c(100, EntryEdge::Leading), NeighbourBand::BeforeQuarter);
+    assert_eq!(c(199, EntryEdge::Leading), NeighbourBand::BeforeQuarter);
     assert_eq!(
         c(200, EntryEdge::Leading),
+        NeighbourBand::Middle { after: true }
+    );
+    assert_eq!(
+        c(299, EntryEdge::Leading),
+        NeighbourBand::Middle { after: true }
+    );
+    assert_eq!(
+        c(300, EntryEdge::Leading),
         NeighbourBand::PastThreeQuarters { after: true }
     );
     assert_eq!(
         c(499, EntryEdge::Leading),
         NeighbourBand::PastThreeQuarters { after: true }
     );
-    // Trailing entry mirrors it: zone is the right quarter (400, 500].
-    assert_eq!(
-        c(500, EntryEdge::Trailing),
-        NeighbourBand::Middle { after: false }
-    );
-    assert_eq!(
-        c(401, EntryEdge::Trailing),
-        NeighbourBand::Middle { after: false }
-    );
+    // Trailing entry mirrors it: dead space (400, 500], zone (300, 400].
+    assert_eq!(c(500, EntryEdge::Trailing), NeighbourBand::BeforeQuarter);
+    assert_eq!(c(401, EntryEdge::Trailing), NeighbourBand::BeforeQuarter);
     assert_eq!(
         c(400, EntryEdge::Trailing),
+        NeighbourBand::Middle { after: false }
+    );
+    assert_eq!(
+        c(301, EntryEdge::Trailing),
+        NeighbourBand::Middle { after: false }
+    );
+    assert_eq!(
+        c(300, EntryEdge::Trailing),
         NeighbourBand::PastThreeQuarters { after: false }
     );
     assert_eq!(
@@ -1130,10 +1134,7 @@ fn neighbour_bands_are_measured_from_the_entry_edge() {
         NeighbourBand::PastThreeQuarters { after: false }
     );
     // Out-of-range positions clamp; degenerate spans never panic.
-    assert_eq!(
-        c(-9000, EntryEdge::Leading),
-        NeighbourBand::Middle { after: true }
-    );
+    assert_eq!(c(-9000, EntryEdge::Leading), NeighbourBand::BeforeQuarter);
     let _ = classify_neighbour_entry(5, 5, 0, EntryEdge::Leading);
 }
 #[test]
@@ -2372,32 +2373,141 @@ fn group_insert_lands_above_or_below_the_chosen_member() {
 #[test]
 fn the_drop_zone_boundary_is_sticky_so_jitter_cannot_flap_the_phase() {
     use planor::{EntryEdge::Leading, NeighbourBand::*, classify_neighbour_entry_sticky as c};
-    // Target 0..1000: the zone ends at 250. The margin is 62 px.
+    // Target 0..1000: the zone is [250, 500). The margin is 62 px on each line.
     let band = |pos, was| c(pos, 0, 1000, Leading, was).1;
     assert_eq!(
-        band(255, Some(true)),
+        band(240, Some(true)),
         Middle { after: true },
-        "still in the zone just past the line"
+        "just before the entry line, still in the zone"
     );
     assert_eq!(
         band(255, Some(false)),
-        PastThreeQuarters { after: true },
-        "still beside it just inside the line"
-    );
-    assert_eq!(band(245, Some(false)), PastThreeQuarters { after: true });
-    assert_eq!(
-        band(320, Some(true)),
-        PastThreeQuarters { after: true },
-        "a deliberate move leaves the zone"
+        BeforeQuarter,
+        "just inside the entry line, still dead space"
     );
     assert_eq!(
-        band(180, Some(false)),
+        band(505, Some(true)),
         Middle { after: true },
-        "and a deliberate move back enters it"
+        "just past the half line, still in the zone"
+    );
+    assert_eq!(
+        band(495, Some(false)),
+        PastThreeQuarters { after: true },
+        "just inside the half line, still beside"
+    );
+    assert_eq!(
+        band(150, Some(true)),
+        BeforeQuarter,
+        "a deliberate move back leaves the zone"
+    );
+    assert_eq!(
+        band(600, Some(true)),
+        PastThreeQuarters { after: true },
+        "a deliberate move on leaves it"
+    );
+    assert_eq!(
+        band(400, Some(false)),
+        Middle { after: true },
+        "and a deliberate move in enters it"
     );
     assert_eq!(
         band(255, None),
-        PastThreeQuarters { after: true },
+        Middle { after: true },
         "no history: the plain line"
+    );
+}
+
+/// Owner request: in group mode the drop zones show from the first movement (the entry quarter of the next column
+/// ahead); overshooting a zone moves it to the opposite edge of the same column and also opens the next column's
+/// entry zone in the direction of travel, and this repeats until the drop.
+#[test]
+fn group_mode_zone_plan_follows_the_pointer_and_flips_on_overshoot() {
+    use planor::{EntryEdge::*, ZoneSpec as Z, group_zone_plan as plan};
+    let z = |col, trailing| Z { col, trailing };
+    // Held window in column 2 of 5, nothing under the pointer yet and no direction: both neighbours' entry zones.
+    assert_eq!(plan(5, 2, None, 0), vec![z(1, true), z(3, false)]);
+    // Moving right: only the column ahead on the right.
+    assert_eq!(plan(5, 2, None, 1), vec![z(3, false)]);
+    // Moving left: only the column ahead on the left.
+    assert_eq!(plan(5, 2, None, -1), vec![z(1, true)]);
+    // Held window at an end: nothing on that side.
+    assert_eq!(plan(3, 0, None, -1), vec![]);
+    assert_eq!(plan(3, 2, None, 1), vec![]);
+    // Entered column 3 from its leading edge, still inside the zone (300 of 1000): that quarter only.
+    assert_eq!(
+        plan(5, 2, Some((3, Leading, 300, 1000)), 1),
+        vec![z(3, false)]
+    );
+    // Overshot it (600 of 1000): the zone is now on column 3's trailing edge, and column 4 gets its entry zone.
+    assert_eq!(
+        plan(5, 2, Some((3, Leading, 600, 1000)), 1),
+        vec![z(3, true), z(4, false)]
+    );
+    // Overshoot again in the last column: no column beyond it, only the flipped zone.
+    assert_eq!(
+        plan(5, 2, Some((4, Leading, 600, 1000)), 1),
+        vec![z(4, true)]
+    );
+    // Mirror image: entering column 1 from its trailing edge and overshooting it to the left.
+    assert_eq!(
+        plan(5, 2, Some((1, Trailing, 300, 1000)), -1),
+        vec![z(1, true)]
+    );
+    assert_eq!(
+        plan(5, 2, Some((1, Trailing, 600, 1000)), -1),
+        vec![z(1, false), z(0, true)]
+    );
+    // The held window's own column is skipped when looking for the next column ahead.
+    assert_eq!(plan(5, 2, None, 1), vec![z(3, false)]);
+    assert_eq!(
+        plan(5, 3, Some((1, Leading, 600, 1000)), 1),
+        vec![z(1, true), z(2, false)],
+        "the column ahead of column 1 (going right) is column 2, which is not the held column 3"
+    );
+    // Held column 2: overshooting column 1 going right would land on column 2 itself, so the column beyond it (3)
+    // gets the zone.
+    assert_eq!(
+        plan(5, 2, Some((1, Leading, 600, 1000)), 1),
+        vec![z(1, true), z(3, false)]
+    );
+}
+
+#[test]
+fn reorder_column_moves_a_whole_group_as_one_window() {
+    let mut s = strip();
+    for id in 1..=4 {
+        s.insert(id, 1)
+    }
+    s.group(3, 2);
+    // Columns: [1] [2,3] [4]. Move the group before window 1, then after window 4.
+    s.reorder_column(3, 1, false);
+    assert_eq!(
+        s.columns
+            .iter()
+            .map(|c| c.members.clone())
+            .collect::<Vec<_>>(),
+        vec![vec![2, 3], vec![1], vec![4]]
+    );
+    s.reorder_column(2, 4, true);
+    assert_eq!(
+        s.columns
+            .iter()
+            .map(|c| c.members.clone())
+            .collect::<Vec<_>>(),
+        vec![vec![1], vec![4], vec![2, 3]]
+    );
+}
+#[test]
+fn maximize_on_a_full_screen_column_with_no_prior_halves_it() {
+    let mut s = strip();
+    s.insert(1, 1);
+    s.columns[0].length = s.area.length();
+    s.maximize();
+    assert_eq!(s.columns[0].length, s.area.length() / 2);
+    s.maximize();
+    assert_eq!(
+        s.columns[0].length,
+        s.area.length(),
+        "second press restores"
     );
 }

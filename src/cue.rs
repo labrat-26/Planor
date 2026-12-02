@@ -54,6 +54,8 @@ pub struct GestureCue {
     pub monitor_area: Rect,
     pub held_rect: Rect,
     pub target_rect: Option<Rect>,
+    /// Group mode: every drop zone to draw (desktop coordinates), the primary one first.
+    pub zones: Vec<Rect>,
     pub horizontal: bool,
     /// Drop box only: the first leg of the sliding-window loop heads toward the far (right/bottom) end.
     pub first_toward_end: bool,
@@ -346,16 +348,16 @@ pub fn drop_box_rect(cue: &GestureCue, dpi: f32) -> Rect {
     // The half of the target on the side the window comes from.
     let (x, y) = if landscape {
         let x = if cue.zone_trailing {
-            t.x + t.w - t.w / 4 + inset
+            t.x + t.w - t.w / 2 + inset
         } else {
-            t.x + inset
+            t.x + t.w / 4 + inset
         };
         (x, t.y + (t.h - h) / 2)
     } else {
         let y = if cue.zone_trailing {
-            t.y + t.h - t.h / 4 + inset
+            t.y + t.h - t.h / 2 + inset
         } else {
-            t.y + inset
+            t.y + t.h / 4 + inset
         };
         (t.x + (t.w - w) / 2, y)
     };
@@ -420,6 +422,18 @@ pub fn evaluate_cue(
                 rx: 5.0 * dpi,
                 fill: Some((cue.incoming_rgb, 0.25)),
                 stroke: Some((cue.incoming_rgb, 1.0, (3.0 * dpi).max(2.0))),
+            });
+        }
+        // Group mode: the other zones (the flipped edge, the next window's entry quarter) as further boxes.
+        for z in cue.zones.iter().skip(1) {
+            elements.push(SvgElem::RoundedRect {
+                x: (z.x - rect.x) as f32,
+                y: (z.y - rect.y) as f32,
+                w: z.w as f32,
+                h: z.h as f32,
+                rx: 8.0 * dpi,
+                fill: Some((rgb, 0.18)),
+                stroke: Some((rgb, 1.0, (3.0 * dpi).max(2.0))),
             });
         }
         return SvgScene {
@@ -1044,6 +1058,7 @@ mod tests {
         };
         GestureCue {
             slot: None,
+            zones: Vec::new(),
             zone_trailing: false,
             incoming_rgb: 0x3B82F6,
             monitor: "MON0".into(),
@@ -1262,6 +1277,7 @@ mod zone_side_tests {
                 let c = GestureCue {
                     slot: None,
                     zone_trailing: trailing,
+                    zones: Vec::new(),
                     incoming_rgb: 0x3B82F6,
                     monitor: "M".into(),
                     monitor_area: area,
@@ -1277,9 +1293,9 @@ mod zone_side_tests {
             };
             let (lead, trail) = (rect(false), rect(true));
             let (lead_end, trail_start) = if landscape {
-                (t.x + t.w / 4, t.x + t.w / 4)
+                (t.x + t.w / 2, t.x + t.w / 4)
             } else {
-                (t.y + t.h / 4, t.y + t.h / 4)
+                (t.y + t.h / 2, t.y + t.h / 4)
             };
             if landscape {
                 assert!(

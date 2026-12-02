@@ -496,6 +496,17 @@ pub(crate) struct Engine<B: WindowBackend> {
     /// Wheel-click mode: 0 off, 3 or 4 = the wheel acts like that many fingers on the trackpad. Entered by 2 / 3
     /// quick wheel clicks; ends when the wheel burst that followed pauses (or nothing was scrolled for a while).
     pub wheel_fingers: u8,
+    /// Group mode: groups are locked by default; this latches on a four-finger double tap (or three wheel clicks) so a
+    /// drop over a group joins it and a member can be pulled out. Ends after the join or the detach.
+    pub group_mode: bool,
+    /// Monitor the "Group mode" pill is currently shown on.
+    pub badge_on: Option<Rect>,
+    /// The window lifted topmost for the running drag (released when the drag ends or is cancelled).
+    pub lifted: Option<isize>,
+    /// Instant a four-finger tap lifted, to recognise the second tap of a double tap.
+    pub last_tap: Option<Instant>,
+    /// A four-finger touch in progress: when it landed, where, and whether it moved past the dead zone (then not a tap).
+    pub tap_start: Option<(Instant, (f64, f64), bool)>,
     pub wheel_mode_at: Instant,
     pub wheel_mode_scrolled: bool,
     pub wheel_acc: f64,
@@ -588,6 +599,11 @@ impl<B: WindowBackend> Engine<B> {
             zoomed: Default::default(),
             fs_maximized: Default::default(),
             wheel_fingers: 0,
+            group_mode: false,
+            badge_on: None,
+            lifted: None,
+            last_tap: None,
+            tap_start: None,
             wheel_mode_at: Instant::now(),
             wheel_mode_scrolled: false,
             wheel_acc: 0.,
@@ -1003,6 +1019,7 @@ impl<B: WindowBackend> Engine<B> {
                         | "move_left"
                         | "move_right"
                         | "stack_toggle"
+                        | "toggle_group_mode"
                         | "toggle_pin"
                         | "focus_monitor_next"
                         | "focus_monitor_prev"
@@ -1348,7 +1365,9 @@ impl<B: WindowBackend> Engine<B> {
                 }
                 continue;
             }
-            if self.owning(w).is_some() || self.pinned.contains(&w) {
+            // The dragged window is lifted topmost on purpose; it already has its own hole above, so it must not be
+            // counted again as a floating occluder (which would also punch it out of the zone drawn over it).
+            if self.owning(w).is_some() || self.pinned.contains(&w) || self.lifted == Some(w) {
                 continue;
             }
             if !self.backend.overlay_occluder(w) {
@@ -1404,6 +1423,14 @@ impl<B: WindowBackend> Engine<B> {
         }
     }
     pub(crate) fn tick(&mut self) -> Result<()> {
+        crate::win32::MOVE_CAPTURE.store(
+            self.drag.as_ref().is_some_and(|d| d.moved) || self.pad.is_some(),
+            std::sync::atomic::Ordering::Release,
+        );
+        self.follow_group_badge();
+        if self.drag.is_none() {
+            self.drop_lift();
+        }
         if let Some((_, _, _, at0)) = self.edge_latch {
             let now = self.backend.cursor_pos();
             if (now.0 - at0.0).abs() + (now.1 - at0.1).abs() > 4 {
@@ -1932,6 +1959,148 @@ impl<B: WindowBackend> Engine<B> {
             // No cue card. The target gets a small filled drop box in the middle range and, in group mode, a mauve border.
             d.cue_sig = None;
             let prev_cue_start = d.cue_started_at.take();
+            // Group mode: the drop zones show from the first movement of the drag (see `planor::group_zone_plan`).
+            if self.group_mode
+                && cue.is_none()
+                && !d.pad_drag
+                && Some(dest_key.0) == self.desktop
+                && let Some(zs) = self.strips.get(&dest_key)
+                && let Some(held_col) = zs.locate(d.id).map(|(c, _)| c)
+            {
+                let horizontal = zs.area.horizontal();
+                let along = |p: (i32, i32)| if horizontal { p.0 } else { p.1 };
+                let pointer = self.backend.cursor_pos();
+                let dir: i8 = match along(pointer) - along(d.start_point) {
+                    0 => 0,
+                    x if x > 0 => 1,
+                    _ => -1,
+                };
+                let rects = zs.rects(stack_peek);
+                let col_rect = |c: usize| -> Option<Rect> {
+                    let m = *zs.columns.get(c)?.members.first()?;
+                    let r = rects.iter().find(|(w, _)| *w == m)?.1;
+                    clip(
+                        Rect {
+                            x: r.x,
+                            y: if horizontal { zs.area.y } else { r.y },
+                            w: if horizontal { r.w } else { zs.area.w },
+                            h: if horizontal { zs.area.h } else { r.h },
+                        },
+                        zs.area,
+                    )
+                };
+                let hit = (0..zs.columns.len())
+                    .filter(|c| *c != held_col)
+                    .find_map(|c| {
+                        col_rect(c)
+                            .filter(|r| contains(*r, pointer))
+                            .map(|r| (c, r))
+                    })
+                    .map(|(c, r)| {
+                        let (lo, span) = if horizontal { (r.x, r.w) } else { (r.y, r.h) };
+                        let edge = if c < held_col {
+                            planor::EntryEdge::Trailing
+                        } else {
+                            planor::EntryEdge::Leading
+                        };
+                        let from_edge = match edge {
+                            planor::EntryEdge::Leading => along(pointer) - lo,
+                            planor::EntryEdge::Trailing => lo + span - along(pointer),
+                        };
+                        (c, edge, from_edge.clamp(0, span) as i64, span as i64)
+                    });
+                let plan = planor::group_zone_plan(zs.columns.len(), held_col, hit, dir);
+                let boxes: Vec<Rect> = plan
+                    .iter()
+                    .filter_map(|z| {
+                        // The zone is sized from the window's FULL width (not the part on screen), so it is the same
+                        // size whether or not the next window is fully visible; only what is off screen is cut.
+                        let full = {
+                            let m = *zs.columns.get(z.col)?.members.first()?;
+                            let r = rects.iter().find(|(w, _)| *w == m)?.1;
+                            if horizontal {
+                                Rect {
+                                    y: zs.area.y,
+                                    h: zs.area.h,
+                                    ..r
+                                }
+                            } else {
+                                Rect {
+                                    x: zs.area.x,
+                                    w: zs.area.w,
+                                    ..r
+                                }
+                            }
+                        };
+                        let q = if horizontal { full.w / 4 } else { full.h / 4 }.max(1);
+                        // The second quarter from its edge (the first quarter is dead space).
+                        let zone = match (horizontal, z.trailing) {
+                            (true, false) => Rect {
+                                x: full.x + q,
+                                w: q,
+                                ..full
+                            },
+                            (true, true) => Rect {
+                                x: full.x + full.w - 2 * q,
+                                w: q,
+                                ..full
+                            },
+                            (false, false) => Rect {
+                                y: full.y + q,
+                                h: q,
+                                ..full
+                            },
+                            (false, true) => Rect {
+                                y: full.y + full.h - 2 * q,
+                                h: q,
+                                ..full
+                            },
+                        };
+                        clip(zone, zs.area)
+                    })
+                    .collect();
+                if let Some(first) = plan.first().zip(boxes.first()) {
+                    // The unclipped column: the drawn zone keeps its size when the next window is partly off screen.
+                    let tr = zs
+                        .columns
+                        .get(first.0.col)
+                        .and_then(|c| c.members.first())
+                        .and_then(|m| rects.iter().find(|(w, _)| w == m))
+                        .map(|(_, r)| {
+                            if horizontal {
+                                Rect {
+                                    y: zs.area.y,
+                                    h: zs.area.h,
+                                    ..*r
+                                }
+                            } else {
+                                Rect {
+                                    x: zs.area.x,
+                                    w: zs.area.w,
+                                    ..*r
+                                }
+                            }
+                        });
+                    let input = crate::cue::CueInput::Mouse {
+                        modifier: hot.drag_stack_modifier_name,
+                    };
+                    cue = Some(crate::cue::GestureCue {
+                        slot: None,
+                        zone_trailing: first.0.trailing,
+                        incoming_rgb: hot.focused_color.unwrap_or(0x3B82F6),
+                        monitor: dest_key.1.clone(),
+                        monitor_area: zs.area,
+                        held_rect: _held_rect,
+                        target_rect: tr,
+                        zones: boxes,
+                        horizontal,
+                        first_toward_end: false,
+                        input,
+                        kind: crate::cue::CueKind::DropBox { rgb: DROP_BOX_RGB },
+                        started_at: Instant::now(),
+                    });
+                }
+            }
             // The drop box: a small filled box in the target while the pointer is between 1/4 and 3/4 of it,
             // on the monitor the window is over (it moves to the next monitor when the window crosses).
             if let DragPhase::MiddleGroup { target, .. } = d.phase
@@ -1984,7 +2153,7 @@ impl<B: WindowBackend> Engine<B> {
                     let n = members.len().max(1);
                     let idx = d.group_slot_in(&members, gt, direction).min(members.len());
                     let h = dest_strip.area.horizontal();
-                    let gap = (if h { d.original.h } else { d.original.w }) / 2;
+                    let gap = (if h { d.original.h } else { d.original.w }) / 4;
                     let (lo, len) = if h {
                         (target_rect.y, target_rect.h)
                     } else {
@@ -2007,6 +2176,7 @@ impl<B: WindowBackend> Engine<B> {
                         }
                     });
                 }
+                let planned: Vec<Rect> = cue.as_ref().map(|c| c.zones.clone()).unwrap_or_default();
                 cue = Some(crate::cue::GestureCue {
                     slot,
                     zone_trailing: d.entry_edge == Some(planor::EntryEdge::Trailing),
@@ -2015,6 +2185,7 @@ impl<B: WindowBackend> Engine<B> {
                     monitor_area: dest_strip.area,
                     held_rect: _held_rect,
                     target_rect: Some(target_rect),
+                    zones: planned,
                     horizontal: dest_strip.area.horizontal(),
                     input,
                     kind: crate::cue::CueKind::DropBox { rgb: DROP_BOX_RGB },
@@ -2028,11 +2199,24 @@ impl<B: WindowBackend> Engine<B> {
             // Only a stack (group mode) closes the vacated home slot; merely hovering the zone moves nothing else.
             // Only once the strip has opened after its rest: a pointer merely passing through the zone moves nothing,
             // so a fast drag across monitors no longer reflows the home strip (and re-places every tile) twice.
-            let close_home = dest_key != d.key
-                && d.strip_open
-                && matches!(d.phase, DragPhase::MiddleGroup { .. });
+            // Group mode off: the neighbours retile at once, closing the held window's slot, so the layout already
+            // shows the result. Group mode holds the strip still: only a crossed monitor closes the home slot.
+            let close_home = if self.group_mode {
+                dest_key != d.key
+                    && d.strip_open
+                    && matches!(d.phase, DragPhase::MiddleGroup { .. })
+            } else {
+                true
+            };
+            // A group dragged outside group mode keeps its place until the drop (it moves as one column).
+            let held_in_group = !self.group_mode
+                && self.strips.get(&d.key).is_some_and(|s| {
+                    s.locate(d.id)
+                        .is_some_and(|(c, _)| s.columns[c].members.len() > 1)
+                });
             if close_home
-                && !(dest_key == d.key && preview_active)
+                && !held_in_group
+                && (self.group_mode || !(dest_key == d.key && preview_active))
                 && let Some(home_s) = self.strips.get(&d.key)
             {
                 let mut cloned = home_s.clone();
@@ -2050,9 +2234,29 @@ impl<B: WindowBackend> Engine<B> {
                 continue;
             }
             let strip = preview_strips.get(key).unwrap_or(base_strip);
+            // A group carried by a drag (group mode off) folds: its other members slide behind the dragged window
+            // and are hidden, nothing is resized. They unfold again at the drop.
+            let carried: Option<(isize, Vec<isize>)> = self.drag.as_ref().and_then(|d| {
+                (d.moved && !self.group_mode && d.key == *key)
+                    .then(|| {
+                        let s = self.strips.get(&d.key)?;
+                        let (c, _) = s.locate(d.id)?;
+                        (s.columns[c].members.len() > 1)
+                            .then(|| (d.id, s.columns[c].members.clone()))
+                    })
+                    .flatten()
+            });
             for (id, mut rect) in strip.rects(stack_peek) {
+                // Folded under the carried window: same place, same size as the dragged one, nothing resized.
+                if let Some((lead, members)) = carried.as_ref()
+                    && id != *lead
+                    && members.contains(&id)
+                    && let Some(f) = self.backend.frame(*lead)
+                {
+                    rect = f;
+                }
                 // As soon as the pointer is over a zone, the target's column (the existing window, or every
-                // member of a group) moves by half the held window AGAINST the arrows, making room on the side
+                // member of a group) moves by a quarter of the held window AGAINST the arrows, making room on the side
                 // the arrows point to; a drop lands there (first or last, see `drop_after`). Nothing else moves.
                 if let Some(d) = self.drag.as_ref()
                     && d.moved
@@ -2066,8 +2270,9 @@ impl<B: WindowBackend> Engine<B> {
                         .as_ref()
                         .is_some_and(|dest| dest.0 == *desk && dest.1 == *name)
                 {
-                    // The rested-on strip opens a gap of half the held window's extent at the drop slot, in line with the
-                    // group: the members before the slot move back by half of it, the ones after it forward.
+                    // The rested-on strip opens an empty zone for the incoming window without resizing anything: the
+                    // members before the slot slide back and the ones after it forward (a slot at either end pushes the
+                    // whole group one way). The slot rolls through the stack with the pointer / swipe.
                     let members: Vec<isize> = strip
                         .locate(target)
                         .map(|(c, _)| strip.columns[c].members.clone())
@@ -2081,9 +2286,7 @@ impl<B: WindowBackend> Engine<B> {
                         d.original.h
                     } else {
                         d.original.w
-                    } / 2;
-                    // A slot at either end pushes the whole group the other way by the full gap; a slot between members
-                    // splits it: the ones before move back by half of it, the ones after forward by half.
+                    } / 4;
                     let step = if idx < slot {
                         if slot < members.len() { -gap / 2 } else { -gap }
                     } else if slot > 0 {
@@ -2290,6 +2493,20 @@ impl<B: WindowBackend> Engine<B> {
             ));
         }
         self.last_drag_border = drag_border;
+        // The zone is drawn on the overlay over the dragged window, so the window is lifted above the overlay only
+        // while no zone shows; with one showing it drops back so the zone paints over it (the window keeps its hole
+        // rules from `holes`).
+        if let Some(id) = self.drag.as_ref().filter(|d| d.moved).map(|d| d.id) {
+            if cue.as_ref().is_some_and(|c| {
+                c.slot.is_some()
+                    || !c.zones.is_empty()
+                    || matches!(c.kind, crate::cue::CueKind::DropBox { .. })
+            }) {
+                self.drop_lift();
+            } else {
+                self.lift_dragged(id);
+            }
+        }
         if overlay_only {
             self.overlay_seq += 1;
             let colors = tiles.iter().map(|t| (t.id, t.color)).collect();
@@ -2443,6 +2660,42 @@ impl<B: WindowBackend> Engine<B> {
                 return;
             }
         }
+        // Four-finger double tap: a quick four-finger touch that never moved, twice in a row, toggles group mode.
+        match p.len() {
+            4 => {
+                let c = (
+                    p.iter().map(|q| q.0).sum::<f64>() / 4.,
+                    p.iter().map(|q| q.1).sum::<f64>() / 4.,
+                );
+                match self.tap_start.as_mut() {
+                    None => self.tap_start = Some((Instant::now(), c, false)),
+                    Some((_, o, moved)) => {
+                        if (c.0 - o.0).hypot(c.1 - o.1) > self.hot.axis_lock_deadzone.max(1.) {
+                            *moved = true;
+                        }
+                    }
+                }
+            }
+            3 => (),
+            n => {
+                if let Some((at, _, moved)) = self.tap_start.take()
+                    && n < 3
+                    && !moved
+                    && at.elapsed() <= Duration::from_millis(300)
+                {
+                    let now = Instant::now();
+                    if self
+                        .last_tap
+                        .take()
+                        .is_some_and(|t| now.duration_since(t) <= Duration::from_millis(500))
+                    {
+                        self.toggle_group_mode();
+                    } else {
+                        self.last_tap = Some(now);
+                    }
+                }
+            }
+        }
         // 1 or 2 fingers only arrive while recording; to the gestures they are a lift. Five or more are
         // passed on: they veto the gesture.
         let p = if p.len() >= 3 { p } else { vec![] };
@@ -2594,6 +2847,10 @@ impl<B: WindowBackend> Engine<B> {
                 self.select(focused)
             }
         }
+        if key == "toggle_group_mode" {
+            self.toggle_group_mode();
+            return;
+        }
         if key == "toggle_pin" {
             self.pin();
             return;
@@ -2702,6 +2959,23 @@ impl<B: WindowBackend> Engine<B> {
             }
         }
     }
+    /// The dragged window stays above every tile and the overlay for the whole drag.
+    fn lift_dragged(&mut self, id: isize) {
+        if self.lifted.is_some_and(|l| l != id) {
+            self.drop_lift();
+        }
+        if self.lifted != Some(id) && !self.pinned.contains(&id) {
+            self.backend.set_topmost(id, true);
+            self.lifted = Some(id);
+        }
+        self.backend.raise_no_activate(id);
+    }
+    /// Give the lifted window its normal z-order back.
+    fn drop_lift(&mut self) {
+        if let Some(id) = self.lifted.take() {
+            self.backend.set_topmost(id, false);
+        }
+    }
     fn drag_begin(&mut self, id: isize) {
         if let Some(key) = self.owning(id)
             && let Some(original) = self.backend.frame(id)
@@ -2710,6 +2984,7 @@ impl<B: WindowBackend> Engine<B> {
             let pad_drag = self.pad.is_some();
             let saw_lbutton_down = !pad_drag && self.backend.primary_button_down();
             self.drag_gen = self.drag_gen.wrapping_add(1);
+            self.lift_dragged(id);
             self.drag = Some(DragSession {
                 id,
                 key,
@@ -3151,13 +3426,47 @@ impl<B: WindowBackend> Engine<B> {
         self.instant = true;
         self.reveal();
     }
-    /// The wheel button pressed 2 times (three fingers) or 3+ times (four fingers) in quick succession.
+    /// The wheel button pressed 2 times (three fingers) or 3+ times (toggle group mode) in quick succession.
     fn middle_clicks(&mut self, n: u32) {
-        self.wheel_fingers = if n >= 3 { 4 } else { 3 };
+        if n >= 3 {
+            self.toggle_group_mode();
+            return;
+        }
+        self.wheel_fingers = 3;
         self.wheel_mode_at = Instant::now();
         self.wheel_mode_scrolled = false;
         self.wheel_acc = 0.;
         self.update_wheel_capture();
+    }
+    /// Bounds of the monitor the mouse is on (the first monitor when it is outside every one).
+    fn mouse_monitor(&self) -> Option<Rect> {
+        let (px, py) = self.backend.cursor_pos();
+        self.displays
+            .iter()
+            .map(|m| m.2)
+            .find(|b| px >= b.x && py >= b.y && px < b.x + b.w && py < b.y + b.h)
+            .or_else(|| self.displays.first().map(|m| m.2))
+    }
+    /// Latch group mode on or off and show or hide the "Group mode" pill on the monitor the mouse is on.
+    fn set_group_mode(&mut self, on: bool) {
+        self.group_mode = on;
+        self.badge_on = if on { self.mouse_monitor() } else { None };
+        self.backend.set_group_badge(self.badge_on);
+    }
+    /// Keep the pill on the monitor the mouse is on while group mode stays latched.
+    fn follow_group_badge(&mut self) {
+        if self.group_mode && self.badge_on != self.mouse_monitor() {
+            self.badge_on = self.mouse_monitor();
+            self.backend.set_group_badge(self.badge_on);
+        }
+    }
+    /// Four-finger double tap or three wheel clicks: groups are locked until this latches group mode on; it ends with
+    /// the next join or detach, or when toggled again.
+    fn toggle_group_mode(&mut self) {
+        self.set_group_mode(!self.group_mode);
+        self.action = "drag_reflow";
+        self.instant = false;
+        self.dirty = true;
     }
     fn update_wheel_capture(&self) {
         crate::win32::WHEEL_CAPTURE.store(
@@ -3598,6 +3907,29 @@ impl<B: WindowBackend> Engine<B> {
             (p.cursor.1 - p.grab.1).round() as i32,
         );
         let pid = p.id;
+        let (wx, wy) = {
+            let home_name = p.home.as_ref().map(|k| k.1.clone());
+            let others: Vec<Rect> = self
+                .displays
+                .iter()
+                .filter(|m| Some(&m.0) != home_name.as_ref())
+                .map(|m| m.2)
+                .collect();
+            let size = self
+                .backend
+                .frame(pid)
+                .map(|f| (f.w, f.h))
+                .unwrap_or((0, 0));
+            keep_off_other_monitors(
+                Rect {
+                    x: wx,
+                    y: wy,
+                    w: size.0,
+                    h: size.1,
+                },
+                &others,
+            )
+        };
         let should_move = now.duration_since(p.moved)
             >= Duration::from_micros(planor::pacing::pad_move_min_interval_us(
                 self.max_refresh_hz,
@@ -3634,11 +3966,30 @@ impl<B: WindowBackend> Engine<B> {
             .map(|(t, dx, dy)| (now.duration_since(*t).as_secs_f64(), *dx, *dy))
             .collect();
         let (vx, vy) = planor::fling_velocity(&ages);
-        self.backend.move_window_async(
-            p.id,
-            (p.cursor.0 - p.grab.0).round() as i32,
-            (p.cursor.1 - p.grab.1).round() as i32,
-        );
+        let (fx, fy) = {
+            let home_name = p.home.as_ref().map(|k| k.1.clone());
+            let others: Vec<Rect> = self
+                .displays
+                .iter()
+                .filter(|m| Some(&m.0) != home_name.as_ref())
+                .map(|m| m.2)
+                .collect();
+            let size = self
+                .backend
+                .frame(p.id)
+                .map(|f| (f.w, f.h))
+                .unwrap_or((0, 0));
+            keep_off_other_monitors(
+                Rect {
+                    x: (p.cursor.0 - p.grab.0).round() as i32,
+                    y: (p.cursor.1 - p.grab.1).round() as i32,
+                    w: size.0,
+                    h: size.1,
+                },
+                &others,
+            )
+        };
+        self.backend.move_window_async(p.id, fx, fy);
         let threshold = self.hot.swipe_fling_speed;
         // A committed group entry or stack exit is the gesture; a brisk lift must not turn it into a transfer.
         let committed = self.drag.as_ref().is_some_and(|d| {
@@ -3932,6 +4283,7 @@ impl<B: WindowBackend> Engine<B> {
             d.dwell_since = Some(now);
         }
 
+        let group_mode = self.group_mode;
         let peek = hot.stack_peek_px.unwrap_or(DEFAULT_STACK_PEEK);
         let home = self.strips.get(&d.key);
         let own_col = home.and_then(|s| s.locate(d.id)).map(|(i, _)| i);
@@ -3941,6 +4293,7 @@ impl<B: WindowBackend> Engine<B> {
 
         // #115: quarter-span directional stack exit along the stack axis (left/right in landscape, up/down in portrait).
         let stack_exit_dir = if grouped
+            && group_mode
             && k == d.key
             && let (Some(s), Some(ci)) = (self.strips.get(&k), own_col)
         {
@@ -3950,31 +4303,14 @@ impl<B: WindowBackend> Engine<B> {
             } else {
                 (p.1 - d.start_point.1, p.0 - d.start_point.0)
             };
-            let neighbour_col = if delta_along < 0 {
-                ci.checked_sub(1)
-            } else if delta_along > 0 && ci + 1 < s.columns.len() {
-                Some(ci + 1)
+            // Group mode only: pulling the held window a quarter of its own extent along the strip axis (width on a
+            // landscape strip, height on a portrait one) detaches it toward that side.
+            let relevant_span = (if horizontal {
+                d.original.w
             } else {
-                None
-            };
-            // The neighbour's visible overlay span along the stack axis (a scrolled-off or peeked
-            // neighbour gives its visible part, as in the entry bands); own column when none exists.
-            let visible_span = |col: usize| -> i32 {
-                let rects = s.rects(peek);
-                s.columns[col]
-                    .members
-                    .iter()
-                    .filter_map(|m| rects.iter().find(|(id, _)| id == m))
-                    .filter_map(|(_, r)| clip(*r, s.area))
-                    .map(|v| if horizontal { v.w } else { v.h })
-                    .max()
-                    .unwrap_or(0)
-            };
-            let relevant_span = neighbour_col
-                .map(visible_span)
-                .filter(|v| *v > 0)
-                .unwrap_or_else(|| visible_span(ci).max(1))
-                .max(1);
+                d.original.h
+            })
+            .max(1);
             let in_own_col = contains(group_column_rect(s, d.id, peek), p);
             // Along the stack's own axis (down/up in a landscape strip, right/left in a portrait one): pulling
             // the held window a quarter of the column depth out of its deck also leaves the group.
@@ -4119,6 +4455,20 @@ impl<B: WindowBackend> Engine<B> {
                                 planor::Drag::None,
                             )
                         }
+                    }
+                    planor::NeighbourBand::Middle { after } if !group_mode => {
+                        // Groups are locked: outside group mode the drop zone is a plain retile beside the target.
+                        d.dwell_since = None;
+                        d.pad_perp_accum = 0.0;
+                        (
+                            Some(tid),
+                            DragPhase::PastThreeQuarters { target: tid, after },
+                            if after {
+                                planor::Drag::After
+                            } else {
+                                planor::Drag::Before
+                            },
+                        )
                     }
                     planor::NeighbourBand::Middle { .. } => {
                         let prev_dir = match prev_phase {
@@ -4307,6 +4657,17 @@ impl<B: WindowBackend> Engine<B> {
         let Some(mut d) = self.drag.take() else {
             return;
         };
+        self.drop_lift();
+        // Released outside every zone (or after a plain retile): group mode ends, and with it the pill. A release in a
+        // zone joins the group and a pull past a quarter detaches; both close it further down.
+        if self.group_mode
+            && !matches!(
+                d.phase,
+                DragPhase::MiddleGroup { .. } | DragPhase::StackExit { .. }
+            )
+        {
+            self.set_group_mode(false);
+        }
         self.force_place = true;
         if let Some(rec) = self.gesture_rec.as_mut() {
             rec.push(serde_json::json!({
@@ -4394,10 +4755,25 @@ impl<B: WindowBackend> Engine<B> {
         // #115: quarter-span directional stack exit commits ungroup toward the pulled direction.
         if !flung
             && dest == d.key
-            && let DragPhase::StackExit { trailing } = d.phase
+            && let DragPhase::StackExit { trailing: _ } = d.phase
         {
+            // The new window goes on the side of the group closest to the mouse.
+            let pointer = self.backend.cursor_pos();
+            let trailing = {
+                let s = self.strips.get(&dest).unwrap();
+                let col =
+                    group_column_rect(s, id, self.hot.stack_peek_px.unwrap_or(DEFAULT_STACK_PEEK));
+                if s.area.horizontal() {
+                    pointer.0 >= col.x + col.w / 2
+                } else {
+                    pointer.1 >= col.y + col.h / 2
+                }
+            };
             let s = self.strips.get_mut(&dest).unwrap();
             s.ungroup_to_side(id, trailing);
+            self.group_mode = false;
+            self.badge_on = None;
+            self.backend.set_group_badge(None);
             self.active = dest.1.clone();
             s.select(id);
             self.action = "drag_reflow";
@@ -4418,21 +4794,58 @@ impl<B: WindowBackend> Engine<B> {
             self.reveal();
             return;
         }
-        // Cross-monitor transfer (mouse drag or qualifying four-finger fling).
+        // Cross-monitor transfer (mouse drag or qualifying four-finger fling). Outside group mode a group is one
+        // window: every member travels with it and is regrouped in the same order on the other monitor.
+        let mut carried: Vec<isize> = Vec::new();
         if dest != d.key {
-            let (min_w, min_h) = self.backend.minimum_size(id);
-            if min_w > area.w || min_h > area.h || !self.transfer_dialogs(id, d.original, area) {
-                return;
+            let home = self.strips.get(&d.key).unwrap();
+            if !self.group_mode
+                && let Some((c, _)) = home.locate(id)
+                && home.columns[c].members.len() > 1
+            {
+                carried = home.columns[c].members.clone();
             }
-            self.strips.get_mut(&d.key).unwrap().remove(id);
+            let all: Vec<isize> = if carried.is_empty() {
+                vec![id]
+            } else {
+                carried.clone()
+            };
+            let mut mins = Vec::new();
+            for &m in &all {
+                let (min_w, min_h) = self.backend.minimum_size(m);
+                let own = if m == id {
+                    d.original
+                } else {
+                    self.backend.frame(m).unwrap_or(d.original)
+                };
+                if min_w > area.w || min_h > area.h || !self.transfer_dialogs(m, own, area) {
+                    return;
+                }
+                mins.push(if area.horizontal() { min_w } else { min_h });
+            }
+            for &m in &all {
+                self.strips.get_mut(&d.key).unwrap().remove(m);
+            }
             self.strips.get_mut(&d.key).unwrap().fill();
             let s = self
                 .strips
                 .entry(dest.clone())
                 .or_insert_with(|| Strip::new(area));
-            s.insert(id, if area.horizontal() { min_w } else { min_h });
+            s.insert(id, mins[all.iter().position(|m| *m == id).unwrap_or(0)]);
+            for &m in all.iter().filter(|m| **m != id) {
+                s.group(m, id);
+            }
+            if all.len() > 1 {
+                // Restore the member order the group had at home.
+                if let Some((c, _)) = s.locate(id) {
+                    s.columns[c].members = all.clone();
+                    s.columns[c].active = all.iter().position(|m| *m == id).unwrap_or(0);
+                }
+            }
             self.instant = true;
-            self.mark_cover(id);
+            for &m in &all {
+                self.mark_cover(m);
+            }
         }
         self.active = dest.1.clone();
         let s = self.strips.get_mut(&dest).unwrap();
@@ -4440,11 +4853,12 @@ impl<B: WindowBackend> Engine<B> {
             DragPhase::BeforeQuarter { target } if dest != d.key => {
                 // Arriving from another monitor there is no origin slot to return to: tile beside the
                 // neighbour on the side the pointer entered from.
-                s.reorder(
-                    id,
-                    target,
-                    d.entry_edge == Some(planor::EntryEdge::Trailing),
-                );
+                let trailing = d.entry_edge == Some(planor::EntryEdge::Trailing);
+                if carried.len() > 1 {
+                    s.reorder_column(id, target, trailing);
+                } else {
+                    s.reorder(id, target, trailing);
+                }
             }
             DragPhase::MiddleGroup { target, direction } => {
                 // The insertion slot among the group's other members (see `group_slot_in`).
@@ -4461,9 +4875,18 @@ impl<B: WindowBackend> Engine<B> {
                     .unwrap_or_default();
                 let slot = d.group_slot_in(&others, target, direction);
                 s.group_insert(id, target, slot);
+                self.group_mode = false;
+                self.badge_on = None;
+                self.backend.set_group_badge(None);
             }
             DragPhase::PastThreeQuarters { target, after } => {
-                s.reorder(id, target, after);
+                if s.locate(id)
+                    .is_some_and(|(c, _)| s.columns[c].members.len() > 1)
+                {
+                    s.reorder_column(id, target, after);
+                } else {
+                    s.reorder(id, target, after);
+                }
             }
             _ => (),
         }
@@ -4827,6 +5250,32 @@ impl<B: WindowBackend> Engine<B> {
         }
     }
 }
+/// A window carried by a four-finger drag stays on its own monitor: any part of it that would land on another
+/// monitor is pushed back (the smallest move that clears that monitor). Only a fling crosses monitors.
+pub(crate) fn keep_off_other_monitors(win: Rect, others: &[Rect]) -> (i32, i32) {
+    let (mut x, mut y) = (win.x, win.y);
+    for o in others {
+        let r = Rect { x, y, ..win };
+        if clip(r, *o).is_none() {
+            continue;
+        }
+        let left = o.x + o.w - r.x; // move right to clear an `o` on the left
+        let right = r.x + r.w - o.x; // move left to clear an `o` on the right
+        let up = o.y + o.h - r.y; // move down to clear an `o` above
+        let down = r.y + r.h - o.y; // move up to clear an `o` below
+        let best = left.min(right).min(up).min(down);
+        if best == left {
+            x += left
+        } else if best == right {
+            x -= right
+        } else if best == up {
+            y += up
+        } else {
+            y -= down
+        }
+    }
+    (x, y)
+}
 pub(crate) fn clip(a: Rect, b: Rect) -> Option<Rect> {
     let x = a.x.max(b.x);
     let y = a.y.max(b.y);
@@ -5179,6 +5628,11 @@ pub fn run() -> Result<()> {
         zoomed: Default::default(),
         fs_maximized: Default::default(),
         wheel_fingers: 0,
+        group_mode: false,
+        badge_on: None,
+        lifted: None,
+        last_tap: None,
+        tap_start: None,
         wheel_mode_at: Instant::now(),
         wheel_mode_scrolled: false,
         wheel_acc: 0.,

@@ -5,6 +5,7 @@ mod daemon;
 mod diag;
 mod fault;
 mod gpu;
+mod group_badge;
 mod guide;
 mod input;
 mod install;

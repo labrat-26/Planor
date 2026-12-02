@@ -75,6 +75,8 @@ pub(crate) trait WindowBackend {
     fn move_window_async(&self, id: isize, x: i32, y: i32);
 
     fn cursor_pos(&self) -> (i32, i32);
+    /// Show the "Group mode" pill on the monitor with these bounds, or hide it (`None`).
+    fn set_group_badge(&self, _monitor: Option<Rect>) {}
     /// #67: the last mouse-button release seen by the low-level hook, as `(sequence, point)`; the sequence grows
     /// on every release and 0 means none was seen (hooks not installed).
     fn last_release(&self) -> (u64, (i32, i32)) {
@@ -312,7 +314,27 @@ impl WindowBackend for Win32Backend {
     }
 
     fn activate(&self, id: isize) {
-        win32::activate(id)
+        // `SetForegroundWindow` plus the thread-input dance can block for tens of milliseconds while another app is
+        // busy. It runs on its own thread so the daemon keeps laying out and the border keeps pace; activations are
+        // handled in order and only the newest pending one is applied.
+        static WORKER: std::sync::OnceLock<std::sync::mpsc::Sender<isize>> =
+            std::sync::OnceLock::new();
+        let tx = WORKER.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<isize>();
+            std::thread::spawn(move || {
+                crate::perf::register_thread("activate");
+                while let Ok(mut id) = rx.recv() {
+                    while let Ok(newer) = rx.try_recv() {
+                        id = newer;
+                    }
+                    win32::activate(id);
+                }
+            });
+            tx
+        });
+        if tx.send(id).is_err() {
+            win32::activate(id)
+        }
     }
 
     fn place(&self, items: &[(isize, Rect)]) -> Result<()> {
@@ -422,6 +444,10 @@ impl WindowBackend for Win32Backend {
 
     fn max_refresh_hz(&self) -> f64 {
         win32::max_monitor_refresh_hz()
+    }
+
+    fn set_group_badge(&self, monitor: Option<Rect>) {
+        crate::group_badge::set(monitor);
     }
 
     fn contact_dpi(&self) -> Option<f64> {
@@ -539,6 +565,8 @@ pub(crate) mod sim {
         pub scenes: Vec<SimSceneSummary>,
         pub overlay_updates: usize,
         pub peeks: Vec<(Rect, isize)>,
+        /// Monitor bounds the "Group mode" pill is shown on, `None` while hidden.
+        pub group_badge: Option<Rect>,
         pub next_id: isize,
     }
 
@@ -560,6 +588,7 @@ pub(crate) mod sim {
                 scenes: Vec::new(),
                 overlay_updates: 0,
                 peeks: Vec::new(),
+                group_badge: None,
                 next_id: 100,
             }
         }
@@ -1143,6 +1172,10 @@ pub(crate) mod sim {
 
         fn max_refresh_hz(&self) -> f64 {
             self.0.lock().unwrap().max_refresh_hz
+        }
+
+        fn set_group_badge(&self, monitor: Option<Rect>) {
+            self.0.lock().unwrap().group_badge = monitor;
         }
 
         fn contact_dpi(&self) -> Option<f64> {

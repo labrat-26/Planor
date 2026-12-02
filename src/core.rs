@@ -412,11 +412,21 @@ impl Strip {
         }
     }
     pub fn maximize(&mut self) {
+        let full = self.area.length();
         if let Some(c) = self.columns.get_mut(self.focus) {
-            c.length = c.prior.take().unwrap_or_else(|| {
-                c.prior = Some(c.length);
-                self.area.length().max(c.minimum)
-            })
+            c.length = match c.prior.take() {
+                Some(p) => p,
+                None => {
+                    let was = c.length;
+                    c.prior = Some(was);
+                    // Already filling the screen with nothing to go back to: halve it instead.
+                    if was >= full {
+                        (full / 2).max(c.minimum)
+                    } else {
+                        full.max(c.minimum)
+                    }
+                }
+            }
         }
         self.scroll(0);
     }
@@ -446,6 +456,21 @@ impl Strip {
     }
     pub fn fullscreen_id(&self) -> Option<WindowId> {
         self.fullscreen.map(|f| f.0)
+    }
+    /// Move the whole column holding `id` (a group travels as one window) before / after the column of `target`.
+    pub fn reorder_column(&mut self, id: WindowId, target: WindowId, after: bool) {
+        let (Some((from, _)), Some((to, _))) = (self.locate(id), self.locate(target)) else {
+            return;
+        };
+        if from == to {
+            return;
+        }
+        let c = self.columns.remove(from);
+        let to = if from < to { to - 1 } else { to };
+        let pos = to + usize::from(after);
+        self.columns.insert(pos, c);
+        self.focus = pos;
+        self.scroll(0)
     }
     pub fn reorder(&mut self, id: WindowId, target: WindowId, after: bool) {
         let Some((from, _)) = self.locate(id) else {
@@ -661,16 +686,16 @@ pub fn classify_neighbour_entry(
         EntryEdge::Trailing => span - raw_num,
     };
     let progress = progress_num as f64 / span as f64;
-    // The drop zone is the first quarter of the target, measured from the edge the window comes from (progress < 1/4): it pairs.
-    // Past the quarter line the window tiles beside the target, on the far side.
+    // Measured from the edge the window comes from: the first quarter is dead space (the neighbour stays put and a
+    // release returns the window), the second quarter is the drop zone (it pairs), past the half the window tiles
+    // beside the target on the far side.
+    let after = entry_edge == EntryEdge::Leading;
     let band = if progress_num * 4 < span {
-        NeighbourBand::Middle {
-            after: entry_edge == EntryEdge::Leading,
-        }
+        NeighbourBand::BeforeQuarter
+    } else if progress_num * 2 < span {
+        NeighbourBand::Middle { after }
     } else {
-        NeighbourBand::PastThreeQuarters {
-            after: entry_edge == EntryEdge::Leading,
-        }
+        NeighbourBand::PastThreeQuarters { after }
     };
     (progress, band)
 }
@@ -698,17 +723,100 @@ pub fn classify_neighbour_entry_sticky(
         EntryEdge::Trailing => span - raw,
     };
     let after = entry_edge == EntryEdge::Leading;
-    let zone = if was_zone {
-        (num - margin) * 4 < span
-    } else {
-        (num + margin) * 4 < span
-    };
-    let band = if zone {
+    // The zone is the second quarter [span/4, span/2); each line is sticky by `margin`: already in the zone, the
+    // lines move outward; not in it, inward.
+    let m = if was_zone { -margin } else { margin };
+    let entry_line = span / 4 + m;
+    let half_line = span / 2 - m;
+    let band = if num < entry_line {
+        NeighbourBand::BeforeQuarter
+    } else if num < half_line {
         NeighbourBand::Middle { after }
     } else {
         NeighbourBand::PastThreeQuarters { after }
     };
     (progress, band)
+}
+
+/// One drop zone of group mode: the quarter of column `col` at its leading (`trailing == false`: left / top) or
+/// trailing (right / bottom) edge.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub struct ZoneSpec {
+    pub col: usize,
+    pub trailing: bool,
+}
+
+/// Where the drop zones of group mode are for a drag of the window in `held_col`.
+///
+/// `hit` is the column under the pointer with the edge the pointer entered it from and its progress
+/// (`progress_num / span`, 0 at that edge): `None` while the pointer is over no other column.
+/// `dir` is the direction of travel along the strip axis (`-1` toward the leading end, `1` toward the trailing end,
+/// `0` not yet known).
+///
+/// - Nothing under the pointer (the drag has just started): the entry quarter of the next column ahead, on both
+///   sides while the direction is not known yet.
+/// - Pointer before the end of the zone (the second quarter from the entry edge): that zone is shown.
+/// - Pointer past it (overshot): the zone moves to the opposite edge of the same column, and the next column in
+///   the direction of travel gets its entry zone too. Entering the far quarter keeps both.
+pub fn group_zone_plan(
+    ncols: usize,
+    held_col: usize,
+    hit: Option<(usize, EntryEdge, i64, i64)>,
+    dir: i8,
+) -> Vec<ZoneSpec> {
+    // The next column from `from` going toward `step`, skipping the held window's own column.
+    let next = |from: usize, step: isize| -> Option<usize> {
+        let mut c = from as isize + step;
+        if c == held_col as isize {
+            c += step;
+        }
+        (c >= 0 && (c as usize) < ncols).then_some(c as usize)
+    };
+    match hit {
+        None => {
+            let mut zones = Vec::new();
+            if dir <= 0
+                && let Some(c) = next(held_col, -1)
+            {
+                zones.push(ZoneSpec {
+                    col: c,
+                    trailing: true,
+                });
+            }
+            if dir >= 0
+                && let Some(c) = next(held_col, 1)
+            {
+                zones.push(ZoneSpec {
+                    col: c,
+                    trailing: false,
+                });
+            }
+            zones
+        }
+        Some((col, edge, progress_num, span)) => {
+            let entry_trailing = edge == EntryEdge::Trailing;
+            // Before the end of the zone (the second quarter): that zone only.
+            if progress_num * 2 < span.max(1) {
+                return vec![ZoneSpec {
+                    col,
+                    trailing: entry_trailing,
+                }];
+            }
+            // Overshot the entry zone: the opposite edge, and the next column ahead.
+            let mut zones = vec![ZoneSpec {
+                col,
+                trailing: !entry_trailing,
+            }];
+            let step = if entry_trailing { -1 } else { 1 };
+            if let Some(c) = next(col, step) {
+                zones.push(ZoneSpec {
+                    col: c,
+                    trailing: entry_trailing,
+                });
+            }
+            zones
+        }
+    }
 }
 
 /// Evaluate whether a drag of a stack member has reached the 1/4 directional stack-exit threshold

@@ -6081,6 +6081,7 @@ mod tests {
                     h: 100,
                 },
                 target_rect: None,
+                zones: Vec::new(),
                 first_toward_end: false,
                 horizontal: true,
                 input: crate::cue::CueInput::Trackpad,

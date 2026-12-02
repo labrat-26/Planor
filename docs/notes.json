@@ -2,11 +2,163 @@
     "schema_version":  1,
     "notes":  [
                   {
-                      "id":  "N-009",
-                      "time_utc":  "22:05:03.682 (local)",
-                      "text":  "oprning a minimisez window causes the laptop screen to flicker temp",
+                      "id":  "N-001",
+                      "time_utc":  "02:04:08.869",
+                      "text":  "the window should not appear in the next screen when dragged by trackpad since the trackpad has fling.",
                       "status":  "open",
-                      "note":  "open: trace shows the parked-window re-place loop (y=-37187 beyond the 16-bit range), fixed by commit Park y never beyond the 16-bit window range; not verified live, owner to retry"
+                      "note":  "bundle 020408869-the-window-should-not-appear-in-the"
+                  },
+                  {
+                      "id":  "N-002",
+                      "time_utc":  "02:05:54.973",
+                      "text":  "when in the middle, the top window should go up, middle should be the dropzone and then bottom down. baiscly the dropzone moves with the other windows animating around it without changing their geometry.",
+                      "status":  "open",
+                      "note":  "bundle 020554973-when-in-the-middle-the-top-window-s"
+                  },
+                  {
+                      "id":  "N-003",
+                      "time_utc":  "02:07:29.933",
+                      "text":  "when in group mode and as soon as a move is in a direction, display the dropzone of the next window",
+                      "status":  "open",
+                      "note":  "bundle 020729932-when-in-group-mode-and-as-soon-as-a"
+                  },
+                  {
+                      "id":  "N-004",
+                      "time_utc":  "02:08:29.619",
+                      "text":  "bug . not sure what happened but it jumped",
+                      "status":  "open",
+                      "note":  "bundle 020829619-bug-not-sure-what-happened-but-it"
+                  },
+                  {
+                      "id":  "N-005",
+                      "time_utc":  "02:09:50.775",
+                      "text":  "when scrolling in drop , do not squeze the drop zone because the next window is not fully visible. it should be the same , it makes it predictable.",
+                      "status":  "fixed",
+                      "note":  "zone keeps size",
+                      "test":  "src/sim_tests.rs::the_group_mode_zone_keeps_its_size_when_the_next_window_is_partly_off_screen"
+                  },
+                  {
+                      "id":  "N-006",
+                      "time_utc":  "02:10:08.373",
+                      "text":  "does not scroll for some reason",
+                      "status":  "open",
+                      "note":  "bundle 021008373-does-not-scroll-for-some-reason"
+                  },
+                  {
+                      "id":  "N-007",
+                      "time_utc":  "02:10:35.676",
+                      "text":  "not sure where the window went",
+                      "status":  "open",
+                      "note":  "bundle 021035675-not-sure-where-the-window-went"
+                  },
+                  {
+                      "id":  "N-008",
+                      "time_utc":  "02:11:21.315",
+                      "text":  "no drop zone",
+                      "status":  "open",
+                      "note":  "bundle 021121315-no-drop-zone"
+                  },
+                  {
+                      "id":  "N-009",
+                      "time_utc":  "02:13:14.482",
+                      "text":  "when starting to move a group , animate and folde the extra members behind the primary. do not change the size d the primary",
+                      "status":  "fixed",
+                      "note":  "members fold behind the dragged window",
+                      "test":  "src/sim_tests.rs::a_carried_group_folds_its_members_behind_the_dragged_window"
+                  },
+                  {
+                      "id":  "N-010",
+                      "time_utc":  "02:15:15.683",
+                      "text":  "sometimes it drops by itself . not sure why",
+                      "status":  "open",
+                      "note":  "bundle 021515682-sometimes-it-drops-by-itself-not-s"
+                  },
+                  {
+                      "id":  "N-011",
+                      "time_utc":  "02:15:41.695",
+                      "text":  "it should have the 1/4 space made for the drop preview",
+                      "status":  "open",
+                      "note":  "bundle 021541694-it-should-have-the-1-4-space-made-fo"
+                  },
+                  {
+                      "id":  "N-012",
+                      "time_utc":  "03:16:19.490",
+                      "text":  "bad animation on folding . fold behind like a deck of cards. Unflold when released. Like slide the top and bottom towards the center until they are invisible. some of portrait but right and left",
+                      "status":  "open",
+                      "note":  "bundle 031619490-bad-animation-on-folding-fold-behi"
+                  },
+                  {
+                      "id":  "N-013",
+                      "time_utc":  "03:17:43.293",
+                      "text":  "when moving , prevent the app underneeth from revicinf mouse and keyboard input",
+                      "status":  "open",
+                      "note":  "bundle 031743292-when-moving-prevent-the-app-undern"
+                  },
+                  {
+                      "id":  "N-014",
+                      "time_utc":  "03:19:04.886",
+                      "text":  "may times, for different situation, the underneeth window clip between each other. check for this across the whole app",
+                      "status":  "open",
+                      "note":  "bundle 031904886-may-times-for-different-situation"
+                  },
+                  {
+                      "id":  "N-015",
+                      "time_utc":  "03:20:55.779",
+                      "text":  "sometimes , the a windw flashes for some reason. this is not the only movment.",
+                      "status":  "open",
+                      "note":  "bundle 032055778-sometimes-the-a-windw-flashes-for"
+                  },
+                  {
+                      "id":  "N-016",
+                      "time_utc":  "03:21:50.193",
+                      "text":  "animation or clipping escpailly on quick and short animations",
+                      "status":  "open",
+                      "note":  "bundle 032150192-animation-or-clipping-escpailly-on-q"
+                  },
+                  {
+                      "id":  "N-017",
+                      "time_utc":  "03:22:22.996",
+                      "text":  "scrolling up and how on portrait window edge do not resize",
+                      "status":  "open",
+                      "note":  "bundle 032222995-scrolling-up-and-how-on-portrait-win"
+                  },
+                  {
+                      "id":  "N-018",
+                      "time_utc":  "03:23:09.159",
+                      "text":  "not sure why the bottom window on portrait disspeared",
+                      "status":  "open",
+                      "note":  "bundle 032309158-not-sure-why-the-bottom-window-on-po"
+                  },
+                  {
+                      "id":  "N-019",
+                      "time_utc":  "03:23:41.985",
+                      "text":  "not sure why the scroll switched to step and is not continous",
+                      "status":  "open",
+                      "note":  "bundle 032341984-not-sure-why-the-scroll-switched-to"
+                  },
+                  {
+                      "id":  "N-020",
+                      "time_utc":  "03:24:23.034",
+                      "text":  "not sure why a change in this screen causes the gap in the right side to display differently with a color",
+                      "status":  "fixed",
+                      "note":  "layout/drawn tiles of other screens unchanged (colour effect not reproduced)",
+                      "test":  "src/sim_tests.rs::work_on_one_screen_never_changes_another_screen"
+                  },
+                  {
+                      "id":  "N-021",
+                      "time_utc":  "03:25:28.973",
+                      "text":  "if a screen aleady take the entire screen , clicking on maximize should reduce it by 50 % in space if no previous position exists",
+                      "status":  "fixed",
+                      "note":  "maximize halves a full-screen column with no prior size",
+                      "test":  "tests/core.rs::maximize_on_a_full_screen_column_with_no_prior_halves_it"
+                  },
+                  {
+                      "id":  "N-022",
+                      "time_utc":  "03:27:24.881",
+                      "text":  "still wrong. when a window is in the middle of a 3 way make the space at the middle and push the others to their side",
+                      "status":  "fixed",
+                      "note":  "middle slot opens the stack symmetrically, no resize (sim only; not seen live)",
+                      "test":  "src/sim_tests.rs::a_middle_slot_opens_the_stack_symmetrically"
                   }
               ]
 }

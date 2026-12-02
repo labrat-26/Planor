@@ -1657,6 +1657,7 @@ fn drop_now(h: &mut SimHarness, id: isize) {
 fn n012_mouse_drop_tiles_beside_past_three_quarters_and_stacks_only_with_the_modifier() {
     for (mon, ids) in [("MON0", [101, 102, 103]), ("MON2", [301, 302, 303])] {
         let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+        h.engine.group_mode = true;
         let key = (1, mon.to_string());
         focus(&mut h, ids[0]);
         let visible: Vec<isize> = ids
@@ -1701,16 +1702,17 @@ fn n012_mouse_drop_tiles_beside_past_three_quarters_and_stacks_only_with_the_mod
             "{mon}: a moved after b: {before:?} -> {after:?}"
         );
         assert!(zones(&h).is_empty(), "{mon}: cue gone after the drop");
-        // Middle of b without the modifier: tiles on the midpoint side, never stacks.
+        // Group mode ended with the last drop; latch it again, then the middle of b pairs.
+        h.engine.group_mode = true;
         let ra = h.rect(a);
         let rb = h.rect(b);
         mouse_drag(
             &mut h,
             b,
             if mon == "MON2" {
-                (ra.x + ra.w / 2, ra.y + ra.h / 8)
+                (ra.x + ra.w / 2, ra.y + ra.h * 3 / 8)
             } else {
-                (ra.x + ra.w / 8, ra.y + ra.h / 2)
+                (ra.x + ra.w * 3 / 8, ra.y + ra.h / 2)
             },
         );
         drop_now(&mut h, b);
@@ -1776,13 +1778,14 @@ fn n018_dropping_a_group_member_on_its_sibling_reorders_the_group_on_both_orient
 #[test]
 fn n012_drop_across_monitors_goes_beside_and_the_zones_follow_the_cursor() {
     let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    h.engine.group_mode = true;
     to_start(&mut h, "MON2");
     to_start(&mut h, "MON0");
     assert!(h.engine.strips[&(1, "MON0".to_string())].in_view(101));
     let port = (1, "MON2".to_string());
     let target = h.engine.strips[&port].columns[0].members[0];
     let rt = h.rect(target);
-    mouse_drag(&mut h, 101, (rt.x + rt.w / 8, rt.y + rt.h / 8));
+    mouse_drag(&mut h, 101, (rt.x + rt.w * 3 / 8, rt.y + rt.h * 3 / 8));
     assert_eq!(
         h.engine.drag.as_ref().and_then(|d| d.destination.clone()),
         Some(port.clone()),
@@ -2711,7 +2714,7 @@ fn cross_monitor_transfer_gets_cover_landscape_and_portrait() {
         to_start(&mut h, "MON0");
         assert!(h.engine.strips[&(1, "MON2".into())].in_view(301));
         let r = h.rect(301);
-        mouse_drag(&mut h, 101, (r.x + r.w / 8, r.y + r.h / 8));
+        mouse_drag(&mut h, 101, (r.x + r.w * 3 / 8, r.y + r.h * 3 / 8));
         drop_now(&mut h, 101);
         assert!(
             h.engine.strips[&(1, "MON2".into())].locate(101).is_some(),
@@ -2744,7 +2747,7 @@ fn cross_monitor_transfer_gets_cover_landscape_and_portrait() {
         to_start(&mut h, "MON2");
         assert!(h.engine.strips[&(1, "MON0".into())].in_view(101));
         let r = h.rect(101);
-        mouse_drag(&mut h, 301, (r.x + r.w / 8, r.y + r.h / 8));
+        mouse_drag(&mut h, 301, (r.x + r.w * 3 / 8, r.y + r.h * 3 / 8));
         drop_now(&mut h, 301);
         assert!(
             h.engine.strips[&(1, "MON0".into())].locate(301).is_some(),
@@ -3723,6 +3726,7 @@ fn edge_resize_suppresses_merge_boxes_and_borders_while_move_shows_them() {
         ),
     ] {
         let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+        h.engine.group_mode = true;
         focus(&mut h, first_id);
         let r1 = h.rect(first_id);
         let r2 = h.rect(second_id);
@@ -3775,10 +3779,11 @@ fn edge_resize_suppresses_merge_boxes_and_borders_while_move_shows_them() {
         let r1_now = h.rect(first_id);
         let r2_now = h.rect(second_id);
         let target_center = if mon == "MON2" {
-            (r2_now.x + r2_now.w / 2, r2_now.y + r2_now.h / 8)
+            (r2_now.x + r2_now.w / 2, r2_now.y + r2_now.h * 3 / 8)
         } else {
-            (r2_now.x + r2_now.w / 8, r2_now.y + r2_now.h / 2)
+            (r2_now.x + r2_now.w * 3 / 8, r2_now.y + r2_now.h / 2)
         };
+        h.engine.group_mode = true; // the middle band only pairs while group mode is on
         h.desktop.0.lock().unwrap().cursor = (r1_now.x + 20, r1_now.y + 10);
         h.engine
             .event(Event::Window(EVENT_SYSTEM_MOVESIZESTART, first_id));
@@ -3860,6 +3865,7 @@ fn drag_to_group_with_left_and_bottom_windows_while_scrolled_syncs_drop_zones() 
                 },
             ));
         });
+        h.engine.group_mode = true;
         focus(&mut h, 103);
         // Scroll partially so 101 peeks on the left, 102 in middle, 103 on right.
         let key = (h.engine.desktop.unwrap(), "MON0".to_string());
@@ -3917,7 +3923,7 @@ fn drag_to_group_with_left_and_bottom_windows_while_scrolled_syncs_drop_zones() 
             h.engine.strips[&key].offset
         );
         h.desktop.0.lock().unwrap().cursor = (
-            left_zone.x + left_zone.w * 7 / 8,
+            left_zone.x + left_zone.w * 5 / 8,
             left_zone.y + left_zone.h / 2,
         );
         h.engine.tick().unwrap();
@@ -3935,6 +3941,7 @@ fn drag_to_group_with_left_and_bottom_windows_while_scrolled_syncs_drop_zones() 
     // 2. Portrait (MON2, -1440,0,1440,2512): 3 windows scrolled so bottom window (303) is partially visible.
     {
         let mut h = SimHarness::with_setup(three_monitor_rig(), anim_cfg, three_per_monitor);
+        h.engine.group_mode = true;
         focus(&mut h, 301);
         let key = (h.engine.desktop.unwrap(), "MON2".to_string());
         h.engine.strips.get_mut(&key).unwrap().offset = 300;
@@ -3968,7 +3975,7 @@ fn drag_to_group_with_left_and_bottom_windows_while_scrolled_syncs_drop_zones() 
             };
             d.cursor = (
                 bottom_zone.x + bottom_zone.w / 2,
-                bottom_zone.y + bottom_zone.h / 8,
+                bottom_zone.y + bottom_zone.h * 3 / 8,
             );
         }
         h.engine.tick().unwrap();
@@ -4047,6 +4054,7 @@ fn repro_225940320_pad_drag_zones_match_drawn_tiles_and_left_drop_groups() {
             },
         ));
     });
+    h.engine.group_mode = true;
     let key = (h.engine.desktop.unwrap(), "LEN403A".to_string());
     {
         let s = h.engine.strips.get_mut(&key).unwrap();
@@ -4086,9 +4094,9 @@ fn repro_225940320_pad_drag_zones_match_drawn_tiles_and_left_drop_groups() {
     );
 
     // Move cursor over left window 1376768's visible drop zone (the trailing quarter, entered from the right: x near 465) and update.
-    h.desktop.0.lock().unwrap().cursor = (440, 570);
+    h.desktop.0.lock().unwrap().cursor = (290, 570);
     if let Some(p) = h.engine.pad.as_mut() {
-        p.cursor = (440.0, 570.0);
+        p.cursor = (290.0, 570.0);
     }
     h.engine.tick().unwrap();
     h.settle_quiet();
@@ -4124,7 +4132,7 @@ fn repro_225940320_pad_drag_zones_match_drawn_tiles_and_left_drop_groups() {
         tile_rect(1376768),
         Rect {
             x: -1455,
-            y: -570, // makes room against the arrows by half the held window on arrival
+            y: -285, // makes room against the arrows by a quarter of the held window on arrival
             w: 1920,
             h: 1140
         }
@@ -6503,7 +6511,7 @@ fn issue_17_dpi_change_drag_restore_pad_drag_fling_and_corner_resizes() {
                 w: r1.w + 240,
                 h: r1.h + 180,
             };
-            g.cursor = (r201.x + r201.w / 8, r201.y + r201.h / 8);
+            g.cursor = (r201.x + r201.w * 3 / 8, r201.y + r201.h * 3 / 8);
         }
         h.engine.tick().unwrap();
         h.settle_quiet();
@@ -6560,7 +6568,7 @@ fn issue_17_dpi_change_drag_restore_pad_drag_fling_and_corner_resizes() {
                 w: r1.w - 150,
                 h: r1.h - 200,
             };
-            g.cursor = (r2.x + r2.w * 7 / 8, r2.y + r2.h / 2);
+            g.cursor = (r2.x + r2.w * 5 / 8, r2.y + r2.h / 2);
         }
         h.engine.tick().unwrap();
         h.settle_quiet();
@@ -6974,6 +6982,7 @@ enum HookRelease {
 
 fn exercise_release_tick(sample_previous: bool, hook: HookRelease) {
     let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    h.engine.group_mode = true;
     to_start(&mut h, "MON0");
     to_start(&mut h, "MON1");
     let home = h.rect(101);
@@ -6981,7 +6990,7 @@ fn exercise_release_tick(sample_previous: bool, hook: HookRelease) {
     let key = (1, "MON1".to_owned());
     let zone = h.rect(201);
     let a_centre = (a.x + a.w / 2, a.y + a.h / 2);
-    let zone_centre = (zone.x + zone.w / 8, zone.y + zone.h / 2);
+    let zone_centre = (zone.x + zone.w * 3 / 8, zone.y + zone.h / 2);
     if hook == HookRelease::Stale {
         h.desktop.0.lock().unwrap().release = (7, a_centre);
     }
@@ -7071,7 +7080,7 @@ fn exercise_late_release(in_loop: Option<bool>, tick: bool, move_cursor: bool, e
             y: r201.y + 60,
             ..r1
         };
-        g.cursor = (r201.x + r201.w / 8, r201.y + r201.h / 8);
+        g.cursor = (r201.x + r201.w * 3 / 8, r201.y + r201.h * 3 / 8);
     }
     h.engine.tick().unwrap();
     h.settle_quiet();
@@ -7232,7 +7241,7 @@ fn issue_17_snapped_drag_restore_with_top_edge_anchored_and_off_monitor_latched_
                 w: r1.w - 200,
                 h: r1.h - 200,
             };
-            g.cursor = (r2.x + r2.w * 7 / 8, r2.y + r2.h / 2);
+            g.cursor = (r2.x + r2.w * 5 / 8, r2.y + r2.h / 2);
         }
         h.engine.tick().unwrap();
         h.settle_quiet();
@@ -9276,6 +9285,18 @@ fn drag_group_beyond_border(
     mon: &str,
     horizontal: bool,
 ) -> Vec<Vec<isize>> {
+    // Past a quarter of the window (30 %), in group mode: detach.
+    drag_group_with(rig, ids, mon, horizontal, true, 30)
+}
+
+fn drag_group_with(
+    rig: Vec<(String, Rect, Rect)>,
+    ids: (isize, isize),
+    mon: &str,
+    horizontal: bool,
+    group_mode: bool,
+    pull_percent: i32,
+) -> Vec<Vec<isize>> {
     let (a, b) = ids;
     let r = if horizontal {
         Rect {
@@ -9296,27 +9317,29 @@ fn drag_group_beyond_border(
         sim.add_window(SimWindow::new(a, r));
         sim.add_window(SimWindow::new(b, r));
     });
+    h.engine.group_mode = group_mode;
     let key = (h.engine.desktop.unwrap(), mon.to_string());
     h.engine.strips.get_mut(&key).unwrap().group(a, b);
     h.engine.strips.get_mut(&key).unwrap().columns[0].length = 800;
     h.engine.dirty = true;
     h.settle();
-    let area = h.engine.strips[&key].area;
     let col = crate::daemon::group_column_rect(&h.engine.strips[&key], a, 96);
     let (cx, cy) = (col.x + col.w / 2, col.y + col.h / 2);
     h.desktop.0.lock().unwrap().cursor = (cx, cy);
     h.engine.event(Event::Window(EVENT_SYSTEM_MOVESIZESTART, a));
     {
+        let ext = if horizontal { col.w } else { col.h };
+        let pull = (ext as f64 * pull_percent as f64 / 100.0).round() as i32;
         let mut sim = h.desktop.0.lock().unwrap();
         if horizontal {
-            sim.windows.get_mut(&a).unwrap().rect.x += 40
+            sim.windows.get_mut(&a).unwrap().rect.x += pull
         } else {
-            sim.windows.get_mut(&a).unwrap().rect.y += 40
+            sim.windows.get_mut(&a).unwrap().rect.y += pull
         }
         sim.cursor = if horizontal {
-            (area.x + area.w - 20, cy)
+            (cx + pull, cy)
         } else {
-            (cx, area.y + area.h - 20)
+            (cx, cy + pull)
         };
     }
     h.engine.tick().unwrap();
@@ -9339,6 +9362,617 @@ fn sim_drag_grouped_window_beyond_group_border_leaves_group() {
     // portrait
     let cols = drag_group_beyond_border(three_monitor_rig(), (301, 302), "MON2", false);
     assert_eq!(cols, vec![vec![302], vec![301]]);
+}
+
+/// Owner request: groups are locked by default. Pulling a member out does nothing until group mode is on.
+#[test]
+fn a_locked_group_keeps_its_member_when_pulled_out() {
+    let cols = drag_group_with(primary_only_rig(), (101, 102), "MON0", true, false, 30);
+    assert_eq!(cols, vec![vec![102, 101]], "landscape: still grouped");
+    let cols = drag_group_with(three_monitor_rig(), (301, 302), "MON2", false, false, 30);
+    assert_eq!(cols, vec![vec![302, 301]], "portrait: still grouped");
+}
+
+/// Owner request: in group mode a pull of less than a quarter of the window keeps the member; a pull of more than a
+/// quarter detaches it (width on landscape, height on portrait).
+#[test]
+fn group_mode_detaches_only_past_a_quarter_of_the_window() {
+    // A quarter of the window: 15 % keeps, 30 % detaches.
+    let cols = drag_group_with(primary_only_rig(), (101, 102), "MON0", true, true, 15);
+    assert_eq!(cols, vec![vec![102, 101]], "landscape: below a quarter");
+    let cols = drag_group_with(primary_only_rig(), (101, 102), "MON0", true, true, 30);
+    assert_eq!(cols.len(), 2, "landscape: past a quarter detaches");
+    let cols = drag_group_with(three_monitor_rig(), (301, 302), "MON2", false, true, 15);
+    assert_eq!(cols, vec![vec![302, 301]], "portrait: below a quarter");
+    let cols = drag_group_with(three_monitor_rig(), (301, 302), "MON2", false, true, 30);
+    assert_eq!(cols.len(), 2, "portrait: past a quarter detaches");
+}
+
+/// Owner request: detaching also closes group mode.
+#[test]
+fn detaching_a_member_closes_group_mode() {
+    let mut h = SimHarness::with_setup(primary_only_rig(), test_cfg(), |sim| {
+        for id in [101, 102] {
+            sim.add_window(SimWindow::new(
+                id,
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: 800,
+                    h: 1000,
+                },
+            ));
+        }
+    });
+    let key = (h.engine.desktop.unwrap(), "MON0".to_string());
+    h.engine.group_mode = true;
+    h.engine.strips.get_mut(&key).unwrap().group(101, 102);
+    h.engine.strips.get_mut(&key).unwrap().columns[0].length = 800;
+    h.engine.dirty = true;
+    h.settle();
+    let col = crate::daemon::group_column_rect(&h.engine.strips[&key], 101, 96);
+    let (cx, cy) = (col.x + col.w / 2, col.y + col.h / 2);
+    h.desktop.0.lock().unwrap().cursor = (cx, cy);
+    h.engine
+        .event(Event::Window(EVENT_SYSTEM_MOVESIZESTART, 101));
+    {
+        let mut sim = h.desktop.0.lock().unwrap();
+        sim.windows.get_mut(&101).unwrap().rect.x += col.w * 3 / 10;
+        sim.cursor = (cx + col.w * 3 / 10, cy);
+    }
+    h.engine.tick().unwrap();
+    h.engine.event(Event::Window(EVENT_SYSTEM_MOVESIZEEND, 101));
+    h.settle();
+    assert!(!h.engine.group_mode, "group mode closed after the detach");
+    h.stop_clean();
+}
+
+/// Owner request: a four-finger double tap toggles group mode; one tap, a swipe or a slow touch does not.
+#[test]
+fn four_finger_double_tap_toggles_group_mode() {
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    focus(&mut h, 101);
+    assert!(!h.engine.group_mode, "groups are locked by default");
+    let tap = |h: &mut SimHarness| {
+        h.engine.event(Event::Contacts(four(500., 500.)));
+        h.engine.event(Event::Contacts(vec![]));
+    };
+    tap(&mut h);
+    assert!(!h.engine.group_mode, "one tap does nothing");
+    tap(&mut h);
+    assert!(h.engine.group_mode, "the double tap activates it");
+    tap(&mut h);
+    tap(&mut h);
+    assert!(!h.engine.group_mode, "a second double tap deactivates it");
+    // A touch that moved is a swipe, not a tap.
+    for _ in 0..2 {
+        h.engine.event(Event::Contacts(four(500., 500.)));
+        h.engine.event(Event::Contacts(four(560., 500.)));
+        h.engine.event(Event::Contacts(vec![]));
+    }
+    assert!(!h.engine.group_mode, "swipes are not taps");
+    // Three fingers are not four.
+    for _ in 0..2 {
+        h.engine.event(Event::Contacts(vec![(500., 500.); 3]));
+        h.engine.event(Event::Contacts(vec![]));
+    }
+    assert!(!h.engine.group_mode, "three-finger taps do nothing");
+}
+
+/// Owner request: three wheel presses toggle group mode; two stay the three-finger wheel mode.
+/// Owner request: a small "Group mode" pill is shown at the top of the screen while group mode is on, and hidden
+/// again when it is toggled off.
+#[test]
+fn the_group_mode_pill_shows_while_group_mode_is_on() {
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    focus(&mut h, 101);
+    let badge = |h: &SimHarness| h.desktop.0.lock().unwrap().group_badge;
+    assert_eq!(badge(&h), None, "hidden by default");
+    h.engine.event(Event::MiddleClicks(3));
+    let on = badge(&h).expect("shown once group mode is on");
+    let mon = h.engine.displays.iter().find(|m| m.2 == on);
+    assert!(mon.is_some(), "on a real monitor's bounds");
+    h.engine.event(Event::MiddleClicks(3));
+    assert_eq!(badge(&h), None, "hidden when group mode is off");
+}
+
+/// Owner request: the pill is on the monitor the mouse is on, and follows the mouse to another monitor while
+/// The z position (0 = top) of a window in the simulated desktop.
+fn z_of(h: &SimHarness, id: isize) -> usize {
+    let g = h.desktop.0.lock().unwrap();
+    g.z_order
+        .iter()
+        .position(|&x| x == id)
+        .expect("window has a z position")
+}
+
+/// Owner request: as soon as a drag begins the dragged window is on top, and it is released from that on the drop.
+#[test]
+fn the_dragged_window_is_on_top_for_the_whole_drag_and_released_on_the_drop() {
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    focus(&mut h, 101);
+    let r = h.rect(101);
+    {
+        let mut g = h.desktop.0.lock().unwrap();
+        g.keys_down.insert(0x01);
+        g.cursor = (r.x + r.w / 2, r.y + 10);
+    }
+    h.engine
+        .event(Event::Window(EVENT_SYSTEM_MOVESIZESTART, 101));
+    h.settle_quiet();
+    assert!(
+        h.desktop.0.lock().unwrap().windows[&101].topmost,
+        "topmost the moment the drag begins"
+    );
+    assert_eq!(z_of(&h, 101), 0, "on top the moment the drag begins");
+    let b = visible_rect(
+        &h,
+        102,
+        Rect {
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+        },
+    );
+    for step in 0..4 {
+        {
+            let mut g = h.desktop.0.lock().unwrap();
+            let w = g.windows.get_mut(&101).unwrap();
+            w.rect.x = b.x + b.w * 3 / 8 + step * 20 - r.w / 2;
+            w.rect.y = b.y + b.h / 2 - 10;
+            g.cursor = (b.x + b.w * 3 / 8 + step * 20, b.y + b.h / 2);
+        }
+        h.engine.tick().unwrap();
+        h.settle_quiet();
+        assert_eq!(z_of(&h, 101), 0, "still on top at step {step}");
+    }
+    h.desktop.0.lock().unwrap().keys_down.remove(&0x01);
+    h.engine.event(Event::Window(EVENT_SYSTEM_MOVESIZEEND, 101));
+    h.settle();
+    assert!(
+        !h.desktop.0.lock().unwrap().windows[&101].topmost,
+        "no longer topmost after the drop"
+    );
+    h.stop_clean();
+}
+
+/// Owner request: while dragging with group mode off the neighbours retile at once: the held window's slot closes
+/// and they fill the strip, so the layout already shows the result.
+#[test]
+fn dragging_retiles_the_neighbours_immediately_when_group_mode_is_off() {
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    focus(&mut h, 101);
+    let before = h.engine.strips[&(1, "MON0".to_string())].rects(96);
+    let r = h.rect(101);
+    {
+        let mut g = h.desktop.0.lock().unwrap();
+        g.keys_down.insert(0x01);
+        g.cursor = (r.x + r.w / 2, r.y + 10);
+    }
+    h.engine
+        .event(Event::Window(EVENT_SYSTEM_MOVESIZESTART, 101));
+    h.settle_quiet();
+    {
+        let mut g = h.desktop.0.lock().unwrap();
+        let w = g.windows.get_mut(&101).unwrap();
+        w.rect.x += 60;
+        g.cursor.0 += 60;
+    }
+    h.engine.tick().unwrap();
+    h.settle_quiet();
+    let drawn = |h: &SimHarness, id: isize| {
+        h.desktop
+            .0
+            .lock()
+            .unwrap()
+            .scenes
+            .last()
+            .unwrap()
+            .tiles
+            .iter()
+            .find(|t| t.0 == id)
+            .map(|t| t.1)
+    };
+    let old_102 = before.iter().find(|x| x.0 == 102).unwrap().1;
+    let new_102 = drawn(&h, 102).expect("102 is drawn");
+    assert_ne!(
+        new_102, old_102,
+        "102 moved into the vacated slot while 101 is still held"
+    );
+    h.desktop.0.lock().unwrap().keys_down.remove(&0x01);
+    h.engine.event(Event::Window(EVENT_SYSTEM_MOVESIZEEND, 101));
+    h.settle();
+    h.stop_clean();
+}
+
+/// Screen rects of every group-mode drop zone drawn in the latest scene.
+fn zone_rects(h: &SimHarness) -> Vec<Rect> {
+    zones(h)
+        .iter()
+        .flat_map(|c| c.zones.iter().copied())
+        .collect()
+}
+
+/// Owner request: in group mode the zones show from the first movement of a drag, before the pointer is over any
+/// window: the entry quarter of the window ahead, and the neighbours stay where they are.
+#[test]
+fn group_mode_shows_the_zone_from_the_first_movement_and_holds_the_neighbours() {
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    h.engine.group_mode = true;
+    focus(&mut h, 101);
+    let before = [h.rect(102), h.rect(103)];
+    let r = h.rect(101);
+    {
+        let mut g = h.desktop.0.lock().unwrap();
+        g.keys_down.insert(0x01);
+        g.cursor = (r.x + r.w / 2, r.y + 10);
+    }
+    h.engine
+        .event(Event::Window(EVENT_SYSTEM_MOVESIZESTART, 101));
+    h.settle_quiet();
+    {
+        // A small move to the right, still over the held window's own slot.
+        let mut g = h.desktop.0.lock().unwrap();
+        let w = g.windows.get_mut(&101).unwrap();
+        w.rect.x += 12;
+        g.cursor.0 += 12;
+    }
+    h.engine.tick().unwrap();
+    h.settle_quiet();
+    let z = zone_rects(&h);
+    assert!(
+        !z.is_empty(),
+        "a zone is drawn from the first movement, before the pointer reaches another window"
+    );
+    let b = visible_rect(
+        &h,
+        102,
+        Rect {
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+        },
+    );
+    assert!(
+        z.iter().any(|r| r.x >= b.x && r.x + r.w <= b.x + b.w / 2),
+        "the zone sits in the entry quarter of the window ahead: {z:?} vs {b:?}"
+    );
+    assert_eq!(
+        [h.rect(102), h.rect(103)],
+        before,
+        "group mode holds the neighbours still"
+    );
+    h.desktop.0.lock().unwrap().keys_down.remove(&0x01);
+    drop_now(&mut h, 101);
+    h.stop_clean();
+}
+
+/// Owner request: overshooting the zone moves it to the opposite edge of the same window and also opens a zone on
+/// the next window in the direction of travel; the neighbours retile once it is passed.
+#[test]
+fn overshooting_a_zone_flips_it_and_opens_the_next_windows_zone() {
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    h.engine.group_mode = true;
+    // Narrow columns so all three windows are on screen and the one ahead of 102 can show its zone.
+    {
+        let s = h.engine.strips.get_mut(&(1, "MON0".to_string())).unwrap();
+        for c in s.columns.iter_mut() {
+            c.length = 600;
+        }
+    }
+    h.engine.dirty = true;
+    h.settle();
+    focus(&mut h, 101);
+    let b = visible_rect(
+        &h,
+        102,
+        Rect {
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+        },
+    );
+    // Enter 102 from its leading edge, inside the entry quarter.
+    mouse_hold(&mut h, 101, (b.x + b.w / 10, b.y + b.h / 2));
+    h.engine.tick().unwrap();
+    h.settle_quiet();
+    let z = zone_rects(&h);
+    assert_eq!(z.len(), 1, "one zone while inside the entry quarter: {z:?}");
+    assert!(z[0].x < b.x + b.w / 2, "on 102's leading side: {z:?}");
+    // Overshoot it.
+    h.desktop.0.lock().unwrap().cursor = (b.x + b.w * 6 / 10, b.y + b.h / 2);
+    h.engine.tick().unwrap();
+    h.settle_quiet();
+    let z = zone_rects(&h);
+    assert!(
+        z.iter().any(|r| r.x >= b.x + b.w / 2 && r.x < b.x + b.w),
+        "the zone moved to 102's trailing edge: {z:?} vs {b:?}"
+    );
+    assert!(
+        z.iter().any(|r| r.x >= b.x + b.w),
+        "103 gets its entry zone too: {z:?} vs {b:?}"
+    );
+    h.desktop.0.lock().unwrap().keys_down.remove(&0x01);
+    drop_now(&mut h, 101);
+    h.stop_clean();
+}
+
+/// Owner request: releasing outside every zone drops the window as an ordinary retile and closes group mode.
+#[test]
+fn releasing_outside_a_zone_closes_group_mode() {
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    h.engine.event(Event::MiddleClicks(3));
+    assert!(h.engine.group_mode);
+    focus(&mut h, 101);
+    let b = visible_rect(
+        &h,
+        102,
+        Rect {
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+        },
+    );
+    // Well past the entry quarter, away from every zone.
+    mouse_hold(&mut h, 101, (b.x + b.w * 8 / 10, b.y + b.h / 2));
+    h.engine.tick().unwrap();
+    h.settle_quiet();
+    h.desktop.0.lock().unwrap().keys_down.remove(&0x01);
+    drop_now(&mut h, 101);
+    assert!(
+        !h.engine.group_mode,
+        "group mode closed by a release outside a zone"
+    );
+    assert_eq!(
+        h.desktop.0.lock().unwrap().group_badge,
+        None,
+        "and the pill is hidden"
+    );
+    h.stop_clean();
+}
+
+/// group mode stays on.
+#[test]
+fn the_group_mode_pill_follows_the_monitor_the_mouse_is_on() {
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    focus(&mut h, 101); // the active window is on MON0
+    let badge = |h: &SimHarness| h.desktop.0.lock().unwrap().group_badge;
+    let bounds =
+        |h: &SimHarness, name: &str| h.engine.displays.iter().find(|m| m.0 == name).unwrap().2;
+    let centre = |r: Rect| (r.x + r.w / 2, r.y + r.h / 2);
+    let mon1 = bounds(&h, "MON1");
+    h.desktop.0.lock().unwrap().cursor = centre(mon1);
+    h.engine.event(Event::MiddleClicks(3));
+    assert_eq!(
+        badge(&h),
+        Some(mon1),
+        "the pill is on the mouse's monitor, not the active window's"
+    );
+    // Mouse moves to the portrait monitor: the pill follows on the next tick.
+    let mon2 = bounds(&h, "MON2");
+    h.desktop.0.lock().unwrap().cursor = centre(mon2);
+    h.engine.tick().unwrap();
+    assert_eq!(badge(&h), Some(mon2), "the pill follows the mouse");
+    h.engine.event(Event::MiddleClicks(3));
+    assert_eq!(badge(&h), None, "hidden when group mode ends");
+    h.engine.tick().unwrap();
+    assert_eq!(badge(&h), None, "stays hidden after later ticks");
+}
+
+/// Owner request: the pill goes away when group mode ends by a join or a detach.
+#[test]
+fn the_group_mode_pill_hides_after_a_join_or_a_detach() {
+    // Detach.
+    let mut h = SimHarness::with_setup(primary_only_rig(), test_cfg(), |sim| {
+        for id in [101, 102] {
+            sim.add_window(SimWindow::new(
+                id,
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: 800,
+                    h: 1000,
+                },
+            ));
+        }
+    });
+    let key = (h.engine.desktop.unwrap(), "MON0".to_string());
+    h.engine.event(Event::MiddleClicks(3));
+    assert!(h.desktop.0.lock().unwrap().group_badge.is_some());
+    h.engine.strips.get_mut(&key).unwrap().group(101, 102);
+    h.engine.strips.get_mut(&key).unwrap().columns[0].length = 800;
+    h.engine.dirty = true;
+    h.settle();
+    let col = crate::daemon::group_column_rect(&h.engine.strips[&key], 101, 96);
+    let (cx, cy) = (col.x + col.w / 2, col.y + col.h / 2);
+    h.desktop.0.lock().unwrap().cursor = (cx, cy);
+    h.engine
+        .event(Event::Window(EVENT_SYSTEM_MOVESIZESTART, 101));
+    {
+        let mut sim = h.desktop.0.lock().unwrap();
+        sim.windows.get_mut(&101).unwrap().rect.x += col.w * 3 / 10;
+        sim.cursor = (cx + col.w * 3 / 10, cy);
+    }
+    h.engine.tick().unwrap();
+    h.engine.event(Event::Window(EVENT_SYSTEM_MOVESIZEEND, 101));
+    h.settle();
+    assert!(!h.engine.group_mode);
+    assert_eq!(
+        h.desktop.0.lock().unwrap().group_badge,
+        None,
+        "hidden after the detach"
+    );
+    h.stop_clean();
+
+    // Join.
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    make_group(&mut h, "MON0", &[103, 102]);
+    h.engine.event(Event::MiddleClicks(3));
+    assert!(h.desktop.0.lock().unwrap().group_badge.is_some());
+    focus(&mut h, 101);
+    let zero = Rect {
+        x: 0,
+        y: 0,
+        w: 0,
+        h: 0,
+    };
+    let b = visible_rect(&h, 102, zero);
+    mouse_hold(
+        &mut h,
+        101,
+        (b.x + b.w * 3 / 8, b.y + (b.h as f64 * 0.62) as i32),
+    );
+    for _ in 0..2 {
+        h.engine.tick().unwrap();
+        h.settle_quiet();
+    }
+    h.desktop.0.lock().unwrap().keys_down.remove(&0x01);
+    h.engine.event(Event::Window(EVENT_SYSTEM_MOVESIZEEND, 101));
+    h.settle();
+    assert!(!h.engine.group_mode);
+    assert_eq!(
+        h.desktop.0.lock().unwrap().group_badge,
+        None,
+        "hidden after the join"
+    );
+    h.stop_clean();
+}
+/// The `toggle_group_mode` key command (used by the live tests and scripts) toggles group mode and its pill.
+#[test]
+fn the_toggle_group_mode_key_command_toggles_group_mode_and_the_pill() {
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    focus(&mut h, 101);
+    h.cmd(Command::Key {
+        name: "toggle_group_mode".into(),
+    });
+    assert!(h.engine.group_mode);
+    assert!(h.desktop.0.lock().unwrap().group_badge.is_some());
+    h.cmd(Command::Key {
+        name: "toggle_group_mode".into(),
+    });
+    assert!(!h.engine.group_mode);
+    assert!(h.desktop.0.lock().unwrap().group_badge.is_none());
+}
+
+#[test]
+fn three_wheel_presses_toggle_group_mode_and_two_stay_scrolling() {
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    focus(&mut h, 101);
+    h.engine.event(Event::MiddleClicks(2));
+    assert_eq!(h.engine.wheel_fingers, 3);
+    assert!(!h.engine.group_mode);
+    h.engine.event(Event::MiddleClicks(3));
+    assert!(h.engine.group_mode, "three presses activate group mode");
+    h.engine.event(Event::MiddleClicks(3));
+    assert!(!h.engine.group_mode, "three presses again deactivate it");
+}
+
+/// Owner request: with groups locked (group mode off) a drag over a group shows no group preview and never joins it:
+/// it retiles beside the group.
+#[test]
+fn a_locked_group_gets_no_preview_and_is_not_joined_by_a_drop() {
+    for after in [false, true] {
+        let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+        make_group(&mut h, "MON0", &[103, 102]);
+        h.engine.group_mode = false;
+        focus(&mut h, 101);
+        let zero = Rect {
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+        };
+        let b = visible_rect(&h, 102, zero);
+        let frac = if after { 0.62 } else { 0.38 };
+        mouse_hold(
+            &mut h,
+            101,
+            (b.x + b.w * 3 / 8, b.y + (b.h as f64 * frac) as i32),
+        );
+        for _ in 0..2 {
+            h.engine.tick().unwrap();
+            h.settle_quiet();
+        }
+        h.engine
+            .advance_drag_timers_for_test(Duration::from_millis(300));
+        for _ in 0..2 {
+            h.engine.tick().unwrap();
+            h.settle_quiet();
+        }
+        assert!(
+            !matches!(
+                phase(&h),
+                Some(crate::daemon::DragPhase::MiddleGroup { .. })
+            ),
+            "no group preview while locked (after={after}): {:?}",
+            phase(&h)
+        );
+        h.desktop.0.lock().unwrap().keys_down.remove(&0x01);
+        h.engine.event(Event::Window(EVENT_SYSTEM_MOVESIZEEND, 101));
+        h.settle();
+        let s = &h.engine.strips[&(1, "MON0".to_string())];
+        assert!(
+            s.columns
+                .iter()
+                .all(|c| !c.members.contains(&101) || c.members.len() == 1),
+            "101 stays its own column (after={after}): {:?}",
+            s.columns
+                .iter()
+                .map(|c| c.members.clone())
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            s.columns
+                .iter()
+                .any(|c| c.members == vec![103, 102] || c.members == vec![102, 103]),
+            "the group is intact (after={after})"
+        );
+        h.stop_clean();
+    }
+}
+
+/// Owner request: in group mode, dropping a window over the group joins it and closes group mode.
+#[test]
+fn dropping_over_a_group_in_group_mode_joins_it_and_closes_group_mode() {
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    make_group(&mut h, "MON0", &[103, 102]);
+    h.engine.group_mode = true;
+    focus(&mut h, 101);
+    let zero = Rect {
+        x: 0,
+        y: 0,
+        w: 0,
+        h: 0,
+    };
+    let b = visible_rect(&h, 102, zero);
+    mouse_hold(
+        &mut h,
+        101,
+        (b.x + b.w * 3 / 8, b.y + (b.h as f64 * 0.62) as i32),
+    );
+    for _ in 0..2 {
+        h.engine.tick().unwrap();
+        h.settle_quiet();
+    }
+    h.desktop.0.lock().unwrap().keys_down.remove(&0x01);
+    h.engine.event(Event::Window(EVENT_SYSTEM_MOVESIZEEND, 101));
+    h.settle();
+    let s = &h.engine.strips[&(1, "MON0".to_string())];
+    let joined = s.columns.iter().any(|c| c.members.len() == 3);
+    assert!(
+        joined,
+        "101 joined the group: {:?}",
+        s.columns
+            .iter()
+            .map(|c| c.members.clone())
+            .collect::<Vec<_>>()
+    );
+    assert!(!h.engine.group_mode, "group mode closed after the join");
+    h.stop_clean();
 }
 
 #[test]
@@ -9374,6 +10008,7 @@ fn sim_tray_hide_of_off_view_window_not_at_park_position_removes_ghost_tile() {
             },
         ));
     });
+    h.engine.group_mode = true;
     focus(&mut h, 103);
     let key = (h.engine.desktop.unwrap(), "MON0".to_string());
     assert!(!h.engine.strips[&key].in_view(101));
@@ -9791,6 +10426,7 @@ fn drag_hover_never_draws_the_stack_border_before_group_mode() {
         ));
         sim.foreground = 101;
     });
+    h.engine.group_mode = true;
     let r1 = h.rect(101);
     let r2 = h.rect(102);
     // Normal focused border before drag is untouched.
@@ -9806,7 +10442,7 @@ fn drag_hover_never_draws_the_stack_border_before_group_mode() {
             y: r1.y + 20,
             ..r1
         };
-        g.cursor = (r2.x + r2.w * 7 / 8, r2.y + r2.h / 2);
+        g.cursor = (r2.x + r2.w * 5 / 8, r2.y + r2.h / 2);
     }
     h.engine.tick().unwrap();
     h.settle_quiet();
@@ -9821,10 +10457,16 @@ fn drag_hover_never_draws_the_stack_border_before_group_mode() {
         "target window must not show the stack border during a before-quarter hover"
     );
     let scene = h.desktop.0.lock().unwrap().scenes.last().unwrap().clone();
-    assert!(scene.cue.is_none(), "no cue card exists any more");
+    assert!(
+        scene
+            .cue
+            .as_ref()
+            .is_none_or(|c| matches!(c.kind, crate::cue::CueKind::DropBox { .. })),
+        "no cue card exists any more: at most the plain drop box"
+    );
 
     // 2. Hover in Stack (merge) region (centre of target 102)
-    h.desktop.0.lock().unwrap().cursor = (r2.x + r2.w / 8, r2.y + r2.h / 2);
+    h.desktop.0.lock().unwrap().cursor = (r2.x + r2.w * 3 / 8, r2.y + r2.h / 2);
     h.engine.tick().unwrap();
     h.settle_quiet();
     assert_eq!(
@@ -9881,6 +10523,7 @@ fn phase(h: &SimHarness) -> Option<crate::daemon::DragPhase> {
 fn dwell_in_the_middle_range_previews_then_modifier_groups_both_orientations() {
     for (mon, ids) in [("MON0", [101, 102, 103]), ("MON2", [301, 302, 303])] {
         let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+        h.engine.group_mode = true;
         let key = (1, mon.to_string());
         focus(&mut h, ids[0]);
         let s = &h.engine.strips[&key];
@@ -9909,7 +10552,7 @@ fn dwell_in_the_middle_range_previews_then_modifier_groups_both_orientations() {
             phase(&h)
         );
         assert!(zones(&h).is_empty(), "{mon}: no cue before 1/4");
-        h.desktop.0.lock().unwrap().cursor = at(0.1);
+        h.desktop.0.lock().unwrap().cursor = at(0.35);
         h.engine.tick().unwrap();
         h.settle_quiet();
         assert!(
@@ -9970,6 +10613,7 @@ fn dwell_in_the_middle_range_previews_then_modifier_groups_both_orientations() {
 #[test]
 fn reversal_out_of_the_neighbour_cancels_the_preview() {
     let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    h.engine.group_mode = true;
     let key = (1, "MON0".to_string());
     focus(&mut h, 101);
     let s = &h.engine.strips[&key];
@@ -9978,7 +10622,7 @@ fn reversal_out_of_the_neighbour_cancels_the_preview() {
         s.area,
     )
     .unwrap();
-    mouse_hold(&mut h, 101, (rb.x + rb.w / 8, rb.y + rb.h / 2));
+    mouse_hold(&mut h, 101, (rb.x + rb.w * 3 / 8, rb.y + rb.h / 2));
     h.engine.tick().unwrap();
     assert!(
         matches!(
@@ -10000,7 +10644,20 @@ fn reversal_out_of_the_neighbour_cancels_the_preview() {
         "reversal cancels the preview: {:?}",
         phase(&h)
     );
-    assert!(zones(&h).is_empty(), "no cue after cancelling");
+    // Group mode keeps its planned zone from the first movement, so a cue can remain; it must be the plain zone
+    // (never a card) and must no longer be drawn over the neighbour the pointer left.
+    assert!(
+        zones(&h)
+            .iter()
+            .all(|c| matches!(c.kind, crate::cue::CueKind::DropBox { .. })),
+        "after cancelling only the plain planned zone remains"
+    );
+    assert!(
+        zone_rects(&h)
+            .iter()
+            .all(|z| z.x + z.w <= rb.x + rb.w / 2 || z.x >= rb.x + rb.w),
+        "no zone sits in the entry quarter of the neighbour the pointer left"
+    );
     h.desktop.0.lock().unwrap().keys_down.remove(&0x01);
     h.stop_clean();
 }
@@ -10009,6 +10666,7 @@ fn reversal_out_of_the_neighbour_cancels_the_preview() {
 #[test]
 fn middle_range_previews_on_the_first_sample() {
     let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    h.engine.group_mode = true;
     let key = (1, "MON0".to_string());
     focus(&mut h, 101);
     let s = &h.engine.strips[&key];
@@ -10017,7 +10675,7 @@ fn middle_range_previews_on_the_first_sample() {
         s.area,
     )
     .unwrap();
-    mouse_hold(&mut h, 101, (rb.x + rb.w / 8, rb.y + rb.h / 2));
+    mouse_hold(&mut h, 101, (rb.x + rb.w * 3 / 8, rb.y + rb.h / 2));
     assert!(matches!(
         phase(&h),
         Some(crate::daemon::DragPhase::MiddleGroup { .. })
@@ -10026,16 +10684,21 @@ fn middle_range_previews_on_the_first_sample() {
     h.stop_clean();
 }
 
-/// The vacated slot stays reserved for the whole drag: neighbours never slide into it, however long the
-/// held window is carried or scrolled (owner decision after the 2 s jump; #114 timer removed).
+/// Owner decision (replaces "the vacated slot stays reserved"): with group mode off the neighbours retile at once,
+/// closing the held window's slot, and then stay put however long the held window is carried or scrolled.
 #[test]
-fn vacated_slot_stays_reserved_for_the_whole_drag() {
+fn vacated_slot_closes_at_once_and_stays_closed_for_the_whole_drag() {
     let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
     focus(&mut h, 101);
     let r1 = h.rect(101);
     let r102 = h.rect(102);
-    let r103 = h.rect(103);
     mouse_hold(&mut h, 101, (r1.x + 20, 1190)); // below every tile: no target
+    h.settle_quiet();
+    let closed = (h.rect(102), h.rect(103));
+    assert_ne!(
+        closed.0, r102,
+        "102 slid into the slot the held window left"
+    );
     for secs in [3u64, 6, 12] {
         h.engine
             .advance_drag_timers_for_test(Duration::from_secs(secs));
@@ -10043,8 +10706,8 @@ fn vacated_slot_stays_reserved_for_the_whole_drag() {
         h.settle_quiet();
         assert_eq!(
             (h.rect(102), h.rect(103)),
-            (r102, r103),
-            "after {secs} s more: neighbours stay where they were (no closing jump)"
+            closed,
+            "after {secs} s more: the closed layout stays put"
         );
     }
     h.desktop.0.lock().unwrap().keys_down.remove(&0x01);
@@ -10200,6 +10863,7 @@ fn stack_exit_needs_a_quarter_pull_both_orientations() {
     for (mon, ids) in [("MON0", [101, 102, 103]), ("MON2", [301, 302, 303])] {
         for (frac, exits) in [(0.05_f64, false), (0.20, false), (0.30, true), (0.60, true)] {
             let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+            h.engine.group_mode = true;
             let key = (1, mon.to_string());
             focus(&mut h, ids[1]);
             h.cmd(Command::Key {
@@ -10278,6 +10942,7 @@ fn pad_perpendicular_swipe_commits_group_mode_and_reverse_reverts() {
     cfg["touchpad"]["swipe_fling_enabled"] = toml::Value::Boolean(false);
     cfg["touchpad"]["drag_axis_lock"] = toml::Value::Boolean(false);
     let mut h = SimHarness::with_setup(three_monitor_rig(), cfg, three_per_monitor);
+    h.engine.group_mode = true;
     focus(&mut h, 101);
     h.engine.event(Event::Contacts(four(500., 500.)));
     let mut x = 500.;
@@ -10344,6 +11009,7 @@ fn configured_group_modifier_ctrl_and_alt_activate_group_mode_and_shift_does_not
         let mut cfg = note_cfg();
         cfg["layout"]["drag_stack_modifier"] = toml::Value::String(name.into());
         let mut h = SimHarness::with_setup(three_monitor_rig(), cfg, three_per_monitor);
+        h.engine.group_mode = true;
         focus(&mut h, 101);
         let s = &h.engine.strips[&(1, "MON0".to_string())];
         let rb = crate::daemon::clip(
@@ -10351,7 +11017,7 @@ fn configured_group_modifier_ctrl_and_alt_activate_group_mode_and_shift_does_not
             s.area,
         )
         .unwrap();
-        mouse_hold(&mut h, 101, (rb.x + rb.w / 8, rb.y + rb.h / 2));
+        mouse_hold(&mut h, 101, (rb.x + rb.w * 3 / 8, rb.y + rb.h / 2));
         h.engine.tick().unwrap();
         assert!(matches!(
             phase(&h),
@@ -10391,6 +11057,7 @@ fn configured_group_modifier_ctrl_and_alt_activate_group_mode_and_shift_does_not
 #[test]
 fn modifier_held_before_the_dwell_still_previews_first() {
     let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    h.engine.group_mode = true;
     focus(&mut h, 101);
     let s = &h.engine.strips[&(1, "MON0".to_string())];
     let rb = crate::daemon::clip(
@@ -10399,7 +11066,7 @@ fn modifier_held_before_the_dwell_still_previews_first() {
     )
     .unwrap();
     h.desktop.0.lock().unwrap().keys_down.insert(0x10);
-    mouse_hold(&mut h, 101, (rb.x + rb.w / 8, rb.y + rb.h / 2));
+    mouse_hold(&mut h, 101, (rb.x + rb.w * 3 / 8, rb.y + rb.h / 2));
     h.engine
         .advance_drag_timers_for_test(Duration::from_millis(300));
     h.engine.tick().unwrap();
@@ -10434,6 +11101,7 @@ fn modifier_held_before_the_dwell_still_previews_first() {
 #[test]
 fn stack_exit_toward_the_leading_side_places_the_member_before_the_stack() {
     let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    h.engine.group_mode = true;
     let key = (1, "MON0".to_string());
     focus(&mut h, 102);
     h.cmd(Command::Key {
@@ -10542,6 +11210,7 @@ fn pad_drag_cancel_during_preview_clears_session_cue_and_layout() {
     cfg["touchpad"]["swipe_fling_enabled"] = toml::Value::Boolean(false);
     cfg["touchpad"]["drag_axis_lock"] = toml::Value::Boolean(false);
     let mut h = SimHarness::with_setup(three_monitor_rig(), cfg, three_per_monitor);
+    h.engine.group_mode = true;
     let key = (1, "MON0".to_string());
     focus(&mut h, 101);
     let before: Vec<_> = h.engine.strips[&key]
@@ -10612,6 +11281,7 @@ fn closing_the_dragged_window_mid_preview_clears_the_gesture() {
 fn mouse_group_across_monitors_transfers_and_stacks_only_with_the_modifier() {
     for with_modifier in [false, true] {
         let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+        h.engine.group_mode = true;
         to_start(&mut h, "MON1");
         focus(&mut h, 101);
         let s = &h.engine.strips[&(1, "MON1".to_string())];
@@ -10620,7 +11290,7 @@ fn mouse_group_across_monitors_transfers_and_stacks_only_with_the_modifier() {
             s.area,
         )
         .unwrap();
-        mouse_hold(&mut h, 101, (rb.x + rb.w / 8, rb.y + rb.h / 2));
+        mouse_hold(&mut h, 101, (rb.x + rb.w * 3 / 8, rb.y + rb.h / 2));
         h.engine.tick().unwrap();
         if with_modifier {
             h.desktop.0.lock().unwrap().keys_down.insert(0x10);
@@ -10675,6 +11345,7 @@ fn mouse_pull_along_the_stack_axis_exits_a_vertical_group() {
     for (mon, id) in [("MON0", 102), ("MON2", 302)] {
         for (frac, exits) in [(0.10_f64, false), (0.40, true)] {
             let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+            h.engine.group_mode = true;
             let key = (1, mon.to_string());
             focus(&mut h, id);
             h.cmd(Command::Key {
@@ -10935,6 +11606,7 @@ fn pad_perpendicular_swipe_groups_on_a_portrait_monitor() {
     cfg["touchpad"]["swipe_fling_enabled"] = toml::Value::Boolean(false);
     cfg["touchpad"]["drag_axis_lock"] = toml::Value::Boolean(false);
     let mut h = SimHarness::with_setup(three_monitor_rig(), cfg, three_per_monitor);
+    h.engine.group_mode = true;
     focus(&mut h, 301);
     h.engine.event(Event::Contacts(four(500., 500.)));
     let (x, mut y) = (500., 500.);
@@ -10984,6 +11656,7 @@ fn pad_perpendicular_swipe_with_along_axis_drift_still_groups() {
         cfg["touchpad"]["swipe_fling_enabled"] = toml::Value::Boolean(false);
         cfg["touchpad"]["drag_axis_lock"] = toml::Value::Boolean(false);
         let mut h = SimHarness::with_setup(three_monitor_rig(), cfg, three_per_monitor);
+        h.engine.group_mode = true;
         focus(&mut h, win);
         let (mut x, mut y) = (500., 500.);
         h.engine.event(Event::Contacts(four(x, y)));
@@ -11097,6 +11770,7 @@ fn stack_trigger_requests_the_drag_reflow_animation_at_once() {
     cfg["touchpad"]["swipe_fling_enabled"] = toml::Value::Boolean(false);
     cfg["touchpad"]["drag_axis_lock"] = toml::Value::Boolean(false);
     let mut h = SimHarness::with_setup(three_monitor_rig(), cfg, three_per_monitor);
+    h.engine.group_mode = true;
     focus(&mut h, 101);
     let (mut x, mut y) = (500., 500.);
     h.engine.event(Event::Contacts(four(x, y)));
@@ -11156,6 +11830,7 @@ fn stack_trigger_requests_the_drag_reflow_animation_at_once() {
 #[test]
 fn drop_box_shows_only_in_the_middle_range_and_clears_on_drop() {
     let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    h.engine.group_mode = true;
     focus(&mut h, 101);
     let b = visible_rect(
         &h,
@@ -11172,9 +11847,14 @@ fn drop_box_shows_only_in_the_middle_range_and_clears_on_drop() {
     mouse_hold(&mut h, 101, at(0.6));
     h.engine.tick().unwrap();
     h.settle_quiet();
-    assert!(zones(&h).is_empty(), "no drop box before 1/4");
+    assert!(
+        zone_rects(&h)
+            .iter()
+            .all(|z| z.x < b.x || z.x >= b.x + b.w / 2 || z.w < b.w / 3),
+        "before 1/4 only the planned entry quarter shows, not a box filling the target"
+    );
     // Middle range: the box fills the target (inset slightly).
-    h.desktop.0.lock().unwrap().cursor = at(0.1);
+    h.desktop.0.lock().unwrap().cursor = at(0.35);
     h.engine.tick().unwrap();
     h.settle_quiet();
     let boxes = zones(&h);
@@ -11206,6 +11886,7 @@ fn drop_box_shows_only_in_the_middle_range_and_clears_on_drop() {
 #[test]
 fn hovering_the_middle_slides_the_window_underneath_by_the_stack_peek() {
     let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    h.engine.group_mode = true;
     focus(&mut h, 101);
     let zero = Rect {
         x: 0,
@@ -11229,7 +11910,7 @@ fn hovering_the_middle_slides_the_window_underneath_by_the_stack_peek() {
             .find(|t| t.0 == 102)
             .map(|t| t.1)
     };
-    mouse_hold(&mut h, 101, (b.x + b.w / 8, b.y + b.h / 2));
+    mouse_hold(&mut h, 101, (b.x + b.w * 3 / 8, b.y + b.h / 2));
     for _ in 0..4 {
         h.engine.tick().unwrap();
         h.settle_quiet();
@@ -11245,15 +11926,15 @@ fn hovering_the_middle_slides_the_window_underneath_by_the_stack_peek() {
         h.settle_quiet();
     }
     assert_eq!(zones(&h).len(), 1, "the drop box is showing");
+    // Never resized: the window underneath slides by a quarter of the held window to open the empty zone.
     assert_eq!(
         drawn(&h),
         Some(Rect {
-            y: b.y - held_h / 2,
+            y: b.y - held_h / 4,
             ..b
-        }), // pointer on the far half: room is made against the arrows by half the held window
-        "the window underneath makes room by half the held window"
+        }),
+        "the window underneath makes room by a quarter of the held window"
     );
-    h.stop_clean();
 }
 
 /// Owner request: the side of the zone the window is carried to is where it lands, and while hovering the zone
@@ -11266,6 +11947,7 @@ fn drop_zone_lands_on_the_carried_side_and_moves_nothing_else() {
     ] {
         for after in [false, true] {
             let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+            h.engine.group_mode = true;
             let key = (1, mon.to_string());
             focus(&mut h, ids[0]);
             let zero = Rect {
@@ -11291,9 +11973,9 @@ fn drop_zone_lands_on_the_carried_side_and_moves_nothing_else() {
             let others_before: Vec<_> = ids[2..].iter().map(|&i| drawn(&h, i)).collect();
             let frac = if after { 0.62 } else { 0.38 };
             let at = if horizontal {
-                (b.x + b.w / 8, b.y + (b.h as f64 * frac) as i32)
+                (b.x + b.w * 3 / 8, b.y + (b.h as f64 * frac) as i32)
             } else {
-                (b.x + (b.w as f64 * frac) as i32, b.y + b.h / 8)
+                (b.x + (b.w as f64 * frac) as i32, b.y + b.h * 3 / 8)
             };
             mouse_hold(&mut h, ids[0], at);
             for _ in 0..4 {
@@ -11330,11 +12012,12 @@ fn drop_zone_lands_on_the_carried_side_and_moves_nothing_else() {
 }
 
 /// Owner request: on arrival over a zone (before any dwell) the existing window, or every member of a group,
-/// moves by half the held window against the arrows to make room; nothing else moves.
+/// moves by a quarter of the held window against the arrows to make room; nothing else moves.
 #[test]
 fn arriving_over_a_zone_moves_every_group_member_against_the_arrows() {
     for after in [false, true] {
         let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+        h.engine.group_mode = true;
         make_group(&mut h, "MON0", &[103, 102]); // 103 joins 102; 101 stays alone
         focus(&mut h, 101);
         let zero = Rect {
@@ -11364,7 +12047,7 @@ fn arriving_over_a_zone_moves_every_group_member_against_the_arrows() {
         mouse_hold(
             &mut h,
             101,
-            (b.x + b.w / 8, b.y + (b.h as f64 * frac) as i32),
+            (b.x + b.w * 3 / 8, b.y + (b.h as f64 * frac) as i32),
         );
         for _ in 0..2 {
             h.engine.tick().unwrap();
@@ -11376,25 +12059,26 @@ fn arriving_over_a_zone_moves_every_group_member_against_the_arrows() {
             h.engine.tick().unwrap();
             h.settle_quiet();
         }
-        let gap = held_h / 2;
-        // The gap opens at the slot: arriving from before (slot 0) pushes the whole group on by the full gap; from
-        // after (the slot between the two members) splits it: the first goes back by half, the second on by half.
+        let gap = held_h / 4;
+        // Nothing is resized: the empty zone opens at the slot. Arriving from before (slot 0) pushes the whole group on
+        // by the full gap; from after (the slot between the two members) splits it: the first goes back by half, the
+        // second on by half.
         let steps = if after {
             [-gap / 2, gap / 2]
         } else {
             [gap, gap]
         };
         for (i, &id) in [102, 103].iter().enumerate() {
-            let step = steps[i];
             let now = drawn(&h, id).unwrap();
             assert_eq!(
                 now.y,
-                before[i].y + step,
+                before[i].y + steps[i],
                 "{id}: makes room against the arrows (after={after})"
             );
             assert_eq!(
                 (now.x, now.w, now.h),
-                (before[i].x, before[i].w, before[i].h)
+                (before[i].x, before[i].w, before[i].h),
+                "{id}: never resized"
             );
         }
         h.desktop.0.lock().unwrap().keys_down.remove(&0x01);
@@ -11406,6 +12090,7 @@ fn arriving_over_a_zone_moves_every_group_member_against_the_arrows() {
 #[test]
 fn entering_group_mode_does_not_change_the_groups_geometry_until_the_drop() {
     let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    h.engine.group_mode = true;
     make_group(&mut h, "MON0", &[103, 102]); // 103 joins 102; 101 stays alone
     focus(&mut h, 101);
     let zero = Rect {
@@ -11429,7 +12114,7 @@ fn entering_group_mode_does_not_change_the_groups_geometry_until_the_drop() {
         t.sort_by_key(|x| x.0);
         t
     };
-    mouse_hold(&mut h, 101, (b.x + b.w / 8, b.y + b.h / 2));
+    mouse_hold(&mut h, 101, (b.x + b.w * 3 / 8, b.y + b.h / 2));
     for _ in 0..3 {
         h.engine.tick().unwrap();
         h.settle_quiet();
@@ -11500,6 +12185,7 @@ fn group_mode_pad_swipe_rolls_the_carousel_and_the_drop_lands_at_that_slot() {
     cfg["touchpad"]["swipe_fling_enabled"] = toml::Value::Boolean(false);
     cfg["touchpad"]["drag_axis_lock"] = toml::Value::Boolean(false);
     let mut h = SimHarness::with_setup(three_monitor_rig(), cfg, three_per_monitor);
+    h.engine.group_mode = true;
     make_group(&mut h, "MON0", &[101, 102]);
     let members = |h: &SimHarness| -> Vec<isize> {
         let st = &h.engine.strips[&(1, "MON0".to_string())];
@@ -11596,6 +12282,7 @@ fn group_mode_pad_swipe_rolls_the_carousel_and_the_drop_lands_at_that_slot() {
 #[test]
 fn mouse_over_the_strip_pairs_and_moving_along_the_group_scrolls_the_slot() {
     let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    h.engine.group_mode = true;
     make_group(&mut h, "MON0", &[101, 102]);
     let key = (1, "MON0".to_string());
     let group = {
@@ -11610,7 +12297,7 @@ fn mouse_over_the_strip_pairs_and_moving_along_the_group_scrolls_the_slot() {
         s.area,
     )
     .unwrap();
-    let (x, y) = (b.x + b.w * 7 / 8, b.y + b.h / 2);
+    let (x, y) = (b.x + b.w * 5 / 8, b.y + b.h / 2);
     mouse_hold(&mut h, 103, (x, y));
     h.engine.tick().unwrap();
     assert!(matches!(
@@ -11654,6 +12341,7 @@ fn mouse_over_the_strip_pairs_and_moving_along_the_group_scrolls_the_slot() {
 #[test]
 fn resting_250ms_on_the_strip_opens_a_gap_and_leaving_closes_it() {
     let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    h.engine.group_mode = true;
     make_group(&mut h, "MON0", &[101, 102]);
     let key = (1, "MON0".to_string());
     let group0 = {
@@ -11673,7 +12361,7 @@ fn resting_250ms_on_the_strip_opens_a_gap_and_leaving_closes_it() {
     .unwrap();
     let before: Vec<Rect> = group0.iter().map(|id| h.rect(*id)).collect();
     // 103 sits right of the group, so the strip is the group's right quarter.
-    let (x, y) = (b.x + b.w * 7 / 8, b.y + b.h / 2);
+    let (x, y) = (b.x + b.w * 5 / 8, b.y + b.h / 2);
     mouse_hold(&mut h, 103, (x, y));
     h.engine.tick().unwrap();
     h.settle_quiet();
@@ -11939,7 +12627,7 @@ fn wheel_over_an_active_border_resizes_it_and_elsewhere_still_scrolls() {
 }
 
 #[test]
-fn double_and_triple_wheel_clicks_turn_the_wheel_into_three_and_four_fingers() {
+fn double_wheel_clicks_turn_the_wheel_into_three_fingers_and_triple_clicks_toggle_group_mode() {
     let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
     to_start(&mut h, "MON0");
     focus(&mut h, 101);
@@ -11947,14 +12635,14 @@ fn double_and_triple_wheel_clicks_turn_the_wheel_into_three_and_four_fingers() {
     let key = (1, "MON0".to_string());
     h.engine.event(Event::MiddleClicks(2));
     assert_eq!(h.engine.wheel_fingers, 3);
+    // Three presses toggle group mode instead of changing the wheel mode.
     h.engine.event(Event::MiddleClicks(3));
-    assert_eq!(h.engine.wheel_fingers, 4);
-    // Four fingers: the wheel moves the focused window along the strip.
-    let before = h.engine.strips[&key]
-        .columns
-        .iter()
-        .map(|c| c.members[0])
-        .collect::<Vec<_>>();
+    assert!(h.engine.group_mode);
+    assert_eq!(h.engine.wheel_fingers, 3, "the wheel mode is untouched");
+    h.engine.event(Event::MiddleClicks(3));
+    assert!(!h.engine.group_mode);
+    // Three fingers: the wheel moves the focus along the strip.
+    let before = h.engine.strips[&key].active();
     h.engine.event(Event::Wheel {
         delta: -120,
         tilt: false,
@@ -11963,12 +12651,8 @@ fn double_and_triple_wheel_clicks_turn_the_wheel_into_three_and_four_fingers() {
         y: 500,
     });
     h.settle_quiet();
-    let after = h.engine.strips[&key]
-        .columns
-        .iter()
-        .map(|c| c.members[0])
-        .collect::<Vec<_>>();
-    assert_ne!(before, after, "wheel in four-finger mode moved the window");
+    let after = h.engine.strips[&key].active();
+    assert_ne!(before, after, "wheel in three-finger mode moved the focus");
     // Another scroll ends the sequence once it pauses.
     h.engine.wheel_mode_at = Instant::now() - Duration::from_secs(1);
     h.engine.tick().unwrap();
@@ -12199,4 +12883,437 @@ fn a_resting_carried_window_gets_its_border_repainted_at_the_final_position() {
         Some(frame),
         "the border settles on the resting window's final frame"
     );
+}
+
+/// Owner request: outside group mode a group is one window; pulling a member does not detach it.
+#[test]
+fn outside_group_mode_a_member_cannot_be_detached() {
+    let cols = drag_group_with(primary_only_rig(), (101, 102), "MON0", true, false, 60);
+    assert_eq!(cols, vec![vec![102, 101]], "landscape");
+    let cols = drag_group_with(three_monitor_rig(), (301, 302), "MON2", false, false, 60);
+    assert_eq!(cols, vec![vec![302, 301]], "portrait");
+}
+
+/// Owner request: outside group mode a group moves like any window, as one column.
+#[test]
+fn outside_group_mode_a_group_moves_as_one_column() {
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    make_group(&mut h, "MON0", &[102, 103]);
+    let key = (1, "MON0".to_string());
+    let group_col = |h: &SimHarness| {
+        let s = &h.engine.strips[&key];
+        s.columns.iter().position(|c| c.members.len() == 2).unwrap()
+    };
+    let start = group_col(&h);
+    let col: Vec<isize> = h.engine.strips[&key].columns[start].members.clone();
+    // Drag the group's active window over the single window (past three quarters) and drop.
+    let zero = Rect {
+        x: 0,
+        y: 0,
+        w: 0,
+        h: 0,
+    };
+    let single = h.engine.strips[&key]
+        .columns
+        .iter()
+        .find(|c| c.members.len() == 1)
+        .unwrap()
+        .members[0];
+    let b = visible_rect(&h, single, zero);
+    let active = h.engine.strips[&key].active().unwrap();
+    mouse_hold(&mut h, active, (b.x + b.w * 5 / 8, b.y + b.h / 2));
+    for _ in 0..3 {
+        h.engine.tick().unwrap();
+        h.settle_quiet();
+    }
+    drop_now(&mut h, active);
+    let s = &h.engine.strips[&key];
+    assert_eq!(
+        s.columns.iter().filter(|c| c.members.len() == 2).count(),
+        1,
+        "still one group"
+    );
+    let now = &s.columns[group_col(&h)].members;
+    let mut a = now.clone();
+    let mut b2 = col.clone();
+    a.sort();
+    b2.sort();
+    assert_eq!(a, b2, "the group kept both members");
+    assert_ne!(
+        group_col(&h),
+        start,
+        "the group moved to the other side of the single window"
+    );
+}
+
+/// Owner request: a group dragged to another monitor (group mode off) stays a group there, in the same order.
+#[test]
+fn a_group_dragged_across_monitors_stays_a_group_when_group_mode_is_off() {
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    make_group(&mut h, "MON0", &[102, 103]);
+    let home = (1, "MON0".to_string());
+    let order: Vec<isize> = {
+        let s = &h.engine.strips[&home];
+        s.columns[s.locate(102).unwrap().0].members.clone()
+    };
+    assert_eq!(order.len(), 2);
+    let active = h.engine.strips[&home].active().unwrap();
+    to_start(&mut h, "MON1");
+    let s = &h.engine.strips[&(1, "MON1".to_string())];
+    let rb = crate::daemon::clip(
+        s.rects(96).into_iter().find(|x| x.0 == 201).unwrap().1,
+        s.area,
+    )
+    .unwrap();
+    // Far half of the neighbour: it tiles beside it.
+    mouse_hold(&mut h, active, (rb.x + rb.w * 3 / 4, rb.y + rb.h / 2));
+    h.engine.tick().unwrap();
+    h.desktop.0.lock().unwrap().keys_down.remove(&0x01);
+    drop_now(&mut h, active);
+    let s1 = &h.engine.strips[&(1, "MON1".to_string())];
+    let (i, _) = s1.locate(active).expect("the group arrived on MON1");
+    assert_eq!(
+        s1.columns[i].members, order,
+        "same members, same order, one column"
+    );
+    let s0 = &h.engine.strips[&home];
+    assert!(
+        order.iter().all(|m| s0.locate(*m).is_none()),
+        "nothing left behind"
+    );
+    h.stop_clean();
+}
+
+/// Owner request: outside group mode a window can still be moved inside its group (reordered among its members).
+#[test]
+fn outside_group_mode_a_member_can_be_reordered_inside_its_group() {
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    make_group(&mut h, "MON0", &[102, 103]);
+    let key = (1, "MON0".to_string());
+    assert!(!h.engine.group_mode);
+    let s = &h.engine.strips[&key];
+    let col = s.locate(102).unwrap().0;
+    let before = s.columns[col].members.clone();
+    let active = s.active().unwrap();
+    let other = *before.iter().find(|m| **m != active).unwrap();
+    let area = s.area;
+    let r = s.rects(96).into_iter().find(|x| x.0 == other).unwrap().1;
+    let (x0, y0) = (r.x.max(area.x), r.y.max(area.y));
+    let (x1, y1) = (
+        (r.x + r.w).min(area.x + area.w),
+        (r.y + r.h).min(area.y + area.h),
+    );
+    mouse_drag(&mut h, active, ((x0 + x1) / 2, (y0 + y1) / 2));
+    assert_eq!(
+        h.engine.drag.as_ref().map(|d| d.mode),
+        Some(planor::Drag::Swap),
+        "over the sibling = reorder, no group mode needed"
+    );
+    drop_now(&mut h, active);
+    let s = &h.engine.strips[&key];
+    let after = &s.columns[s.locate(active).unwrap().0].members;
+    assert_eq!(after.len(), 2, "still a group");
+    assert_ne!(*after, before, "the members swapped places");
+    h.stop_clean();
+}
+
+/// Owner request: a detached member becomes a new window on the side of the group closest to the mouse.
+#[test]
+fn a_detached_member_lands_on_the_side_closest_to_the_mouse() {
+    for left in [true, false] {
+        let mut h = SimHarness::with_setup(primary_only_rig(), test_cfg(), |sim| {
+            for id in [101, 102] {
+                sim.add_window(SimWindow::new(
+                    id,
+                    Rect {
+                        x: 0,
+                        y: 0,
+                        w: 800,
+                        h: 1000,
+                    },
+                ));
+            }
+        });
+        h.engine.group_mode = true;
+        let key = (h.engine.desktop.unwrap(), "MON0".to_string());
+        h.engine.strips.get_mut(&key).unwrap().group(101, 102);
+        h.engine.strips.get_mut(&key).unwrap().columns[0].length = 800;
+        h.engine.dirty = true;
+        h.settle();
+        let col = crate::daemon::group_column_rect(&h.engine.strips[&key], 101, 96);
+        let (cx, cy) = (col.x + col.w / 2, col.y + col.h / 2);
+        h.desktop.0.lock().unwrap().cursor = (cx, cy);
+        h.engine
+            .event(Event::Window(EVENT_SYSTEM_MOVESIZESTART, 101));
+        // Pull past a quarter, then end the drag with the mouse on the chosen side of the group.
+        let pull = col.w * 3 / 10;
+        let end = if left { cx - pull } else { cx + pull };
+        {
+            let mut sim = h.desktop.0.lock().unwrap();
+            sim.windows.get_mut(&101).unwrap().rect.x += end - cx;
+            sim.cursor = (end, cy);
+        }
+        h.engine.tick().unwrap();
+        h.engine.event(Event::Window(EVENT_SYSTEM_MOVESIZEEND, 101));
+        h.settle();
+        let cols = &h.engine.strips[&key].columns;
+        assert_eq!(cols.len(), 2);
+        let first = cols[0].members.contains(&101);
+        assert_eq!(
+            first, left,
+            "left={left}: the new window is on the mouse's side: {cols:?}"
+        );
+    }
+}
+
+/// Owner request: a window carried by a four-finger drag never shows on the next monitor (only a fling crosses).
+#[test]
+fn keep_off_other_monitors_pushes_a_carried_window_back_to_its_own_screen() {
+    let other = Rect {
+        x: 1920,
+        y: 0,
+        w: 2560,
+        h: 1440,
+    };
+    // Overhanging the neighbour on its right side by 100 px: pulled back so it just touches.
+    let w = Rect {
+        x: 1820 - 400,
+        y: 100,
+        w: 800,
+        h: 600,
+    };
+    assert_eq!(
+        crate::daemon::keep_off_other_monitors(w, &[other]),
+        (1920 - 800, 100)
+    );
+    // Not overlapping anything: untouched.
+    let w = Rect {
+        x: 100,
+        y: 100,
+        w: 800,
+        h: 600,
+    };
+    assert_eq!(
+        crate::daemon::keep_off_other_monitors(w, &[other]),
+        (100, 100)
+    );
+    // Neighbour on the left.
+    let left = Rect {
+        x: -1440,
+        y: 0,
+        w: 1440,
+        h: 2560,
+    };
+    let w = Rect {
+        x: -100,
+        y: 10,
+        w: 800,
+        h: 600,
+    };
+    assert_eq!(crate::daemon::keep_off_other_monitors(w, &[left]), (0, 10));
+}
+
+/// Owner request: the drop zone has the same size whether or not the next window is fully on screen.
+#[test]
+fn the_group_mode_zone_keeps_its_size_when_the_next_window_is_partly_off_screen() {
+    let size = |scroll: i32| -> i32 {
+        let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+        h.engine.group_mode = true;
+        let key = (1, "MON0".to_string());
+        focus(&mut h, 101);
+        h.engine.strips.get_mut(&key).unwrap().offset = scroll;
+        h.engine.dirty = true;
+        h.settle();
+        let s = &h.engine.strips[&key];
+        let rb = crate::daemon::clip(
+            s.rects(96).into_iter().find(|x| x.0 == 102).unwrap().1,
+            s.area,
+        )
+        .unwrap();
+        mouse_hold(&mut h, 101, (rb.x + rb.w / 2, rb.y + rb.h / 2));
+        h.engine.tick().unwrap();
+        h.settle_quiet();
+        let w = zone_rects(&h)
+            .first()
+            .map(|r| r.w)
+            .expect("a zone is drawn");
+        h.stop_clean();
+        w
+    };
+    let full = size(0);
+    assert!(full > 0);
+    // Scrolled so window 102 is cut by the screen edge: the zone is the same width.
+    assert_eq!(size(300), full, "the zone does not squeeze");
+}
+
+/// Owner note: when a group is carried (group mode off) its other members fold behind the dragged window, in the
+/// same place and at the same size; nothing is resized.
+#[test]
+fn a_carried_group_folds_its_members_behind_the_dragged_window() {
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    make_group(&mut h, "MON0", &[102, 103]);
+    let key = (1, "MON0".to_string());
+    let (active, other) = {
+        let s = &h.engine.strips[&key];
+        let c = &s.columns[s.locate(102).unwrap().0];
+        let a = s.active().unwrap();
+        (a, *c.members.iter().find(|m| **m != a).unwrap())
+    };
+    let zero = Rect {
+        x: 0,
+        y: 0,
+        w: 0,
+        h: 0,
+    };
+    let b = visible_rect(&h, 101, zero);
+    mouse_hold(&mut h, active, (b.x + b.w * 3 / 8, b.y + b.h / 2));
+    h.engine.tick().unwrap();
+    h.settle_quiet();
+    let drawn = |h: &SimHarness, id: isize| {
+        h.desktop
+            .0
+            .lock()
+            .unwrap()
+            .scenes
+            .last()
+            .unwrap()
+            .tiles
+            .iter()
+            .find(|t| t.0 == id)
+            .map(|t| t.1)
+    };
+    let lead = h.desktop.0.lock().unwrap().windows[&active].rect;
+    assert_eq!(
+        drawn(&h, other),
+        Some(lead),
+        "the other member sits under the carried window"
+    );
+    h.stop_clean();
+}
+
+/// Owner rule: apart from a move to another screen, nothing done on one screen (focus scroll, a drag with a zone,
+/// group mode) changes another screen's layout or what is drawn on it.
+#[test]
+fn work_on_one_screen_never_changes_another_screen() {
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    let others = |h: &SimHarness| {
+        let mut v = Vec::new();
+        for m in ["MON1", "MON2"] {
+            let s = &h.engine.strips[&(1, m.to_string())];
+            v.push((m, s.offset, s.rects(96)));
+        }
+        v
+    };
+    let drawn_on = |h: &SimHarness, ids: &[isize]| {
+        let d = h.desktop.0.lock().unwrap();
+        let s = d.scenes.last().unwrap();
+        ids.iter()
+            .map(|i| s.tiles.iter().find(|t| t.0 == *i).map(|t| t.1))
+            .collect::<Vec<_>>()
+    };
+    let ids = [201, 202, 203, 301, 302, 303];
+    focus(&mut h, 201);
+    focus(&mut h, 301);
+    h.settle_quiet();
+    let before = others(&h);
+    let drawn_before = drawn_on(&h, &ids);
+    focus(&mut h, 103);
+    focus(&mut h, 101);
+    h.engine.group_mode = true;
+    let key = (1, "MON0".to_string());
+    let rb = crate::daemon::clip(
+        h.engine.strips[&key]
+            .rects(96)
+            .into_iter()
+            .find(|x| x.0 == 102)
+            .unwrap()
+            .1,
+        h.engine.strips[&key].area,
+    )
+    .unwrap();
+    mouse_hold(&mut h, 101, (rb.x + rb.w * 5 / 8, rb.y + rb.h / 2));
+    h.engine.tick().unwrap();
+    h.settle_quiet();
+    assert_eq!(others(&h), before, "other screens' layout moved");
+    assert_eq!(
+        drawn_on(&h, &ids),
+        drawn_before,
+        "other screens' drawn tiles changed"
+    );
+    h.stop_clean();
+}
+
+/// Owner note: with the held window over the middle of a two-member stack, the stack opens in the middle: the top
+/// member goes up, the bottom one down by the same amount, and the empty slot is centred between them.
+#[test]
+fn a_middle_slot_opens_the_stack_symmetrically() {
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    h.engine.group_mode = true;
+    make_group(&mut h, "MON0", &[101, 102]);
+    let key = (1, "MON0".to_string());
+    let group = {
+        let st = &h.engine.strips[&key];
+        st.columns[st.locate(101).unwrap().0].members.clone()
+    };
+    let drawn = |h: &SimHarness, id: isize| {
+        h.desktop
+            .0
+            .lock()
+            .unwrap()
+            .scenes
+            .last()
+            .unwrap()
+            .tiles
+            .iter()
+            .find(|t| t.0 == id)
+            .map(|t| t.1)
+            .unwrap()
+    };
+    focus(&mut h, 103);
+    let rest = [drawn(&h, group[0]), drawn(&h, group[1])];
+    let s = &h.engine.strips[&key];
+    let b = crate::daemon::clip(
+        s.rects(96).into_iter().find(|x| x.0 == group[0]).unwrap().1,
+        s.area,
+    )
+    .unwrap();
+    mouse_hold(&mut h, 103, (b.x + b.w * 5 / 8, b.y + b.h / 2));
+    h.engine.tick().unwrap();
+    // Rest 250 ms so the strip opens, then roll the slot down one member with 30 px steps.
+    h.engine
+        .advance_drag_timers_for_test(Duration::from_millis(300));
+    h.engine.tick().unwrap();
+    let x = b.x + b.w * 5 / 8;
+    let mut yy = b.y + b.h / 2;
+    for _ in 0..5 {
+        if h.engine.drag.as_ref().unwrap().group_slot == Some(1) {
+            break;
+        }
+        yy += 30;
+        let mut g = h.desktop.0.lock().unwrap();
+        g.cursor = (x, yy);
+        let w = g.windows.get_mut(&103).unwrap();
+        w.rect.y += 30;
+        drop(g);
+        h.engine.tick().unwrap();
+    }
+    h.settle_quiet();
+    h.settle_quiet();
+    let slot = h.engine.drag.as_ref().unwrap().group_slot;
+    assert_eq!(
+        slot,
+        Some(1),
+        "pointer between the members rests in the middle slot"
+    );
+    let now = [drawn(&h, group[0]), drawn(&h, group[1])];
+    let up = rest[0].y - now[0].y;
+    let down = now[1].y - rest[1].y;
+    assert!(
+        up > 0 && down > 0,
+        "top went up {up}, bottom went down {down}"
+    );
+    assert_eq!(up, down, "the stack opens symmetrically");
+    assert_eq!(now[0].h, rest[0].h, "no resize");
+    assert_eq!(now[1].h, rest[1].h, "no resize");
+    h.stop_clean();
 }

@@ -77,6 +77,23 @@ pub fn set_edge_zones(zones: Vec<Rect>) {
 }
 /// While a double / triple wheel click mode is active every wheel event is the daemon's, wherever it is.
 pub static WHEEL_CAPTURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// While a window is being moved, the app underneath must not see wheel, right/middle button or plain typing.
+pub static MOVE_CAPTURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether the hooks should swallow this input: pure so it is unit-testable.
+pub fn move_swallows(capturing: bool, msg: u32) -> bool {
+    capturing
+        && matches!(
+            msg,
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL | WM_RBUTTONDOWN | WM_RBUTTONUP
+        )
+}
+/// A plain key (no Ctrl / Alt / Shift / Win held, not a modifier or Escape) typed while a window is being moved
+/// belongs to nobody: the app underneath must not receive it.
+pub fn move_swallows_key(capturing: bool, vk: u32, modifier_down: bool) -> bool {
+    capturing
+        && !modifier_down
+        && !matches!(vk, 0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0xA0..=0xA5 | 0x1B)
+}
 static MID_LAST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static MID_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static SWALLOW_MID_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -197,6 +214,14 @@ unsafe extern "system" fn mouse(code: i32, w: usize, l: isize) -> isize {
             }
         }
     }
+    if code >= 0
+        && move_swallows(
+            MOVE_CAPTURE.load(std::sync::atomic::Ordering::Relaxed),
+            w as u32,
+        )
+    {
+        return 1;
+    }
     unsafe { CallNextHookEx(null_mut(), code, w, l) }
 }
 /// LLKHF_INJECTED (0x10) or LLKHF_LOWER_IL_INJECTED (0x02): the key press was synthesised, not typed.
@@ -223,6 +248,17 @@ unsafe extern "system" fn keyboard(code: i32, w: usize, l: isize) -> isize {
         if is_injected_key(k.flags) {
             // #71: Planor's own synthetic Alt / 0xE8 taps (win32::activate) must never act as hotkeys.
             return unsafe { CallNextHookEx(null_mut(), code, w, l) };
+        }
+        if move_swallows_key(
+            MOVE_CAPTURE.load(std::sync::atomic::Ordering::Relaxed),
+            k.vkCode,
+            unsafe {
+                [0x10u32, 0x11, 0x12, 0x5B, 0x5C]
+                    .iter()
+                    .any(|v| KeyboardAndMouse::GetAsyncKeyState(*v as i32) < 0)
+            },
+        ) {
+            return 1;
         }
         let win = unsafe {
             KeyboardAndMouse::GetAsyncKeyState(0x5B) < 0
@@ -1422,5 +1458,30 @@ mod class_tests {
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             false
         ));
+    }
+}
+#[cfg(test)]
+mod move_capture_tests {
+    use super::*;
+    #[test]
+    fn a_move_swallows_plain_typing_but_not_chords_or_escape() {
+        assert!(move_swallows_key(true, 0x41, false));
+        assert!(!move_swallows_key(true, 0x41, true));
+        assert!(!move_swallows_key(true, 0x1B, false));
+        assert!(!move_swallows_key(false, 0x41, false));
+    }
+    #[test]
+    fn a_move_swallows_wheel_and_right_button_but_not_middle_or_idle() {
+        assert!(move_swallows(true, WM_MOUSEWHEEL));
+        assert!(move_swallows(true, WM_RBUTTONDOWN));
+        assert!(
+            !move_swallows(true, WM_MBUTTONDOWN),
+            "middle drives group mode"
+        );
+        assert!(
+            !move_swallows(true, WM_LBUTTONUP),
+            "the drop must still arrive"
+        );
+        assert!(!move_swallows(false, WM_MOUSEWHEEL));
     }
 }

@@ -2,6 +2,10 @@
 tile_existing_on_startup = true
 first_pair_split = true
 default_tile_share = 0.5
+# Groups are locked by default: dropping a window over a group just retiles it beside the group, and a member
+# cannot be pulled out. A four-finger double tap (or three quick presses of the mouse wheel) turns group mode on;
+# dropping a window over the group then joins it, and pulling a member more than 1/4 of its width (height on a
+# portrait monitor) sideways detaches it. Either one ends group mode; the same gesture also turns it off.
 gap_px = 6
 peek_enabled = true
 peek_width_px = 48
