@@ -4,7 +4,6 @@ Generated from [notes.json](notes.json) via `scripts\notes.ps1 -Generate`. Diagn
 
 | ID | Time (UTC) | Note | State |
 |---|---|---|---|
-| N-001 | 02:04:08.869 | the window should not appear in the next screen when dragged by trackpad since the trackpad has fling. | open: bundle 020408869-the-window-should-not-appear-in-the |
 | N-002 | 02:05:54.973 | when in the middle, the top window should go up, middle should be the dropzone and then bottom down. baiscly the dropzone moves with the other windows animating around it without changing their geometry. | open: bundle 020554973-when-in-the-middle-the-top-window-s |
 | N-003 | 02:07:29.933 | when in group mode and as soon as a move is in a direction, display the dropzone of the next window | open: bundle 020729932-when-in-group-mode-and-as-soon-as-a |
 | N-004 | 02:08:29.619 | bug . not sure what happened but it jumped | open: bundle 020829619-bug-not-sure-what-happened-but-it |
@@ -14,11 +13,9 @@ Generated from [notes.json](notes.json) via `scripts\notes.ps1 -Generate`. Diagn
 | N-010 | 02:15:15.683 | sometimes it drops by itself . not sure why | open: bundle 021515682-sometimes-it-drops-by-itself-not-s |
 | N-011 | 02:15:41.695 | it should have the 1/4 space made for the drop preview | open: bundle 021541694-it-should-have-the-1-4-space-made-fo |
 | N-012 | 03:16:19.490 | bad animation on folding . fold behind like a deck of cards. Unflold when released. Like slide the top and bottom towards the center until they are invisible. some of portrait but right and left | open: bundle 031619490-bad-animation-on-folding-fold-behi |
-| N-013 | 03:17:43.293 | when moving , prevent the app underneeth from revicinf mouse and keyboard input | open: bundle 031743292-when-moving-prevent-the-app-undern |
 | N-014 | 03:19:04.886 | may times, for different situation, the underneeth window clip between each other. check for this across the whole app | open: bundle 031904886-may-times-for-different-situation |
 | N-015 | 03:20:55.779 | sometimes , the a windw flashes for some reason. this is not the only movment. | open: bundle 032055778-sometimes-the-a-windw-flashes-for |
 | N-016 | 03:21:50.193 | animation or clipping escpailly on quick and short animations | open: bundle 032150192-animation-or-clipping-escpailly-on-q |
-| N-017 | 03:22:22.996 | scrolling up and how on portrait window edge do not resize | open: bundle 032222995-scrolling-up-and-how-on-portrait-win |
 | N-018 | 03:23:09.159 | not sure why the bottom window on portrait disspeared | open: bundle 032309158-not-sure-why-the-bottom-window-on-po |
 | N-019 | 03:23:41.985 | not sure why the scroll switched to step and is not continous | open: bundle 032341984-not-sure-why-the-scroll-switched-to |
 
@@ -26,8 +23,11 @@ Generated from [notes.json](notes.json) via `scripts\notes.ps1 -Generate`. Diagn
 
 | ID | Time (UTC) | Note | Test / Commit |
 |---|---|---|---|
+| N-001 | 02:04:08.869 | the window should not appear in the next screen when dragged by trackpad since the trackpad has fling. | `src/sim_tests.rs::keep_off_other_monitors_pushes_a_carried_window_back_to_its_own_screen` |
 | N-005 | 02:09:50.775 | when scrolling in drop , do not squeze the drop zone because the next window is not fully visible. it should be the same , it makes it predictable. | `src/sim_tests.rs::the_group_mode_zone_keeps_its_size_when_the_next_window_is_partly_off_screen` |
-| N-009 | 02:13:14.482 | when starting to move a group , animate and folde the extra members behind the primary. do not change the size d the primary | `src/sim_tests.rs::a_carried_group_folds_its_members_behind_the_dragged_window` |
-| N-020 | 03:24:23.034 | not sure why a change in this screen causes the gap in the right side to display differently with a color | `src/sim_tests.rs::work_on_one_screen_never_changes_another_screen` |
+| N-009 | 02:13:14.482 | when starting to move a group , animate and folde the extra members behind the primary. do not change the size d the primary | `tests/scn_drag.rs::a_carried_group_folds_behind_the_dragged_window_without_resizing_it` |
+| N-013 | 03:17:43.293 | when moving , prevent the app underneeth from revicinf mouse and keyboard input | `src/win32.rs::a_move_swallows_plain_typing_but_not_chords_or_escape` |
+| N-017 | 03:22:22.996 | scrolling up and how on portrait window edge do not resize | `src/sim_tests.rs::scrolling_a_portrait_strip_never_resizes_edge_windows` |
+| N-020 | 03:24:23.034 | not sure why a change in this screen causes the gap in the right side to display differently with a color | `tests/scn_drag.rs::a_drag_on_one_screen_leaves_the_other_screen_alone` |
 | N-021 | 03:25:28.973 | if a screen aleady take the entire screen , clicking on maximize should reduce it by 50 % in space if no previous position exists | `tests/core.rs::maximize_on_a_full_screen_column_with_no_prior_halves_it` |
 | N-022 | 03:27:24.881 | still wrong. when a window is in the middle of a 3 way make the space at the middle and push the others to their side | `src/sim_tests.rs::a_middle_slot_opens_the_stack_symmetrically` |

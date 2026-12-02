@@ -1947,3 +1947,110 @@ fn a_group_dragged_to_another_monitor_stays_a_group() {
     );
     d.stop();
 }
+
+/// Owner request, visual: carrying a group (group mode off) folds the members behind the dragged window; the
+/// dragged window keeps its size and the folded member is not left visible beside it.
+#[test]
+#[ignore]
+fn a_carried_group_folds_behind_the_dragged_window_without_resizing_it() {
+    aware();
+    let ws: Vec<Sentinel> = (0..3).map(|i| Sentinel::new(i, 0)).collect();
+    let mut d = Daemon::new("s4-fold");
+    let mut m = Mouse::begin();
+    d.start();
+    assert!(
+        wait_settled(&d, 1, Duration::from_millis(2500)),
+        "drag daemon did not settle within 2.5 s"
+    );
+    assert!(d.call_args(&["key", "toggle_group_mode"]));
+    thread::sleep(Duration::from_millis(150));
+    for _ in 0..3 {
+        press(&[ALT], LEFT);
+    }
+    let from =
+        grab_raised(&ws[1]).unwrap_or_else(|| panic!("no caption to grab; {}", describe(&ws)));
+    m.down(from);
+    m.glide(from, zone_point(vis(&ws[0])));
+    thread::sleep(HOVER);
+    m.up();
+    thread::sleep(SETTLE);
+    let r = [reachable(&ws[0]), reachable(&ws[1])];
+    assert!(
+        r[0] ^ r[1],
+        "setup: one group of 0 and 1; {}",
+        describe(&ws)
+    );
+    let (lead, other) = if r[0] { (0, 1) } else { (1, 0) };
+    let before = vis(&ws[lead]);
+    let from = grab_raised(&ws[lead]).unwrap_or_else(|| panic!("no caption; {}", describe(&ws)));
+    m.down(from);
+    for i in 1..=10 {
+        m.put((from.0, from.1 + 6 * i));
+        thread::sleep(Duration::from_millis(40));
+    }
+    let during = vis(&ws[lead]);
+    let folded = vis(&ws[other]);
+    m.up();
+    thread::sleep(SETTLE);
+    assert_eq!(
+        (width(during), height(during)),
+        (width(before), height(before)),
+        "the carried window keeps its size; {}",
+        describe(&ws)
+    );
+    let overlap = |a: [i32; 4], b: [i32; 4]| {
+        let w = (a[2].min(b[2]) - a[0].max(b[0])).max(0);
+        let h = (a[3].min(b[3]) - a[1].max(b[1])).max(0);
+        w * h
+    };
+    let area = |a: [i32; 4]| (width(a) * height(a)).max(1);
+    assert!(
+        overlap(during, folded) * 10 >= area(folded) * 7
+            || folded[2] <= folded[0]
+            || !reachable(&ws[other]),
+        "the other member is folded behind the carried window; during {during:?} folded {folded:?}"
+    );
+    d.stop();
+}
+
+/// Owner rule, visual: apart from a move to another screen, a drag on one screen leaves the other screen alone.
+#[test]
+#[ignore]
+fn a_drag_on_one_screen_leaves_the_other_screen_alone() {
+    aware();
+    let ms = mons();
+    if ms.len() < 2 {
+        println!("SKIPPED_ONE_MONITOR");
+        return;
+    }
+    let (_, wr) = ms[1];
+    let ws = [
+        Sentinel::new(0, 0),
+        Sentinel::new(1, 0),
+        Sentinel::at(2, 0, wr.left + 100, wr.top + 100),
+    ];
+    let mut d = Daemon::new("s4-screens-independent");
+    let mut m = Mouse::begin();
+    d.start();
+    assert!(
+        wait_settled(&d, 1, Duration::from_millis(2500)),
+        "drag daemon did not settle within 2.5 s"
+    );
+    assert!(d.call_args(&["key", "toggle_group_mode"]));
+    thread::sleep(Duration::from_millis(150));
+    let other_before = expected_rect_of(&d, ws[2].hwnd);
+    let pos_before = vis(&ws[2]);
+    let from =
+        grab_raised(&ws[1]).unwrap_or_else(|| panic!("no caption to grab; {}", describe(&ws)));
+    m.down(from);
+    m.glide(from, zone_point(vis(&ws[0])));
+    thread::sleep(HOVER);
+    let other_during = expected_rect_of(&d, ws[2].hwnd);
+    let pos_during = vis(&ws[2]);
+    m.up();
+    thread::sleep(SETTLE);
+    assert_eq!(other_before, other_during, "other screen layout unchanged");
+    assert_eq!(pos_before, pos_during, "other screen window did not move");
+    assert_eq!(pos_before, vis(&ws[2]), "and is still there after the drop");
+    d.stop();
+}

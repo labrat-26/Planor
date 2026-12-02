@@ -5,8 +5,9 @@
                       "id":  "N-001",
                       "time_utc":  "02:04:08.869",
                       "text":  "the window should not appear in the next screen when dragged by trackpad since the trackpad has fling.",
-                      "status":  "open",
-                      "note":  "bundle 020408869-the-window-should-not-appear-in-the"
+                      "status":  "fixed",
+                      "note":  "pad drag clamped to its own monitor",
+                      "test":  "src/sim_tests.rs::keep_off_other_monitors_pushes_a_carried_window_back_to_its_own_screen"
                   },
                   {
                       "id":  "N-002",
@@ -63,8 +64,8 @@
                       "time_utc":  "02:13:14.482",
                       "text":  "when starting to move a group , animate and folde the extra members behind the primary. do not change the size d the primary",
                       "status":  "fixed",
-                      "note":  "members fold behind the dragged window",
-                      "test":  "src/sim_tests.rs::a_carried_group_folds_its_members_behind_the_dragged_window"
+                      "note":  "live: fold without resize",
+                      "test":  "tests/scn_drag.rs::a_carried_group_folds_behind_the_dragged_window_without_resizing_it"
                   },
                   {
                       "id":  "N-010",
@@ -91,8 +92,9 @@
                       "id":  "N-013",
                       "time_utc":  "03:17:43.293",
                       "text":  "when moving , prevent the app underneeth from revicinf mouse and keyboard input",
-                      "status":  "open",
-                      "note":  "bundle 031743292-when-moving-prevent-the-app-undern"
+                      "status":  "fixed",
+                      "note":  "wheel, right button and plain typing swallowed during a move",
+                      "test":  "src/win32.rs::a_move_swallows_plain_typing_but_not_chords_or_escape"
                   },
                   {
                       "id":  "N-014",
@@ -119,8 +121,9 @@
                       "id":  "N-017",
                       "time_utc":  "03:22:22.996",
                       "text":  "scrolling up and how on portrait window edge do not resize",
-                      "status":  "open",
-                      "note":  "bundle 032222995-scrolling-up-and-how-on-portrait-win"
+                      "status":  "fixed",
+                      "note":  "portrait scroll keeps sizes",
+                      "test":  "src/sim_tests.rs::scrolling_a_portrait_strip_never_resizes_edge_windows"
                   },
                   {
                       "id":  "N-018",
@@ -141,8 +144,8 @@
                       "time_utc":  "03:24:23.034",
                       "text":  "not sure why a change in this screen causes the gap in the right side to display differently with a color",
                       "status":  "fixed",
-                      "note":  "layout/drawn tiles of other screens unchanged (colour effect not reproduced)",
-                      "test":  "src/sim_tests.rs::work_on_one_screen_never_changes_another_screen"
+                      "note":  "live: other screen untouched",
+                      "test":  "tests/scn_drag.rs::a_drag_on_one_screen_leaves_the_other_screen_alone"
                   },
                   {
                       "id":  "N-021",

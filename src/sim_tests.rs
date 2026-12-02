@@ -13317,3 +13317,46 @@ fn a_middle_slot_opens_the_stack_symmetrically() {
     assert_eq!(now[1].h, rest[1].h, "no resize");
     h.stop_clean();
 }
+
+/// Owner note: scrolling a portrait strip never resizes a window at the edge; only its visible part changes.
+#[test]
+fn scrolling_a_portrait_strip_never_resizes_edge_windows() {
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    let key = (1, "MON2".to_string());
+    let sizes = |h: &SimHarness| -> Vec<(isize, i32, i32)> {
+        h.engine.strips[&key]
+            .rects(96)
+            .into_iter()
+            .map(|(id, r)| (id, r.w, r.h))
+            .collect()
+    };
+    let before = sizes(&h);
+    for step in 0..12 {
+        h.engine.strips.get_mut(&key).unwrap().offset = step * 130;
+        h.engine.dirty = true;
+        h.settle_quiet();
+        assert_eq!(sizes(&h), before, "offset step {step}: sizes unchanged");
+        let drawn: Vec<(isize, i32, i32)> = {
+            let d = h.desktop.0.lock().unwrap();
+            let s = d.scenes.last().unwrap();
+            before
+                .iter()
+                .filter_map(|(id, _, _)| {
+                    s.tiles
+                        .iter()
+                        .find(|t| t.0 == *id)
+                        .map(|t| (*id, t.1.w, t.1.h))
+                })
+                .collect()
+        };
+        for (id, w, hh) in &drawn {
+            let (_, bw, bh) = before.iter().find(|b| b.0 == *id).unwrap();
+            assert_eq!(
+                (w, hh),
+                (bw, bh),
+                "drawn tile {id} keeps its size at step {step}"
+            );
+        }
+    }
+    h.stop_clean();
+}
