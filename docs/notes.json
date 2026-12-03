@@ -162,6 +162,14 @@
                       "status":  "fixed",
                       "note":  "middle slot opens the stack symmetrically, no resize (sim only; not seen live)",
                       "test":  "src/sim_tests.rs::a_middle_slot_opens_the_stack_symmetrically"
+                  },
+                  {
+                      "id":  "N-023",
+                      "time_utc":  "05:08:58.000",
+                      "text":  "the file transfer took space and broke the layout",
+                      "status":  "fixed",
+                      "note":  "OperationStatusWindow (copy progress) never tiled",
+                      "test":  "src/win32.rs::settings_window_floats_and_sentinels_belong_to_their_test_daemon"
                   }
               ]
 }

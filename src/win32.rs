@@ -1295,9 +1295,10 @@ pub fn dwm_refresh_period_us() -> Option<f64> {
 }
 
 /// Windows of these classes are never managed: sentinel windows of isolated test runs (when this is the user's
-/// real daemon) and Planor's own settings window, which is a dialog and floats.
+/// real daemon), Planor's own settings window and Explorer's copy / move progress dialog, which float.
 pub fn never_tiled_class(class: &str, real_daemon: bool) -> bool {
-    class == "PlanorSettings" || (real_daemon && class.starts_with("PlanorSentinel"))
+    matches!(class, "PlanorSettings" | "OperationStatusWindow")
+        || (real_daemon && class.starts_with("PlanorSentinel"))
 }
 
 #[cfg(test)]
@@ -1313,6 +1314,10 @@ mod class_tests {
         assert!(
             !never_tiled_class("PlanorSentinel_p42", false),
             "an isolated test daemon manages its own sentinels"
+        );
+        assert!(
+            never_tiled_class("OperationStatusWindow", true),
+            "the file copy progress dialog floats"
         );
         assert!(!never_tiled_class("Notepad", true));
     }

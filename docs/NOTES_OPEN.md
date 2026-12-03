@@ -31,3 +31,4 @@ Generated from [notes.json](notes.json) via `scripts\notes.ps1 -Generate`. Diagn
 | N-020 | 03:24:23.034 | not sure why a change in this screen causes the gap in the right side to display differently with a color | `tests/scn_drag.rs::a_drag_on_one_screen_leaves_the_other_screen_alone` |
 | N-021 | 03:25:28.973 | if a screen aleady take the entire screen , clicking on maximize should reduce it by 50 % in space if no previous position exists | `tests/core.rs::maximize_on_a_full_screen_column_with_no_prior_halves_it` |
 | N-022 | 03:27:24.881 | still wrong. when a window is in the middle of a 3 way make the space at the middle and push the others to their side | `src/sim_tests.rs::a_middle_slot_opens_the_stack_symmetrically` |
+| N-023 | 05:08:58.000 | the file transfer took space and broke the layout | `src/win32.rs::settings_window_floats_and_sentinels_belong_to_their_test_daemon` |
