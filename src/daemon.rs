@@ -481,6 +481,8 @@ pub(crate) struct Engine<B: WindowBackend> {
     /// the last known rectangle of every tile (a closing window is already gone), and the requests queued by
     /// window events.
     pub anim: AnimState,
+    /// The global (per-user) native-animation fallback was applied this session.
+    pub anim_global_applied: bool,
     pub self_activated: Option<(isize, Instant)>,
     pub holes_checked: Instant,
     /// #67: an unmanaged occluder (Task Manager, a rule-ignored app) moved or resized: re-read holes on the next
@@ -594,6 +596,7 @@ impl<B: WindowBackend> Engine<B> {
             null_fg_ticks: 0,
             last_cursor: None,
             anim: AnimState::default(),
+            anim_global_applied: false,
             self_activated: None,
             holes_checked: Instant::now(),
             holes_stale: false,
@@ -790,6 +793,7 @@ impl<B: WindowBackend> Engine<B> {
         }
         self.active = name.clone();
         self.action = "open_close";
+        self.suppress_native_animation(id);
         if self.anim_wanted(planor::anim::Effect::Open, id) {
             let origin = self.anim_origin(&name);
             self.anim.request(planor::anim::Request {
@@ -834,6 +838,20 @@ impl<B: WindowBackend> Engine<B> {
             hot.anim_follow_reduced_motion,
             planor::anim::opted_out(&self.backend.process_name(id), exclude),
         )
+    }
+    /// Switch the native Windows animation off for a window Planor now animates itself. Per window first (close,
+    /// minimize and restore of this window); a window that refuses (elevated, another user) and every new window's
+    /// open (the native open has already started when the show event arrives, so no per-window switch can stop it)
+    /// use the global per-user setting, backed up and restored with the other system settings. Once per session.
+    fn suppress_native_animation(&mut self, id: isize) {
+        if !self.hot.anim_native_replacement || !self.hot.anim_enabled {
+            return;
+        }
+        let per_window = self.backend.set_transitions_disabled(id, true);
+        if !self.anim_global_applied && (!per_window || self.hot.anim_open_close) {
+            self.anim_global_applied = true;
+            self.backend.disable_native_animations_globally();
+        }
     }
     /// The tile a new window grows out of on monitor `name`: under the mouse if it moved within 2 s, else focused.
     fn anim_origin(&mut self, name: &str) -> Option<isize> {
@@ -5721,6 +5739,7 @@ pub fn run() -> Result<()> {
         null_fg_ticks: 0,
         last_cursor: None,
         anim: AnimState::default(),
+        anim_global_applied: false,
         self_activated: None,
         holes_checked: Instant::now(),
         holes_stale: false,

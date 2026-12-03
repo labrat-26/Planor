@@ -13530,3 +13530,31 @@ fn anim_bulk_open_is_capped() {
         "{n} sprites in the bulk open"
     );
 }
+
+#[test]
+fn anim_replacement_switches_native_animations_off_per_window_and_globally_once() {
+    let mut h = anim_rig(anim_cfg());
+    open_window(&mut h, 102);
+    open_window(&mut h, 103);
+    let g = h.desktop.0.lock().unwrap();
+    assert!(
+        g.transitions_disabled.contains(&102),
+        "per-window switch for a new window"
+    );
+    assert!(g.transitions_disabled.contains(&103));
+    assert!(
+        g.global_animations_disabled,
+        "open needs the global setting"
+    );
+}
+
+#[test]
+fn anim_replacement_off_leaves_native_animations_alone() {
+    let mut cfg = anim_cfg();
+    cfg["animation"]["native_replacement"] = toml::Value::Boolean(false);
+    let mut h = anim_rig(cfg);
+    open_window(&mut h, 102);
+    let g = h.desktop.0.lock().unwrap();
+    assert!(g.transitions_disabled.is_empty());
+    assert!(!g.global_animations_disabled);
+}
