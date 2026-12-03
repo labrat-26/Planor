@@ -18,6 +18,21 @@ Generated from [notes.json](notes.json) via `scripts\notes.ps1 -Generate`. Diagn
 | N-016 | 03:21:50.193 | animation or clipping escpailly on quick and short animations | open: bundle 032150192-animation-or-clipping-escpailly-on-q |
 | N-018 | 03:23:09.159 | not sure why the bottom window on portrait disspeared | open: bundle 032309158-not-sure-why-the-bottom-window-on-po |
 | N-019 | 03:23:41.985 | not sure why the scroll switched to step and is not continous | open: bundle 032341984-not-sure-why-the-scroll-switched-to |
+| N-024 | 05:02:50.220 | not sure why this tiling is broken | open: frames.0 bundle 050250219-not-sure-why-this-tiling-is-broken |
+| N-025 | 05:03:41.733 | the left click menus is under the boarder | open: frames.0 bundle 050341732-the-left-click-menus-is-under-the-bo |
+| N-026 | 05:04:06.733 | also the copy modal . check modals | open: frames.0 bundle 050406730-also-the-copy-modal-check-modals |
+| N-027 | 15:15:55.176 | no window should be behind any tiled window | open: frames.0 bundle 151555175-no-window-should-be-behind-any-tiled |
+| N-028 | 18:31:08.044 | not sure why i was scrolled at the right | open: frames.0 bundle 183108043-not-sure-why-i-was-scrolled-at-the-r |
+| N-029 | 18:31:22.079 | again the scrolling at the right | open: frames.0 bundle 183122056-again-the-scrolling-at-the-right |
+| N-030 | 20:26:29.289 | everything just closed and crashed | open: frames.0 bundle 202629289-everything-just-closed-and-crashed |
+| N-031 | 20:46:00.006 | video stops on the scrolled window form webcam preview on google meets | open: frames.0 bundle 204600005-video-stops-on-the-scrolled-window-f |
+| N-032 | 20:46:33.654 | all videos freeze and have a black screen | open: frames.0 bundle 204633654-all-videos-freeze-and-have-a-black-s |
+| N-033 | 20:47:54.397 | Also the video when scrolling in google meets goes gray | open: frames.0 bundle 204754397-also-the-video-when-scrolling-in-goo |
+| N-034 | 21:49:01.382 | when scrolling , the fi | open: frames.0 bundle 214901381-when-scrolling-the-fi |
+| N-035 | 21:49:37.315 | when scrolling , the full screen video no longer updates and goes black when not centered | open: frames.0 bundle 214937314-when-scrolling-the-full-screen-vid |
+| N-036 | 21:51:43.595 | video is also not working correctly when tiled | open: frames.0 bundle 215143595-video-is-also-not-working-correctly |
+| N-037 | 21:53:34.273 | you should be able to group with a cideo | open: frames.0 bundle 215334273-you-should-be-able-to-group-with-a-c |
+| N-038 | 21:54:06.311 | deplay in scaling when video and some windows are moved screens | open: frames.0 bundle 215406310-deplay-in-scaling-when-video-and-som |
 
 ## Fixed (guarded by regression tests)
 
