@@ -1485,3 +1485,260 @@ fn a_video_scrolled_out_of_view_keeps_playing_and_is_there_when_it_returns() {
     drop(s2);
     d.stop();
 }
+
+// ---- Real browsers ---------------------------------------------------------------------------------------------
+
+/// A real Chromium browser (Chrome or Edge) window showing a page that counts its animation frames in its title
+/// (`n<frames>`), launched with a throwaway profile so it is a fresh browser process. Killed on drop.
+struct Browser {
+    hwnd: isize,
+    profile: PathBuf,
+}
+
+const FRAME_PAGE: &str = "data:text/html,<title>n0</title><body style='background:%23202020'><script>let n=0;function f(){n++;document.title='n'+n;requestAnimationFrame(f)}requestAnimationFrame(f)</script>";
+
+impl Browser {
+    fn exe(name: &str) -> Option<PathBuf> {
+        let candidates: &[&str] = match name {
+            "chrome" => &[
+                r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+            ],
+            _ => &[
+                r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+                r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+            ],
+        };
+        candidates.iter().map(PathBuf::from).find(|p| p.exists())
+    }
+
+    /// Launch `name` and wait (10 s) for its window, found as a visible Chrome_WidgetWin window titled `n<digits>`
+    /// that did not exist before the launch.
+    fn launch(name: &str, page: &str) -> Option<Self> {
+        let exe = Self::exe(name)?;
+        let before = browser_windows();
+        let profile =
+            std::env::temp_dir().join(format!("planor-test-{name}-{}", std::process::id()));
+        Command::new(exe)
+            .arg(format!("--user-data-dir={}", profile.display()))
+            .args([
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--new-window",
+            ])
+            .arg(format!("--app={page}"))
+            .spawn()
+            .ok()?;
+        let until = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < until {
+            if let Some(&h) = browser_windows().iter().find(|h| !before.contains(h)) {
+                return Some(Self { hwnd: h, profile });
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+        Some(Self { hwnd: 0, profile })
+    }
+
+    /// Frames the page reports so far, or None when the title is not `n<digits>`.
+    fn frames(&self) -> Option<u64> {
+        let mut buf = [0u16; 64];
+        let n = unsafe { GetWindowTextW(self.hwnd as _, buf.as_mut_ptr(), 64) }.max(0) as usize;
+        String::from_utf16_lossy(&buf[..n])
+            .strip_prefix('n')?
+            .parse()
+            .ok()
+    }
+
+    /// Frames painted over `ms` milliseconds.
+    fn frames_over(&self, ms: u64) -> u64 {
+        let a = self.frames().unwrap_or(0);
+        thread::sleep(Duration::from_millis(ms));
+        self.frames().unwrap_or(0).saturating_sub(a)
+    }
+}
+
+impl Drop for Browser {
+    fn drop(&mut self) {
+        // Every process of this throwaway profile (browser, GPU, renderers): match on the profile path.
+        let needle = self.profile.display().to_string();
+        let _ = Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                &format!(
+                    "Get-CimInstance Win32_Process | Where-Object {{ ($_.Name -eq 'chrome.exe' -or $_.Name -eq 'msedge.exe') -and $_.CommandLine -like '*{needle}*' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}"
+                ),
+            ])
+            .status();
+        thread::sleep(Duration::from_millis(500));
+        let _ = fs::remove_dir_all(&self.profile);
+    }
+}
+
+/// Visible top-level Chromium windows whose title is a frame count (`n<digits>`).
+fn browser_windows() -> Vec<isize> {
+    unsafe extern "system" fn cb(h: HWND, l: isize) -> i32 {
+        unsafe {
+            if IsWindowVisible(h) != 0 {
+                let mut class = [0u16; 64];
+                let n = GetClassNameW(h, class.as_mut_ptr(), 64).max(0) as usize;
+                let mut title = [0u16; 64];
+                let t = GetWindowTextW(h, title.as_mut_ptr(), 64).max(0) as usize;
+                let title = String::from_utf16_lossy(&title[..t]);
+                if String::from_utf16_lossy(&class[..n]).starts_with("Chrome_WidgetWin")
+                    && title.len() > 1
+                    && title.starts_with('n')
+                    && title[1..].chars().all(|c| c.is_ascii_digit())
+                {
+                    (*(l as *mut Vec<isize>)).push(h as isize);
+                }
+            }
+            1
+        }
+    }
+    let mut v: Vec<isize> = vec![];
+    unsafe { EnumWindows(Some(cb), &mut v as *mut _ as isize) };
+    v
+}
+
+/// Add a tile rule for every window of process `exe_name` (e.g. "chrome.exe") to the isolated daemon's config,
+/// before its catch-all ignore rule. Call before `Daemon::start`.
+fn tile_process(d: &Daemon, exe_name: &str) {
+    let path = d.dir.join("planor/planor.toml");
+    let cfg = fs::read_to_string(&path).unwrap();
+    let catch_all = "[[rules]]\nclass=\"*\"\naction=\"ignore\"\n";
+    assert!(
+        cfg.contains(catch_all),
+        "test config has no catch-all ignore rule"
+    );
+    let rule =
+        format!("[[rules]]\nclass=\"Chrome_WidgetWin_1\"\nprocess={exe_name:?}\naction=\"tile\"\n");
+    fs::write(&path, cfg.replacen(catch_all, &(rule + catch_all), 1)).unwrap();
+}
+
+/// One line per tile (id, parked, os_rect, expected_rect) for assertion messages.
+fn tiles_summary(st: &serde_json::Value) -> String {
+    let r = |v: &serde_json::Value| format!("[{},{},{},{}]", v["x"], v["y"], v["w"], v["h"]);
+    st["tiles"]
+        .as_array()
+        .map(|ts| {
+            ts.iter()
+                .map(|t| {
+                    format!(
+                        "{} parked={} os={} exp={}",
+                        t["id"],
+                        t["parked"],
+                        r(&t["os_rect"]),
+                        r(&t["expected_rect"])
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("; ")
+        })
+        .unwrap_or_default()
+        + &format!(" park_x={}", st["park_x"])
+}
+/// (video freeze notes 204600005, 204633654, 204754397, 214937314, 215143595) A real Chrome / Edge window that
+/// Planor scrolls out of view must keep painting while it is parked, so its stand-in is live and it reappears
+/// without a frozen or black frame. Chromium stops painting a window whose rectangle touches no monitor, and also
+/// one its native occlusion tracker thinks is covered. Fails (0 frames while parked) when parking moves the window
+/// off every monitor.
+fn browser_keeps_painting_while_parked(name: &str) {
+    aware();
+    let Some(exe) = Browser::exe(name) else {
+        println!("SKIPPED_NO_{}", name.to_uppercase());
+        return;
+    };
+    let exe_name = exe.file_name().unwrap().to_string_lossy().to_string();
+    let mut d = Daemon::new(&format!("browser-park-{name}"));
+    tile_process(&d, &exe_name);
+    d.start();
+    // The browser is the first column; three sentinels open after it, so focusing the last one scrolls the
+    // browser off the primary monitor and parks it.
+    let browser = Browser::launch(name, FRAME_PAGE).expect("browser launch");
+    assert_ne!(
+        browser.hwnd, 0,
+        "{name}: no frame-counting window appeared within 10 s"
+    );
+    let until = Instant::now() + Duration::from_secs(8);
+    while tile_of(&daemon_state(&d), browser.hwnd).is_none() {
+        assert!(
+            Instant::now() < until,
+            "{name}: the daemon did not tile the browser window"
+        );
+        thread::sleep(Duration::from_millis(200));
+    }
+    let s0 = Sentinel::at(0, 0, 40, 40);
+    let s1 = Sentinel::at(1, 0, 120, 40);
+    let s2 = Sentinel::at(2, 0, 200, 40);
+    assert!(
+        wait_settled(&d, 4, Duration::from_secs(6)),
+        "{name}: layout did not settle; tiles: {}",
+        tiles_summary(&daemon_state(&d))
+    );
+    claim_fg(browser.hwnd);
+    assert!(
+        wait_settled(&d, 4, Duration::from_secs(4)),
+        "{name}: layout did not settle after focusing the browser"
+    );
+    let on_screen = browser.frames_over(2000);
+    assert!(
+        on_screen >= 60,
+        "{name}: the page must animate on screen first (frames/2s={on_screen})"
+    );
+
+    // Walk the focus to the last sentinel: the browser scrolls out of view and is parked.
+    let mut parked = false;
+    for &s in [s0.hwnd, s1.hwnd, s2.hwnd].iter().cycle().take(9) {
+        claim_fg(s);
+        if wait_settled(&d, 4, Duration::from_secs(4))
+            && tile_of(&daemon_state(&d), browser.hwnd)
+                .is_some_and(|t| t["parked"].as_bool() == Some(true))
+        {
+            parked = true;
+            break;
+        }
+    }
+    assert!(
+        parked,
+        "{name}: setup: focusing the windows to its right must park the browser"
+    );
+    // Give Chromium's occlusion tracker time to settle, then sample for 6 s.
+    thread::sleep(Duration::from_millis(1500));
+    let samples: Vec<u64> = (0..3).map(|_| browser.frames_over(2000)).collect();
+    let r = {
+        let mut r = RECT::default();
+        unsafe { GetWindowRect(browser.hwnd as _, &mut r) };
+        (r.left, r.top, r.right, r.bottom)
+    };
+    assert!(
+        samples.iter().all(|&f| f >= 60),
+        "{name}: a parked browser must keep painting (frames per 2 s while parked: {samples:?}, window rect {r:?})"
+    );
+    // Back on screen it paints as before.
+    claim_fg(browser.hwnd);
+    assert!(
+        wait_settled(&d, 4, Duration::from_secs(4)),
+        "{name}: layout did not settle after refocusing"
+    );
+    let back = browser.frames_over(2000);
+    assert!(
+        back >= 60,
+        "{name}: the browser must paint after it returns (frames/2s={back})"
+    );
+    drop(browser);
+    d.stop();
+    drop((s0, s1, s2));
+}
+
+#[test]
+#[ignore]
+fn chrome_keeps_painting_while_parked() {
+    browser_keeps_painting_while_parked("chrome");
+}
+
+#[test]
+#[ignore]
+fn edge_keeps_painting_while_parked() {
+    browser_keeps_painting_while_parked("edge");
+}
