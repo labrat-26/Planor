@@ -158,6 +158,7 @@ impl WindowBackend for Win32Backend {
     }
 
     fn restore_window_placement(&self, id: isize, s: &Saved) -> bool {
+        win32::unpark(id);
         unsafe {
             let h = id as HWND;
             let [left, top, right, bottom] = s.normal;
@@ -390,6 +391,7 @@ impl WindowBackend for Win32Backend {
     }
 
     fn move_window_async(&self, id: isize, x: i32, y: i32) {
+        win32::unpark(id);
         unsafe {
             SetWindowPos(
                 id as _,

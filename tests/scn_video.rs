@@ -237,6 +237,19 @@ impl VideoWindow {
                 if stop_t.load(Ordering::Acquire) {
                     break;
                 }
+                // Like Chrome, Edge, Firefox and every video player: a window whose rectangle touches no monitor
+                // is occluded and stops painting. A parked window must therefore stay on a monitor.
+                let mut wr = RECT::default();
+                GetWindowRect(hwnd, &mut wr);
+                if windows_sys::Win32::Graphics::Gdi::MonitorFromRect(
+                    &wr,
+                    windows_sys::Win32::Graphics::Gdi::MONITOR_DEFAULTTONULL,
+                )
+                .is_null()
+                {
+                    thread::sleep(Duration::from_millis(16));
+                    continue;
+                }
                 // Check if client size changed; resize swapchain buffers just like a real video player.
                 let mut cur = RECT::default();
                 GetClientRect(hwnd, &mut cur);
@@ -1048,7 +1061,11 @@ fn fullscreen_borderless_d3d11_video_window_scroll_preserves_frame() {
             (w - mon_w).abs() <= 2 && (h - mon_h).abs() <= 2,
             "{when}: the fullscreen video frame {w}x{h} must stay within 2 px of the monitor {mon_w}x{mon_h}"
         );
-        if r.left >= mon.right || r.right <= mon.left {
+        // Parked = at most a 2 px sliver of the window is left on this monitor (it stays on a monitor so the app
+        // keeps painting, hidden by an empty window region), or none at all.
+        let sliver_x = (r.right.min(mon.right) - r.left.max(mon.left)).max(0);
+        let sliver_y = (r.bottom.min(mon.bottom) - r.top.max(mon.top)).max(0);
+        if sliver_x <= 2 || sliver_y <= 2 {
             parked_seen.set(true);
         }
         samples.set(samples.get() + 1);
@@ -1379,5 +1396,92 @@ fn pip_topmost_toolwindow_stays_untiled_unparked_and_topmost_during_scroll() {
         "something painted over the PiP window while scrolling: as little as {:.1}% of it showed its colour",
         worst_cover.get() * 100.
     );
+    d.stop();
+}
+
+/// Owner request, visual: a window scrolled out of view keeps painting (apps stop painting a window whose rectangle
+/// touches no monitor, so a parked video froze and went black). The video here is occlusion-aware like Chrome, Edge,
+/// Firefox and every player: it only presents while its rectangle touches a monitor. While the focus walk keeps it
+/// parked it must keep presenting, and the moment it scrolls back into view its picture is there at once.
+#[test]
+#[ignore]
+fn a_video_scrolled_out_of_view_keeps_playing_and_is_there_when_it_returns() {
+    aware();
+    let mon = primary_monitor_bounds();
+    let s0 = Sentinel::at(0, 0, 40, 40);
+    let video = VideoWindow::new(120, 80, 640, 480);
+    let s2 = Sentinel::at(2, 0, 200, 120);
+    let mut d = Daemon::new_animated("video-parked-plays");
+    tile_video_class(&d);
+    d.start();
+    assert!(
+        wait_settled(&d, 3, Duration::from_secs(6)),
+        "the three windows did not settle"
+    );
+    claim_fg(s0.hwnd);
+    assert!(
+        wait_settled(&d, 3, Duration::from_secs(4)),
+        "layout did not settle after focusing the first window"
+    );
+    // Borderless fullscreen moves the video's column to the end of the strip: [s0, s2, video]. Focusing left twice
+    // scrolls it out of view (parked).
+    claim_fg(video.hwnd);
+    assert!(
+        wait_settled(&d, 3, Duration::from_secs(4)),
+        "layout did not settle after focusing the video"
+    );
+    video.make_borderless_fullscreen(mon);
+    let entered = wait_until(Duration::from_secs(6), || {
+        tile_of(&daemon_state(&d), video.hwnd)
+            .is_some_and(|t| t["fullscreen"].as_bool() == Some(true))
+    });
+    assert!(entered, "the daemon did not recognise the fullscreen video");
+    for _ in 0..2 {
+        send_chord_raw(&[ALT], LEFT);
+        thread::sleep(Duration::from_millis(700));
+        let _ = wait_settled(&d, 3, Duration::from_secs(4));
+    }
+    let parked =
+        tile_of(&daemon_state(&d), video.hwnd).is_some_and(|t| t["parked"].as_bool() == Some(true));
+    assert!(parked, "setup: the video never got parked");
+    let r = video.rect();
+    let on_a_monitor =
+        r.right > mon.left && r.left < mon.right && r.bottom > mon.top && r.top < mon.bottom;
+    let before = video.presents();
+    thread::sleep(Duration::from_millis(1500));
+    let during = video.presents() - before;
+    assert!(
+        during >= 40,
+        "a parked video must keep presenting (presents={during}); its real rectangle {:?} touches the primary monitor: {on_a_monitor}",
+        (r.left, r.top, r.right, r.bottom)
+    );
+    assert_eq!(video.present_errors(), 0, "no present errors while parked");
+    // Bring it back: its picture must be on screen right away, not black or frozen.
+    let cap = Capture::open(0).expect("DXGI primary output duplication");
+    claim_fg(video.hwnd);
+    assert!(
+        wait_settled(&d, 3, Duration::from_secs(4)),
+        "layout did not settle after focusing the video"
+    );
+    let er = tile_of(&daemon_state(&d), video.hwnd).expect("video tile")["expected_rect"].clone();
+    let rr = shrink(
+        RECT {
+            left: (er["x"].as_i64().unwrap() as i32).max(mon.left),
+            top: (er["y"].as_i64().unwrap() as i32).max(mon.top),
+            right: ((er["x"].as_i64().unwrap() + er["w"].as_i64().unwrap()) as i32).min(mon.right),
+            bottom: ((er["y"].as_i64().unwrap() + er["h"].as_i64().unwrap()) as i32)
+                .min(mon.bottom),
+        },
+        30,
+        60,
+    );
+    let (ok, got) = video_visible_in(&cap, rr, 0.95);
+    assert!(
+        ok,
+        "the video must show its full picture right after it returns; at best {:.0}% video pixels",
+        got * 100.
+    );
+    drop(s0);
+    drop(s2);
     d.stop();
 }

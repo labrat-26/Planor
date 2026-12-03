@@ -1644,7 +1644,7 @@ pub(crate) fn is_capture_stale(
 /// vertically never triggers per-frame `DeferWindowPos` / `EVENT_OBJECT_LOCATIONCHANGE` storms
 /// (#46) and never emits an extra settle-time move that could drift `y` into another monitor's DPI
 /// band in mixed-DPI layouts.
-fn rect_dist_sq(a: Rect, b: Rect) -> i128 {
+pub(crate) fn rect_dist_sq(a: Rect, b: Rect) -> i128 {
     let dx = if a.x + a.w <= b.x {
         (b.x - (a.x + a.w)) as i128
     } else if b.x + b.w <= a.x {

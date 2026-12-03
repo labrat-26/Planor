@@ -389,10 +389,11 @@ fn clicking_a_peek_reveals_that_window() {
             .iter()
             .filter_map(|w| {
                 let v = w.visible();
-                (v.right > work.left
-                    && v.left < work.right
-                    && v.bottom > work.top
-                    && v.top < work.bottom)
+                // A parked window keeps a 1 px sliver on its monitor (hidden by an empty window region): not cover.
+                (v.right > work.left + 2
+                    && v.left < work.right - 2
+                    && v.bottom > work.top + 2
+                    && v.top < work.bottom - 2)
                     .then_some((v.left.max(work.left), v.right.min(work.right)))
             })
             .collect();
@@ -425,7 +426,15 @@ fn clicking_a_peek_reveals_that_window() {
             }
             break;
         }
-        log.push(format!("step {step}: no uncovered stretch"));
+        log.push(format!(
+            "step {step}: no uncovered stretch {:?}",
+            ws.iter()
+                .map(|w| {
+                    let v = w.visible();
+                    (v.left, v.top, v.right, v.bottom)
+                })
+                .collect::<Vec<_>>()
+        ));
         press(&[ALT], if step < 3 { RIGHT } else { LEFT });
     }
     assert!(

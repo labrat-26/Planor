@@ -486,7 +486,7 @@ pub fn rect(r: RECT) -> Rect {
         h: r.bottom - r.top,
     }
 }
-pub fn frame(id: isize) -> Option<Rect> {
+fn raw_frame(id: isize) -> Option<Rect> {
     unsafe {
         let mut r = RECT::default();
         if DwmGetWindowAttribute(
@@ -505,12 +505,22 @@ pub fn frame(id: isize) -> Option<Rect> {
 }
 /// Offset of the visible frame inside the full window rectangle (the invisible resize borders): left, top.
 pub fn insets(id: isize) -> Option<(i32, i32)> {
+    // A parked window reports its logical park position from `frame`, and DWM collapses its frame bounds while the
+    // window region is set: use the insets measured before it was parked.
+    if let Some(d) = DELTAS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|x| x.0 == id && x.2)
+    {
+        return Some((d.1.0.max(0), d.1.1.max(0)));
+    }
     unsafe {
         let mut r = RECT::default();
         if GetWindowRect(id as _, &mut r) == 0 {
             return None;
         }
-        let v = frame(id)?;
+        let v = raw_frame(id)?;
         Some(((v.x - r.left).max(0), (v.y - r.top).max(0)))
     }
 }
@@ -549,8 +559,23 @@ pub fn monitors() -> Vec<(String, Rect, Rect)> {
             1
         }
     }
-    let mut v = vec![];
+    let mut v: Vec<(String, Rect, Rect)> = vec![];
     unsafe { EnumDisplayMonitors(null_mut(), null(), Some(cb), &mut v as *mut _ as isize) };
+    {
+        // A changed monitor layout invalidates every physical park spot (a window parked on a monitor that went away
+        // was moved by Windows): forget the parked bookkeeping and the hiding regions so the daemon re-places them.
+        let new: Vec<Rect> = v.iter().map(|m| m.2).collect();
+        let changed = MONITOR_CACHE
+            .lock()
+            .map(|c| c.as_ref().is_some_and(|(_, old)| *old != new))
+            .unwrap_or(false);
+        if changed {
+            unpark_all();
+        }
+    }
+    if let Ok(mut c) = MONITOR_CACHE.lock() {
+        *c = Some((std::time::Instant::now(), v.iter().map(|m| m.2).collect()));
+    }
     v
 }
 pub fn windows() -> Vec<isize> {
@@ -1102,6 +1127,246 @@ fn place_batch_continue(
         None => Ok(()),
     }
 }
+/// A parked window keeps its rectangle on a monitor: apps (Chromium, Edge, Firefox, video players) stop painting a
+/// window whose rectangle touches no monitor, so a parked video froze and went black. The window overlaps its own
+/// monitor by 1 px instead, with a window region that hides every on-monitor pixel (invisible, click-through).
+/// `frame` keeps reporting the logical park position, so everything above this layer still sees "parked".
+struct ParkedWin {
+    /// Outer rectangle minus visible frame (left, top, width, height), measured before the region hid the borders.
+    delta: (i32, i32, i32, i32),
+    since: std::time::Instant,
+    logical: Rect,
+    physical: Rect,
+}
+static PARKED: std::sync::Mutex<Vec<(isize, ParkedWin)>> = std::sync::Mutex::new(Vec::new());
+/// Last measured invisible-border insets per window (left, top, width, height) and whether the window was parked since:
+/// while a window region is set DWM reports frame bounds equal to the window rectangle, so a tainted window keeps the
+/// insets measured before it was parked.
+static DELTAS: std::sync::Mutex<Vec<(isize, (i32, i32, i32, i32), bool, u32)>> =
+    std::sync::Mutex::new(Vec::new());
+static MONITOR_CACHE: std::sync::Mutex<Option<(std::time::Instant, Vec<Rect>)>> =
+    std::sync::Mutex::new(None);
+fn monitor_bounds_cached() -> Vec<Rect> {
+    {
+        let g = MONITOR_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, v)) = g.as_ref()
+            && at.elapsed() < std::time::Duration::from_millis(800)
+        {
+            return v.clone();
+        }
+    }
+    // `monitors()` refreshes the cache itself (and drops stale park state on a layout change): it must run
+    // without the cache lock held.
+    monitors().into_iter().map(|m| m.2).collect()
+}
+/// First x of the park column: right of every monitor, plus the daemon's margin.
+pub(crate) fn park_threshold(bounds: &[Rect]) -> i32 {
+    bounds.iter().map(|m| m.x + m.w).max().unwrap_or(0) + 1024 - 2
+}
+/// Where a parked window really sits: overlapping its own monitor (the one nearest to its logical park rectangle,
+/// which the daemon chose to be its own) by a 1 px strip, on an edge where no other monitor lies, so it keeps its
+/// DPI and touches no other screen. None when every edge has a neighbour: the window then parks far away.
+pub(crate) fn physical_park_rect(logical: Rect, bounds: &[Rect]) -> Option<Rect> {
+    let mon = bounds
+        .iter()
+        .min_by_key(|m| crate::render::rect_dist_sq(logical, **m))
+        .copied()?;
+    let (w, h) = (logical.w, logical.h);
+    let candidates = [
+        (mon.x + mon.w - 1, mon.y),
+        (mon.x + 1 - w, mon.y),
+        (mon.x, mon.y + mon.h - 1),
+        (mon.x, mon.y + 1 - h),
+    ];
+    let touches = |c: Rect, m: &Rect| {
+        c.x < m.x + m.w && c.x + c.w > m.x && c.y < m.y + m.h && c.y + c.h > m.y
+    };
+    candidates.into_iter().find_map(|(x, y)| {
+        let c = Rect { x, y, w, h };
+        let only_own = bounds.iter().all(|m| *m == mon || !touches(c, m));
+        only_own.then_some(c)
+    })
+}
+/// The window region of a parked window: the whole window minus every pixel that lies on a monitor, so it is
+/// invisible and click-through while its rectangle still touches a screen.
+fn set_parked_region(id: isize, outer: Rect, bounds: &[Rect]) {
+    if std::env::var_os("PLANOR_NO_PARK_REGION").is_some() {
+        return;
+    }
+    unsafe {
+        let rgn = CreateRectRgn(0, 0, outer.w.max(1), outer.h.max(1));
+        for m in bounds {
+            let cut = CreateRectRgn(
+                m.x - outer.x,
+                m.y - outer.y,
+                m.x + m.w - outer.x,
+                m.y + m.h - outer.y,
+            );
+            CombineRgn(rgn, rgn, cut, RGN_DIFF);
+            DeleteObject(cut as _);
+        }
+        if SetWindowRgn(id as _, rgn, 0) == 0 {
+            DeleteObject(rgn as _);
+        }
+    }
+}
+/// Drop every parked window's bookkeeping and hiding region (after a monitor layout change).
+pub fn unpark_all() {
+    // The saved border insets stay: DWM reports collapsed frame bounds for a moment after a hiding region is cleared,
+    // and the insets only change when a window moves to a monitor of another DPI (then they are measured again).
+    let ids: Vec<isize> = {
+        let mut g = PARKED.lock().unwrap_or_else(|e| e.into_inner());
+        g.drain(..).map(|(id, _)| id).collect()
+    };
+    for id in ids {
+        unsafe { SetWindowRgn(id as _, null_mut(), 0) };
+    }
+}
+/// Give the window its normal shape back and forget that it was parked.
+pub fn unpark(id: isize) {
+    let mut g = PARKED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = g.iter().position(|p| p.0 == id) {
+        g.swap_remove(i);
+        unsafe { SetWindowRgn(id as _, null_mut(), 0) };
+    }
+}
+pub fn frame(id: isize) -> Option<Rect> {
+    let a = raw_frame(id)?;
+    let mut g = PARKED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = g.iter().position(|p| p.0 == id) {
+        let p = &g[i].1;
+        let mut outer = RECT::default();
+        unsafe { GetWindowRect(id as _, &mut outer) };
+        // While the hiding region is set DWM may report frame bounds equal to the window rectangle (collapsed): then
+        // the visible frame is the window rectangle minus the insets measured before it was parked.
+        let collapsed = (outer.right - outer.left) == a.w && p.delta.2 != 0;
+        let (fx, fy, fw, fh) = if collapsed {
+            (
+                a.x - p.delta.0,
+                a.y - p.delta.1,
+                a.w - p.delta.2,
+                a.h - p.delta.3,
+            )
+        } else {
+            (a.x, a.y, a.w, a.h)
+        };
+        if (fx - p.physical.x).abs() <= 2 && (fy - p.physical.y).abs() <= 2 {
+            return Some(Rect {
+                x: p.logical.x,
+                y: p.logical.y,
+                w: fw,
+                h: fh,
+            });
+        }
+        // An asynchronous park may not have landed yet; only an entry that stayed put for a while and still
+        // disagrees means the app moved itself.
+        if g[i].1.since.elapsed() > std::time::Duration::from_millis(1500) {
+            g.swap_remove(i);
+            unsafe { SetWindowRgn(id as _, null_mut(), 0) };
+        }
+    }
+    Some(a)
+}
+/// The outer rectangle to hand to SetWindowPos for a placement of `id` at visible-frame `r`, or None when nothing
+/// needs to move. Parking and unparking switch the window region here.
+fn prepare_move(id: isize, r: Rect) -> Option<Rect> {
+    unsafe {
+        // First, so a changed monitor layout drops the hiding regions before any border inset is measured.
+        let bounds = monitor_bounds_cached();
+        let r = fault_shift(r);
+        let mut outer = RECT::default();
+        if GetWindowRect(id as _, &mut outer) == 0 {
+            let mut g = PARKED.lock().unwrap_or_else(|e| e.into_inner());
+            g.retain(|p| p.0 != id);
+            return None;
+        }
+        let full = rect(outer);
+        let actual = raw_frame(id).unwrap_or(full);
+        let vis = frame(id).unwrap_or(full);
+        let measured = (
+            full.x - actual.x,
+            full.y - actual.y,
+            full.w - actual.w,
+            full.h - actual.h,
+        );
+        let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(id as _);
+        let delta = {
+            let mut d = DELTAS.lock().unwrap_or_else(|e| e.into_inner());
+            let at = d.iter().position(|x| x.0 == id);
+            match at {
+                // DWM reports collapsed frame bounds while a window region is set (and for a moment after): keep the last
+                // non-zero insets, they are the window's real invisible borders.
+                Some(i) if measured == (0, 0, 0, 0) && d[i].1 != (0, 0, 0, 0) => {
+                    // Rescale for a window that moved to a monitor of another DPI.
+                    let (a, b) = (dpi.max(1) as i64, d[i].3.max(1) as i64);
+                    let s = |v: i32| (v as i64 * a / b) as i32;
+                    let old = d[i].1;
+                    (s(old.0), s(old.1), s(old.2), s(old.3))
+                }
+                Some(i) => {
+                    d[i].1 = measured;
+                    d[i].2 = false;
+                    d[i].3 = dpi;
+                    measured
+                }
+                None => {
+                    d.push((id, measured, false, dpi));
+                    measured
+                }
+            }
+        };
+        let phys = if !bounds.is_empty() && r.x >= park_threshold(&bounds) {
+            physical_park_rect(r, &bounds)
+        } else {
+            None
+        };
+        let parking = phys.is_some();
+        let target = match phys {
+            Some(phys) => {
+                let outer_at = Rect {
+                    x: phys.x + delta.0,
+                    y: phys.y + delta.1,
+                    w: phys.w + delta.2,
+                    h: phys.h + delta.3,
+                };
+                set_parked_region(id, outer_at, &bounds);
+                if let Some(x) = DELTAS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter_mut()
+                    .find(|x| x.0 == id)
+                {
+                    x.2 = true;
+                }
+                let mut g = PARKED.lock().unwrap_or_else(|e| e.into_inner());
+                let entry = ParkedWin {
+                    delta,
+                    since: std::time::Instant::now(),
+                    logical: r,
+                    physical: phys,
+                };
+                match g.iter().position(|p| p.0 == id) {
+                    Some(i) => g[i].1 = entry,
+                    None => g.push((id, entry)),
+                }
+                phys
+            }
+            None => {
+                unpark(id);
+                r
+            }
+        };
+        if r == vis && !(parking && actual != target && (actual.x - target.x).abs() > 2) {
+            return None;
+        }
+        Some(Rect {
+            x: target.x + delta.0,
+            y: target.y + delta.1,
+            w: target.w + delta.2,
+            h: target.h + delta.3,
+        })
+    }
+}
 pub fn place_async(items: &[(isize, Rect)]) {
     let _ = place_async_checked(items);
 }
@@ -1115,23 +1380,16 @@ fn fault_shift(r: Rect) -> Rect {
 }
 pub fn place_async_checked(items: &[(isize, Rect)]) -> Result<()> {
     place_batch_continue(items, |id, r| unsafe {
-        let r = fault_shift(r);
-        let mut outer = RECT::default();
-        if GetWindowRect(id as _, &mut outer) == 0 {
+        let Some(m) = prepare_move(id, r) else {
             return Ok(());
-        }
-        let full = rect(outer);
-        let vis = frame(id).unwrap_or(full);
-        if r == vis {
-            return Ok(());
-        }
+        };
         if SetWindowPos(
             id as _,
             null_mut(),
-            r.x + full.x - vis.x,
-            r.y + full.y - vis.y,
-            r.w + full.w - vis.w,
-            r.h + full.h - vis.h,
+            m.x,
+            m.y,
+            m.w,
+            m.h,
             SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS,
         ) == 0
         {
@@ -1142,28 +1400,10 @@ pub fn place_async_checked(items: &[(isize, Rect)]) -> Result<()> {
 }
 pub fn place(items: &[(isize, Rect)]) -> Result<()> {
     unsafe {
-        let mut moves = Vec::new();
-        for &(id, r) in items {
-            let r = fault_shift(r);
-            let mut outer = RECT::default();
-            if GetWindowRect(id as _, &mut outer) == 0 {
-                continue;
-            }
-            let full = rect(outer);
-            let vis = frame(id).unwrap_or(full);
-            if r == vis {
-                continue;
-            }
-            moves.push((
-                id,
-                Rect {
-                    x: r.x + full.x - vis.x,
-                    y: r.y + full.y - vis.y,
-                    w: r.w + full.w - vis.w,
-                    h: r.h + full.h - vis.h,
-                },
-            ));
-        }
+        let moves: Vec<(isize, Rect)> = items
+            .iter()
+            .filter_map(|&(id, r)| prepare_move(id, r).map(|m| (id, m)))
+            .collect();
         if moves.is_empty() {
             return Ok(());
         }
@@ -1488,5 +1728,46 @@ mod move_capture_tests {
             "the drop must still arrive"
         );
         assert!(!move_swallows(false, WM_MOUSEWHEEL));
+    }
+}
+
+#[cfg(test)]
+mod park_tests {
+    use super::*;
+    fn r(x: i32, y: i32, w: i32, h: i32) -> Rect {
+        Rect { x, y, w, h }
+    }
+    fn touch(c: Rect, b: &Rect) -> bool {
+        c.x < b.x + b.w && c.x + c.w > b.x && c.y < b.y + b.h && c.y + c.h > b.y
+    }
+    #[test]
+    fn a_parked_window_overlaps_only_its_own_monitor_by_one_pixel() {
+        let m = vec![r(0, 0, 1920, 1080), r(0, -1080, 1920, 1080)];
+        let p = physical_park_rect(r(2944, -1080, 957, 1032), &m).expect("a free edge exists");
+        assert_eq!((p.w, p.h), (957, 1032), "no resize on park");
+        assert!(
+            touch(p, &m[1]),
+            "touches its own monitor so the app keeps painting"
+        );
+        assert!(!touch(p, &m[0]), "and no other monitor (no DPI change)");
+        let sw = (p.x + p.w).min(m[1].x + m[1].w) - p.x.max(m[1].x);
+        let sh = (p.y + p.h).min(m[1].y + m[1].h) - p.y.max(m[1].y);
+        assert!(sw == 1 || sh == 1, "a 1 px strip only: {sw}x{sh}");
+    }
+    #[test]
+    fn a_window_with_no_free_edge_falls_back_to_the_far_park() {
+        let m = vec![
+            r(0, 0, 100, 100),
+            r(100, 0, 100, 100),
+            r(0, 100, 100, 100),
+            r(-100, 0, 100, 100),
+            r(0, -100, 100, 100),
+        ];
+        assert!(physical_park_rect(r(10, 10, 50, 50), &m).is_none());
+    }
+    #[test]
+    fn the_park_threshold_matches_the_daemon_park_column() {
+        let m = vec![r(0, 0, 1920, 1080)];
+        assert_eq!(park_threshold(&m), 1920 + 1024 - 2);
     }
 }

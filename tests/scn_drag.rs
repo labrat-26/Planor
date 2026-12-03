@@ -381,15 +381,11 @@ fn check_layout(ws: &[(usize, &Sentinel)], wr: RECT, vertical: bool, ctx: &str) 
         .iter()
         .map(|&(i, w)| (i, vis(w)))
         .filter(|&(_, v)| {
-            overlap(
-                &RECT {
-                    left: v[0],
-                    top: v[1],
-                    right: v[2],
-                    bottom: v[3],
-                },
-                &wr,
-            ) > 0
+            // A parked window keeps a 1 px sliver on its monitor (so its app keeps painting), hidden by an empty
+            // window region: that is not "on screen".
+            let sw = v[2].min(wr.right) - v[0].max(wr.left);
+            let sh = v[3].min(wr.bottom) - v[1].max(wr.top);
+            sw > 2 && sh > 2
         })
         .collect();
     let min_on_screen = ws.len().min(2);
