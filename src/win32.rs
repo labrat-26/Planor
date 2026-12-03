@@ -570,6 +570,8 @@ pub fn monitors() -> Vec<(String, Rect, Rect)> {
             .map(|c| c.as_ref().is_some_and(|(_, old)| *old != new))
             .unwrap_or(false);
         if changed {
+            *TOPO_CHANGED.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(std::time::Instant::now());
             unpark_all();
         }
     }
@@ -1142,6 +1144,8 @@ static PARKED: std::sync::Mutex<Vec<(isize, ParkedWin)>> = std::sync::Mutex::new
 /// Last measured invisible-border insets per window (left, top, width, height) and whether the window was parked since:
 /// while a window region is set DWM reports frame bounds equal to the window rectangle, so a tainted window keeps the
 /// insets measured before it was parked.
+/// When the monitor layout last changed: windows park far away (not on a monitor) for a while after it.
+static TOPO_CHANGED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 static DELTAS: std::sync::Mutex<Vec<(isize, (i32, i32, i32, i32), bool, u32)>> =
     std::sync::Mutex::new(Vec::new());
 static MONITOR_CACHE: std::sync::Mutex<Option<(std::time::Instant, Vec<Rect>)>> =
@@ -1315,7 +1319,11 @@ fn prepare_move(id: isize, r: Rect) -> Option<Rect> {
                 }
             }
         };
-        let phys = if !bounds.is_empty() && r.x >= park_threshold(&bounds) {
+        let settling = TOPO_CHANGED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(8));
+        let phys = if !settling && !bounds.is_empty() && r.x >= park_threshold(&bounds) {
             physical_park_rect(r, &bounds)
         } else {
             None
