@@ -1223,7 +1223,7 @@ pub fn unpark_all() {
         g.drain(..).map(|(id, _)| id).collect()
     };
     for id in ids {
-        unsafe { SetWindowRgn(id as _, null_mut(), 0) };
+        unsafe { SetWindowRgn(id as _, null_mut(), 1) };
     }
 }
 /// Give the window its normal shape back and forget that it was parked.
@@ -1231,7 +1231,7 @@ pub fn unpark(id: isize) {
     let mut g = PARKED.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(i) = g.iter().position(|p| p.0 == id) {
         g.swap_remove(i);
-        unsafe { SetWindowRgn(id as _, null_mut(), 0) };
+        unsafe { SetWindowRgn(id as _, null_mut(), 1) };
     }
 }
 pub fn frame(id: isize) -> Option<Rect> {
@@ -1266,10 +1266,17 @@ pub fn frame(id: isize) -> Option<Rect> {
         // disagrees means the app moved itself.
         if g[i].1.since.elapsed() > std::time::Duration::from_millis(1500) {
             g.swap_remove(i);
-            unsafe { SetWindowRgn(id as _, null_mut(), 0) };
+            unsafe { SetWindowRgn(id as _, null_mut(), 1) };
         }
     }
     Some(a)
+}
+/// Windows that stop painting once their rectangle touches no monitor (browsers and video players). Only these are
+/// parked on their own monitor behind a hiding region; every other window keeps the plain far-away park.
+pub(crate) fn paints_only_when_on_a_monitor(class: &str) -> bool {
+    class.starts_with("Chrome_WidgetWin")
+        || class == "MozillaWindowClass"
+        || class.starts_with("PlanorSentinelVideo")
 }
 /// The outer rectangle to hand to SetWindowPos for a placement of `id` at visible-frame `r`, or None when nothing
 /// needs to move. Parking and unparking switch the window region here.
@@ -1300,7 +1307,7 @@ fn prepare_move(id: isize, r: Rect) -> Option<Rect> {
             match at {
                 // DWM reports collapsed frame bounds while a window region is set (and for a moment after): keep the last
                 // non-zero insets, they are the window's real invisible borders.
-                Some(i) if measured == (0, 0, 0, 0) && d[i].1 != (0, 0, 0, 0) => {
+                Some(i) if measured == (0, 0, 0, 0) && d[i].1 != (0, 0, 0, 0) && d[i].2 => {
                     // Rescale for a window that moved to a monitor of another DPI.
                     let (a, b) = (dpi.max(1) as i64, d[i].3.max(1) as i64);
                     let s = |v: i32| (v as i64 * a / b) as i32;
@@ -1323,7 +1330,11 @@ fn prepare_move(id: isize, r: Rect) -> Option<Rect> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(8));
-        let phys = if !settling && !bounds.is_empty() && r.x >= park_threshold(&bounds) {
+        let phys = if !settling
+            && !bounds.is_empty()
+            && r.x >= park_threshold(&bounds)
+            && paints_only_when_on_a_monitor(&class_of(id))
+        {
             physical_park_rect(r, &bounds)
         } else {
             None
@@ -1777,5 +1788,18 @@ mod park_tests {
     fn the_park_threshold_matches_the_daemon_park_column() {
         let m = vec![r(0, 0, 1920, 1080)];
         assert_eq!(park_threshold(&m), 1920 + 1024 - 2);
+    }
+}
+
+#[cfg(test)]
+mod park_class_tests {
+    use super::paints_only_when_on_a_monitor as p;
+    #[test]
+    fn only_browsers_and_video_windows_park_on_a_monitor() {
+        assert!(p("Chrome_WidgetWin_1"));
+        assert!(p("MozillaWindowClass"));
+        assert!(p("PlanorSentinelVideo_p12"));
+        assert!(!p("Notepad"));
+        assert!(!p("CabinetWClass"));
     }
 }
