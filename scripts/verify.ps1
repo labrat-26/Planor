@@ -221,7 +221,16 @@ function Ensure-RealDaemonStopped([ref]$pausedByUs, [string]$releaseExe) {
   if ((Get-Process planor -ErrorAction SilentlyContinue) -and (Test-Path $releaseExe)) {
     Write-Host "  temporarily stopping running planor.exe for exclusive hotkey/exit test" -ForegroundColor Yellow
     & $releaseExe stop | Out-Null
-    Start-Sleep -Milliseconds 1500
+    # `planor stop` restores every window before it exits, which can take several seconds (#133): wait for the
+    # process to go, and end it if it is still there after 15 s, so the exclusive test never starts beside it.
+    $deadline = (Get-Date).AddSeconds(15)
+    while ((Get-Process planor -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 250 }
+    $left = Get-Process planor -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq (Resolve-Path $releaseExe).Path }
+    if ($left) {
+      Write-Host "  planor.exe did not exit within 15 s of 'stop' (#133); ending it" -ForegroundColor Yellow
+      $left | Stop-Process -Force
+      Start-Sleep -Milliseconds 500
+    }
     $pausedByUs.Value = $true
   }
 }
@@ -298,6 +307,9 @@ $exclusiveLiveSet = @{
   "scn_taskbar::clicking_a_peek_reveals_that_window" = $true
   "scn_exit::panic_hotkey" = $true
   "scn_exit::ctrl_break_restores_before_exit" = $true
+  "scn_video::chrome_keeps_painting_while_parked" = $true
+  "scn_video::edge_keeps_painting_while_parked" = $true
+  "scn_video::firefox_keeps_painting_while_parked" = $true
 }
 $parallelSafeLiveSet = @{
   "live::state_json_matches_real_windows" = $true

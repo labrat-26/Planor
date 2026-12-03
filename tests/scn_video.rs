@@ -1488,14 +1488,27 @@ fn a_video_scrolled_out_of_view_keeps_playing_and_is_there_when_it_returns() {
 
 // ---- Real browsers ---------------------------------------------------------------------------------------------
 
-/// A real Chromium browser (Chrome or Edge) window showing a page that counts its animation frames in its title
+/// A real browser (Chrome, Edge or Firefox) window showing a page that counts its animation frames in its title
 /// (`n<frames>`), launched with a throwaway profile so it is a fresh browser process. Killed on drop.
 struct Browser {
     hwnd: isize,
+    pid: u32,
     profile: PathBuf,
 }
 
-const FRAME_PAGE: &str = "data:text/html,<title>n0</title><body style='background:%23202020'><script>let n=0;function f(){n++;document.title='n'+n;requestAnimationFrame(f)}requestAnimationFrame(f)</script>";
+const FRAME_HTML: &str = "<!doctype html><title>n0</title><body style='background:#202020'><script>let n=0;function f(){n++;document.title='n'+n;requestAnimationFrame(f)}requestAnimationFrame(f)</script>";
+
+/// Firefox prefs for a throwaway profile: no welcome page, privacy notice, default-browser or session prompts.
+const FIREFOX_PREFS: &str = r#"user_pref("browser.shell.checkDefaultBrowser", false);
+user_pref("browser.aboutwelcome.enabled", false);
+user_pref("browser.startup.homepage_override.mstone", "ignore");
+user_pref("startup.homepage_welcome_url", "");
+user_pref("startup.homepage_welcome_url.additional", "");
+user_pref("datareporting.policy.dataSubmissionPolicyBypassNotification", true);
+user_pref("toolkit.telemetry.reportingpolicy.firstRun", false);
+user_pref("browser.sessionstore.resume_from_crash", false);
+user_pref("browser.tabs.warnOnClose", false);
+"#;
 
 impl Browser {
     fn exe(name: &str) -> Option<PathBuf> {
@@ -1503,6 +1516,10 @@ impl Browser {
             "chrome" => &[
                 r"C:\Program Files\Google\Chrome\Application\chrome.exe",
                 r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+            ],
+            "firefox" => &[
+                r"C:\Program Files\Mozilla Firefox\firefox.exe",
+                r"C:\Program Files (x86)\Mozilla Firefox\firefox.exe",
             ],
             _ => &[
                 r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
@@ -1512,41 +1529,73 @@ impl Browser {
         candidates.iter().map(PathBuf::from).find(|p| p.exists())
     }
 
-    /// Launch `name` and wait (10 s) for its window, found as a visible Chrome_WidgetWin window titled `n<digits>`
-    /// that did not exist before the launch.
-    fn launch(name: &str, page: &str) -> Option<Self> {
+    /// Top-level window class of `name`'s browser windows.
+    fn class(name: &str) -> &'static str {
+        if name == "firefox" {
+            "MozillaWindowClass"
+        } else {
+            "Chrome_WidgetWin_1"
+        }
+    }
+
+    /// Launch `name` on the frame-counting page and wait (15 s) for its window: a visible browser window whose title
+    /// starts with `n<digits>` and that did not exist before the launch.
+    fn launch(name: &str) -> Option<Self> {
         let exe = Self::exe(name)?;
         let before = browser_windows();
         let profile =
             std::env::temp_dir().join(format!("planor-test-{name}-{}", std::process::id()));
-        Command::new(exe)
-            .arg(format!("--user-data-dir={}", profile.display()))
-            .args([
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--new-window",
-            ])
-            .arg(format!("--app={page}"))
-            .spawn()
-            .ok()?;
-        let until = Instant::now() + Duration::from_secs(10);
+        let _ = fs::remove_dir_all(&profile);
+        fs::create_dir_all(&profile).ok()?;
+        let page = profile.join("frames.html");
+        fs::write(&page, FRAME_HTML).ok()?;
+        let mut cmd = Command::new(exe);
+        if name == "firefox" {
+            fs::write(profile.join("user.js"), FIREFOX_PREFS).ok()?;
+            cmd.arg("-profile")
+                .arg(&profile)
+                .args(["-no-remote", "-new-instance", "-new-window"])
+                .arg(&page);
+        } else {
+            cmd.arg(format!("--user-data-dir={}", profile.display()))
+                .args([
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    "--new-window",
+                ])
+                .arg(format!(
+                    "--app=file:///{}",
+                    page.display().to_string().replace('\\', "/")
+                ));
+        }
+        let pid = cmd.spawn().ok()?.id();
+        let until = Instant::now() + Duration::from_secs(15);
         while Instant::now() < until {
             if let Some(&h) = browser_windows().iter().find(|h| !before.contains(h)) {
-                return Some(Self { hwnd: h, profile });
+                // A fresh profile can open extra windows of its own (Edge's first-run page, a restore prompt):
+                // close every other top-level window of that process, so the strip holds only the test window.
+                thread::sleep(Duration::from_millis(1500));
+                close_other_windows_of(h);
+                return Some(Self {
+                    hwnd: h,
+                    pid,
+                    profile,
+                });
             }
             thread::sleep(Duration::from_millis(200));
         }
-        Some(Self { hwnd: 0, profile })
+        Some(Self {
+            hwnd: 0,
+            pid,
+            profile,
+        })
     }
 
-    /// Frames the page reports so far, or None when the title is not `n<digits>`.
+    /// Frames the page reports so far, or None when the title does not start with `n<digits>`.
     fn frames(&self) -> Option<u64> {
-        let mut buf = [0u16; 64];
-        let n = unsafe { GetWindowTextW(self.hwnd as _, buf.as_mut_ptr(), 64) }.max(0) as usize;
-        String::from_utf16_lossy(&buf[..n])
-            .strip_prefix('n')?
-            .parse()
-            .ok()
+        let mut buf = [0u16; 128];
+        let n = unsafe { GetWindowTextW(self.hwnd as _, buf.as_mut_ptr(), 128) }.max(0) as usize;
+        frame_count(&String::from_utf16_lossy(&buf[..n]))
     }
 
     /// Frames painted over `ms` milliseconds.
@@ -1559,36 +1608,113 @@ impl Browser {
 
 impl Drop for Browser {
     fn drop(&mut self) {
-        // Every process of this throwaway profile (browser, GPU, renderers): match on the profile path.
-        let needle = self.profile.display().to_string();
-        let _ = Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-Command",
-                &format!(
-                    "Get-CimInstance Win32_Process | Where-Object {{ ($_.Name -eq 'chrome.exe' -or $_.Name -eq 'msedge.exe') -and $_.CommandLine -like '*{needle}*' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}"
-                ),
-            ])
-            .status();
-        thread::sleep(Duration::from_millis(500));
-        let _ = fs::remove_dir_all(&self.profile);
+        // End the launched process and the process that owns the window (Firefox and Chromium can hand the window to
+        // another process), each with its whole tree (GPU, renderers, content processes).
+        let mut pids = vec![self.pid];
+        if self.hwnd != 0 {
+            let mut p = 0u32;
+            unsafe { GetWindowThreadProcessId(self.hwnd as _, &mut p) };
+            if p != 0 && p != self.pid {
+                pids.push(p);
+            }
+        }
+        for p in pids {
+            let _ = Command::new("taskkill")
+                .args(["/T", "/F", "/PID", &p.to_string()])
+                .output();
+        }
+        // The profile directory is removable once no process holds it open.
+        for _ in 0..20 {
+            if fs::remove_dir_all(&self.profile).is_ok() || !self.profile.exists() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
     }
 }
 
-/// Visible top-level Chromium windows whose title is a frame count (`n<digits>`).
+/// Visible, unowned, resizable top-level windows of `keep`'s process other than `keep` (the windows a tiler tiles).
+fn other_windows_of(keep: isize) -> Vec<isize> {
+    struct Q {
+        pid: u32,
+        keep: isize,
+        out: Vec<isize>,
+    }
+    unsafe extern "system" fn cb(h: HWND, l: isize) -> i32 {
+        unsafe {
+            let q = &mut *(l as *mut Q);
+            let mut p = 0u32;
+            GetWindowThreadProcessId(h, &mut p);
+            let style = GetWindowLongW(h, GWL_STYLE) as u32;
+            if p == q.pid
+                && h as isize != q.keep
+                && IsWindowVisible(h) != 0
+                && GetWindow(h, GW_OWNER).is_null()
+                && style & WS_THICKFRAME != 0
+            {
+                q.out.push(h as isize);
+            }
+            1
+        }
+    }
+    let mut q = Q {
+        pid: 0,
+        keep,
+        out: vec![],
+    };
+    unsafe { GetWindowThreadProcessId(keep as _, &mut q.pid) };
+    unsafe { EnumWindows(Some(cb), &mut q as *mut Q as isize) };
+    q.out
+}
+
+/// Close (WM_CLOSE) every other tileable window of `keep`'s process and wait (5 s) until they are gone.
+fn close_other_windows_of(keep: isize) {
+    for h in other_windows_of(keep) {
+        unsafe { PostMessageW(h as _, WM_CLOSE, 0, 0) };
+    }
+    let until = Instant::now() + Duration::from_secs(5);
+    while !other_windows_of(keep).is_empty() && Instant::now() < until {
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// The frame count in a window title `n<digits>` (Chromium app windows) or `n<digits> — Mozilla Firefox`.
+fn frame_count(title: &str) -> Option<u64> {
+    let digits: String = title
+        .strip_prefix('n')?
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    let rest = &title[1 + digits.len()..];
+    if digits.is_empty() || !(rest.is_empty() || rest.starts_with(' ')) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+#[test]
+fn frame_count_reads_chromium_and_firefox_titles() {
+    assert_eq!(frame_count("n0"), Some(0));
+    assert_eq!(frame_count("n1234"), Some(1234));
+    assert_eq!(frame_count("n77 — Mozilla Firefox"), Some(77));
+    assert_eq!(frame_count("news"), None);
+    assert_eq!(frame_count("n12x"), None);
+    assert_eq!(frame_count("New Tab"), None);
+}
+
+/// Visible top-level browser windows (Chromium or Firefox) whose title is a frame count.
 fn browser_windows() -> Vec<isize> {
     unsafe extern "system" fn cb(h: HWND, l: isize) -> i32 {
         unsafe {
             if IsWindowVisible(h) != 0 {
                 let mut class = [0u16; 64];
                 let n = GetClassNameW(h, class.as_mut_ptr(), 64).max(0) as usize;
-                let mut title = [0u16; 64];
-                let t = GetWindowTextW(h, title.as_mut_ptr(), 64).max(0) as usize;
+                let class = String::from_utf16_lossy(&class[..n]);
+                let mut title = [0u16; 128];
+                let t = GetWindowTextW(h, title.as_mut_ptr(), 128).max(0) as usize;
                 let title = String::from_utf16_lossy(&title[..t]);
-                if String::from_utf16_lossy(&class[..n]).starts_with("Chrome_WidgetWin")
-                    && title.len() > 1
-                    && title.starts_with('n')
-                    && title[1..].chars().all(|c| c.is_ascii_digit())
+                if (class.starts_with("Chrome_WidgetWin") || class == "MozillaWindowClass")
+                    && frame_count(&title).is_some()
                 {
                     (*(l as *mut Vec<isize>)).push(h as isize);
                 }
@@ -1601,9 +1727,9 @@ fn browser_windows() -> Vec<isize> {
     v
 }
 
-/// Add a tile rule for every window of process `exe_name` (e.g. "chrome.exe") to the isolated daemon's config,
+/// Add a tile rule for `class` windows of process `exe_name` (e.g. "chrome.exe") to the isolated daemon's config,
 /// before its catch-all ignore rule. Call before `Daemon::start`.
-fn tile_process(d: &Daemon, exe_name: &str) {
+fn tile_process(d: &Daemon, class: &str, exe_name: &str) {
     let path = d.dir.join("planor/planor.toml");
     let cfg = fs::read_to_string(&path).unwrap();
     let catch_all = "[[rules]]\nclass=\"*\"\naction=\"ignore\"\n";
@@ -1611,9 +1737,24 @@ fn tile_process(d: &Daemon, exe_name: &str) {
         cfg.contains(catch_all),
         "test config has no catch-all ignore rule"
     );
-    let rule =
-        format!("[[rules]]\nclass=\"Chrome_WidgetWin_1\"\nprocess={exe_name:?}\naction=\"tile\"\n");
+    let rule = format!("[[rules]]\nclass={class:?}\nprocess={exe_name:?}\naction=\"tile\"\n");
     fs::write(&path, cfg.replacen(catch_all, &(rule + catch_all), 1)).unwrap();
+}
+
+/// Process ids of every running planor.exe. Called before the test's own daemon starts, so each one is a real
+/// daemon (the owner's, or another worktree's): it tiles every browser window too and drags the test's browser back
+/// on screen, so the layout never settles. verify.ps1 stops the owner's daemon for these tests (exclusive set).
+fn planor_pids() -> Vec<u32> {
+    Command::new("tasklist")
+        .args(["/FI", "IMAGENAME eq planor.exe", "/FO", "CSV", "/NH"])
+        .output()
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .filter_map(|l| l.split(',').nth(1)?.trim_matches('"').parse().ok())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// One line per tile (id, parked, os_rect, expected_rect) for assertion messages.
@@ -1649,16 +1790,22 @@ fn browser_keeps_painting_while_parked(name: &str) {
         println!("SKIPPED_NO_{}", name.to_uppercase());
         return;
     };
+    let others = planor_pids();
+    assert!(
+        others.is_empty(),
+        "{name}: another planor.exe is running (pids {others:?}); it tiles the test's browser too, so stop it first \
+         (verify.ps1 does this for the exclusive set)"
+    );
     let exe_name = exe.file_name().unwrap().to_string_lossy().to_string();
     let mut d = Daemon::new(&format!("browser-park-{name}"));
-    tile_process(&d, &exe_name);
+    tile_process(&d, Browser::class(name), &exe_name);
     d.start();
     // The browser is the first column; three sentinels open after it, so focusing the last one scrolls the
     // browser off the primary monitor and parks it.
-    let browser = Browser::launch(name, FRAME_PAGE).expect("browser launch");
+    let browser = Browser::launch(name).expect("browser launch");
     assert_ne!(
         browser.hwnd, 0,
-        "{name}: no frame-counting window appeared within 10 s"
+        "{name}: no frame-counting window appeared within 15 s"
     );
     let until = Instant::now() + Duration::from_secs(8);
     while tile_of(&daemon_state(&d), browser.hwnd).is_none() {
@@ -1675,6 +1822,23 @@ fn browser_keeps_painting_while_parked(name: &str) {
         wait_settled(&d, 4, Duration::from_secs(6)),
         "{name}: layout did not settle; tiles: {}",
         tiles_summary(&daemon_state(&d))
+    );
+    // Only the test's windows may be tiled: a stray browser window (first-run page, restore prompt) in the strip
+    // changes which tile parks and covers the parked one.
+    let ours = [browser.hwnd, s0.hwnd, s1.hwnd, s2.hwnd];
+    let st = daemon_state(&d);
+    let strays: Vec<i64> = st["tiles"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|t| t["monitor"] == tile_of(&st, browser.hwnd).unwrap()["monitor"])
+        .filter_map(|t| t["id"].as_i64())
+        .filter(|id| !ours.contains(&(*id as isize)))
+        .collect();
+    assert!(
+        strays.is_empty(),
+        "{name}: only the browser and the 3 sentinels may be tiled; strays {strays:?}; tiles: {}",
+        tiles_summary(&st)
     );
     claim_fg(browser.hwnd);
     assert!(
@@ -1741,4 +1905,10 @@ fn chrome_keeps_painting_while_parked() {
 #[ignore]
 fn edge_keeps_painting_while_parked() {
     browser_keeps_painting_while_parked("edge");
+}
+
+#[test]
+#[ignore]
+fn firefox_keeps_painting_while_parked() {
+    browser_keeps_painting_while_parked("firefox");
 }
