@@ -128,6 +128,23 @@ fn offline_round_trip(label: &str, offline_secs: u64) {
         "display test daemon did not settle within 2.5 s"
     );
     thread::sleep(Duration::from_millis(120));
+    // The initial focus walk can still shift the strip after the first settle: take the reference rects only
+    // once every window has held still for 600 ms.
+    {
+        let mut last: Vec<[i32; 4]> = vec![];
+        let mut since = std::time::Instant::now();
+        let until = std::time::Instant::now() + Duration::from_secs(6);
+        while std::time::Instant::now() < until {
+            let now: Vec<[i32; 4]> = ws.iter().map(|w| w.rect()).collect();
+            if now != last {
+                last = now;
+                since = std::time::Instant::now();
+            } else if since.elapsed() >= Duration::from_millis(600) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
     let rects: Vec<[i32; 4]> = ws.iter().map(|w| w.rect()).collect();
     let home: Vec<Option<usize>> = ws.iter().map(monitor_of).collect();
     let reach0: Vec<bool> = ws.iter().map(reachable).collect();
