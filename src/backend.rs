@@ -580,6 +580,8 @@ pub(crate) mod sim {
         pub tile_colors: Vec<(isize, Option<u32>)>,
         /// `(id, os_frame)` for fullscreen tiles: the backend-sampled frame the renderer preserves (#80).
         pub os_frames: Vec<(isize, Option<Rect>)>,
+        /// The window animations Planor draws this scene (GPU sprites in the real renderer).
+        pub sprites: Vec<planor::anim::Sprite>,
     }
 
     pub(crate) struct SimDesktop {
@@ -741,6 +743,7 @@ pub(crate) mod sim {
                     .filter(|t| t.fullscreen)
                     .map(|t| (t.id, t.os_frame))
                     .collect(),
+                sprites: scene.sprites.clone(),
             });
             rejected
         }

@@ -16,8 +16,8 @@ use std::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW,
-    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND,
-    EVENT_SYSTEM_MOVESIZESTART,
+    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
+    EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART,
 };
 
 static NEXT_SIM_DIR: AtomicU64 = AtomicU64::new(1);
@@ -13359,4 +13359,174 @@ fn scrolling_a_portrait_strip_never_resizes_edge_windows() {
         }
     }
     h.stop_clean();
+}
+
+// ---- Window animations Planor draws itself (docs/ANIMATION_DECISIONS.md) ----
+
+fn anim_cfg() -> toml::Value {
+    let mut cfg = note_cfg();
+    cfg["animation"]["enabled"] = toml::Value::Boolean(true);
+    cfg["animation"]["native_replacement"] = toml::Value::Boolean(true);
+    cfg
+}
+
+fn anim_rig(cfg: toml::Value) -> SimHarness {
+    SimHarness::with_setup(primary_only_rig(), cfg, |sim| {
+        sim.add_window(SimWindow::new(
+            101,
+            Rect {
+                x: 0,
+                y: 0,
+                w: 900,
+                h: 1000,
+            },
+        ));
+        sim.foreground = 101;
+    })
+}
+
+fn anim_new_window(h: &mut SimHarness, id: isize) -> isize {
+    h.desktop.0.lock().unwrap().add_window(SimWindow::new(
+        id,
+        Rect {
+            x: 100,
+            y: 100,
+            w: 800,
+            h: 600,
+        },
+    ))
+}
+
+fn open_window(h: &mut SimHarness, id: isize) {
+    let w = anim_new_window(h, id);
+    h.engine.event(Event::Window(EVENT_OBJECT_SHOW, w));
+    h.settle();
+}
+
+fn scene_count(h: &SimHarness) -> usize {
+    h.desktop.0.lock().unwrap().scenes.len()
+}
+
+fn sprites_since(h: &SimHarness, from: usize) -> Vec<planor::anim::Sprite> {
+    h.desktop.0.lock().unwrap().scenes[from..]
+        .iter()
+        .flat_map(|s| s.sprites.clone())
+        .collect()
+}
+
+fn last_tile_rect(h: &SimHarness, id: isize) -> Rect {
+    let g = h.desktop.0.lock().unwrap();
+    g.scenes
+        .last()
+        .unwrap()
+        .tiles
+        .iter()
+        .find(|t| t.0 == id)
+        .unwrap()
+        .1
+}
+
+#[test]
+fn anim_open_sends_one_open_sprite_growing_into_the_slot() {
+    let mut h = anim_rig(anim_cfg());
+    let before = scene_count(&h);
+    open_window(&mut h, 102);
+    let sprites = sprites_since(&h, before);
+    assert_eq!(sprites.len(), 1, "one sprite: {sprites:?}");
+    let s = sprites[0];
+    assert_eq!((s.id, s.effect), (102, planor::anim::Effect::Open));
+    assert_eq!(s.to, last_tile_rect(&h, 102), "ends on the real slot");
+    assert_ne!(s.from, s.to, "starts elsewhere");
+}
+
+#[test]
+fn anim_close_sends_a_close_sprite_from_the_last_rect() {
+    let mut h = anim_rig(anim_cfg());
+    open_window(&mut h, 102);
+    let last = last_tile_rect(&h, 102);
+    let before = scene_count(&h);
+    h.desktop.0.lock().unwrap().windows.remove(&102);
+    h.engine.event(Event::Window(EVENT_OBJECT_DESTROY, 102));
+    h.settle();
+    let sprites = sprites_since(&h, before);
+    assert_eq!(sprites.len(), 1, "{sprites:?}");
+    assert_eq!(
+        (sprites[0].id, sprites[0].effect),
+        (102, planor::anim::Effect::Close)
+    );
+    assert_eq!(sprites[0].from, last, "starts where the window was");
+}
+
+#[test]
+fn anim_minimize_then_restore_send_their_own_effects() {
+    let mut h = anim_rig(anim_cfg());
+    open_window(&mut h, 102);
+    let before = scene_count(&h);
+    h.desktop
+        .0
+        .lock()
+        .unwrap()
+        .windows
+        .get_mut(&102)
+        .unwrap()
+        .iconic = true;
+    h.engine
+        .event(Event::Window(EVENT_SYSTEM_MINIMIZESTART, 102));
+    h.settle();
+    let s = sprites_since(&h, before);
+    assert_eq!(
+        s.iter().map(|x| x.effect).collect::<Vec<_>>(),
+        vec![planor::anim::Effect::Minimize]
+    );
+    let before = scene_count(&h);
+    h.desktop
+        .0
+        .lock()
+        .unwrap()
+        .windows
+        .get_mut(&102)
+        .unwrap()
+        .iconic = false;
+    h.engine.event(Event::Window(EVENT_SYSTEM_MINIMIZEEND, 102));
+    h.settle();
+    let s = sprites_since(&h, before);
+    assert_eq!(
+        s.iter().map(|x| x.effect).collect::<Vec<_>>(),
+        vec![planor::anim::Effect::Restore]
+    );
+}
+
+#[test]
+fn anim_is_off_by_default_and_without_the_replacement_switch() {
+    for mutate in [0, 1, 2] {
+        let mut cfg = anim_cfg();
+        match mutate {
+            0 => cfg["animation"]["native_replacement"] = toml::Value::Boolean(false),
+            1 => cfg["animation"]["enabled"] = toml::Value::Boolean(false),
+            _ => cfg["animation"]["open_close"] = toml::Value::Boolean(false),
+        }
+        let mut h = anim_rig(cfg);
+        let before = scene_count(&h);
+        open_window(&mut h, 102);
+        assert!(
+            sprites_since(&h, before).is_empty(),
+            "case {mutate}: no sprite"
+        );
+    }
+}
+
+#[test]
+fn anim_bulk_open_is_capped() {
+    let mut h = anim_rig(anim_cfg());
+    let before = scene_count(&h);
+    for id in 102..110 {
+        let w = anim_new_window(&mut h, id);
+        h.engine.event(Event::Window(EVENT_OBJECT_SHOW, w));
+    }
+    h.settle();
+    let n = sprites_since(&h, before).len();
+    assert!(
+        n <= planor::anim::MAX_CONCURRENT,
+        "{n} sprites in the bulk open"
+    );
 }
