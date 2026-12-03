@@ -1,3 +1,4 @@
+pub mod anim;
 pub mod replay;
 
 pub type WindowId = isize;

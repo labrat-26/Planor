@@ -590,6 +590,28 @@ pub fn class_of(id: isize) -> String {
     let n = unsafe { GetClassNameW(id as HWND, class.as_mut_ptr(), 128) }.max(0) as usize;
     String::from_utf16_lossy(&class[..n])
 }
+/// Lowercase executable file name of the window's process (`code.exe`); empty when it cannot be opened.
+pub fn process_name(id: isize) -> String {
+    unsafe {
+        let mut pid = 0;
+        GetWindowThreadProcessId(id as HWND, &mut pid);
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return String::new();
+        }
+        let _process = File::from_raw_handle(handle);
+        let mut path = [0u16; 1024];
+        let mut len = 1024;
+        if QueryFullProcessImageNameW(handle, 0, path.as_mut_ptr(), &mut len) == 0 {
+            return String::new();
+        }
+        String::from_utf16_lossy(&path[..len as usize])
+            .rsplit('\\')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+    }
+}
 pub fn is_cloaked(id: isize) -> bool {
     unsafe {
         let mut cloaked = 0u32;
@@ -964,6 +986,90 @@ fn set_snap(on: bool) {
     // SPI_SETWINDOWARRANGEMENTACTIVE, persisted to the profile and broadcast.
     unsafe { SystemParametersInfoW(0x0083, on as u32, on as usize as *mut _, 3) };
 }
+// ---- Native window animations -------------------------------------------------------------------
+// Planor draws open, close, minimize and full-screen animations itself (`[animation] native_replacement`).
+// The native ones are switched off per window first (`DWMWA_TRANSITIONS_FORCEDISABLED`, no admin needed for
+// a window of the same integrity level). A window that refuses (elevated, or another user's) makes the daemon
+// fall back to the global per-user setting below, which is backed up and put back like the snap settings.
+/// Whether Windows has "Animation effects" on (Settings > Accessibility > Visual effects). Reduced motion
+/// means off. Unknown reads as on.
+pub fn os_animations_enabled() -> bool {
+    let mut on = 1i32;
+    // SPI_GETCLIENTAREAANIMATION
+    let ok = unsafe { SystemParametersInfoW(0x1042, 0, (&mut on as *mut i32).cast(), 0) };
+    ok == 0 || on != 0
+}
+/// Switch the native show/hide/minimize/restore transition of one window off (or back on). Returns false when
+/// DWM refuses (the window belongs to a higher integrity level or is gone).
+pub fn set_window_transitions_disabled(id: isize, disabled: bool) -> bool {
+    let v: i32 = disabled.into();
+    unsafe {
+        DwmSetWindowAttribute(
+            id as _,
+            DWMWA_TRANSITIONS_FORCEDISABLED as _,
+            (&v as *const i32).cast(),
+            4,
+        ) >= 0
+    }
+}
+#[derive(Serialize, Deserialize)]
+struct AnimationBackup {
+    /// `SPI_GETANIMATION` minimize/restore flag and `SPI_GETCLIENTAREAANIMATION` before Planor changed them.
+    min_animate: bool,
+    client_area: bool,
+}
+fn animation_backup_path(system_backup: &std::path::Path) -> std::path::PathBuf {
+    system_backup.with_file_name("animation-settings.json")
+}
+fn min_animate() -> bool {
+    // ANIMATIONINFO { cbSize: 8, iMinAnimate }
+    let mut info = [8u32, 1u32];
+    let ok = unsafe { SystemParametersInfoW(0x0048, 8, info.as_mut_ptr().cast(), 0) };
+    ok == 0 || info[1] != 0
+}
+fn set_min_animate(on: bool) {
+    let mut info = [8u32, on as u32];
+    // SPI_SETANIMATION, persisted and broadcast
+    unsafe { SystemParametersInfoW(0x0049, 8, info.as_mut_ptr().cast(), 3) };
+}
+fn set_client_area_animation(on: bool) {
+    // SPI_SETCLIENTAREAANIMATION, persisted and broadcast
+    unsafe { SystemParametersInfoW(0x1043, 0, on as usize as *mut _, 3) };
+}
+/// Global fallback for windows that refuse the per-window switch: turn the system-wide minimize/restore and
+/// client-area animations off. The values found are saved to `animation-settings.json` next to `system_backup`
+/// the first time (a crashed session keeps its backup) and put back by `restore_system`.
+pub fn disable_native_animations_globally(system_backup: &std::path::Path) {
+    if !instance().is_empty() {
+        return; // isolated test daemons must not touch the user's settings
+    }
+    let path = animation_backup_path(system_backup);
+    if !path.exists() {
+        let saved = AnimationBackup {
+            min_animate: min_animate(),
+            client_area: os_animations_enabled(),
+        };
+        if let Ok(json) = serde_json::to_vec(&saved) {
+            let _ = std::fs::write(&path, json);
+        }
+    }
+    set_min_animate(false);
+    set_client_area_animation(false);
+}
+/// Put back what `disable_native_animations_globally` changed. False when nothing was saved.
+fn restore_native_animations(system_backup: &std::path::Path) -> bool {
+    let path = animation_backup_path(system_backup);
+    let Some(saved) = std::fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<AnimationBackup>(&b).ok())
+    else {
+        return false;
+    };
+    set_min_animate(saved.min_animate);
+    set_client_area_animation(saved.client_area);
+    let _ = std::fs::remove_file(path);
+    true
+}
 /// The gesture values live in the registry, but Windows only re-reads them when the touchpad settings
 /// are re-applied. Read the parameter block (SPI_GETTOUCHPADPARAMETERS; its size varies by Windows
 /// build, so probe for it) and write it straight back, then announce the change.
@@ -1023,11 +1129,13 @@ pub fn tweak_system(backup: &std::path::Path) {
 }
 /// Put back what `tweak_system` changed. Returns false when there was nothing to restore.
 pub fn restore_system(backup: &std::path::Path) -> bool {
+    // The animation fallback has its own backup file; it is restored whether or not the snap backup exists.
+    let animations = restore_native_animations(backup);
     let Some(saved) = std::fs::read(backup)
         .ok()
         .and_then(|b| serde_json::from_slice::<SystemBackup>(&b).ok())
     else {
-        return false;
+        return animations;
     };
     set_snap(saved.snap);
     for (k, n, v) in &saved.values {

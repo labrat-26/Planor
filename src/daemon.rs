@@ -165,6 +165,12 @@ pub(crate) struct HotCfg {
     pub anim_resize: bool,
     pub anim_drag_reflow: bool,
     pub anim_stack_switch: bool,
+    /// `[animation] native_replacement`: Planor draws open, close, minimize and full-screen animations itself
+    /// and switches the native Windows ones off. Needs `anim_enabled` as well.
+    pub anim_native_replacement: bool,
+    pub anim_minimize: bool,
+    pub anim_fullscreen: bool,
+    pub anim_follow_reduced_motion: bool,
     pub three_finger_enabled: bool,
     pub axis_lock_deadzone: f64,
     pub swipe_step_px: f64,
@@ -245,6 +251,10 @@ impl HotCfg {
             anim_resize: animation["resize"].as_bool() == Some(true),
             anim_drag_reflow: animation["drag_reflow"].as_bool() == Some(true),
             anim_stack_switch: animation["stack_switch"].as_bool() == Some(true),
+            anim_native_replacement: animation["native_replacement"].as_bool() == Some(true),
+            anim_minimize: animation["minimize"].as_bool() != Some(false),
+            anim_fullscreen: animation["fullscreen"].as_bool() != Some(false),
+            anim_follow_reduced_motion: animation["follow_reduced_motion"].as_bool() != Some(false),
             three_finger_enabled: touchpad["three_finger_enabled"].as_bool() == Some(true),
             axis_lock_deadzone: touchpad["axis_lock_deadzone"].as_integer().unwrap_or(12) as f64,
             swipe_step_px: touchpad["swipe_step_px"].as_integer().unwrap_or(60) as f64,
@@ -282,12 +292,16 @@ impl HotCfg {
             "resize" => self.anim_resize,
             "drag_reflow" => self.anim_drag_reflow,
             "stack_switch" => self.anim_stack_switch,
+            "minimize" => self.anim_minimize,
+            "fullscreen" => self.anim_fullscreen,
             _ => false,
         }
     }
 }
 use win32::Event;
 type Key = (u128, String);
+/// The daemon's animation bookkeeping: the pure planner from `anim.rs`.
+pub(crate) type AnimState = planor::anim::Planner;
 pub(crate) struct GestureRec {
     pub until: Instant,
     pub out: PathBuf,
@@ -463,6 +477,10 @@ pub(crate) struct Engine<B: WindowBackend> {
     pub last_foreground: isize,
     pub null_fg_ticks: u8,
     pub last_cursor: Option<(i32, i32)>,
+    /// Window animations being planned for the next scene (see `anim.rs`): the mouse tracker for the origin rule,
+    /// the last known rectangle of every tile (a closing window is already gone), and the requests queued by
+    /// window events.
+    pub anim: AnimState,
     pub self_activated: Option<(isize, Instant)>,
     pub holes_checked: Instant,
     /// #67: an unmanaged occluder (Task Manager, a rule-ignored app) moved or resized: re-read holes on the next
@@ -575,6 +593,7 @@ impl<B: WindowBackend> Engine<B> {
             last_foreground: 0,
             null_fg_ticks: 0,
             last_cursor: None,
+            anim: AnimState::default(),
             self_activated: None,
             holes_checked: Instant::now(),
             holes_stale: false,
@@ -5604,6 +5623,7 @@ pub fn run() -> Result<()> {
         last_foreground: 0,
         null_fg_ticks: 0,
         last_cursor: None,
+        anim: AnimState::default(),
         self_activated: None,
         holes_checked: Instant::now(),
         holes_stale: false,

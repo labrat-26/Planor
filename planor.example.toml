@@ -46,6 +46,17 @@ drag_reflow = true
 stack_switch = true
 # Cover newly opened or cross-monitor windows on-screen behind a dark card (with a spinner if >120 ms) while they resize.
 placeholder = true
+# Replace the native Windows window animations (open, close, minimize, full screen) with ones Planor draws on the GPU.
+# Off until you opt in; the per-effect switches below only apply while "enabled" is on.
+native_replacement = false
+# Minimize and restore (taskbar button, peek click, Alt+Tab).
+minimize = true
+# A tile growing to full screen and back.
+fullscreen = true
+# Switch the animations off while Windows has "Animation effects" turned off (Settings > Accessibility > Visual effects).
+follow_reduced_motion = true
+# Windows that keep their own animation: comma-separated program names, for example "code.exe, slack.exe".
+exclude_apps = ""
 
 [touchpad]
 three_finger_enabled = true
