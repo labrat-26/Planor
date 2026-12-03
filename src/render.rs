@@ -2939,48 +2939,50 @@ impl RenderState {
         visible: Rect,
         t: f64,
     ) -> Option<SpriteDraw> {
-        let origin = (host.b.x, host.b.y);
-        let surface = host.surface.as_ref()?;
-        let source = host.pictures.get_mut(&key)?;
-        if sp.effect.appears()
-            || matches!(
-                sp.effect,
-                planor::anim::Effect::FullscreenEnter | planor::anim::Effect::FullscreenExit
-            )
-        {
-            let live = if source.bitmap.is_some() {
-                source.update_live(surface).map(|_| ())
-            } else {
-                source.update(surface, 0)
-            };
-            if let Err(e) = live {
-                eprintln!("sprite frame: {e}");
+        unsafe {
+            let origin = (host.b.x, host.b.y);
+            let surface = host.surface.as_ref()?;
+            let source = host.pictures.get_mut(&key)?;
+            if sp.effect.appears()
+                || matches!(
+                    sp.effect,
+                    planor::anim::Effect::FullscreenEnter | planor::anim::Effect::FullscreenExit
+                )
+            {
+                let live = if source.bitmap.is_some() {
+                    source.update_live(surface).map(|_| ())
+                } else {
+                    source.update(surface, 0)
+                };
+                if let Err(e) = live {
+                    eprintln!("sprite frame: {e}");
+                }
             }
+            let bitmap = source.bitmap.clone()?;
+            let px = bitmap.GetPixelSize();
+            let size = (px.width as i32, px.height as i32);
+            let mut wr = RECT::default();
+            let window_rect = (GetWindowRect(sp.id as _, &mut wr) != 0).then(|| win32::rect(wr));
+            let insets = wgc_capture_insets(
+                size,
+                visible,
+                window_rect,
+                win32::insets(sp.id).unwrap_or((0, 0)),
+            );
+            let (src, _) = proxy_blit_rects(visible, visible, size, insets, origin)?;
+            let frame = planor::anim::sample(sp.effect, sp.from, sp.to, t);
+            Some(SpriteDraw {
+                dst: planor::anim::RectF {
+                    x: frame.rect.x - origin.0 as f32,
+                    y: frame.rect.y - origin.1 as f32,
+                    w: frame.rect.w,
+                    h: frame.rect.h,
+                },
+                src,
+                opacity: frame.opacity,
+                bitmap,
+            })
         }
-        let bitmap = source.bitmap.clone()?;
-        let px = bitmap.GetPixelSize();
-        let size = (px.width as i32, px.height as i32);
-        let mut wr = RECT::default();
-        let window_rect = (GetWindowRect(sp.id as _, &mut wr) != 0).then(|| win32::rect(wr));
-        let insets = wgc_capture_insets(
-            size,
-            visible,
-            window_rect,
-            win32::insets(sp.id).unwrap_or((0, 0)),
-        );
-        let (src, _) = proxy_blit_rects(visible, visible, size, insets, origin)?;
-        let frame = planor::anim::sample(sp.effect, sp.from, sp.to, t);
-        Some(SpriteDraw {
-            dst: planor::anim::RectF {
-                x: frame.rect.x - origin.0 as f32,
-                y: frame.rect.y - origin.1 as f32,
-                w: frame.rect.w,
-                h: frame.rect.h,
-            },
-            src,
-            opacity: frame.opacity,
-            bitmap,
-        })
     }
     unsafe fn build_all_hosts(&mut self, s: &Scene, t: f64, park: i32, open_handoff: bool) -> bool {
         unsafe {
