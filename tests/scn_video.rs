@@ -1498,7 +1498,9 @@ struct Browser {
 
 const FRAME_HTML: &str = "<!doctype html><title>n0</title><body style='background:#202020'><script>let n=0;function f(){n++;document.title='n'+n;requestAnimationFrame(f)}requestAnimationFrame(f)</script>";
 
-/// Firefox prefs for a throwaway profile: no welcome page, privacy notice, default-browser or session prompts.
+/// Firefox prefs for a throwaway profile: no welcome page, privacy notice, default-browser, session or taskbar-pin
+/// prompts. The pin request comes from the in-app messaging (ASRouter) and shows a Windows "pin Firefox to your
+/// taskbar" toast over the primary monitor that broke the next capture-based test.
 const FIREFOX_PREFS: &str = r#"user_pref("browser.shell.checkDefaultBrowser", false);
 user_pref("browser.aboutwelcome.enabled", false);
 user_pref("browser.startup.homepage_override.mstone", "ignore");
@@ -1508,6 +1510,21 @@ user_pref("datareporting.policy.dataSubmissionPolicyBypassNotification", true);
 user_pref("toolkit.telemetry.reportingpolicy.firstRun", false);
 user_pref("browser.sessionstore.resume_from_crash", false);
 user_pref("browser.tabs.warnOnClose", false);
+user_pref("browser.shell.skipDefaultBrowserCheckOnFirstRun", true);
+user_pref("browser.shell.didSkipDefaultBrowserCheckOnFirstRun", true);
+user_pref("browser.startup.upgradeDialog.enabled", false);
+user_pref("browser.shell.checkDefaultBrowser.taskbarPin", false);
+user_pref("browser.taskbarTabs.enabled", false);
+user_pref("browser.messaging-system.whatsNewPanel.enabled", false);
+user_pref("messaging-system.rsexperimentloader.enabled", false);
+user_pref("browser.newtabpage.activity-stream.asrouter.userprefs.cfr.features", false);
+user_pref("browser.newtabpage.activity-stream.asrouter.userprefs.cfr.addons", false);
+user_pref("browser.newtabpage.activity-stream.feeds.asrouterfeed", false);
+user_pref("browser.newtabpage.activity-stream.asrouter.providers.onboarding", "");
+user_pref("browser.newtabpage.activity-stream.asrouter.providers.cfr", "");
+user_pref("browser.newtabpage.activity-stream.asrouter.providers.message-groups", "");
+user_pref("browser.newtabpage.activity-stream.asrouter.providers.messaging-experiments", "");
+user_pref("browser.startup.upgradeDialog.pinEnabled", false);
 "#;
 
 impl Browser {
