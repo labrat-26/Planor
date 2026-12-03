@@ -790,6 +790,14 @@ impl<B: WindowBackend> Engine<B> {
         }
         self.active = name.clone();
         self.action = "open_close";
+        if self.anim_wanted(planor::anim::Effect::Open, id) {
+            let origin = self.anim_origin(&name);
+            self.anim.request(planor::anim::Request {
+                id,
+                effect: planor::anim::Effect::Open,
+                origin,
+            });
+        }
         let s = self
             .strips
             .entry((self.desktop.unwrap(), name))
@@ -805,6 +813,42 @@ impl<B: WindowBackend> Engine<B> {
             self.mark_cover(id);
         }
         self.reveal()
+    }
+    /// Whether Planor draws `effect` for `id`: the replacement switch, the effect's own switch, Windows' reduced-motion
+    /// setting and the per-app opt-out all allow it (`anim::effect_enabled`).
+    fn anim_wanted(&self, effect: planor::anim::Effect, id: isize) -> bool {
+        let hot = self.hot;
+        if !hot.anim_native_replacement {
+            return false;
+        }
+        let per = hot.anim_action_enabled(match effect.config_key() {
+            "minimize" => "minimize",
+            "fullscreen" => "fullscreen",
+            _ => "open_close",
+        });
+        let exclude = self.cfg["animation"]["exclude_apps"].as_str().unwrap_or("");
+        planor::anim::effect_enabled(
+            hot.anim_enabled,
+            per,
+            self.backend.os_animations_enabled(),
+            hot.anim_follow_reduced_motion,
+            planor::anim::opted_out(&self.backend.process_name(id), exclude),
+        )
+    }
+    /// The tile a new window grows out of on monitor `name`: under the mouse if it moved within 2 s, else focused.
+    fn anim_origin(&mut self, name: &str) -> Option<isize> {
+        let now = self.started.elapsed().as_millis() as u64;
+        let pos = self.backend.cursor_pos();
+        self.anim.observe_mouse(pos, now);
+        let under = self.last_tile_geometry.iter().find_map(|g| {
+            let r = g.1;
+            (pos.0 >= r.x && pos.0 < r.x + r.w && pos.1 >= r.y && pos.1 < r.y + r.h).then_some(g.0)
+        });
+        let focused = self
+            .desktop
+            .and_then(|d| self.strips.get(&(d, name.to_string())))
+            .and_then(|s| s.active());
+        planor::anim::pick_origin(self.anim.mouse_moved_ago(now), under, focused)
     }
     /// A window that just appeared and then moved itself (apps restore their saved position after showing,
     /// "new window struggling to keep the position"): put it back in its slot at once. Only for the first
@@ -2622,6 +2666,33 @@ impl<B: WindowBackend> Engine<B> {
                 ));
             }
         }
+        // Window animations Planor draws itself: resolve this scene's queued requests into sprites (the pure
+        // model decides the rectangles; the renderer only samples them on the GPU), then remember where every
+        // tile is so a window that leaves next has a start.
+        let sprites = if duration > 0 && self.anim.has_pending() {
+            let requests = self.anim.take_pending();
+            let slots: HashMap<isize, Rect> = tiles.iter().map(|t| (t.id, t.rect)).collect();
+            let areas: Vec<Rect> = self.displays.iter().map(|d| d.1).collect();
+            planor::anim::resolve(
+                &requests,
+                |id| self.anim.last_rect(id),
+                |id| slots.get(&id).copied(),
+                |r| {
+                    let (cx, cy) = (r.x + r.w / 2, r.y + r.h / 2);
+                    areas
+                        .iter()
+                        .find(|a| cx >= a.x && cx < a.x + a.w && cy >= a.y && cy < a.y + a.h)
+                        .or(areas.first())
+                        .map(|a| (*a, a.horizontal()))
+                },
+                planor::anim::MAX_CONCURRENT,
+            )
+        } else {
+            self.anim.clear_pending();
+            Vec::new()
+        };
+        let rects: Vec<(isize, Rect)> = tiles.iter().map(|t| (t.id, t.rect)).collect();
+        self.anim.remember(&rects);
         self.keep_unmanaged_in_front();
         crate::win32::set_edge_zones(self.edge_zones().into_iter().map(|z| z.0).collect());
         let tiles_len = tiles.len();
@@ -2654,6 +2725,7 @@ impl<B: WindowBackend> Engine<B> {
             action,
             live,
             force_place,
+            sprites,
         }))?;
         self.last_scene_live = live;
         if self.diag.enabled || crate::obs::active() {
@@ -5084,7 +5156,20 @@ impl<B: WindowBackend> Engine<B> {
                             .map(|m| m.0.clone());
                     }
                     self.add(id);
-                    self.spawn_hint = None
+                    self.spawn_hint = None;
+                    if e == EVENT_SYSTEM_MINIMIZEEND {
+                        // A restore is not an open: it grows from the taskbar side, not out of a neighbour.
+                        for mut r in self.anim.take_pending() {
+                            if r.id == id && r.effect == planor::anim::Effect::Open {
+                                r.effect = planor::anim::Effect::Restore;
+                                r.origin = None;
+                                if !self.anim_wanted(r.effect, id) {
+                                    continue;
+                                }
+                            }
+                            self.anim.request(r);
+                        }
+                    }
                 }
                 // While a touchpad scroll or drag is in progress it owns the focus; the normal
                 // "reveal the focused window" reaction would fight it (and snap the view back).
@@ -5183,6 +5268,18 @@ impl<B: WindowBackend> Engine<B> {
                     }
                     if !self.orphans.contains(&id) {
                         if let Some(k) = self.owning(id) {
+                            let effect = if e == EVENT_SYSTEM_MINIMIZESTART {
+                                planor::anim::Effect::Minimize
+                            } else {
+                                planor::anim::Effect::Close
+                            };
+                            if e != EVENT_OBJECT_HIDE && self.anim_wanted(effect, id) {
+                                self.anim.request(planor::anim::Request {
+                                    id,
+                                    effect,
+                                    origin: None,
+                                });
+                            }
                             let focused = (self.strips[&k].active() == Some(id)
                                 && k.1 == self.active)
                                 || self.managed_foreground_id(self.backend.foreground())

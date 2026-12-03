@@ -69,6 +69,9 @@ pub struct Scene {
     /// When true, `apply_placements` must run OS placement even if `action == "idle"` (e.g. newborn
     /// snap-back, cancelled drag, or reload).
     pub force_place: bool,
+    /// Window animations Planor draws itself (open, close, minimize, restore, full screen): each is a snapshot of
+    /// the window scaled, moved and faded on the GPU over the scene's duration. Empty when none play.
+    pub sprites: Vec<planor::anim::Sprite>,
 }
 pub enum Message {
     Scene(Scene),
@@ -393,6 +396,7 @@ pub(crate) fn idle_scene_from_settled(mut settled: Scene) -> Scene {
     settled.live = false;
     settled.force_place = false;
     settled.cue = None;
+    settled.sprites.clear();
     settled
 }
 /// A redraw of the last live or cue-bearing scene (no new layout arrived): same epoch and layout,
@@ -401,6 +405,7 @@ pub(crate) fn live_redraw_scene(mut settled: Scene) -> Scene {
     settled.action = "idle";
     settled.duration = 0;
     settled.force_place = false;
+    settled.sprites.clear();
     settled
 }
 /// The frame an `OverlayUpdate` (holes, border colours, or gesture cue) re-arms from the settled
@@ -409,6 +414,7 @@ pub(crate) fn overlay_patched_settled_scene(mut settled: Scene) -> Scene {
     settled.action = "idle";
     settled.duration = 0;
     settled.force_place = false;
+    settled.sprites.clear();
     settled
 }
 /// #67: whether a recovered surface needs the settled scene re-armed to rebuild its WGC pictures. A still-dead
@@ -699,8 +705,18 @@ impl DrawSig {
         self.cue.is_none() && self.cards.is_empty() && self.lines.is_empty()
     }
 }
+/// One animated window snapshot, drawn by Direct2D from the GPU texture the capture left (no readback): `dst` is
+/// the fractional host-local rectangle for this frame, `src` the part of the snapshot to show, `opacity` 0..1.
+#[derive(Clone)]
+struct SpriteDraw {
+    dst: planor::anim::RectF,
+    src: Rect,
+    opacity: f32,
+    bitmap: ID2D1Bitmap1,
+}
 struct DrawFrame<'a> {
     pictures: &'a [(Rect, Rect, ID2D1Bitmap1)],
+    sprites: &'a [SpriteDraw],
     cue: Option<&'a CueDraw>,
     cards: &'a [CardDraw],
     lines: &'a [BorderLine],
@@ -783,6 +799,7 @@ impl Surface {
     fn draw(&mut self, frame: &DrawFrame<'_>) -> Result<()> {
         let DrawFrame {
             pictures,
+            sprites,
             cue,
             cards,
             lines,
@@ -832,6 +849,27 @@ impl Surface {
                             top: src.y as f32,
                             right: (src.x + src.w) as f32,
                             bottom: (src.y + src.h) as f32,
+                        }),
+                    )
+                }
+                // Animated window snapshots: scaled, moved and faded by Direct2D on the GPU (one DrawBitmap each).
+                for sp in *sprites {
+                    let (x, y) = (sp.dst.x + off.x as f32, sp.dst.y + off.y as f32);
+                    rt.DrawBitmap(
+                        &sp.bitmap,
+                        Some(&D2D_RECT_F {
+                            left: x,
+                            top: y,
+                            right: x + sp.dst.w,
+                            bottom: y + sp.dst.h,
+                        }),
+                        sp.opacity.clamp(0., 1.),
+                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                        Some(&D2D_RECT_F {
+                            left: sp.src.x as f32,
+                            top: sp.src.y as f32,
+                            right: (sp.src.x + sp.src.w) as f32,
+                            bottom: (sp.src.y + sp.src.h) as f32,
                         }),
                     )
                 }
@@ -1141,6 +1179,16 @@ struct ThumbState {
     visible: bool,
     /// The last (source, host-local destination) the thumbnail was set to (obs frame records).
     blit: Option<(Rect, Rect)>,
+}
+/// A window's last captured frame, kept as a reference to the GPU texture the capture wrote (no pixel copy, no
+/// readback). A window that closed or minimized is gone from the scene, and its sprite animates from this. While the
+/// window lives the capture keeps copying new frames into the same texture; afterwards the texture is frozen.
+struct Snap {
+    bitmap: ID2D1Bitmap1,
+    /// The visible frame inside the bitmap (a WGC capture may include the invisible resize border).
+    src: Rect,
+    /// When the window last fed this snapshot.
+    at: Instant,
 }
 struct Host {
     generation: u64,
@@ -2222,6 +2270,8 @@ struct FrameScratch {
     verify_items: Vec<Placement>,
     lines: Vec<BorderLine>,
     backing: Vec<(Rect, Rect, ID2D1Bitmap1)>,
+    /// Animated window snapshots drawn this frame (GPU `DrawBitmap` with opacity), host-local.
+    sprites: Vec<SpriteDraw>,
     cards: Vec<CardDraw>,
     keep: HashSet<isize>,
     host_hits: Vec<(Rect, isize)>,
@@ -2454,6 +2504,7 @@ impl RenderState {
                             .collect();
                         let frame = DrawFrame {
                             pictures: &[],
+                            sprites: &[],
                             cue: None,
                             cards: &cards,
                             lines: &host.last_draw.lines,
@@ -2901,6 +2952,7 @@ impl RenderState {
                 }
                 scratch.lines.clear();
                 scratch.backing.clear();
+                scratch.sprites.clear();
                 scratch.cards.clear();
                 scratch.keep.clear();
                 scratch.host_hits.clear();
@@ -3298,6 +3350,7 @@ impl RenderState {
                     invalidated_device_gen = Some(dead_gen);
                     host.invalidate_gpu(&mut self.next_host_gen);
                     scratch.backing.clear();
+                    scratch.sprites.clear();
                 }
                 let dpi = GetDpiForWindow(host.h) as f32 / 96.;
                 let width = s.width * dpi;
@@ -3305,6 +3358,7 @@ impl RenderState {
                 let has_d2d = !scratch.lines.is_empty()
                     || scratch.cue.is_some()
                     || !scratch.cards.is_empty()
+                    || !scratch.sprites.is_empty()
                     || !scratch.backing.is_empty();
                 let want_visible = !full && (!scratch.keep.is_empty() || has_d2d);
                 if !want_visible {
@@ -3377,13 +3431,14 @@ impl RenderState {
                             width,
                             radius,
                             dpi,
-                            !scratch.backing.is_empty(),
+                            !scratch.backing.is_empty() || !scratch.sprites.is_empty(),
                             false,
                         );
                     }
                     // 1. Draw and commit BEFORE updating region or showing the overlay window.
                     if let Some(surface) = host.surface.as_mut() {
                         let sig_matches = scratch.backing.is_empty()
+                            && scratch.sprites.is_empty()
                             && host.last_draw_valid
                             && host.last_draw.matches(
                                 scratch.cue.as_ref(),
@@ -3399,6 +3454,7 @@ impl RenderState {
                         if !sig_matches || removed_before_skip {
                             let frame = DrawFrame {
                                 pictures: &scratch.backing,
+                                sprites: &scratch.sprites,
                                 cue: scratch.cue.as_ref(),
                                 cards: &scratch.cards,
                                 lines: &scratch.lines,
@@ -3426,7 +3482,8 @@ impl RenderState {
                                 let device_lost =
                                     is_device_lost_error(e.as_ref()) || removed_reason.is_err();
                                 let dead_gen = surface.device_gen;
-                                let picture_only = !device_lost && !scratch.backing.is_empty();
+                                let picture_only = !device_lost
+                                    && (!scratch.backing.is_empty() || !scratch.sprites.is_empty());
                                 if device_lost {
                                     diag::trace(format!(
                                         "DEVICE draw failed gen={dead_gen} err={e} removed={removed_reason:?}"
@@ -3455,6 +3512,7 @@ impl RenderState {
                                 }
                                 let retry_frame = DrawFrame {
                                     pictures: &[],
+                                    sprites: &[],
                                     cue: scratch.cue.as_ref(),
                                     cards: &scratch.cards,
                                     lines: &scratch.lines,
@@ -3502,7 +3560,7 @@ impl RenderState {
                                     width,
                                     radius,
                                     dpi,
-                                    !scratch.backing.is_empty(),
+                                    !scratch.backing.is_empty() || !scratch.sprites.is_empty(),
                                     immediate_ok,
                                 );
                                 if immediate_ok && scratch.backing.is_empty() {
@@ -3542,7 +3600,7 @@ impl RenderState {
                                     width,
                                     radius,
                                     dpi,
-                                    !scratch.backing.is_empty(),
+                                    !scratch.backing.is_empty() || !scratch.sprites.is_empty(),
                                     true,
                                 );
                             }
@@ -5987,6 +6045,7 @@ mod tests {
             action: "open_close",
             live: false,
             force_place: false,
+            sprites: Vec::new(),
         };
         let new_holes = std::sync::Arc::from([Rect {
             x: 200,
@@ -6091,6 +6150,7 @@ mod tests {
             action: "open_close",
             live: true,
             force_place: true,
+            sprites: Vec::new(),
         };
         let idle = idle_scene_from_settled(settled);
         assert_eq!(idle.action, "idle");
@@ -6140,6 +6200,7 @@ mod tests {
             action: "scroll",
             live,
             force_place: true,
+            sprites: Vec::new(),
         };
         let mut live = scene(true);
         let holes: std::sync::Arc<[Rect]> = std::sync::Arc::from([Rect {
