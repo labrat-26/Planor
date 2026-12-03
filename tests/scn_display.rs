@@ -67,9 +67,13 @@ fn can_reveal(w: &Sentinel) -> bool {
     if iconic(w) {
         return false;
     }
-    press(&[], ALT);
-    unsafe { SetForegroundWindow(w.hwnd as _) };
-    eventually(2, || reachable(w))
+    // Windows may refuse one focus request (foreground lock); the contract is that a focus request reveals the
+    // window within 2 s, so a refused request is repeated (3 tries).
+    (0..3).any(|_| {
+        press(&[], ALT);
+        unsafe { SetForegroundWindow(w.hwnd as _) };
+        eventually(2, || reachable(w))
+    })
 }
 
 /// Assert the monitor layout equals the recorded one, waiting briefly for the display to settle.
@@ -233,6 +237,16 @@ fn offline_round_trip(label: &str, offline_secs: u64) {
     // Restore the extended layout and check every window came back.
     restore_displays(guard, n);
     assert_layout_restored(&m0);
+    // The daemon re-lays out 1.5 s after a topology change; wait for it to finish instead of reading mid-restore.
+    let _ = eventually(8, || {
+        ws.iter()
+            .enumerate()
+            .filter(|(i, _)| reach0[*i])
+            .all(|(i, w)| {
+                let r = w.rect();
+                (0..4).all(|k| (r[k] - rects[i][k]).abs() <= ROUND_TRIP_TOL)
+            })
+    });
     // Pass 1 (no focus changes): sentinels reachable before the outage are back in place on their
     // original monitor, at their settled rect.
     for (i, w) in ws.iter().enumerate().filter(|(i, _)| reach0[*i]) {
