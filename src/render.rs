@@ -2757,9 +2757,10 @@ impl RenderState {
                 .retain(|k, h| s.monitors.iter().any(|(n, _, b)| n == k && b == &h.b));
             for (name, host) in &mut self.hosts {
                 host.pictures.retain(|&(id, c), _| {
-                    s.tiles
-                        .iter()
-                        .any(|t| t.id == id && t.cookie == c && &t.monitor == name)
+                    s.sprites.iter().any(|sp| sp.id == id)
+                        || s.tiles
+                            .iter()
+                            .any(|t| t.id == id && t.cookie == c && &t.monitor == name)
                 });
                 host.failed_sources.retain(|&(id, c), _| {
                     s.tiles
@@ -2928,6 +2929,59 @@ impl RenderState {
         }
     }
 
+    /// One sprite frame: the pure model (`anim::sample`) gives the rectangle and opacity at eased progress `t`; the
+    /// picture is the window's capture texture, refreshed in place while the window lives (one GPU copy). `None`
+    /// until a capture exists. `visible` is where the window is (or was) at full size, to find the picture's insets.
+    unsafe fn sprite_draw(
+        host: &mut Host,
+        sp: &planor::anim::Sprite,
+        key: (isize, usize),
+        visible: Rect,
+        t: f64,
+    ) -> Option<SpriteDraw> {
+        let origin = (host.b.x, host.b.y);
+        let surface = host.surface.as_ref()?;
+        let source = host.pictures.get_mut(&key)?;
+        if sp.effect.appears()
+            || matches!(
+                sp.effect,
+                planor::anim::Effect::FullscreenEnter | planor::anim::Effect::FullscreenExit
+            )
+        {
+            let live = if source.bitmap.is_some() {
+                source.update_live(surface).map(|_| ())
+            } else {
+                source.update(surface, 0)
+            };
+            if let Err(e) = live {
+                eprintln!("sprite frame: {e}");
+            }
+        }
+        let bitmap = source.bitmap.clone()?;
+        let px = bitmap.GetPixelSize();
+        let size = (px.width as i32, px.height as i32);
+        let mut wr = RECT::default();
+        let window_rect = (GetWindowRect(sp.id as _, &mut wr) != 0).then(|| win32::rect(wr));
+        let insets = wgc_capture_insets(
+            size,
+            visible,
+            window_rect,
+            win32::insets(sp.id).unwrap_or((0, 0)),
+        );
+        let (src, _) = proxy_blit_rects(visible, visible, size, insets, origin)?;
+        let frame = planor::anim::sample(sp.effect, sp.from, sp.to, t);
+        Some(SpriteDraw {
+            dst: planor::anim::RectF {
+                x: frame.rect.x - origin.0 as f32,
+                y: frame.rect.y - origin.1 as f32,
+                w: frame.rect.w,
+                h: frame.rect.h,
+            },
+            src,
+            opacity: frame.opacity,
+            bitmap,
+        })
+    }
     unsafe fn build_all_hosts(&mut self, s: &Scene, t: f64, park: i32, open_handoff: bool) -> bool {
         unsafe {
             let scratch = &mut self.scratch;
@@ -3076,6 +3130,35 @@ impl RenderState {
                         }
                     }
                     if covered_visual {
+                        continue;
+                    }
+                    // A window Planor animates itself (open, restore, full screen): while the sprite plays, the real
+                    // window waits parked and its snapshot (the capture's GPU texture) is scaled, moved and faded
+                    // by Direct2D. Without a snapshot yet the window takes the normal path (it simply appears).
+                    if t < 1.
+                        && !tile.pinned
+                        && let Some(sp) = s.sprites.iter().find(|sp| sp.id == tile.id)
+                        && let Some(draw) =
+                            Self::sprite_draw(host, sp, (tile.id, tile.cookie), tile.rect, t)
+                    {
+                        scratch.sprites.push(draw);
+                        scratch.next.insert(tile.id, tile.rect);
+                        scratch.keep.insert(tile.id);
+                        scratch.placements.push((
+                            tile.id,
+                            parked_target_rect_for_monitor(
+                                park,
+                                tile.rect,
+                                host.b,
+                                bound,
+                                &all_monitors,
+                            ),
+                        ));
+                        if let Some(color) = tile.color {
+                            scratch
+                                .lines
+                                .push(border_line(tile.rect, color, bound, host.b));
+                        }
                         continue;
                     }
                     let (o, r) = if skip_cover_motion {
@@ -3288,6 +3371,24 @@ impl RenderState {
                                 expect_on_screen: !proxy,
                                 focused: !proxy && tile.color.is_some(),
                             });
+                        }
+                    }
+                }
+                if t < 1. {
+                    for sp in s.sprites.iter().filter(|sp| sp.effect.vanishes()) {
+                        let (cx, cy) = (sp.from.x + sp.from.w / 2, sp.from.y + sp.from.h / 2);
+                        if cx < host.b.x
+                            || cx >= host.b.x + host.b.w
+                            || cy < host.b.y
+                            || cy >= host.b.y + host.b.h
+                        {
+                            continue;
+                        }
+                        let key = host.pictures.keys().find(|k| k.0 == sp.id).copied();
+                        if let Some(key) = key
+                            && let Some(draw) = Self::sprite_draw(host, sp, key, sp.from, t)
+                        {
+                            scratch.sprites.push(draw);
                         }
                     }
                 }
