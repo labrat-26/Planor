@@ -22,7 +22,7 @@ fn animated_daemon(label: &str) -> Daemon {
         cfg.contains("native_replacement = false"),
         "example config key missing"
     );
-    // 600 ms instead of 180: the capture loop reads whole frames on the CPU (~25 ms each), and the colour boxes only
+    // 1500 ms instead of 180: the capture loop reads whole frames on the CPU (~25 ms each), and the colour boxes only
     // see a window above ~78% opacity. A slower run samples the same animation more densely; its shape is unchanged.
     let cfg = cfg
         .replace(
@@ -37,10 +37,10 @@ fn animated_daemon(label: &str) -> Daemon {
             "duration_ms = 180",
             &format!(
                 "duration_ms = {}",
-                std::env::var("PLANOR_ANIM_MS").unwrap_or_else(|_| "600".into())
+                std::env::var("PLANOR_ANIM_MS").unwrap_or_else(|_| "1500".into())
             ),
         );
-    let ms = std::env::var("PLANOR_ANIM_MS").unwrap_or_else(|_| "600".into());
+    let ms = std::env::var("PLANOR_ANIM_MS").unwrap_or_else(|_| "1500".into());
     assert!(
         cfg.contains(&format!("duration_ms = {ms}")),
         "example duration key missing"

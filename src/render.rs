@@ -3215,9 +3215,13 @@ impl RenderState {
                     if t < 1.
                         && !tile.pinned
                         && let Some(sp) = s.sprites.iter().find(|sp| sp.id == tile.id)
+                        && let draw =
+                            Self::sprite_draw(host, sp, (tile.id, tile.cookie), tile.rect, t)
+                        // A window that appears has nothing to show before its content exists, so it may wait. A
+                        // full-screen switch without a snapshot must not hide the window (it vanished for the whole
+                        // animation on some runs): it takes the normal path and simply switches.
+                        && (draw.is_some() || sp.effect.appears())
                     {
-                        let draw =
-                            Self::sprite_draw(host, sp, (tile.id, tile.cookie), tile.rect, t);
                         // The real window waits parked while the sprite plays; record it where it really is.
                         let waiting = parked_target_rect_for_monitor(
                             park,
