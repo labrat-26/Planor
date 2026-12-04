@@ -1598,3 +1598,54 @@ mod move_capture_tests {
         assert!(!move_swallows(false, WM_MOUSEWHEEL));
     }
 }
+
+#[cfg(test)]
+mod animation_fallback_live {
+    use super::*;
+    /// Puts the user's two animation settings back whatever happens in the test.
+    struct Restore(bool, bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            set_min_animate(self.0);
+            set_client_area_animation(self.1);
+        }
+    }
+    /// Live: really switches the system minimize/restore and client-area animations off, checks the backup file, then
+    /// restores them and checks they are exactly as before. Reads and writes the current user's settings only.
+    #[test]
+    #[ignore]
+    fn global_fallback_round_trip_restores_the_users_settings() {
+        assert!(
+            instance().is_empty(),
+            "this test must run without PLANOR_INSTANCE (the fallback refuses isolated daemons)"
+        );
+        let (min0, client0) = (min_animate(), os_animations_enabled());
+        let _guard = Restore(min0, client0);
+        let dir = std::env::temp_dir().join(format!("planor-anim-fallback-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let backup = dir.join("system-settings.json");
+        disable_native_animations_globally(&backup);
+        let saved = animation_backup_path(&backup);
+        assert!(saved.exists(), "the settings found must be saved first");
+        assert!(!min_animate(), "minimize/restore animation switched off");
+        assert!(
+            !os_animations_enabled(),
+            "client-area animation switched off"
+        );
+        // A second call (a crashed session) must keep the FIRST backup, not save the already-off values.
+        disable_native_animations_globally(&backup);
+        assert!(restore_native_animations(&backup), "a backup existed");
+        assert_eq!(min_animate(), min0, "minimize/restore setting restored");
+        assert_eq!(
+            os_animations_enabled(),
+            client0,
+            "client-area setting restored"
+        );
+        assert!(!saved.exists(), "the backup is removed once restored");
+        assert!(
+            !restore_native_animations(&backup),
+            "nothing left to restore the second time"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
