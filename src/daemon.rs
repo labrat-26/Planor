@@ -5291,7 +5291,7 @@ impl<B: WindowBackend> Engine<B> {
                             } else {
                                 planor::anim::Effect::Close
                             };
-                            if e != EVENT_OBJECT_HIDE && self.anim_wanted(effect, id) {
+                            if self.anim_wanted(effect, id) {
                                 self.anim.request(planor::anim::Request {
                                     id,
                                     effect,

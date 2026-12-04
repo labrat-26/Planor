@@ -13558,3 +13558,33 @@ fn anim_replacement_off_leaves_native_animations_alone() {
     assert!(g.transitions_disabled.is_empty());
     assert!(!g.global_animations_disabled);
 }
+
+#[test]
+fn anim_close_that_hides_before_it_is_destroyed_still_animates() {
+    // A real close hides the window a moment before it is destroyed; the daemon removes the tile on the hide, so the
+    // close animation has to be requested there (regression: live scn_animation::close saw no frames).
+    let mut h = anim_rig(anim_cfg());
+    open_window(&mut h, 102);
+    let before = scene_count(&h);
+    h.desktop
+        .0
+        .lock()
+        .unwrap()
+        .windows
+        .get_mut(&102)
+        .unwrap()
+        .visible = false;
+    h.engine.event(Event::Window(EVENT_OBJECT_HIDE, 102));
+    h.settle();
+    let sprites = sprites_since(&h, before);
+    assert_eq!(sprites.len(), 1, "{sprites:?}");
+    assert_eq!(sprites[0].effect, planor::anim::Effect::Close);
+    h.desktop.0.lock().unwrap().windows.remove(&102);
+    let before = scene_count(&h);
+    h.engine.event(Event::Window(EVENT_OBJECT_DESTROY, 102));
+    h.settle();
+    assert!(
+        sprites_since(&h, before).is_empty(),
+        "the destroy that follows the hide must not start a second animation"
+    );
+}
