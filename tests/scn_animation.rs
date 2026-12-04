@@ -22,11 +22,16 @@ fn animated_daemon(label: &str) -> Daemon {
         cfg.contains("native_replacement = false"),
         "example config key missing"
     );
-    fs::write(
-        &path,
-        cfg.replace("native_replacement = false", "native_replacement = true"),
-    )
-    .unwrap();
+    // 600 ms instead of 180: the capture loop reads whole frames on the CPU (~25 ms each), and the colour boxes only
+    // see a window above ~78% opacity. A slower run samples the same animation more densely; its shape is unchanged.
+    let cfg = cfg
+        .replace("native_replacement = false", "native_replacement = true")
+        .replace("duration_ms = 180", "duration_ms = 600");
+    assert!(
+        cfg.contains("duration_ms = 600"),
+        "example duration key missing"
+    );
+    fs::write(&path, cfg).unwrap();
     d
 }
 
