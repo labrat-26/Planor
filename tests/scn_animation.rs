@@ -379,3 +379,71 @@ fn animations_stay_inside_the_gpu_and_frame_budgets() {
     );
     d.stop();
 }
+
+/// Every sentinel in `ws` is either parked at park_x or sits where the daemon expects it (state --json).
+fn assert_placed_as_expected(d: &Daemon, ws: &[Sentinel], when: &str) {
+    let out = d.call_output(&["state", "--json"]);
+    assert!(out.status.success(), "{when}: planor state --json failed");
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("state json");
+    let tiles = v["tiles"].as_array().expect("tiles array");
+    let park_x = v["park_x"].as_i64().expect("park_x") as i32;
+    assert_eq!(
+        tiles.len(),
+        ws.len(),
+        "{when}: expected {} tiles in the state, observed {}",
+        ws.len(),
+        tiles.len()
+    );
+    for (i, w) in ws.iter().enumerate() {
+        let tile = tiles
+            .iter()
+            .find(|t| t["id"].as_i64() == Some(w.hwnd as i64))
+            .unwrap_or_else(|| panic!("{when}: sentinel {i} missing from the state tiles"));
+        let vis = w.visible();
+        if tile["parked"].as_bool().unwrap() {
+            assert!(
+                vis.left >= park_x - 2,
+                "{when}: parked sentinel {i} expected at x >= {park_x}, observed {}",
+                vis.left
+            );
+        } else {
+            let er = &tile["expected_rect"];
+            let want = (
+                er["x"].as_i64().unwrap() as i32,
+                er["y"].as_i64().unwrap() as i32,
+                er["w"].as_i64().unwrap() as i32,
+                er["h"].as_i64().unwrap() as i32,
+            );
+            let got = (
+                vis.left,
+                vis.top,
+                vis.right - vis.left,
+                vis.bottom - vis.top,
+            );
+            assert!(
+                (got.0 - want.0).abs() <= 2
+                    && (got.1 - want.1).abs() <= 2
+                    && (got.2 - want.2).abs() <= 2
+                    && (got.3 - want.3).abs() <= 2,
+                "{when}: sentinel {i} visible rect {got:?} != expected {want:?}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn opening_and_closing_many_windows_at_once_ends_with_every_window_placed() {
+    let (mut ws, mut d, cap) = two_settled("anim-bulk");
+    // Eight windows in a burst: only the first few animate, the rest snap; every one must end up placed.
+    for i in 2..10 {
+        ws.push(Sentinel::new(i, 0));
+    }
+    frames(&cap, 2000);
+    assert_placed_as_expected(&d, &ws, "after opening 8 windows at once");
+    // Close six of them in a burst.
+    ws.truncate(4);
+    frames(&cap, 2000);
+    assert_placed_as_expected(&d, &ws, "after closing 6 windows at once");
+    d.stop();
+}

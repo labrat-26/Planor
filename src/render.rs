@@ -1180,16 +1180,6 @@ struct ThumbState {
     /// The last (source, host-local destination) the thumbnail was set to (obs frame records).
     blit: Option<(Rect, Rect)>,
 }
-/// A window's last captured frame, kept as a reference to the GPU texture the capture wrote (no pixel copy, no
-/// readback). A window that closed or minimized is gone from the scene, and its sprite animates from this. While the
-/// window lives the capture keeps copying new frames into the same texture; afterwards the texture is frozen.
-struct Snap {
-    bitmap: ID2D1Bitmap1,
-    /// The visible frame inside the bitmap (a WGC capture may include the invisible resize border).
-    src: Rect,
-    /// When the window last fed this snapshot.
-    at: Instant,
-}
 struct Host {
     generation: u64,
     h: HWND,

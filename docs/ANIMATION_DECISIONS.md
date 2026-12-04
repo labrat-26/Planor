@@ -57,6 +57,34 @@ owner's rules; if still unsure, use Windows' default behaviour and record it her
 - F: full-system pass (unit, fast, smoke, perf budgets, 60 Hz and high-refresh).
 - G: rollout: flip default on only if the full live suite is green; update `planor.example.toml`, docs, release notes.
 
+## Built and verified (this branch)
+
+| Piece | Where | Evidence |
+|---|---|---|
+| Pure model: timelines, origin, portrait turn, bulk cap, memory cap, stall rule | `src/anim.rs`, `tests/anim.rs` | 28 unit tests |
+| Daemon requests: open, close (also on hide), minimize, restore, fullscreen enter/exit | `src/daemon.rs` | 12 sim tests (`anim_*`) |
+| GPU sprites: snapshot is the capture's D3D texture, Direct2D scales, moves and fades it | `src/render.rs` (`sprite_draw`) | live `scn_animation` (6 tests) |
+| Native suppression: per window, then the global per-user fallback, once per session | `src/daemon.rs`, `src/win32.rs` | sim tests; global path not exercised live (test daemons skip it) |
+| Budgets: `gpu.draw` p99 0.44 to 0.53 ms against 8.3 ms; 0 dropped frames in about 46 animated frames at 180 ms | `animations_stay_inside_the_gpu_and_frame_budgets` | live, 3 of 3 at 180 ms, 60 Hz |
+
+Decisions made while building:
+
+- **Placeholder wins over the sprite.** A new window that the existing cover (dark card, spinner after 120 ms) is
+  hiding is drawn by the cover, not by an Open sprite; the cover already is the placeholder the owner asked for.
+- **A close is requested on the hide, not only the destroy.** Real windows hide a moment before they are destroyed and
+  the tile leaves on the hide (found by the first live run).
+- **A sprite window waits parked at its true position and lands with a synchronous move** when the sprite ends. The
+  asynchronous landing used for scrolls left a just-restored window parked (found by the live minimize/restore test).
+- **Rollout default stays off** (`native_replacement = false`): see "Not verified" below.
+
+## Not verified
+
+- Only one 60 Hz screen was available: no high-refresh run, no portrait rotation live, no multi-monitor live.
+- The display-topology tests (`scn_display`) were skipped on purpose (they change the owner's screen setup).
+- The live capture tests run at 600 ms (the CPU capture loop is too slow for 180 ms); only the budget test runs at 180 ms.
+- Chrome, Edge, Firefox and Electron: whether DWM accepts the per-window switch for them is not measured.
+- The global HKCU fallback is never exercised live (test daemons must not touch the user's settings).
+
 ## Open items
 
 - How often the per-window DWM path fails for Chrome/Electron (measure in Phase C).
