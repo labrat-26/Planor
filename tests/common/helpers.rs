@@ -549,7 +549,84 @@ struct Pixels {
     border: Option<i32>,
     sentinel: bool,
 }
+/// The primary monitor as Windows reports it: its desktop rectangle (physical pixels, so call `aware()` first) and
+/// its current refresh rate in Hz (0 when unknown). Tests use this instead of assuming which output is which.
+fn primary_monitor() -> (RECT, u32) {
+    unsafe {
+        let h = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut mi: MONITORINFOEXW = std::mem::zeroed();
+        mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        GetMonitorInfoW(h, &mut mi as *mut MONITORINFOEXW as *mut MONITORINFO);
+        let mut dm: DEVMODEW = std::mem::zeroed();
+        dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+        let hz = if EnumDisplaySettingsW(mi.szDevice.as_ptr(), ENUM_CURRENT_SETTINGS, &mut dm) != 0
+        {
+            dm.dmDisplayFrequency
+        } else {
+            0
+        };
+        (mi.monitorInfo.rcMonitor, hz)
+    }
+}
+/// The primary monitor's work area (above the taskbar), in desktop pixels.
+fn primary_work() -> RECT {
+    unsafe {
+        let h = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        GetMonitorInfoW(h, &mut mi);
+        mi.rcWork
+    }
+}
+/// Put the cursor in the middle of the primary monitor: a new window opens on the monitor under the cursor.
+fn cursor_to_primary() {
+    let (r, _) = primary_monitor();
+    unsafe { SetCursorPos((r.left + r.right) / 2, (r.top + r.bottom) / 2) };
+}
 impl Capture {
+    /// Duplicate whichever DXGI output is the primary monitor, found by matching its desktop rectangle. Fails with a
+    /// clear message when the primary monitor is not attached to the default adapter.
+    fn open_primary_auto() -> windows::core::Result<Self> {
+        let (mon, _) = primary_monitor();
+        let found = unsafe {
+            let mut dev = None;
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                F::HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut dev),
+                None,
+                None,
+            )?;
+            let dx: IDXGIDevice = dev.unwrap().cast()?;
+            let adapter = dx.GetAdapter()?;
+            let mut hit = None;
+            let mut i = 0;
+            while let Ok(out) = adapter.EnumOutputs(i) {
+                let r = out.GetDesc()?.DesktopCoordinates;
+                if (r.left, r.top, r.right, r.bottom) == (mon.left, mon.top, mon.right, mon.bottom)
+                {
+                    hit = Some(i);
+                    break;
+                }
+                i += 1;
+            }
+            hit
+        };
+        let Some(index) = found else {
+            return Err(windows::core::Error::new(
+                F::E_FAIL,
+                "the primary monitor is not an output of the default DXGI adapter",
+            ));
+        };
+        let mut cap = Self::open(index)?;
+        // `open` treats every output but 0 as secondary (it then scans the whole frame); the primary one is not.
+        cap.secondary = false;
+        Ok(cap)
+    }
     fn open(index: u32) -> windows::core::Result<Self> {
         unsafe {
             let mut dev = None;
@@ -864,6 +941,11 @@ impl Capture {
     /// Grab one desktop-duplication frame and return (LastPresentTime, output width, output height,
     /// bounding box of each sentinel colour). Pure pixel math; no images are produced.
     fn boxes(&self) -> windows::core::Result<(i64, i32, i32, [BBox; 3])> {
+        self.boxes_above(i32::MAX)
+    }
+    /// Like `boxes`, but ignores every pixel row at or below `max_y` (output pixels): the taskbar shows each window's
+    /// icon in the same colour family, which widens a window's box.
+    fn boxes_above(&self, max_y: i32) -> windows::core::Result<(i64, i32, i32, [BBox; 3])> {
         unsafe {
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut res = None;
@@ -884,7 +966,7 @@ impl Capture {
                 self.ctx
                     .Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
                 let mut out: [BBox; 3] = [None; 3];
-                for y in 0..desc.Height as i32 {
+                for y in 0..(desc.Height as i32).min(max_y) {
                     let row = std::slice::from_raw_parts(
                         (mapped.pData as *const u8)
                             .add(y as usize * mapped.RowPitch as usize)

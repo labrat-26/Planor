@@ -37,28 +37,31 @@ fn animated_daemon(label: &str) -> Daemon {
 
 /// Sample the primary output for `ms` and return every frame's boxes.
 fn frames(cap: &Capture, ms: u64) -> Vec<Boxes> {
+    // Only the part of the output above the taskbar: its icons would otherwise widen every window's box.
+    let work_bottom = primary_work().bottom - primary_monitor().0.top;
     let until = Instant::now() + Duration::from_millis(ms);
     let mut out = Vec::new();
     while Instant::now() < until {
-        if let Ok((_t, _w, _h, boxes)) = cap.boxes() {
+        if let Ok((_t, _w, _h, boxes)) = cap.boxes_above(work_bottom) {
             out.push(boxes);
         }
     }
     out
 }
 
-fn primary_rect() -> (i32, i32, i32, i32) {
-    let r = unsafe {
-        let mut r = RECT::default();
-        GetWindowRect(GetDesktopWindow(), &mut r);
-        r
-    };
-    (r.left, r.top, r.right, r.bottom)
-}
-
 /// Two settled windows; returns them with the daemon and a capture of the primary output.
 fn two_settled(label: &str) -> (Vec<Sentinel>, Daemon, Capture) {
     aware();
+    // Whatever screens are left, the test finds the primary one itself and keeps the cursor on it.
+    cursor_to_primary();
+    let (mon, hz) = primary_monitor();
+    eprintln!(
+        "primary monitor {}x{} at ({}, {}), {hz} Hz",
+        mon.right - mon.left,
+        mon.bottom - mon.top,
+        mon.left,
+        mon.top
+    );
     let ws: Vec<Sentinel> = (0..2).map(|i| Sentinel::new(i, 0)).collect();
     let mut d = animated_daemon(label);
     d.start();
@@ -67,7 +70,7 @@ fn two_settled(label: &str) -> (Vec<Sentinel>, Daemon, Capture) {
         "animation daemon did not settle within 2.5 s"
     );
     thread::sleep(Duration::from_millis(300));
-    let cap = Capture::open(0).expect("DXGI primary output duplication");
+    let cap = Capture::open_primary_auto().expect("DXGI duplication of the primary monitor");
     (ws, d, cap)
 }
 
@@ -82,6 +85,11 @@ fn open_grows_a_snapshot_into_the_slot() {
     });
     let seen = frames(&cap, 800);
     ws.push(maker.join().unwrap());
+    if std::env::var_os("PLANOR_ANIM_DEBUG").is_some() {
+        for (i, f) in seen.iter().enumerate() {
+            eprintln!("frame {i}: s0={:?} s1={:?} s2={:?}", f[0], f[1], f[2]);
+        }
+    }
     let last = seen.last().expect("no frames captured");
     let final_w = bw(last[2]);
     assert!(
