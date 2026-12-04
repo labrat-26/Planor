@@ -57,6 +57,11 @@
       "live": []
     },
     {
+      "pattern": "^(src/anim\\.rs|tests/anim\\.rs|tests/scn_animation\\.rs)$",
+      "unit": ["--bin planor (sim_tests)", "--bin planor (other)", "--test core"],
+      "live": ["scn_animation"]
+    },
+    {
       "pattern": "^tests/scn_video\\.rs$",
       "unit": [],
       "live": ["scn_video"]

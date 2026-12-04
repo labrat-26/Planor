@@ -941,11 +941,22 @@ impl Capture {
     /// Grab one desktop-duplication frame and return (LastPresentTime, output width, output height,
     /// bounding box of each sentinel colour). Pure pixel math; no images are produced.
     fn boxes(&self) -> windows::core::Result<(i64, i32, i32, [BBox; 3])> {
-        self.boxes_above(i32::MAX)
+        self.boxes_sampled(i32::MAX, 1)
+    }
+    fn boxes_above(&self, max_y: i32) -> windows::core::Result<(i64, i32, i32, [BBox; 3])> {
+        self.boxes_sampled(max_y, 1)
     }
     /// Like `boxes`, but ignores every pixel row at or below `max_y` (output pixels): the taskbar shows each window's
     /// icon in the same colour family, which widens a window's box.
-    fn boxes_above(&self, max_y: i32) -> windows::core::Result<(i64, i32, i32, [BBox; 3])> {
+    /// `step` > 1 looks at every step-th pixel in both directions (boxes are then accurate to `step` px): the scan is
+    /// the slow part of a capture loop, and a debug-profile test binary otherwise sees only a few frames of a 180 ms
+    /// animation.
+    fn boxes_sampled(
+        &self,
+        max_y: i32,
+        step: usize,
+    ) -> windows::core::Result<(i64, i32, i32, [BBox; 3])> {
+        let step = step.max(1);
         unsafe {
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut res = None;
@@ -966,14 +977,14 @@ impl Capture {
                 self.ctx
                     .Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
                 let mut out: [BBox; 3] = [None; 3];
-                for y in 0..(desc.Height as i32).min(max_y) {
+                for y in (0..(desc.Height as i32).min(max_y)).step_by(step) {
                     let row = std::slice::from_raw_parts(
                         (mapped.pData as *const u8)
                             .add(y as usize * mapped.RowPitch as usize)
                             .cast::<u32>(),
                         desc.Width as usize,
                     );
-                    for (x, px) in row.iter().enumerate() {
+                    for (x, px) in row.iter().enumerate().step_by(step) {
                         let c = px & 0xffffff;
                         // Match the sentinel colour or a darkened shade of it (the focused neighbour's shadow); never
                         // brighter or hue-shifted, so taskbar/app pixels cannot widen the box.

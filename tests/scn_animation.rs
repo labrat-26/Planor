@@ -42,7 +42,7 @@ fn frames(cap: &Capture, ms: u64) -> Vec<Boxes> {
     let until = Instant::now() + Duration::from_millis(ms);
     let mut out = Vec::new();
     while Instant::now() < until {
-        if let Ok((_t, _w, _h, boxes)) = cap.boxes_above(work_bottom) {
+        if let Ok((_t, _w, _h, boxes)) = cap.boxes_sampled(work_bottom, 8) {
             out.push(boxes);
         }
     }
