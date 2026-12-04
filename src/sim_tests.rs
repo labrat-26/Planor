@@ -13588,3 +13588,73 @@ fn anim_close_that_hides_before_it_is_destroyed_still_animates() {
         "the destroy that follows the hide must not start a second animation"
     );
 }
+
+#[test]
+fn anim_fullscreen_enter_and_exit_send_sprites_between_the_tile_and_the_screen() {
+    let mut h = SimHarness::with_setup(three_monitor_rig(), anim_cfg(), three_per_monitor);
+    to_start(&mut h, "MON0");
+    focus(&mut h, 102);
+    h.settle();
+    let bounds = h.engine.displays.iter().find(|m| m.0 == "MON0").unwrap().2;
+    let tile = last_tile_rect(&h, 102);
+    let before = scene_count(&h);
+    {
+        let mut g = h.desktop.0.lock().unwrap();
+        let w = g.windows.get_mut(&102).unwrap();
+        w.rect = bounds;
+        w.caption = false;
+    }
+    h.engine
+        .event(Event::Window(EVENT_OBJECT_LOCATIONCHANGE, 102));
+    h.settle();
+    let enter = sprites_since(&h, before);
+    assert_eq!(enter.len(), 1, "{enter:?}");
+    assert_eq!(enter[0].effect, planor::anim::Effect::FullscreenEnter);
+    assert_eq!(enter[0].from, tile, "grows from the tile");
+    assert_eq!(enter[0].to, bounds, "to the whole monitor");
+
+    let before = scene_count(&h);
+    {
+        let mut g = h.desktop.0.lock().unwrap();
+        let w = g.windows.get_mut(&102).unwrap();
+        w.caption = true;
+        w.rect = Rect {
+            w: tile.w,
+            ..bounds
+        };
+    }
+    h.engine
+        .event(Event::Window(EVENT_OBJECT_LOCATIONCHANGE, 102));
+    h.settle();
+    let exit = sprites_since(&h, before);
+    assert_eq!(exit.len(), 1, "{exit:?}");
+    assert_eq!(exit[0].effect, planor::anim::Effect::FullscreenExit);
+    assert_eq!(exit[0].from, bounds);
+}
+
+#[test]
+fn anim_fullscreen_stays_instant_when_the_replacement_is_off() {
+    let mut cfg = anim_cfg();
+    cfg["animation"]["fullscreen"] = toml::Value::Boolean(false);
+    let mut h = SimHarness::with_setup(three_monitor_rig(), cfg, three_per_monitor);
+    to_start(&mut h, "MON0");
+    focus(&mut h, 102);
+    h.settle();
+    let bounds = h.engine.displays.iter().find(|m| m.0 == "MON0").unwrap().2;
+    let before = scene_count(&h);
+    {
+        let mut g = h.desktop.0.lock().unwrap();
+        let w = g.windows.get_mut(&102).unwrap();
+        w.rect = bounds;
+        w.caption = false;
+    }
+    h.engine
+        .event(Event::Window(EVENT_OBJECT_LOCATIONCHANGE, 102));
+    h.settle();
+    assert!(sprites_since(&h, before).is_empty());
+    let g = h.desktop.0.lock().unwrap();
+    assert!(
+        g.scenes[before..].iter().all(|s| s.duration == 0),
+        "the switch to full screen is placed at once"
+    );
+}

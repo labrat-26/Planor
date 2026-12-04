@@ -5077,8 +5077,24 @@ impl<B: WindowBackend> Engine<B> {
                 }
             }
             // The app resizes itself to full screen at the same moment; animating the strip as well
-            // made the two fight and the transition lag.
-            self.instant = true;
+            // made the two fight and the transition lag. With the replacement on, Planor animates a snapshot of
+            // the window instead and the real window waits until it ends (nothing to fight over).
+            let effect = if full {
+                planor::anim::Effect::FullscreenEnter
+            } else {
+                planor::anim::Effect::FullscreenExit
+            };
+            if self.anim_wanted(effect, id) {
+                self.suppress_native_animation(id);
+                self.anim.request(planor::anim::Request {
+                    id,
+                    effect,
+                    origin: None,
+                });
+                self.action = "fullscreen";
+            } else {
+                self.instant = true;
+            }
             self.reveal();
             return;
         }
