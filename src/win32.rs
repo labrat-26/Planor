@@ -1176,11 +1176,13 @@ pub(crate) fn physical_park_rect(logical: Rect, bounds: &[Rect]) -> Option<Rect>
         .min_by_key(|m| crate::render::rect_dist_sq(logical, **m))
         .copied()?;
     let (w, h) = (logical.w, logical.h);
+    // Bottom and top first: a Chromium window parked on the right edge intermittently stopped painting (Edge, about 1
+    // run in 6 to 10) and painted again once moved to the bottom edge (see `a_parked_window_prefers_a_horizontal_edge`).
     let candidates = [
-        (mon.x + mon.w - 1, mon.y),
-        (mon.x + 1 - w, mon.y),
         (mon.x, mon.y + mon.h - 1),
         (mon.x, mon.y + 1 - h),
+        (mon.x + mon.w - 1, mon.y),
+        (mon.x + 1 - w, mon.y),
     ];
     let touches = |c: Rect, m: &Rect| {
         c.x < m.x + m.w && c.x + c.w > m.x && c.y < m.y + m.h && c.y + c.h > m.y
@@ -1783,6 +1785,25 @@ mod park_tests {
             r(0, -100, 100, 100),
         ];
         assert!(physical_park_rect(r(10, 10, 50, 50), &m).is_none());
+    }
+    #[test]
+    fn a_parked_window_prefers_a_horizontal_edge() {
+        // The owner's rig: primary 1920x1200 at 0,0 with a monitor above it and a portrait one on its left, so the
+        // primary's right and bottom edges are free. Live (scn_video::edge_keeps_painting_while_parked) Edge stopped
+        // painting at the right edge in about 1 run in 6 to 10 (also with a 4 px strip), and painted again at once when
+        // moved to the bottom edge. Park on the bottom or top edge first.
+        let m = vec![
+            r(0, 0, 1920, 1200),
+            r(0, -1440, 2560, 1440),
+            r(-1440, -1859, 1440, 2560),
+        ];
+        let p = physical_park_rect(r(3584, 1712, 957, 1140), &m).expect("a free edge exists");
+        assert_eq!(
+            (p.x, p.y),
+            (0, 1200 - 1),
+            "the bottom edge of its own monitor, not the right edge: {p:?}"
+        );
+        assert!(!touch(p, &m[1]) && !touch(p, &m[2]));
     }
     #[test]
     fn the_park_threshold_matches_the_daemon_park_column() {

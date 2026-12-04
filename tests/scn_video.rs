@@ -1796,6 +1796,63 @@ fn tiles_summary(st: &serde_json::Value) -> String {
         .unwrap_or_default()
         + &format!(" park_x={}", st["park_x"])
 }
+/// Titles of the visible, unowned, resizable `class` windows whose process runs `exe` (what the test's rule tiles).
+fn tileable_windows_of_exe(class: &str, exe: &std::path::Path) -> Vec<String> {
+    struct Q {
+        class: String,
+        exe: String,
+        out: Vec<String>,
+    }
+    unsafe extern "system" fn cb(h: HWND, l: isize) -> i32 {
+        unsafe {
+            let q = &mut *(l as *mut Q);
+            let mut c = [0u16; 64];
+            let n = GetClassNameW(h, c.as_mut_ptr(), 64).max(0) as usize;
+            if IsWindowVisible(h) == 0
+                || !GetWindow(h, GW_OWNER).is_null()
+                || GetWindowLongW(h, GWL_STYLE) as u32 & WS_THICKFRAME == 0
+                || String::from_utf16_lossy(&c[..n]) != q.class
+            {
+                return 1;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(h, &mut pid);
+            let p = windows_sys::Win32::System::Threading::OpenProcess(
+                windows_sys::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                pid,
+            );
+            if p.is_null() {
+                return 1;
+            }
+            let mut path = [0u16; 1024];
+            let mut len = 1024u32;
+            let ok = windows_sys::Win32::System::Threading::QueryFullProcessImageNameW(
+                p,
+                0,
+                path.as_mut_ptr(),
+                &mut len,
+            );
+            windows_sys::Win32::Foundation::CloseHandle(p);
+            if ok != 0
+                && String::from_utf16_lossy(&path[..len as usize]).eq_ignore_ascii_case(&q.exe)
+            {
+                let mut t = [0u16; 128];
+                let k = GetWindowTextW(h, t.as_mut_ptr(), 128).max(0) as usize;
+                q.out.push(String::from_utf16_lossy(&t[..k]));
+            }
+            1
+        }
+    }
+    let mut q = Q {
+        class: class.to_string(),
+        exe: exe.display().to_string(),
+        out: vec![],
+    };
+    unsafe { EnumWindows(Some(cb), &mut q as *mut Q as isize) };
+    q.out
+}
+
 /// (video freeze notes 204600005, 204633654, 204754397, 214937314, 215143595) A real Chrome / Edge window that
 /// Planor scrolls out of view must keep painting while it is parked, so its stand-in is live and it reappears
 /// without a frozen or black frame. Chromium stops painting a window whose rectangle touches no monitor, and also
@@ -1812,6 +1869,14 @@ fn browser_keeps_painting_while_parked(name: &str) {
         others.is_empty(),
         "{name}: another planor.exe is running (pids {others:?}); it tiles the test's browser too, so stop it first \
          (verify.ps1 does this for the exclusive set)"
+    );
+    // The tile rule matches the browser's exe, so any browser window the user already has open would be tiled into
+    // the test's strip too (a leftover `firefox -private-window` did exactly that). The test never closes the user's
+    // windows: it refuses to run beside them.
+    let foreign = tileable_windows_of_exe(Browser::class(name), &exe);
+    assert!(
+        foreign.is_empty(),
+        "{name}: close the open {name} windows first (titles {foreign:?}); the test's tile rule would tile them too"
     );
     let exe_name = exe.file_name().unwrap().to_string_lossy().to_string();
     let mut d = Daemon::new(&format!("browser-park-{name}"));
