@@ -2975,12 +2975,15 @@ impl RenderState {
             let origin = (host.b.x, host.b.y);
             let surface = host.surface.as_ref()?;
             let source = host.pictures.get_mut(&key)?;
-            if sp.effect.appears()
-                || matches!(
-                    sp.effect,
-                    planor::anim::Effect::FullscreenEnter | planor::anim::Effect::FullscreenExit
-                )
-            {
+            let fullscreen = matches!(
+                sp.effect,
+                planor::anim::Effect::FullscreenEnter | planor::anim::Effect::FullscreenExit
+            );
+            // A window that appears keeps feeding its picture while it waits parked (its content arrives then). A
+            // full-screen switch freezes the picture taken before the switch: the window resizes itself at that
+            // moment, and the frames captured mid-resize are blank (the sprite flashed empty on about a third of
+            // live runs).
+            if sp.effect.appears() {
                 let live = if source.bitmap.is_some() {
                     source.update_live(surface).map(|_| ())
                 } else {
@@ -3001,7 +3004,17 @@ impl RenderState {
                 window_rect,
                 win32::insets(sp.id).unwrap_or((0, 0)),
             );
-            let (src, _) = proxy_blit_rects(visible, visible, size, insets, origin)?;
+            // A full-screen switch scales the whole picture (its size is the old state, not `visible`).
+            let src = if fullscreen {
+                Rect {
+                    x: insets.0,
+                    y: insets.1,
+                    w: (size.0 - 2 * insets.0).max(1),
+                    h: (size.1 - insets.1).max(1),
+                }
+            } else {
+                proxy_blit_rects(visible, visible, size, insets, origin)?.0
+            };
             let frame = planor::anim::sample(sp.effect, sp.from, sp.to, t);
             Some(SpriteDraw {
                 dst: planor::anim::RectF {
