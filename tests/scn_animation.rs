@@ -33,9 +33,16 @@ fn animated_daemon(label: &str) -> Daemon {
                 "native_replacement = true"
             },
         )
-        .replace("duration_ms = 180", "duration_ms = 600");
+        .replace(
+            "duration_ms = 180",
+            &format!(
+                "duration_ms = {}",
+                std::env::var("PLANOR_ANIM_MS").unwrap_or_else(|_| "600".into())
+            ),
+        );
+    let ms = std::env::var("PLANOR_ANIM_MS").unwrap_or_else(|_| "600".into());
     assert!(
-        cfg.contains("duration_ms = 600"),
+        cfg.contains(&format!("duration_ms = {ms}")),
         "example duration key missing"
     );
     fs::write(&path, cfg).unwrap();
