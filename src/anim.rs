@@ -119,7 +119,8 @@ pub fn sample(effect: Effect, from: Rect, to: Rect, p: f64) -> Frame {
     let opacity = match effect {
         Effect::Open | Effect::Restore => (p / FADE_SHARE).clamp(0., 1.),
         Effect::Close | Effect::Minimize => ((1. - p) / FADE_SHARE).clamp(0., 1.),
-        Effect::FullscreenEnter | Effect::FullscreenExit => 1. - p,
+        // The same content getting bigger or smaller: never faded, or the screen blanks mid-switch.
+        Effect::FullscreenEnter | Effect::FullscreenExit => 1.,
     };
     Frame { rect, opacity }
 }

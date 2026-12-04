@@ -2429,6 +2429,42 @@ impl RenderState {
         changed
     }
 
+    /// While the replacement is on, pull the first captured frame into every capture source that has none yet, so a
+    /// snapshot is ready before an animation needs it. Scene draws alone are not enough: a window that does not
+    /// change triggers no scene, and its source (created on a worker thread) would never get a frame, so a
+    /// full-screen switch found nothing to animate. Within the snapshot memory budget; a window that is not
+    /// repainting gets one nudge per call from `Source::update`.
+    fn warm_snapshots(&mut self) {
+        if !WARM_SNAPSHOTS.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        for host in self.hosts.values_mut() {
+            let Some(surface) = host.surface.as_ref() else {
+                continue;
+            };
+            let mut warm_bytes: u64 = host
+                .pictures
+                .values()
+                .filter_map(|src| src.bitmap.as_ref())
+                .map(|b| {
+                    let p = unsafe { b.GetPixelSize() };
+                    planor::anim::snapshot_bytes(p.width as i32, p.height as i32)
+                })
+                .sum();
+            for source in host.pictures.values_mut() {
+                if warm_bytes >= planor::anim::SNAPSHOT_CAP_BYTES {
+                    break;
+                }
+                if source.bitmap.is_none() && source.update(surface, 0).is_ok() {
+                    if let Some(b) = source.bitmap.as_ref() {
+                        let p = unsafe { b.GetPixelSize() };
+                        warm_bytes += planor::anim::snapshot_bytes(p.width as i32, p.height as i32);
+                    }
+                }
+            }
+        }
+    }
+
     fn needs_surface_recovery(&self) -> bool {
         self.hosts.values().any(|h| h.surface.is_none())
     }
@@ -2711,6 +2747,7 @@ impl RenderState {
                     }
                 }
             }
+            self.warm_snapshots();
         }
     }
 

@@ -516,3 +516,15 @@ fn portrait_open_runs_along_the_vertical_axis() {
     assert_eq!(s[0].from.w, slot.w, "full width across a vertical strip");
     assert!(s[0].from.h < slot.h);
 }
+
+#[test]
+fn a_fullscreen_switch_never_fades_the_window_out() {
+    // The window is the same content getting bigger or smaller: fading it would blank the screen mid-switch.
+    let (tile, full) = (r(0, 0, 900, 1000), r(0, 0, 1920, 1080));
+    for e in [Effect::FullscreenEnter, Effect::FullscreenExit] {
+        for i in 0..=10 {
+            let p = i as f64 / 10.;
+            assert_eq!(sample(e, tile, full, p).opacity, 1., "{e:?} at {p}");
+        }
+    }
+}
