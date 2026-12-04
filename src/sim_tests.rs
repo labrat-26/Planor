@@ -13497,7 +13497,7 @@ fn anim_minimize_then_restore_send_their_own_effects() {
 }
 
 #[test]
-fn anim_is_off_by_default_and_without_the_replacement_switch() {
+fn anim_is_off_without_any_of_its_switches() {
     for mutate in [0, 1, 2] {
         let mut cfg = anim_cfg();
         match mutate {
@@ -13713,4 +13713,17 @@ fn anim_follows_windows_reduced_motion_unless_told_not_to() {
             "follow_reduced_motion = {follow} with Windows animations off"
         );
     }
+}
+
+#[test]
+fn anim_replacement_is_on_by_default_and_a_config_without_the_key_still_has_it_on() {
+    let cfg: toml::Value = toml::from_str(crate::EXAMPLE).unwrap();
+    assert_eq!(cfg["animation"]["native_replacement"].as_bool(), Some(true));
+    // The real load path: a user file is merged over the example defaults, so an older file without the key
+    // gets the new default.
+    let merged = crate::parse("[animation]\nenabled = true\n").unwrap();
+    assert!(
+        crate::daemon::HotCfg::from_toml(&merged).anim_native_replacement,
+        "an older planor.toml without the key gets the replacement"
+    );
 }

@@ -251,7 +251,7 @@ impl HotCfg {
             anim_resize: animation["resize"].as_bool() == Some(true),
             anim_drag_reflow: animation["drag_reflow"].as_bool() == Some(true),
             anim_stack_switch: animation["stack_switch"].as_bool() == Some(true),
-            anim_native_replacement: animation["native_replacement"].as_bool() == Some(true),
+            anim_native_replacement: animation["native_replacement"].as_bool() != Some(false),
             anim_minimize: animation["minimize"].as_bool() != Some(false),
             anim_fullscreen: animation["fullscreen"].as_bool() != Some(false),
             anim_follow_reduced_motion: animation["follow_reduced_motion"].as_bool() != Some(false),

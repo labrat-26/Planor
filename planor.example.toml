@@ -47,8 +47,9 @@ stack_switch = true
 # Cover newly opened or cross-monitor windows on-screen behind a dark card (with a spinner if >120 ms) while they resize.
 placeholder = true
 # Replace the native Windows window animations (open, close, minimize, full screen) with ones Planor draws on the GPU.
-# Off until you opt in; the per-effect switches below only apply while "enabled" is on.
-native_replacement = false
+# On by default now that the full live suite passes; set to false to keep Windows' own animations.
+# The per-effect switches below only apply while "enabled" is on.
+native_replacement = true
 # Minimize and restore (taskbar button, peek click, Alt+Tab).
 minimize = true
 # A tile growing to full screen and back.

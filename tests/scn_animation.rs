@@ -19,14 +19,14 @@ fn animated_daemon(label: &str) -> Daemon {
     let path = d.dir.join("planor/planor.toml");
     let cfg = fs::read_to_string(&path).unwrap();
     assert!(
-        cfg.contains("native_replacement = false"),
+        cfg.contains("native_replacement = true"),
         "example config key missing"
     );
     // 1500 ms instead of 180: the capture loop reads whole frames on the CPU (~25 ms each), and the colour boxes only
     // see a window above ~78% opacity. A slower run samples the same animation more densely; its shape is unchanged.
     let cfg = cfg
         .replace(
-            "native_replacement = false",
+            "native_replacement = true",
             if std::env::var_os("PLANOR_ANIM_BASELINE").is_some() {
                 "native_replacement = false"
             } else {
