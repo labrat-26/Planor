@@ -793,7 +793,7 @@ impl<B: WindowBackend> Engine<B> {
         }
         self.active = name.clone();
         self.action = "open_close";
-        self.suppress_native_animation(id);
+        self.suppress_native_animation(planor::anim::Effect::Open, id);
         if self.anim_wanted(planor::anim::Effect::Open, id) {
             let origin = self.anim_origin(&name);
             self.anim.request(planor::anim::Request {
@@ -843,8 +843,10 @@ impl<B: WindowBackend> Engine<B> {
     /// minimize and restore of this window); a window that refuses (elevated, another user) and every new window's
     /// open (the native open has already started when the show event arrives, so no per-window switch can stop it)
     /// use the global per-user setting, backed up and restored with the other system settings. Once per session.
-    fn suppress_native_animation(&mut self, id: isize) {
-        if !self.hot.anim_native_replacement || !self.hot.anim_enabled {
+    fn suppress_native_animation(&mut self, effect: planor::anim::Effect, id: isize) {
+        // The same switches as the sprite: a program on the opt-out list, Windows' reduced-motion setting and the
+        // per-effect switch all leave the native animation alone (otherwise the window would have none at all).
+        if !self.anim_wanted(effect, id) {
             return;
         }
         let per_window = self.backend.set_transitions_disabled(id, true);
@@ -5085,7 +5087,7 @@ impl<B: WindowBackend> Engine<B> {
                 planor::anim::Effect::FullscreenExit
             };
             if self.anim_wanted(effect, id) {
-                self.suppress_native_animation(id);
+                self.suppress_native_animation(effect, id);
                 self.anim.request(planor::anim::Request {
                     id,
                     effect,

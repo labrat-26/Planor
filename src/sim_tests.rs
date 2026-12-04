@@ -13658,3 +13658,59 @@ fn anim_fullscreen_stays_instant_when_the_replacement_is_off() {
         "the switch to full screen is placed at once"
     );
 }
+
+#[test]
+fn anim_exclude_apps_keeps_that_programs_native_animation() {
+    let mut cfg = anim_cfg();
+    cfg["animation"]["exclude_apps"] = toml::Value::String("Slack.exe, code.exe".into());
+    let mut h = anim_rig(cfg);
+    let before = scene_count(&h);
+    let w = anim_new_window(&mut h, 102);
+    h.desktop
+        .0
+        .lock()
+        .unwrap()
+        .windows
+        .get_mut(&102)
+        .unwrap()
+        .process = "C:\\Apps\\CODE.EXE".into();
+    h.engine.event(Event::Window(EVENT_OBJECT_SHOW, w));
+    h.settle();
+    assert!(
+        sprites_since(&h, before).is_empty(),
+        "an excluded program gets no Planor animation"
+    );
+    assert!(
+        !h.desktop
+            .0
+            .lock()
+            .unwrap()
+            .transitions_disabled
+            .contains(&102),
+        "and keeps its own native animation"
+    );
+    let before = scene_count(&h);
+    open_window(&mut h, 103);
+    assert_eq!(
+        sprites_since(&h, before).len(),
+        1,
+        "other programs still animate"
+    );
+}
+
+#[test]
+fn anim_follows_windows_reduced_motion_unless_told_not_to() {
+    for (follow, expect) in [(true, 0), (false, 1)] {
+        let mut cfg = anim_cfg();
+        cfg["animation"]["follow_reduced_motion"] = toml::Value::Boolean(follow);
+        let mut h = anim_rig(cfg);
+        h.desktop.0.lock().unwrap().os_animations = false;
+        let before = scene_count(&h);
+        open_window(&mut h, 102);
+        assert_eq!(
+            sprites_since(&h, before).len(),
+            expect,
+            "follow_reduced_motion = {follow} with Windows animations off"
+        );
+    }
+}
