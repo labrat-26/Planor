@@ -13786,3 +13786,137 @@ fn anim_pause_puts_the_users_animation_settings_back_and_a_resume_reapplies_the_
         "after a resume the next open switches the native animation off again"
     );
 }
+
+// ---- the animations as the owner specified them: geometry in the real daemon ----
+
+fn mon_bounds(h: &SimHarness, name: &str) -> Rect {
+    h.engine.displays.iter().find(|m| m.0 == name).unwrap().2
+}
+
+#[test]
+fn anim_landscape_open_slides_in_from_above_the_monitor_at_full_size() {
+    let mut h = anim_rig(anim_cfg());
+    let before = scene_count(&h);
+    open_window(&mut h, 102);
+    let sp = sprites_since(&h, before)[0];
+    let b = mon_bounds(&h, "MON0");
+    assert_eq!(
+        (sp.from.x, sp.from.w, sp.from.h),
+        (sp.to.x, sp.to.w, sp.to.h),
+        "same size and column"
+    );
+    assert_eq!(
+        sp.from.y + sp.from.h,
+        b.y,
+        "just above the monitor: {:?}",
+        sp.from
+    );
+}
+
+#[test]
+fn anim_portrait_open_slides_across_from_the_side_without_a_monitor() {
+    let mut h = SimHarness::with_setup(three_monitor_rig(), anim_cfg(), three_per_monitor);
+    to_start(&mut h, "MON2");
+    let before = scene_count(&h);
+    // MON2 (portrait, x -1440..0) has MON0 on its right, so windows come in from its left edge.
+    h.desktop.0.lock().unwrap().cursor = (-700, 600);
+    let w = anim_new_window(&mut h, 150);
+    h.engine.event(Event::Window(EVENT_OBJECT_SHOW, w));
+    h.settle();
+    let sp = sprites_since(&h, before)
+        .into_iter()
+        .find(|s| s.id == 150)
+        .expect("a sprite for the new window");
+    let b = mon_bounds(&h, "MON2");
+    assert_eq!(sp.from.y, sp.to.y, "never top to bottom");
+    assert_eq!((sp.from.w, sp.from.h), (sp.to.w, sp.to.h));
+    assert_eq!(
+        sp.from.x + sp.from.w,
+        b.x,
+        "just left of the portrait monitor: {:?}",
+        sp.from
+    );
+}
+
+#[test]
+fn anim_minimize_slides_down_past_the_taskbar_without_resizing() {
+    let mut h = anim_rig(anim_cfg());
+    open_window(&mut h, 102);
+    let before = scene_count(&h);
+    h.desktop
+        .0
+        .lock()
+        .unwrap()
+        .windows
+        .get_mut(&102)
+        .unwrap()
+        .iconic = true;
+    h.engine
+        .event(Event::Window(EVENT_SYSTEM_MINIMIZESTART, 102));
+    h.settle();
+    let sp = sprites_since(&h, before)[0];
+    let b = mon_bounds(&h, "MON0");
+    assert_eq!(
+        sp.to.y,
+        b.y + b.h,
+        "ends below the whole monitor, taskbar included"
+    );
+    assert_eq!(
+        (sp.from.x, sp.from.w, sp.from.h),
+        (sp.to.x, sp.to.w, sp.to.h)
+    );
+}
+
+#[test]
+fn anim_the_maximize_button_resizes_smoothly_and_unmaximize_shrinks_back() {
+    let mut h = SimHarness::with_setup(three_monitor_rig(), anim_cfg(), three_per_monitor);
+    to_start(&mut h, "MON0");
+    focus(&mut h, 102);
+    h.settle();
+    let tile = last_tile_rect(&h, 102);
+    let before = scene_count(&h);
+    h.desktop
+        .0
+        .lock()
+        .unwrap()
+        .windows
+        .get_mut(&102)
+        .unwrap()
+        .zoomed = true;
+    h.engine
+        .event(Event::Window(EVENT_OBJECT_LOCATIONCHANGE, 102));
+    h.settle();
+    let enter = sprites_since(&h, before);
+    assert_eq!(enter.len(), 1, "{enter:?}");
+    assert_eq!(enter[0].effect, planor::anim::Effect::FullscreenEnter);
+    assert_eq!(enter[0].from, tile, "starts at the tile");
+    let full = last_tile_rect(&h, 102);
+    assert!(full.w > tile.w, "the column grew to fill the strip");
+    assert_eq!(enter[0].to, full);
+    let g = h.desktop.0.lock().unwrap();
+    assert!(
+        g.scenes[before..].iter().any(|s| s.duration > 0),
+        "animated, not placed at once"
+    );
+    drop(g);
+    let before = scene_count(&h);
+    h.desktop
+        .0
+        .lock()
+        .unwrap()
+        .windows
+        .get_mut(&102)
+        .unwrap()
+        .zoomed = true;
+    h.engine
+        .event(Event::Window(EVENT_OBJECT_LOCATIONCHANGE, 102));
+    h.settle();
+    let exit = sprites_since(&h, before);
+    assert_eq!(exit.len(), 1, "{exit:?}");
+    assert_eq!(exit[0].effect, planor::anim::Effect::FullscreenExit);
+    assert_eq!(
+        (exit[0].from, exit[0].to),
+        (full, tile),
+        "shrinks back to the previous size"
+    );
+}

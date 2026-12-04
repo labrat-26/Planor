@@ -514,6 +514,9 @@ pub(crate) struct Engine<B: WindowBackend> {
     pub started: Instant,
     pub config_version: u64,
     pub zoomed: HashSet<isize>,
+    /// The strip's scroll offset when a window was maximized with its title-bar button: put back on unmaximize, so the
+    /// window returns to where it was (not to the left edge of the strip).
+    pub zoom_offset: HashMap<isize, i32>,
     /// Fullscreen windows whose column this daemon maximized first (undone when they leave fullscreen).
     pub fs_maximized: HashSet<isize>,
     /// Wheel-click mode: 0 off, 3 or 4 = the wheel acts like that many fingers on the trackpad. Entered by 2 / 3
@@ -623,6 +626,7 @@ impl<B: WindowBackend> Engine<B> {
             started: Instant::now(),
             config_version: 1,
             zoomed: Default::default(),
+            zoom_offset: Default::default(),
             fs_maximized: Default::default(),
             wheel_fingers: 0,
             group_mode: false,
@@ -2714,7 +2718,9 @@ impl<B: WindowBackend> Engine<B> {
         let sprites = if duration > 0 && self.anim.has_pending() {
             let requests = self.anim.take_pending();
             let slots: HashMap<isize, Rect> = tiles.iter().map(|t| (t.id, t.rect)).collect();
-            let areas: Vec<Rect> = self.displays.iter().map(|d| d.1).collect();
+            // The full monitor rectangles (taskbar included), not the work areas: a minimizing window has to slide
+            // past the taskbar, and a window enters from just outside the monitor.
+            let areas: Vec<Rect> = self.displays.iter().map(|d| d.2).collect();
             planor::anim::resolve(
                 &requests,
                 |id| self.anim.last_rect(id),
@@ -5067,9 +5073,31 @@ impl<B: WindowBackend> Engine<B> {
         if self.backend.is_zoomed(id) {
             self.backend.restore_window(id);
             s.select(id);
+            let offset_before = s.offset;
             s.maximize();
-            if !self.zoomed.remove(&id) {
+            let entering = !self.zoomed.remove(&id);
+            if entering {
                 self.zoomed.insert(id);
+                self.zoom_offset.insert(id, offset_before);
+            } else if let Some(o) = self.zoom_offset.remove(&id) {
+                s.offset = o;
+                s.scroll(0);
+            }
+            // The title-bar button resizes the window until the strip is filled (and back): animate the column
+            // growing, with the neighbours pushed off the edges, instead of snapping.
+            let effect = if entering {
+                planor::anim::Effect::FullscreenEnter
+            } else {
+                planor::anim::Effect::FullscreenExit
+            };
+            if self.anim_wanted(effect, id) {
+                self.suppress_native_animation(effect, id);
+                self.anim.request(planor::anim::Request {
+                    id,
+                    effect,
+                    origin: None,
+                });
+                self.action = "fullscreen";
             }
             self.reveal();
             return;
@@ -5805,6 +5833,7 @@ pub fn run() -> Result<()> {
         started: Instant::now(),
         config_version: 1,
         zoomed: Default::default(),
+        zoom_offset: Default::default(),
         fs_maximized: Default::default(),
         wheel_fingers: 0,
         group_mode: false,
