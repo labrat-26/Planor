@@ -1196,9 +1196,6 @@ pub(crate) fn physical_park_rect(logical: Rect, bounds: &[Rect]) -> Option<Rect>
 /// The window region of a parked window: the whole window minus every pixel that lies on a monitor, so it is
 /// invisible and click-through while its rectangle still touches a screen.
 fn set_parked_region(id: isize, outer: Rect, bounds: &[Rect]) {
-    if std::env::var_os("PLANOR_NO_PARK_REGION").is_some() {
-        return;
-    }
     unsafe {
         let rgn = CreateRectRgn(0, 0, outer.w.max(1), outer.h.max(1));
         for m in bounds {
