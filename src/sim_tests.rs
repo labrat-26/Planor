@@ -13766,3 +13766,23 @@ fn anim_still_follows_a_real_reduced_motion_setting_made_before_the_fallback() {
         "no fallback is applied when the user has turned animations off themselves"
     );
 }
+
+#[test]
+fn anim_pause_puts_the_users_animation_settings_back_and_a_resume_reapplies_the_fallback() {
+    let mut h = anim_rig(anim_cfg());
+    open_window(&mut h, 102);
+    assert!(h.desktop.0.lock().unwrap().global_animations_disabled);
+    h.cmd(Command::Pause);
+    assert!(
+        !h.desktop.0.lock().unwrap().global_animations_disabled,
+        "a paused Planor gives the user's animation settings back"
+    );
+    assert!(h.desktop.0.lock().unwrap().os_animations);
+    h.cmd(Command::Resume);
+    h.settle();
+    open_window(&mut h, 103);
+    assert!(
+        h.desktop.0.lock().unwrap().global_animations_disabled,
+        "after a resume the next open switches the native animation off again"
+    );
+}

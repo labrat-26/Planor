@@ -1057,7 +1057,7 @@ pub fn disable_native_animations_globally(system_backup: &std::path::Path) {
     set_client_area_animation(false);
 }
 /// Put back what `disable_native_animations_globally` changed. False when nothing was saved.
-fn restore_native_animations(system_backup: &std::path::Path) -> bool {
+pub fn restore_native_animations(system_backup: &std::path::Path) -> bool {
     let path = animation_backup_path(system_backup);
     let Some(saved) = std::fs::read(&path)
         .ok()

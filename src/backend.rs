@@ -87,6 +87,8 @@ pub(crate) trait WindowBackend {
     }
     /// Global fallback for windows that refuse the per-window switch (backed up, restored on exit).
     fn disable_native_animations_globally(&self) {}
+    /// Put back what `disable_native_animations_globally` changed (stop, pause).
+    fn restore_native_animations_globally(&self) {}
 
     fn cursor_pos(&self) -> (i32, i32);
     /// Show the "Group mode" pill on the monitor with these bounds, or hide it (`None`).
@@ -432,6 +434,14 @@ impl WindowBackend for Win32Backend {
     fn disable_native_animations_globally(&self) {
         if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
             win32::disable_native_animations_globally(
+                &std::path::Path::new(&dir).join("system-settings.json"),
+            );
+        }
+    }
+
+    fn restore_native_animations_globally(&self) {
+        if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
+            win32::restore_native_animations(
                 &std::path::Path::new(&dir).join("system-settings.json"),
             );
         }
@@ -1217,6 +1227,14 @@ pub(crate) mod sim {
                 g.transitions_disabled.remove(&id);
             }
             true
+        }
+
+        fn restore_native_animations_globally(&self) {
+            let mut g = self.0.lock().unwrap();
+            if g.global_animations_disabled {
+                g.global_animations_disabled = false;
+                g.os_animations = true;
+            }
         }
 
         fn disable_native_animations_globally(&self) {

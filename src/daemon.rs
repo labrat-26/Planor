@@ -864,6 +864,13 @@ impl<B: WindowBackend> Engine<B> {
             self.backend.disable_native_animations_globally();
         }
     }
+    /// Give the user's native animation settings back (stop, pause). The next open applies the fallback again.
+    fn restore_native_animations(&mut self) {
+        if self.anim_global_applied {
+            self.backend.restore_native_animations_globally();
+            self.anim_global_applied = false;
+        }
+    }
     /// The tile a new window grows out of on monitor `name`: under the mouse if it moved within 2 s, else focused.
     fn anim_origin(&mut self, name: &str) -> Option<isize> {
         let now = self.started.elapsed().as_millis() as u64;
@@ -1036,6 +1043,7 @@ impl<B: WindowBackend> Engine<B> {
                 self.clear_scroll_state();
                 self.paused = true;
                 self.clear()?;
+                self.restore_native_animations();
                 self.journal.restore(&self.backend)?
             }
             Command::Reload => {
@@ -1053,7 +1061,8 @@ impl<B: WindowBackend> Engine<B> {
             Command::Pause => {
                 self.clear_scroll_state();
                 self.paused = true;
-                self.clear()?
+                self.clear()?;
+                self.restore_native_animations();
             }
             Command::Resume => {
                 self.paused = false;
