@@ -3159,13 +3159,15 @@ impl RenderState {
                     }
                     // A window Planor animates itself (open, restore, full screen): while the sprite plays, the real
                     // window waits parked and its snapshot (the capture's GPU texture) is scaled, moved and faded
-                    // by Direct2D. Without a snapshot yet the window takes the normal path (it simply appears).
+                    // by Direct2D. Without a snapshot yet the window still waits parked and nothing is drawn for it: the
+                    // normal path would show the real window at full size for a frame before the sprite starts (the
+                    // flicker the live smoothness check caught). The sprite joins as soon as its snapshot exists.
                     if t < 1.
                         && !tile.pinned
                         && let Some(sp) = s.sprites.iter().find(|sp| sp.id == tile.id)
-                        && let Some(draw) =
-                            Self::sprite_draw(host, sp, (tile.id, tile.cookie), tile.rect, t)
                     {
+                        let draw =
+                            Self::sprite_draw(host, sp, (tile.id, tile.cookie), tile.rect, t);
                         // The real window waits parked while the sprite plays; record it where it really is.
                         let waiting = parked_target_rect_for_monitor(
                             park,
@@ -3174,7 +3176,9 @@ impl RenderState {
                             bound,
                             &all_monitors,
                         );
-                        scratch.sprites.push(draw);
+                        if let Some(draw) = draw {
+                            scratch.sprites.push(draw);
+                        }
                         scratch.next.insert(tile.id, waiting);
                         scratch.keep.insert(tile.id);
                         scratch.placements.push((tile.id, waiting));
