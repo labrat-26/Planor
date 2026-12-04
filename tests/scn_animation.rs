@@ -217,3 +217,158 @@ fn minimize_shrinks_the_snapshot_and_restore_grows_it_back() {
     ws.push(w2);
     d.stop();
 }
+
+#[test]
+#[ignore]
+fn fullscreen_grows_the_snapshot_to_the_monitor_and_back() {
+    let (ws, mut d, cap) = two_settled("anim-fullscreen");
+    let (mon, _) = primary_monitor();
+    let screen_w = mon.right - mon.left;
+    let h = ws[1].hwnd as HWND;
+    unsafe {
+        keybd_event_tap();
+        SetForegroundWindow(h);
+    }
+    thread::sleep(Duration::from_millis(400));
+    let tile = bw(frames(&cap, 100).last().unwrap()[1]);
+    assert!(
+        tile > 100 && tile < screen_w * 3 / 4,
+        "precondition: window 1 is a half-screen tile, observed width {tile}"
+    );
+    let partial = |seen: &[Boxes], lo: i32, hi: i32| {
+        seen.iter()
+            .filter(|f| {
+                let w = bw(f[1]);
+                w > lo && w < hi
+            })
+            .count()
+    };
+
+    unsafe {
+        SetWindowLongPtrW(h, GWL_STYLE, (WS_POPUP | WS_VISIBLE) as isize);
+        SetWindowPos(
+            h,
+            null_mut(),
+            mon.left,
+            mon.top,
+            screen_w,
+            mon.bottom - mon.top,
+            SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOZORDER,
+        );
+    }
+    let seen = frames(&cap, 1000);
+    let n = partial(&seen, tile + 40, screen_w - 40);
+    assert!(
+        n >= 2,
+        "expected at least 2 frames between the tile ({tile}) and the screen ({screen_w}) while entering fullscreen, observed {n} of {} frames; widths {:?}",
+        seen.len(),
+        seen.iter().map(|f| bw(f[1])).collect::<Vec<_>>()
+    );
+    let end = bw(seen.last().unwrap()[1]);
+    assert!(
+        end > screen_w - 60,
+        "expected the fullscreen window to fill the screen (~{screen_w}), observed {end}"
+    );
+
+    unsafe {
+        SetWindowLongPtrW(h, GWL_STYLE, (WS_OVERLAPPEDWINDOW | WS_VISIBLE) as isize);
+        SetWindowPos(
+            h,
+            null_mut(),
+            mon.left + screen_w / 2,
+            mon.top,
+            screen_w / 2,
+            mon.bottom - mon.top,
+            SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOZORDER,
+        );
+    }
+    let seen = frames(&cap, 1000);
+    let n = partial(&seen, tile + 40, screen_w - 40);
+    assert!(
+        n >= 2,
+        "expected at least 2 frames between the screen and the tile while leaving fullscreen, observed {n} of {} frames; widths {:?}",
+        seen.len(),
+        seen.iter().map(|f| bw(f[1])).collect::<Vec<_>>()
+    );
+    let end = bw(seen.last().unwrap()[1]);
+    assert!(
+        end < screen_w * 3 / 4,
+        "expected the window back to a tile after leaving fullscreen, observed width {end}"
+    );
+    d.stop();
+}
+
+/// Alt tap so Windows lets this process take the foreground.
+unsafe fn keybd_event_tap() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{KEYEVENTF_KEYUP, VK_MENU, keybd_event};
+    unsafe {
+        keybd_event(VK_MENU as u8, 0, 0, 0);
+        keybd_event(VK_MENU as u8, 0, KEYEVENTF_KEYUP, 0);
+    }
+}
+
+#[test]
+#[ignore]
+fn animations_stay_inside_the_gpu_and_frame_budgets() {
+    let (mut ws, mut d, cap) = two_settled("anim-budget");
+    assert!(d.call_args(&["perf", "--reset"]));
+    // Play every effect once: open, minimize, restore, close.
+    ws.push(Sentinel::new(2, 0));
+    frames(&cap, 900);
+    let w2 = ws.pop().unwrap();
+    show(&w2, SW_MINIMIZE);
+    frames(&cap, 900);
+    show(&w2, SW_RESTORE);
+    frames(&cap, 900);
+    drop(w2);
+    frames(&cap, 900);
+
+    let out = d.call_output(&["perf", "--json"]);
+    assert!(out.status.success(), "planor perf --json failed");
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid perf JSON");
+    let span = |name: &str| {
+        v["spans"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .cloned()
+    };
+    let budget = v["budgets"]["draw_budget_ms"].as_f64().unwrap();
+    let gpu = span("gpu.draw").expect("no gpu.draw span: the overlay did not draw on the GPU");
+    let gpu_p99 = gpu["p99_us"].as_f64().unwrap() / 1000.0;
+    eprintln!(
+        "gpu.draw: n={} p99={gpu_p99:.3} ms (budget {budget:.2} ms, one 120 Hz frame)",
+        gpu["count"]
+    );
+    assert!(
+        gpu["count"].as_u64().unwrap_or(0) >= 20,
+        "expected the animations to cause overlay draws, observed {gpu}"
+    );
+    assert!(
+        gpu_p99 < budget,
+        "gpu.draw p99 {gpu_p99:.3} ms is over the {budget:.2} ms frame budget"
+    );
+    let draw = span("render.draw").expect("no render.draw span");
+    let draw_p99 = draw["p99_us"].as_f64().unwrap() / 1000.0;
+    assert!(
+        draw_p99 < budget,
+        "render.draw p99 {draw_p99:.3} ms is over the {budget:.2} ms frame budget"
+    );
+    let all = v["animation"]
+        .as_array()
+        .and_then(|a| a.iter().find(|s| s["action"] == "all"))
+        .cloned()
+        .expect("no animation frame stats");
+    let (frames_n, dropped) = (
+        all["frames"].as_u64().unwrap(),
+        all["dropped"].as_u64().unwrap(),
+    );
+    eprintln!("animation frames: {all}");
+    assert!(frames_n >= 20, "expected animated frames, observed {all}");
+    assert!(
+        dropped * 20 <= frames_n,
+        "more than 5% of animated frames lost two or more refreshes: {dropped} of {frames_n} ({all})"
+    );
+    d.stop();
+}
