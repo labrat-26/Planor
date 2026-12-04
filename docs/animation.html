@@ -8,16 +8,18 @@
   :root { --bg:#0e1118; --panel:#161b26; --line:#262d3d; --text:#e6e9f2; --dim:#8b93a7; --accent:#3b82f6; --good:#34d399; --warn:#fbbf24; }
   * { box-sizing:border-box; }
   body { margin:0; background:var(--bg); color:var(--text); font:14px/1.45 system-ui,Segoe UI,Roboto,sans-serif; }
-  header { padding:18px 24px 6px; }
-  h1 { margin:0 0 4px; font-size:20px; }
+  header { padding:10px 20px 0; }
+  h1 { margin:0 0 2px; font-size:18px; }
   header p { margin:0 0 6px; color:var(--dim); max-width:1000px; }
   header p b { color:var(--text); }
-  main { display:flex; flex-wrap:wrap; gap:18px; padding:14px 24px 28px; align-items:flex-start; }
+  main { display:grid; grid-template-columns:auto minmax(0,340px) minmax(0,340px); gap:16px; padding:10px 20px 28px; align-items:start; justify-content:start; }
+  @media (max-width:1500px) { main { grid-template-columns:1fr 1fr; } main > .stage { grid-column:1 / -1; } .panel { width:auto; } }
+  main > .rules-panel { grid-column:1 / -1; width:auto; }
   .stage { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:14px; }
   canvas#scr { display:block; border-radius:6px; background:#000; cursor:crosshair; }
   .hud { margin-top:10px; font:12px/1.5 ui-monospace,Consolas,monospace; color:var(--dim); min-height:78px; max-width:1000px; }
   .hud b { color:var(--text); font-weight:600; }
-  .panel { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:14px; width:370px; }
+  .panel { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:14px; width:auto; }
   .panel h2 { margin:0 0 8px; font-size:13px; letter-spacing:.06em; text-transform:uppercase; color:var(--dim); }
   .grid { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
   button { background:#1f2638; color:var(--text); border:1px solid var(--line); border-radius:8px; padding:8px 10px; font:inherit; cursor:pointer; text-align:left; }
@@ -27,9 +29,11 @@
   button small { display:block; color:var(--dim); font-size:11px; }
   button.primary small { color:#dbe7ff; }
   label { display:flex; align-items:center; gap:8px; margin:7px 0; color:var(--text); }
-  label span.k { width:112px; color:var(--dim); flex:none; }
+  label span.k { width:104px; color:var(--dim); flex:none; }
+  label > b { flex:none; width:38px; text-align:right; }
+  .panel { min-width:0; }
   input[type=range] { flex:1; }
-  select { background:#1f2638; color:var(--text); border:1px solid var(--line); border-radius:6px; padding:4px 6px; font:inherit; max-width:230px; }
+  select { background:#1f2638; color:var(--text); border:1px solid var(--line); border-radius:6px; padding:4px 6px; font:inherit; min-width:0; max-width:100%; flex:1; }
   .row { display:flex; gap:8px; align-items:center; }
   .note { color:var(--dim); font-size:12px; margin:8px 0 0; }
   .rules { margin:0; padding-left:18px; color:var(--dim); font-size:12.5px; }
@@ -45,8 +49,7 @@
 <body>
 <header>
   <h1>Planor: how the window animations should look</h1>
-  <p>This page shows the animations <b>as you described them</b>: windows slide in from outside the screen and are never faded; neighbours are pushed apart by exactly the room the new window takes; maximize and unmaximize really resize the window; minimize slides past the taskbar without resizing.
-  <b>The code does not do this yet.</b> What is built today scales and fades a snapshot instead (that was the earlier design); this page is the new target. Click a button, or hover a tile and open a window to see the "tile under the mouse" rule. The faint ghosts outside the screen are only here so you can see where windows come from; in reality nothing is visible there.</p>
+  <p>The animations <b>as you described them</b>, playing on a loop below (click any button to take over; <b>Play the whole tour</b> restarts it). Faint ghosts outside the screen only show where windows come from. <b>The code does not do this yet</b>: what is built today scales and fades a snapshot; this page is the new target.</p>
 </header>
 <main>
   <div class="stage">
@@ -91,7 +94,7 @@
     <p class="note">One curve drives every slide, push and resize. White line: now.</p>
   </div>
 
-  <div class="panel" style="width:470px">
+  <div class="panel rules-panel">
     <h2>What is shown</h2>
     <ol class="rules">
       <li><b>Open, only app.</b> <span class="tag asked">asked</span> The window appears outside the screen and slides in at full size. Landscape: from above, sliding down. Portrait: from the side that has <b>no other monitor</b>, sliding across to the other side (never top to bottom).</li>
@@ -133,7 +136,8 @@ const portrait = () => $('orient').value === 'port';
 const screenRect = () => portrait() ? { x: 0, y: 0, w: 1080, h: 1920 } : { x: 0, y: 0, w: 1920, h: 1080 };
 const work = () => { const s = screenRect(); return { x: 0, y: 0, w: s.w, h: s.h - TASKBAR }; };
 const horiz = () => !portrait();
-const sc = () => portrait() ? 0.3 : 0.45;
+const sc = () => { const s = screenRect(), wide = window.innerWidth > 1500, w = wide ? window.innerWidth - 2 * 330 - 110 : window.innerWidth - 90, h = window.innerHeight - 190;
+  return Math.max(0.12, Math.min(w / (s.w + 2 * M), h / (s.h + 2 * M), 0.6)); };
 const L = () => horiz() ? work().w : work().h;                // length of the strip's axis
 // The side a window enters from in portrait: the one with no other monitor ('none': left).
 const freeSide = () => ($('nb').value === 'left' ? 'right' : 'left');
@@ -265,17 +269,20 @@ function doPopup() {
   if (anim) return;
   begin({ kind: 'popup', name: 'Pop-up / PiP', moves: [], focusId: S.focus, info: "Windows' own fade: Planor does not touch it, and PiP is never tiled", after() {} });
 }
-function runTour() {
-  $('start').value = '0'; reset();
-  tour = { steps: [doOpen, doOpen, doOpen, doClose, doMinimize, doRestore, doMaximize, doMaximize, doPlaceholder, doPopup], i: 0, nextAt: clock + 400 };
+let loopAt = 0;
+function runTour(loop) {
+  $('start').value = '0'; reset(); loopAt = 0;
+  tour = { loop: !!loop, steps: [doOpen, doOpen, doOpen, doClose, doMinimize, doRestore, doMaximize, doMaximize, doPlaceholder, doPopup], i: 0, nextAt: clock + 400 };
 }
+document.querySelector('.grid').addEventListener('click', e => { const b = e.target.closest('button'); if (b && b.id !== 'b-tour') { tour = null; loopAt = 0; } });
 
 // ---- time ------------------------------------------------------------------------------------------------------------
 function step(dtMs) {
   if (!paused) clock += dtMs * speed;
   if (anim && clock - anim.t0 >= anim.total) finish();
+  if (loopAt && !anim && !tour && clock >= loopAt) runTour(true);
   if (tour && !anim && clock >= tour.nextAt) {
-    if (tour.i >= tour.steps.length) tour = null;
+    if (tour.i >= tour.steps.length) { if (tour.loop) loopAt = clock + 2500; tour = null; }
     else { tour.steps[tour.i++](); if (tour) tour.nextAt = clock + 900; }
   }
 }
@@ -426,10 +433,11 @@ function buttons() {
   $('b-popup').disabled = !!anim;
 }
 $('b-open').onclick = doOpen; $('b-close').onclick = doClose; $('b-min').onclick = doMinimize; $('b-restore').onclick = doRestore;
-$('b-fs').onclick = doMaximize; $('b-ph').onclick = doPlaceholder; $('b-popup').onclick = doPopup; $('b-tour').onclick = runTour; $('b-reset').onclick = reset;
+$('b-fs').onclick = doMaximize; $('b-ph').onclick = doPlaceholder; $('b-popup').onclick = doPopup; $('b-tour').onclick = () => runTour(false); $('b-reset').onclick = reset;
 $('b-pause').onclick = () => { paused = !paused; $('b-pause').textContent = paused ? 'Play' : 'Pause'; };
 $('speed').onchange = e => speed = +e.target.value;
 $('dur').oninput = e => { $('durv').textContent = e.target.value; };
+window.addEventListener('resize', () => setup());
 $('orient').onchange = reset; $('start').onchange = reset; $('nb').onchange = () => { anim = null; buttons(); };
 $('maxfill').onchange = () => { anim = null; buttons(); };
 $('scrub').oninput = e => { if (!anim) return; paused = true; $('b-pause').textContent = 'Play'; clock = anim.t0 + (+e.target.value / 1000) * anim.dur; };
@@ -510,7 +518,7 @@ if (params.has('selftest')) {
   ({ open: doOpen, close: doClose, minimize: doMinimize, restore: doRestore, max: doMaximize, unmax: doMaximize, placeholder: doPlaceholder, popup: doPopup })[name]();
   if (anim) { paused = true; clock = anim.t0 + (+p) * anim.dur; }
   render(); document.title = 'SHOT ' + name;
-} else requestAnimationFrame(frame);
+} else { speed = 0.5; $('speed').value = '0.5'; if (!params.has('still')) runTour(true); requestAnimationFrame(frame); }
 </script>
 </body>
 </html>
