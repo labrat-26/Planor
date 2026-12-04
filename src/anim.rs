@@ -104,25 +104,25 @@ pub struct Spec {
     pub to: Rect,
 }
 
-/// The fade runs over this share of the motion, so the window is solid before it stops moving.
-const FADE_SHARE: f32 = 0.6;
-/// Share of the slot length an opening window starts at.
-const OPEN_START_SHARE: f64 = 0.25;
-/// Share of the monitor width a minimizing window shrinks to.
-const MINIMIZE_END_SHARE: i32 = 8;
+/// Where a window comes from when it opens (and goes when it closes): the edge of its monitor it slides across.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Entry {
+    /// From above the monitor, sliding down (landscape).
+    Top,
+    /// From beyond the left edge (portrait with the other monitor on the right, or none).
+    Left,
+    /// From beyond the right edge (portrait with the other monitor on the left).
+    Right,
+}
 
 /// Sample a sprite at eased progress `p` (0 = start, 1 = end). The scene loop already applies the easing
-/// curve (`crate::motion`); this function is linear in `p`.
-pub fn sample(effect: Effect, from: Rect, to: Rect, p: f64) -> Frame {
+/// curve (`crate::motion`); this function is linear in `p`. Nothing is ever faded: windows slide and resize.
+pub fn sample(_effect: Effect, from: Rect, to: Rect, p: f64) -> Frame {
     let p = p.clamp(0., 1.) as f32;
-    let rect = RectF::from(from).lerp(RectF::from(to), p);
-    let opacity = match effect {
-        Effect::Open | Effect::Restore => (p / FADE_SHARE).clamp(0., 1.),
-        Effect::Close | Effect::Minimize => ((1. - p) / FADE_SHARE).clamp(0., 1.),
-        // The same content getting bigger or smaller: never faded, or the screen blanks mid-switch.
-        Effect::FullscreenEnter | Effect::FullscreenExit => 1.,
-    };
-    Frame { rect, opacity }
+    Frame {
+        rect: RectF::from(from).lerp(RectF::from(to), p),
+        opacity: 1.,
+    }
 }
 
 /// Eased progress of an animation `elapsed_ms` into a `duration_ms` timeline (1 when it has no duration).
@@ -148,74 +148,56 @@ pub fn pick_origin<T: Copy>(
     }
 }
 
-/// Where an opening window starts: a quarter of its slot along the strip axis, on the side that faces the
-/// origin tile, full width across. `horizontal` is the strip axis (false on a portrait monitor, which turns the
-/// motion by 90 degrees). Without an origin the window grows from its own centre.
-pub fn open_from(origin: Option<Rect>, slot: Rect, horizontal: bool) -> Rect {
-    let Some(o) = origin else {
-        return centred(slot, 0.9);
-    };
-    let (o_mid, s_mid) = if horizontal {
-        (
-            o.x as i64 * 2 + o.w as i64,
-            slot.x as i64 * 2 + slot.w as i64,
-        )
-    } else {
-        (
-            o.y as i64 * 2 + o.h as i64,
-            slot.y as i64 * 2 + slot.h as i64,
-        )
-    };
-    let origin_before = o_mid <= s_mid;
-    let len = |l: i32| ((l as f64 * OPEN_START_SHARE).round() as i32).max(1);
+/// The edge a window slides in from on `monitor`. Landscape monitors use the top. A portrait monitor uses the side
+/// that has no other monitor next to it, so the window never appears to come from a screen that is there: another
+/// monitor on the right means the left; one on the left means the right; none (or both sides taken) means the left.
+pub fn entry_for(monitor: Rect, others: &[Rect], horizontal: bool) -> Entry {
     if horizontal {
-        let w = len(slot.w);
-        Rect {
-            x: if origin_before {
-                slot.x
-            } else {
-                slot.x + slot.w - w
-            },
-            w,
-            ..slot
-        }
-    } else {
-        let h = len(slot.h);
-        Rect {
-            y: if origin_before {
-                slot.y
-            } else {
-                slot.y + slot.h - h
-            },
-            h,
-            ..slot
-        }
+        return Entry::Top;
     }
-}
-
-fn centred(r: Rect, scale: f64) -> Rect {
-    let (w, h) = (
-        ((r.w as f64 * scale).round() as i32).max(1),
-        ((r.h as f64 * scale).round() as i32).max(1),
+    let touches = |o: &Rect, right: bool| {
+        let beside = if right {
+            o.x == monitor.x + monitor.w
+        } else {
+            o.x + o.w == monitor.x
+        };
+        beside && o.y < monitor.y + monitor.h && o.y + o.h > monitor.y
+    };
+    let (right, left) = (
+        others.iter().any(|o| touches(o, true)),
+        others.iter().any(|o| touches(o, false)),
     );
-    Rect {
-        x: r.x + (r.w - w) / 2,
-        y: r.y + (r.h - h) / 2,
-        w,
-        h,
+    match (left, right) {
+        (true, false) => Entry::Right,
+        _ => Entry::Left,
     }
 }
 
-/// Where a minimizing window shrinks to: a small rectangle at the bottom centre of its monitor, above the
-/// taskbar edge. (The real taskbar button position is not known to the daemon.)
+/// Where an opening window starts: the same size and the same place along the strip as its slot, just outside the
+/// monitor on its entry side, so it slides in at full size. Closing runs the same rectangle in reverse.
+pub fn open_from(slot: Rect, monitor: Rect, entry: Entry) -> Rect {
+    match entry {
+        Entry::Top => Rect {
+            y: monitor.y - slot.h,
+            ..slot
+        },
+        Entry::Left => Rect {
+            x: monitor.x - slot.w,
+            ..slot
+        },
+        Entry::Right => Rect {
+            x: monitor.x + monitor.w,
+            ..slot
+        },
+    }
+}
+
+/// Where a minimizing window ends (and an unminimizing one starts): straight below the monitor, same size and same
+/// column, so it slides down towards and past the taskbar without being resized. Landscape and portrait alike.
 pub fn minimize_target(window: Rect, monitor: Rect) -> Rect {
-    let w = (window.w / MINIMIZE_END_SHARE).max(1);
-    let h = (window.h / MINIMIZE_END_SHARE).max(1);
     Rect {
-        x: monitor.x + (monitor.w - w) / 2,
-        y: monitor.y + monitor.h - h,
-        w,
-        h,
+        y: monitor.y + monitor.h,
+        ..window
     }
 }
 
@@ -396,7 +378,7 @@ pub fn resolve(
     requests: &[Request],
     last_rect: impl Fn(isize) -> Option<Rect>,
     slot_of: impl Fn(isize) -> Option<Rect>,
-    monitor_of: impl Fn(Rect) -> Option<(Rect, bool)>,
+    monitor_of: impl Fn(Rect) -> Option<(Rect, Entry)>,
     limit: usize,
 ) -> Vec<Sprite> {
     let mut out = Vec::new();
@@ -404,13 +386,13 @@ pub fn resolve(
         let sprite = match r.effect {
             Effect::Open | Effect::Restore => {
                 let Some(slot) = slot_of(r.id) else { continue };
-                let Some((mon, horizontal)) = monitor_of(slot) else {
+                let Some((mon, entry)) = monitor_of(slot) else {
                     continue;
                 };
                 let from = if r.effect == Effect::Restore {
                     minimize_target(slot, mon)
                 } else {
-                    open_from(r.origin.and_then(&last_rect), slot, horizontal)
+                    open_from(slot, mon, entry)
                 };
                 Sprite {
                     id: r.id,
@@ -423,14 +405,14 @@ pub fn resolve(
                 let Some(from) = last_rect(r.id) else {
                     continue;
                 };
-                let Some((mon, horizontal)) = monitor_of(from) else {
+                let Some((mon, entry)) = monitor_of(from) else {
                     continue;
                 };
                 let to = if r.effect == Effect::Minimize {
                     minimize_target(from, mon)
                 } else {
-                    // Close mirrors Open: the window retreats towards the side it would have opened from.
-                    open_from(r.origin.and_then(&last_rect), from, horizontal)
+                    // Close mirrors Open: the window leaves the way it would have come in.
+                    open_from(from, mon, entry)
                 };
                 Sprite {
                     id: r.id,

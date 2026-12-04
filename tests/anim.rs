@@ -25,49 +25,6 @@ fn sample_starts_and_ends_on_the_given_rects() {
 }
 
 #[test]
-fn appearing_effects_fade_in_and_vanishing_ones_fade_out() {
-    let (a, b) = (r(0, 0, 10, 10), r(0, 0, 100, 100));
-    for e in [Effect::Open, Effect::Restore] {
-        assert!(e.appears() && !e.vanishes());
-        assert_eq!(sample(e, a, b, 0.).opacity, 0.);
-        assert_eq!(sample(e, a, b, 1.).opacity, 1.);
-    }
-    for e in [Effect::Close, Effect::Minimize] {
-        assert!(e.vanishes() && !e.appears());
-        assert_eq!(sample(e, b, a, 0.).opacity, 1.);
-        assert_eq!(sample(e, b, a, 1.).opacity, 0.);
-    }
-}
-
-#[test]
-fn the_window_is_solid_before_it_stops_moving() {
-    let (a, b) = (r(0, 0, 10, 10), r(0, 0, 100, 100));
-    assert_eq!(sample(Effect::Open, a, b, 0.6).opacity, 1.);
-    assert_eq!(sample(Effect::Open, a, b, 0.9).opacity, 1.);
-    // Close mirrors Open: solid for the first 40 %, then fades out over the rest.
-    assert_eq!(sample(Effect::Close, b, a, 0.4).opacity, 1.);
-    assert!(sample(Effect::Close, b, a, 0.7).opacity < 1.);
-}
-
-#[test]
-fn opacity_is_monotonic_and_within_bounds() {
-    let (a, b) = (r(0, 0, 10, 10), r(50, 0, 100, 100));
-    for e in ALL {
-        let mut prev = sample(e, a, b, 0.).opacity;
-        for i in 1..=100 {
-            let o = sample(e, a, b, i as f64 / 100.).opacity;
-            assert!((0.0..=1.0).contains(&o), "{e:?} {o}");
-            if e.appears() {
-                assert!(o >= prev, "{e:?} must not dim while appearing");
-            } else {
-                assert!(o <= prev, "{e:?} must not brighten while vanishing");
-            }
-            prev = o;
-        }
-    }
-}
-
-#[test]
 fn out_of_range_progress_is_clamped() {
     let (a, b) = (r(0, 0, 10, 10), r(100, 0, 20, 20));
     assert_eq!(
@@ -116,56 +73,6 @@ fn origin_is_the_tile_under_a_recent_mouse_else_the_focused_one() {
         "nothing under the mouse"
     );
     assert_eq!(pick_origin::<i32>(None, None, None), None);
-}
-
-#[test]
-fn a_window_opens_on_the_side_facing_the_origin_and_grows_to_its_slot() {
-    let slot = r(1000, 0, 800, 600);
-    let left = open_from(Some(r(100, 0, 800, 600)), slot, true);
-    assert_eq!(
-        (left.x, left.w, left.y, left.h),
-        (1000, 200, 0, 600),
-        "origin on the left"
-    );
-    let right = open_from(Some(r(2000, 0, 800, 600)), slot, true);
-    assert_eq!((right.x, right.w), (1600, 200), "origin on the right");
-    assert_eq!(right.x + right.w, slot.x + slot.w);
-}
-
-#[test]
-fn portrait_turns_the_open_motion_by_ninety_degrees() {
-    let slot = r(0, 800, 600, 1000);
-    let above = open_from(Some(r(0, 0, 600, 700)), slot, false);
-    assert_eq!((above.y, above.h, above.x, above.w), (800, 250, 0, 600));
-    let below = open_from(Some(r(0, 2000, 600, 700)), slot, false);
-    assert_eq!(below.y + below.h, slot.y + slot.h);
-    assert_eq!(below.w, slot.w, "full width across the strip axis");
-}
-
-#[test]
-fn without_an_origin_the_window_grows_from_its_own_centre() {
-    let slot = r(100, 100, 1000, 500);
-    let f = open_from(None, slot, true);
-    assert!(f.w < slot.w && f.h < slot.h);
-    assert_eq!(
-        (f.x * 2 + f.w, f.y * 2 + f.h),
-        (slot.x * 2 + slot.w, slot.y * 2 + slot.h)
-    );
-}
-
-#[test]
-fn open_start_is_never_empty_even_for_a_tiny_slot() {
-    let f = open_from(Some(r(0, 0, 10, 10)), r(20, 0, 1, 1), true);
-    assert!(f.w >= 1 && f.h >= 1);
-}
-
-#[test]
-fn minimize_shrinks_to_the_bottom_centre_of_the_monitor() {
-    let mon = r(1920, 0, 2560, 1440);
-    let t = minimize_target(r(2000, 40, 800, 600), mon);
-    assert_eq!(t.y + t.h, mon.y + mon.h);
-    assert_eq!(t.x * 2 + t.w, mon.x * 2 + mon.w);
-    assert!(t.w < 800 && t.h < 600);
 }
 
 #[test]
@@ -281,8 +188,8 @@ fn stalls_snap_the_animation_to_its_end_state() {
 
 // ---- planner bookkeeping and sprite resolution ----
 
-fn mon() -> (Rect, bool) {
-    (r(0, 0, 1920, 1080), true)
+fn mon() -> (Rect, Entry) {
+    (r(0, 0, 1920, 1080), Entry::Top)
 }
 
 #[test]
@@ -344,78 +251,6 @@ fn remembered_rects_follow_the_layout_and_forget_departed_windows() {
     );
     p.forget(2);
     assert_eq!(p.last_rect(2), None);
-}
-
-#[test]
-fn an_opening_window_starts_beside_its_origin_and_ends_in_its_slot() {
-    let slot = r(1000, 0, 800, 600);
-    let origin = r(100, 0, 800, 600);
-    let reqs = [Request {
-        id: 7,
-        effect: Effect::Open,
-        origin: Some(1),
-    }];
-    let s = resolve(
-        &reqs,
-        |id| (id == 1).then_some(origin),
-        |id| (id == 7).then_some(slot),
-        |_| Some(mon()),
-        MAX_CONCURRENT,
-    );
-    assert_eq!(s.len(), 1);
-    assert_eq!(s[0].to, slot);
-    assert_eq!(s[0].from, open_from(Some(origin), slot, true));
-    assert_ne!(s[0].from, s[0].to);
-}
-
-#[test]
-fn a_closing_window_shrinks_back_from_its_last_rect() {
-    let last = r(1000, 0, 800, 600);
-    let reqs = [Request {
-        id: 7,
-        effect: Effect::Close,
-        origin: None,
-    }];
-    let s = resolve(
-        &reqs,
-        |id| (id == 7).then_some(last),
-        |_| None,
-        |_| Some(mon()),
-        3,
-    );
-    assert_eq!(s[0].from, last);
-    assert!(s[0].to.w < last.w || s[0].to.h < last.h, "it gets smaller");
-}
-
-#[test]
-fn minimize_and_restore_use_the_monitors_bottom_centre() {
-    let win = r(200, 100, 800, 600);
-    let m = mon().0;
-    let target = minimize_target(win, m);
-    let min = resolve(
-        &[Request {
-            id: 1,
-            effect: Effect::Minimize,
-            origin: None,
-        }],
-        |_| Some(win),
-        |_| None,
-        |_| Some(mon()),
-        3,
-    );
-    assert_eq!((min[0].from, min[0].to), (win, target));
-    let res = resolve(
-        &[Request {
-            id: 1,
-            effect: Effect::Restore,
-            origin: None,
-        }],
-        |_| None,
-        |_| Some(win),
-        |_| Some(mon()),
-        3,
-    );
-    assert_eq!((res[0].from, res[0].to), (target, win));
 }
 
 #[test]
@@ -499,25 +334,6 @@ fn a_bulk_open_animates_only_the_first_few_windows() {
 }
 
 #[test]
-fn portrait_open_runs_along_the_vertical_axis() {
-    let slot = r(0, 800, 600, 1000);
-    let origin = r(0, 0, 600, 700);
-    let s = resolve(
-        &[Request {
-            id: 7,
-            effect: Effect::Open,
-            origin: Some(1),
-        }],
-        |_| Some(origin),
-        |_| Some(slot),
-        |_| Some((r(0, 0, 1080, 1920), false)),
-        3,
-    );
-    assert_eq!(s[0].from.w, slot.w, "full width across a vertical strip");
-    assert!(s[0].from.h < slot.h);
-}
-
-#[test]
 fn a_fullscreen_switch_never_fades_the_window_out() {
     // The window is the same content getting bigger or smaller: fading it would blank the screen mid-switch.
     let (tile, full) = (r(0, 0, 900, 1000), r(0, 0, 1920, 1080));
@@ -527,4 +343,198 @@ fn a_fullscreen_switch_never_fades_the_window_out() {
             assert_eq!(sample(e, tile, full, p).opacity, 1., "{e:?} at {p}");
         }
     }
+}
+
+// ---- the animations as the owner specified them (docs/animation.html) -------------------------------------------------
+
+const MON: Rect = Rect {
+    x: 0,
+    y: 0,
+    w: 1920,
+    h: 1080,
+};
+
+#[test]
+fn nothing_is_ever_faded() {
+    let (a, b) = (r(0, -600, 900, 600), r(0, 0, 900, 600));
+    for e in ALL {
+        for i in 0..=20 {
+            assert_eq!(
+                sample(e, a, b, i as f64 / 20.).opacity,
+                1.,
+                "{e:?}: windows slide and resize, they do not fade"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_landscape_window_slides_in_from_above_the_monitor_at_full_size() {
+    let slot = r(960, 0, 957, 1032);
+    let f = open_from(slot, MON, Entry::Top);
+    assert_eq!(
+        (f.x, f.w, f.h),
+        (slot.x, slot.w, slot.h),
+        "same size, same column"
+    );
+    assert!(f.y + f.h <= MON.y, "entirely above the monitor: {f:?}");
+    assert_eq!(
+        f.y + f.h,
+        MON.y,
+        "just outside, so the slide starts at once"
+    );
+}
+
+#[test]
+fn a_portrait_window_slides_across_from_the_side_without_another_monitor() {
+    let slot = r(0, 600, 1080, 900);
+    let left = open_from(slot, r(0, 0, 1080, 1920), Entry::Left);
+    assert_eq!(
+        (left.y, left.w, left.h),
+        (slot.y, slot.w, slot.h),
+        "never top to bottom"
+    );
+    assert_eq!(left.x + left.w, 0, "just left of the monitor");
+    let right = open_from(slot, r(0, 0, 1080, 1920), Entry::Right);
+    assert_eq!(
+        (right.x, right.y, right.w, right.h),
+        (1080, slot.y, slot.w, slot.h)
+    );
+}
+
+#[test]
+fn the_entry_side_is_top_on_landscape_and_the_free_side_on_portrait() {
+    let mon = r(0, 0, 1080, 1920);
+    let (left_mon, right_mon) = (r(-1920, 0, 1920, 1080), r(1080, 0, 1920, 1080));
+    assert_eq!(
+        entry_for(r(0, 0, 1920, 1080), &[right_mon], true),
+        Entry::Top
+    );
+    assert_eq!(
+        entry_for(mon, &[right_mon], false),
+        Entry::Left,
+        "monitor on the right: enter from the left"
+    );
+    assert_eq!(
+        entry_for(mon, &[left_mon], false),
+        Entry::Right,
+        "monitor on the left: enter from the right"
+    );
+    assert_eq!(
+        entry_for(mon, &[], false),
+        Entry::Left,
+        "no other monitor: the left"
+    );
+    assert_eq!(
+        entry_for(mon, &[left_mon, right_mon], false),
+        Entry::Left,
+        "both sides taken: the default"
+    );
+}
+
+#[test]
+fn minimize_slides_straight_down_past_the_monitor_without_resizing() {
+    let win = r(960, 0, 957, 1032);
+    let t = minimize_target(win, MON);
+    assert_eq!(
+        (t.x, t.w, t.h),
+        (win.x, win.w, win.h),
+        "not resized, not moved sideways"
+    );
+    assert_eq!(
+        t.y,
+        MON.y + MON.h,
+        "starts where the monitor ends, past the taskbar"
+    );
+}
+
+#[test]
+fn an_opening_window_slides_in_and_ends_in_its_slot() {
+    let slot = r(960, 0, 957, 1032);
+    let s = resolve(
+        &[Request {
+            id: 7,
+            effect: Effect::Open,
+            origin: Some(1),
+        }],
+        |_| None,
+        |id| (id == 7).then_some(slot),
+        |_| Some(mon()),
+        MAX_CONCURRENT,
+    );
+    assert_eq!(
+        (s[0].from, s[0].to),
+        (open_from(slot, MON, Entry::Top), slot)
+    );
+}
+
+#[test]
+fn a_closing_window_slides_back_out_the_way_it_came_in() {
+    let last = r(960, 0, 957, 1032);
+    let s = resolve(
+        &[Request {
+            id: 7,
+            effect: Effect::Close,
+            origin: None,
+        }],
+        |id| (id == 7).then_some(last),
+        |_| None,
+        |_| Some(mon()),
+        3,
+    );
+    assert_eq!(s[0].from, last);
+    assert_eq!(
+        s[0].to,
+        open_from(last, MON, Entry::Top),
+        "the reverse of open"
+    );
+}
+
+#[test]
+fn minimize_goes_down_and_restore_comes_back_up_from_below() {
+    let win = r(200, 0, 957, 1032);
+    let target = minimize_target(win, MON);
+    let min = resolve(
+        &[Request {
+            id: 1,
+            effect: Effect::Minimize,
+            origin: None,
+        }],
+        |_| Some(win),
+        |_| None,
+        |_| Some(mon()),
+        3,
+    );
+    assert_eq!((min[0].from, min[0].to), (win, target));
+    let res = resolve(
+        &[Request {
+            id: 1,
+            effect: Effect::Restore,
+            origin: None,
+        }],
+        |_| None,
+        |_| Some(win),
+        |_| Some(mon()),
+        3,
+    );
+    assert_eq!(
+        (res[0].from, res[0].to),
+        (target, win),
+        "like open, but from the bottom, in both orientations"
+    );
+    // The same on a portrait monitor with another monitor beside it.
+    let pm = (r(0, 0, 1080, 1920), Entry::Left);
+    let pwin = r(0, 100, 1080, 900);
+    let down = resolve(
+        &[Request {
+            id: 1,
+            effect: Effect::Minimize,
+            origin: None,
+        }],
+        |_| Some(pwin),
+        |_| None,
+        |_| Some(pm),
+        3,
+    );
+    assert_eq!(down[0].to, r(0, 1920, 1080, 900));
 }

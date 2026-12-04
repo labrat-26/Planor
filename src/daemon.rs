@@ -2721,11 +2721,13 @@ impl<B: WindowBackend> Engine<B> {
                 |id| slots.get(&id).copied(),
                 |r| {
                     let (cx, cy) = (r.x + r.w / 2, r.y + r.h / 2);
-                    areas
+                    let mon = areas
                         .iter()
                         .find(|a| cx >= a.x && cx < a.x + a.w && cy >= a.y && cy < a.y + a.h)
                         .or(areas.first())
-                        .map(|a| (*a, a.horizontal()))
+                        .copied()?;
+                    let others: Vec<Rect> = areas.iter().copied().filter(|o| *o != mon).collect();
+                    Some((mon, planor::anim::entry_for(mon, &others, mon.horizontal())))
                 },
                 planor::anim::MAX_CONCURRENT,
             )
