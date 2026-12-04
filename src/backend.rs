@@ -1220,7 +1220,11 @@ pub(crate) mod sim {
         }
 
         fn disable_native_animations_globally(&self) {
-            self.0.lock().unwrap().global_animations_disabled = true;
+            let mut g = self.0.lock().unwrap();
+            g.global_animations_disabled = true;
+            // The real fallback switches the client-area animation setting off, which is the very setting that
+            // reads as "Windows animations off" (reduced motion): the fake behaves the same.
+            g.os_animations = false;
         }
 
         fn last_release(&self) -> (u64, (i32, i32)) {

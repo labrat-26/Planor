@@ -13371,7 +13371,13 @@ fn anim_cfg() -> toml::Value {
 }
 
 fn anim_rig(cfg: toml::Value) -> SimHarness {
-    SimHarness::with_setup(primary_only_rig(), cfg, |sim| {
+    anim_rig_with_motion(cfg, true)
+}
+
+/// `windows_animations`: Windows' "Animation effects" setting as the user had it when the daemon started.
+fn anim_rig_with_motion(cfg: toml::Value, windows_animations: bool) -> SimHarness {
+    SimHarness::with_setup(primary_only_rig(), cfg, move |sim| {
+        sim.os_animations = windows_animations;
         sim.add_window(SimWindow::new(
             101,
             Rect {
@@ -13703,8 +13709,7 @@ fn anim_follows_windows_reduced_motion_unless_told_not_to() {
     for (follow, expect) in [(true, 0), (false, 1)] {
         let mut cfg = anim_cfg();
         cfg["animation"]["follow_reduced_motion"] = toml::Value::Boolean(follow);
-        let mut h = anim_rig(cfg);
-        h.desktop.0.lock().unwrap().os_animations = false;
+        let mut h = anim_rig_with_motion(cfg, false);
         let before = scene_count(&h);
         open_window(&mut h, 102);
         assert_eq!(
@@ -13725,5 +13730,39 @@ fn anim_replacement_is_on_by_default_and_a_config_without_the_key_still_has_it_o
     assert!(
         crate::daemon::HotCfg::from_toml(&merged).anim_native_replacement,
         "an older planor.toml without the key gets the replacement"
+    );
+}
+
+#[test]
+fn anim_own_global_fallback_is_not_mistaken_for_the_users_reduced_motion() {
+    let mut h = anim_rig(anim_cfg());
+    open_window(&mut h, 102);
+    assert!(
+        h.desktop.0.lock().unwrap().global_animations_disabled,
+        "precondition: the fallback ran on the first open"
+    );
+    let before = scene_count(&h);
+    open_window(&mut h, 103);
+    assert_eq!(
+        sprites_since(&h, before).len(),
+        1,
+        "the second open still animates: the fallback switched the setting off, not the user"
+    );
+    let before = scene_count(&h);
+    h.desktop.0.lock().unwrap().windows.remove(&103);
+    h.engine.event(Event::Window(EVENT_OBJECT_DESTROY, 103));
+    h.settle();
+    assert_eq!(sprites_since(&h, before).len(), 1, "and so does a close");
+}
+
+#[test]
+fn anim_still_follows_a_real_reduced_motion_setting_made_before_the_fallback() {
+    let mut h = anim_rig_with_motion(anim_cfg(), false);
+    let before = scene_count(&h);
+    open_window(&mut h, 102);
+    assert!(sprites_since(&h, before).is_empty());
+    assert!(
+        !h.desktop.0.lock().unwrap().global_animations_disabled,
+        "no fallback is applied when the user has turned animations off themselves"
     );
 }

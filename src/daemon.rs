@@ -483,6 +483,9 @@ pub(crate) struct Engine<B: WindowBackend> {
     pub anim: AnimState,
     /// The global (per-user) native-animation fallback was applied this session.
     pub anim_global_applied: bool,
+    /// Whether Windows' animation effects were on before the fallback above switched them off (the fallback turns
+    /// the very setting that reads as the user's reduced motion off, so it has to be remembered, not re-read).
+    pub anim_user_motion: bool,
     pub self_activated: Option<(isize, Instant)>,
     pub holes_checked: Instant,
     /// #67: an unmanaged occluder (Task Manager, a rule-ignored app) moved or resized: re-read holes on the next
@@ -597,6 +600,7 @@ impl<B: WindowBackend> Engine<B> {
             last_cursor: None,
             anim: AnimState::default(),
             anim_global_applied: false,
+            anim_user_motion: true,
             self_activated: None,
             holes_checked: Instant::now(),
             holes_stale: false,
@@ -834,7 +838,11 @@ impl<B: WindowBackend> Engine<B> {
         planor::anim::effect_enabled(
             hot.anim_enabled,
             per,
-            self.backend.os_animations_enabled(),
+            if self.anim_global_applied {
+                self.anim_user_motion
+            } else {
+                self.backend.os_animations_enabled()
+            },
             hot.anim_follow_reduced_motion,
             planor::anim::opted_out(&self.backend.process_name(id), exclude),
         )
@@ -851,6 +859,7 @@ impl<B: WindowBackend> Engine<B> {
         }
         let per_window = self.backend.set_transitions_disabled(id, true);
         if !self.anim_global_applied && (!per_window || self.hot.anim_open_close) {
+            self.anim_user_motion = self.backend.os_animations_enabled();
             self.anim_global_applied = true;
             self.backend.disable_native_animations_globally();
         }
@@ -5762,6 +5771,7 @@ pub fn run() -> Result<()> {
         last_cursor: None,
         anim: AnimState::default(),
         anim_global_applied: false,
+        anim_user_motion: true,
         self_activated: None,
         holes_checked: Instant::now(),
         holes_stale: false,
