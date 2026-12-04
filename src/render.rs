@@ -705,6 +705,11 @@ impl DrawSig {
         self.cue.is_none() && self.cards.is_empty() && self.lines.is_empty()
     }
 }
+/// Set by the daemon while Planor draws window animations itself: visible tiles then keep a snapshot ready (the
+/// capture's GPU texture), so an open, close, minimize or full-screen switch never finds the picture missing and
+/// falls back to appearing at once.
+pub(crate) static WARM_SNAPSHOTS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 /// One animated window snapshot, drawn by Direct2D from the GPU texture the capture left (no readback): `dst` is
 /// the fractional host-local rectangle for this frame, `src` the part of the snapshot to show, `opacity` 0..1.
 #[derive(Clone)]
@@ -3123,6 +3128,34 @@ impl RenderState {
                     }
                     if covered_visual {
                         continue;
+                    }
+                    // Keep a snapshot ready for every visible tile while the replacement is on (a static window never
+                    // gets a capture frame otherwise), within the snapshot memory budget.
+                    if WARM_SNAPSHOTS.load(std::sync::atomic::Ordering::Relaxed)
+                        && !tile.pinned
+                        && !tile.hidden
+                        && host
+                            .pictures
+                            .get(&(tile.id, tile.cookie))
+                            .is_some_and(|src| src.bitmap.is_none())
+                    {
+                        let warm_bytes: u64 = host
+                            .pictures
+                            .values()
+                            .filter_map(|src| src.bitmap.as_ref())
+                            .map(|b| {
+                                let p = b.GetPixelSize();
+                                planor::anim::snapshot_bytes(p.width as i32, p.height as i32)
+                            })
+                            .sum();
+                        if warm_bytes < planor::anim::SNAPSHOT_CAP_BYTES
+                            && let (Some(src), Some(surface)) = (
+                                host.pictures.get_mut(&(tile.id, tile.cookie)),
+                                host.surface.as_ref(),
+                            )
+                        {
+                            let _ = src.update(surface, 0);
+                        }
                     }
                     // A window Planor animates itself (open, restore, full screen): while the sprite plays, the real
                     // window waits parked and its snapshot (the capture's GPU texture) is scaled, moved and faded

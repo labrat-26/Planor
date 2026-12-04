@@ -52,11 +52,14 @@ fn animated_daemon(label: &str) -> Daemon {
 /// Sample the primary output for `ms` and return every frame's boxes.
 fn frames(cap: &Capture, ms: u64) -> Vec<Boxes> {
     // Only the part of the output above the taskbar: its icons would otherwise widen every window's box.
-    let work_bottom = primary_work().bottom - primary_monitor().0.top;
+    // One row through the middle of the work area, every 2nd pixel: a window's width along that line.
+    let work = primary_work();
+    let top = primary_monitor().0.top;
+    let mid = (work.top + work.bottom) / 2 - top;
     let until = Instant::now() + Duration::from_millis(ms);
     let mut out = Vec::new();
     while Instant::now() < until {
-        if let Ok((_t, _w, _h, boxes)) = cap.boxes_sampled(work_bottom, 8) {
+        if let Ok((_t, _w, _h, boxes)) = cap.boxes_rows(mid, mid + 1, 2) {
             out.push(boxes);
         }
     }
@@ -110,6 +113,11 @@ fn open_grows_a_snapshot_into_the_slot() {
         final_w > 100,
         "expected the new window visible when settled, observed width {final_w} (boxes {last:?})"
     );
+    assert_smooth(
+        &seen.iter().map(|f| bw(f[2])).collect::<Vec<_>>(),
+        final_w,
+        "open",
+    );
     let partial = seen
         .iter()
         .filter(|f| {
@@ -141,6 +149,11 @@ fn close_shrinks_the_snapshot_away() {
     let w = ws.pop().unwrap();
     drop(w);
     let seen = frames(&cap, 700);
+    assert_smooth(
+        &seen.iter().map(|f| bw(f[2])).collect::<Vec<_>>(),
+        full,
+        "close",
+    );
     let partial = seen
         .iter()
         .filter(|f| {
@@ -164,6 +177,27 @@ fn close_shrinks_the_snapshot_away() {
 
 fn show(w: &Sentinel, cmd: i32) {
     unsafe { ShowWindow(w.hwnd as _, cmd) };
+}
+
+/// LLM-free direction check on one window's width across captured frames. Only the solid part of the motion is
+/// judged (width above half of `full`): a half-faded sprite falls under the colour-match threshold, so its measured
+/// box is noise. Within that part the width must move one way only (no flicker back and forth). How evenly frames
+/// arrive is judged separately, from the daemon's own frame telemetry (`animations_stay_inside_the_gpu_and_frame_budgets`).
+fn assert_smooth(widths: &[i32], full: i32, what: &str) {
+    let solid: Vec<i32> = widths
+        .iter()
+        .copied()
+        .filter(|&w| w > full / 2 && w < full * 98 / 100)
+        .collect();
+    if solid.len() < 3 {
+        return;
+    }
+    let up = solid.windows(2).filter(|p| p[1] > p[0] + 2).count();
+    let down = solid.windows(2).filter(|p| p[1] + 2 < p[0]).count();
+    assert!(
+        up == 0 || down == 0,
+        "{what}: the width flickers back and forth while moving: {solid:?}"
+    );
 }
 
 /// Frames of window 2 that are partly scaled: wider than a tenth and narrower than 95% of `full`.

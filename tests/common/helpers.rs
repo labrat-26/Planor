@@ -956,6 +956,17 @@ impl Capture {
         max_y: i32,
         step: usize,
     ) -> windows::core::Result<(i64, i32, i32, [BBox; 3])> {
+        self.boxes_rows(0, max_y, step)
+    }
+    /// Like `boxes_sampled`, but only the pixel rows in `y0..y1`: a single row gives a window's width along that
+    /// line, immune to stray same-coloured pixels elsewhere (a fading window blends into its neighbours).
+    fn boxes_rows(
+        &self,
+        y0: i32,
+        y1: i32,
+        step: usize,
+    ) -> windows::core::Result<(i64, i32, i32, [BBox; 3])> {
+        let max_y = y1;
         let step = step.max(1);
         unsafe {
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
@@ -977,7 +988,7 @@ impl Capture {
                 self.ctx
                     .Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
                 let mut out: [BBox; 3] = [None; 3];
-                for y in (0..(desc.Height as i32).min(max_y)).step_by(step) {
+                for y in (y0.max(0)..(desc.Height as i32).min(max_y)).step_by(step) {
                     let row = std::slice::from_raw_parts(
                         (mapped.pData as *const u8)
                             .add(y as usize * mapped.RowPitch as usize)

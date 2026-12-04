@@ -2686,6 +2686,10 @@ impl<B: WindowBackend> Engine<B> {
                 ));
             }
         }
+        crate::render::WARM_SNAPSHOTS.store(
+            self.hot.anim_native_replacement && self.hot.anim_enabled,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         // Window animations Planor draws itself: resolve this scene's queued requests into sprites (the pure
         // model decides the rectangles; the renderer only samples them on the GPU), then remember where every
         // tile is so a window that leaves next has a start.
