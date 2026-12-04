@@ -994,10 +994,32 @@ fn set_snap(on: bool) {
 /// Whether Windows has "Animation effects" on (Settings > Accessibility > Visual effects). Reduced motion
 /// means off. Unknown reads as on.
 pub fn os_animations_enabled() -> bool {
+    user_motion(raw_os_animations_enabled(), read_animation_backup())
+}
+fn raw_os_animations_enabled() -> bool {
     let mut on = 1i32;
     // SPI_GETCLIENTAREAANIMATION
     let ok = unsafe { SystemParametersInfoW(0x1042, 0, (&mut on as *mut i32).cast(), 0) };
     ok == 0 || on != 0
+}
+/// Whether the USER has Windows' animation effects on. While a Planor daemon runs with the fallback applied, the
+/// system setting itself is off (Planor switched it off), so the value Windows reports is not the user's: the one
+/// saved in the backup is. Without a backup what Windows reports is the user's own choice. This also keeps a second
+/// daemon (a test daemon next to the real one) from reading the first one's fallback as reduced motion.
+pub(crate) fn user_motion(current: bool, backup: Option<AnimationBackup>) -> bool {
+    match backup {
+        Some(b) => b.client_area,
+        None => current,
+    }
+}
+/// The animation backup of the signed-in user's real %LOCALAPPDATA% (not the per-test override of that variable).
+fn read_animation_backup() -> Option<AnimationBackup> {
+    let home = std::env::var_os("USERPROFILE")?;
+    let path = std::path::Path::new(&home)
+        .join("AppData")
+        .join("Local")
+        .join("animation-settings.json");
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 /// Switch the native show/hide/minimize/restore transition of one window off (or back on). Returns false when
 /// DWM refuses (the window belongs to a higher integrity level or is gone).
@@ -1013,7 +1035,7 @@ pub fn set_window_transitions_disabled(id: isize, disabled: bool) -> bool {
     }
 }
 #[derive(Serialize, Deserialize)]
-struct AnimationBackup {
+pub(crate) struct AnimationBackup {
     /// `SPI_GETANIMATION` minimize/restore flag and `SPI_GETCLIENTAREAANIMATION` before Planor changed them.
     min_animate: bool,
     client_area: bool,
@@ -1047,7 +1069,7 @@ pub fn disable_native_animations_globally(system_backup: &std::path::Path) {
     if !path.exists() {
         let saved = AnimationBackup {
             min_animate: min_animate(),
-            client_area: os_animations_enabled(),
+            client_area: raw_os_animations_enabled(),
         };
         if let Ok(json) = serde_json::to_vec(&saved) {
             let _ = std::fs::write(&path, json);
@@ -1619,7 +1641,7 @@ mod animation_fallback_live {
             instance().is_empty(),
             "this test must run without PLANOR_INSTANCE (the fallback refuses isolated daemons)"
         );
-        let (min0, client0) = (min_animate(), os_animations_enabled());
+        let (min0, client0) = (min_animate(), raw_os_animations_enabled());
         let _guard = Restore(min0, client0);
         let dir = std::env::temp_dir().join(format!("planor-anim-fallback-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1629,7 +1651,7 @@ mod animation_fallback_live {
         assert!(saved.exists(), "the settings found must be saved first");
         assert!(!min_animate(), "minimize/restore animation switched off");
         assert!(
-            !os_animations_enabled(),
+            !raw_os_animations_enabled(),
             "client-area animation switched off"
         );
         // A second call (a crashed session) must keep the FIRST backup, not save the already-off values.
@@ -1637,7 +1659,7 @@ mod animation_fallback_live {
         assert!(restore_native_animations(&backup), "a backup existed");
         assert_eq!(min_animate(), min0, "minimize/restore setting restored");
         assert_eq!(
-            os_animations_enabled(),
+            raw_os_animations_enabled(),
             client0,
             "client-area setting restored"
         );
@@ -1647,5 +1669,30 @@ mod animation_fallback_live {
             "nothing left to restore the second time"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod user_motion_tests {
+    use super::*;
+    #[test]
+    fn the_saved_setting_wins_over_the_one_this_program_switched_off() {
+        // No backup: what Windows reports is the user's own choice.
+        assert!(user_motion(true, None));
+        assert!(!user_motion(false, None));
+        // A backup exists, so the current value is the one a Planor daemon set: the user's is the saved one.
+        let on = AnimationBackup {
+            min_animate: true,
+            client_area: true,
+        };
+        let off = AnimationBackup {
+            min_animate: false,
+            client_area: false,
+        };
+        assert!(
+            user_motion(false, Some(on)),
+            "daemon switched it off, the user had it on"
+        );
+        assert!(!user_motion(true, Some(off)), "the user had it off already");
     }
 }
