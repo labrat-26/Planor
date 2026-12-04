@@ -381,15 +381,30 @@ function render() {
   if (mouse.x != null && !anim) { ctx.save(); ctx.fillStyle = '#fff'; ctx.strokeStyle = '#000'; ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(mouse.x, mouse.y); ctx.lineTo(mouse.x + 18, mouse.y + 40); ctx.lineTo(mouse.x + 28, mouse.y + 26); ctx.lineTo(mouse.x + 48, mouse.y + 24); ctx.closePath(); ctx.fill(); ctx.stroke(); ctx.restore(); }
   hud(origin, eased, p); graph(p); $('scrub').value = anim ? Math.round(p * 1000) : 0;
 }
+// Builds the HUD from text nodes only: segments are [text, bold] pairs, '\n' starts a new line.
+function setHud(segs) {
+  const el = $('hud'); el.textContent = '';
+  for (const [text, bold] of segs) {
+    if (text === '\n') { el.appendChild(document.createElement('br')); continue; }
+    const n = bold ? document.createElement('b') : document.createTextNode(text);
+    if (bold) n.textContent = text;
+    el.appendChild(n);
+  }
+}
 function hud(origin, eased, p) {
-  const el = $('hud');
-  if (!anim) { el.innerHTML = '<b>Idle.</b> Next window would open right of: <b>' + ((S.tiles.find(t => t.id === (origin ? origin.id : S.focus)) || {}).title || '-') + '</b> (' + (origin ? origin.why : '') + ')<br>' +
-    'Move the mouse over a tile, then press <b>Open</b>: the window grows out of that tile for 2 s after the mouse stops.'; return; }
-  let line = '<b>' + anim.name + '</b> &nbsp; ' + anim.info + '<br>';
-  if (anim.sprite) { const f = sample(anim.sprite.effect, anim.sprite.from, anim.sprite.to, eased), r = f.rect;
-    line += 'time ' + Math.round(p * anim.dur) + ' / ' + anim.dur + ' ms &nbsp; eased progress <b>' + eased.toFixed(2) + '</b> &nbsp; opacity <b>' + f.opacity.toFixed(2) + '</b><br>picture ' + Math.round(r.w) + ' x ' + Math.round(r.h) + ' at (' + Math.round(r.x) + ', ' + Math.round(r.y) + ') of ' + (horiz() ? 1920 : 1080) + ' x ' + (horiz() ? 1080 : 1920); }
-  else line += 'time ' + Math.round(p * anim.dur) + ' / ' + anim.dur + ' ms';
-  el.innerHTML = line;
+  if (!anim) {
+    const who = (S.tiles.find(t => t.id === (origin ? origin.id : S.focus)) || {}).title || '-';
+    setHud([['Idle.', 1], [' Next window would open right of: '], [who, 1], [' (' + (origin ? origin.why : '') + ')'], ['\n'],
+      ['Move the mouse over a tile, then press '], ['Open', 1], [': the window grows out of that tile for 2 s after the mouse stops.']]);
+    return;
+  }
+  const segs = [[anim.name, 1], ['   ' + anim.info], ['\n']];
+  if (anim.sprite) {
+    const f = sample(anim.sprite.effect, anim.sprite.from, anim.sprite.to, eased), r = f.rect;
+    segs.push(['time ' + Math.round(p * anim.dur) + ' / ' + anim.dur + ' ms   eased progress '], [eased.toFixed(2), 1], ['   opacity '], [f.opacity.toFixed(2), 1], ['\n'],
+      ['picture ' + Math.round(r.w) + ' x ' + Math.round(r.h) + ' at (' + Math.round(r.x) + ', ' + Math.round(r.y) + ') of ' + (horiz() ? 1920 : 1080) + ' x ' + (horiz() ? 1080 : 1920)]);
+  } else segs.push(['time ' + Math.round(p * anim.dur) + ' / ' + anim.dur + ' ms']);
+  setHud(segs);
 }
 function graph(p) {
   const W = G.width, H = G.height, g = gctx; g.setTransform(1, 0, 0, 1, 0, 0); g.clearRect(0, 0, W, H);
