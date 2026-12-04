@@ -197,15 +197,23 @@ fn the_mouse_tracker_reports_how_long_ago_it_moved() {
     let mut p = Planner::default();
     assert_eq!(p.mouse_moved_ago(5_000), None, "never seen");
     p.observe_mouse((10, 10), 1_000);
-    assert_eq!(p.mouse_moved_ago(1_500), Some(500));
-    p.observe_mouse((10, 10), 3_000);
+    // Stale assertion, changed on purpose: the first sample used to count as a movement (Some(500)), so a daemon that
+    // had just started treated a mouse that never moved as "moved 0.5 s ago". It is only a position.
     assert_eq!(
-        p.mouse_moved_ago(3_000),
+        p.mouse_moved_ago(1_500),
+        None,
+        "the first sample is a position, not a movement"
+    );
+    p.observe_mouse((12, 10), 2_000);
+    assert_eq!(p.mouse_moved_ago(2_500), Some(500));
+    p.observe_mouse((12, 10), 4_000);
+    assert_eq!(
+        p.mouse_moved_ago(4_000),
         Some(2_000),
         "standing still keeps the old time"
     );
-    p.observe_mouse((11, 10), 3_100);
-    assert_eq!(p.mouse_moved_ago(3_100), Some(0));
+    p.observe_mouse((11, 10), 4_100);
+    assert_eq!(p.mouse_moved_ago(4_100), Some(0));
     assert_eq!(p.mouse_pos(), Some((11, 10)));
 }
 
@@ -537,4 +545,23 @@ fn minimize_goes_down_and_restore_comes_back_up_from_below() {
         3,
     );
     assert_eq!(down[0].to, r(0, 1920, 1080, 900));
+}
+
+#[test]
+fn a_mouse_that_was_never_seen_moving_is_not_recent() {
+    let mut p = Planner::default();
+    p.observe_mouse((100, 100), 5_000);
+    assert!(
+        p.mouse_moved_ago(5_100)
+            .is_none_or(|ago| ago > ORIGIN_MOUSE_WINDOW_MS),
+        "the first sample is a position, not a movement"
+    );
+    p.observe_mouse((100, 100), 6_000);
+    assert!(
+        p.mouse_moved_ago(6_000)
+            .is_none_or(|ago| ago > ORIGIN_MOUSE_WINDOW_MS),
+        "still not moving"
+    );
+    p.observe_mouse((140, 100), 7_000);
+    assert_eq!(p.mouse_moved_ago(7_500), Some(500), "a real move is recent");
 }

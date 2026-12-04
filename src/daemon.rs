@@ -802,8 +802,9 @@ impl<B: WindowBackend> Engine<B> {
         self.active = name.clone();
         self.action = "open_close";
         self.suppress_native_animation(planor::anim::Effect::Open, id);
+        let mut origin = None;
         if self.anim_wanted(planor::anim::Effect::Open, id) {
-            let origin = self.anim_origin(&name);
+            origin = self.anim_origin(&name);
             self.anim.request(planor::anim::Request {
                 id,
                 effect: planor::anim::Effect::Open,
@@ -814,6 +815,11 @@ impl<B: WindowBackend> Engine<B> {
             .strips
             .entry((self.desktop.unwrap(), name))
             .or_insert_with(|| Strip::new(area));
+        // The new window opens right of its origin: the tile under the mouse if the mouse moved within 2 s, else the
+        // focused one (which is where the strip inserts anyway).
+        if let Some(o) = origin {
+            s.select(o);
+        }
         s.gap = self.hot.gap_px;
         s.split = self.hot.first_pair_split;
         s.share = self.hot.default_tile_share;
@@ -1533,6 +1539,11 @@ impl<B: WindowBackend> Engine<B> {
             std::sync::atomic::Ordering::Release,
         );
         self.follow_group_badge();
+        // The origin rule needs to know when the mouse last moved, not just where it is when a window opens.
+        if self.hot.anim_native_replacement && self.hot.anim_enabled {
+            let now = self.started.elapsed().as_millis() as u64;
+            self.anim.observe_mouse(self.backend.cursor_pos(), now);
+        }
         if self.drag.is_none() {
             self.drop_lift();
         }

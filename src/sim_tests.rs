@@ -13920,3 +13920,83 @@ fn anim_the_maximize_button_resizes_smoothly_and_unmaximize_shrinks_back() {
         "shrinks back to the previous size"
     );
 }
+
+fn strip_order(h: &SimHarness) -> Vec<isize> {
+    let d = h.engine.desktop.unwrap();
+    h.engine.strips[&(d, "MON0".to_string())]
+        .columns
+        .iter()
+        .flat_map(|c| c.members.clone())
+        .collect()
+}
+
+#[test]
+fn anim_a_new_window_opens_right_of_the_tile_under_a_recently_moved_mouse() {
+    let mut h = anim_rig(anim_cfg());
+    open_window(&mut h, 102);
+    open_window(&mut h, 103);
+    focus(&mut h, 103);
+    h.settle();
+    assert_eq!(
+        h.engine.strips[&(h.engine.desktop.unwrap(), "MON0".to_string())].active(),
+        Some(103),
+        "precondition: 103 is focused"
+    );
+    assert_eq!(strip_order(&h), vec![101, 102, 103]);
+    // Focus is on 103. The mouse moves over tile 101: the next window opens right of 101, not of 103.
+    let r101 = last_tile_rect(&h, 101);
+    h.desktop.0.lock().unwrap().cursor = (r101.x + r101.w / 2, r101.y + r101.h / 2);
+    h.engine.tick().unwrap();
+    open_window(&mut h, 104);
+    assert_eq!(
+        strip_order(&h),
+        vec![101, 104, 102, 103],
+        "right of the tile under the mouse"
+    );
+}
+
+#[test]
+fn anim_an_idle_mouse_falls_back_to_the_focused_tile() {
+    let mut h = anim_rig(anim_cfg());
+    open_window(&mut h, 102);
+    open_window(&mut h, 103);
+    focus(&mut h, 103);
+    h.settle();
+    assert_eq!(
+        h.engine.strips[&(h.engine.desktop.unwrap(), "MON0".to_string())].active(),
+        Some(103),
+        "precondition: 103 is focused"
+    );
+    let r101 = last_tile_rect(&h, 101);
+    h.desktop.0.lock().unwrap().cursor = (r101.x + r101.w / 2, r101.y + r101.h / 2);
+    h.engine.tick().unwrap();
+    // Two seconds and more pass with the mouse still: the focused tile (103) is the origin again.
+    h.engine.started = Instant::now() - Duration::from_secs(10);
+    open_window(&mut h, 104);
+    assert_eq!(strip_order(&h), vec![101, 102, 103, 104]);
+}
+
+#[test]
+fn anim_the_mouse_rule_only_applies_while_the_replacement_is_on() {
+    let mut cfg = anim_cfg();
+    cfg["animation"]["native_replacement"] = toml::Value::Boolean(false);
+    let mut h = anim_rig(cfg);
+    open_window(&mut h, 102);
+    open_window(&mut h, 103);
+    focus(&mut h, 103);
+    h.settle();
+    assert_eq!(
+        h.engine.strips[&(h.engine.desktop.unwrap(), "MON0".to_string())].active(),
+        Some(103),
+        "precondition: 103 is focused"
+    );
+    let r101 = last_tile_rect(&h, 101);
+    h.desktop.0.lock().unwrap().cursor = (r101.x + r101.w / 2, r101.y + r101.h / 2);
+    h.engine.tick().unwrap();
+    open_window(&mut h, 104);
+    assert_eq!(
+        strip_order(&h),
+        vec![101, 102, 103, 104],
+        "today's behaviour is untouched when it is off"
+    );
+}

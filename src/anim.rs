@@ -292,8 +292,8 @@ pub struct Planner {
     /// Last rectangle every managed window was laid out at: a closing window is already gone when its scene is
     /// built, and its sprite starts from here.
     last_rect: std::collections::HashMap<isize, Rect>,
-    /// Where the mouse was and when it last moved.
-    mouse: Option<((i32, i32), u64)>,
+    /// Where the mouse was and when it last moved (`None` for the time: seen, but never seen to move).
+    mouse: Option<((i32, i32), Option<u64>)>,
     /// Requests queued by window events, waiting for the scene that carries them.
     pending: Vec<Request>,
 }
@@ -312,12 +312,16 @@ impl Planner {
     pub fn observe_mouse(&mut self, pos: (i32, i32), now_ms: u64) {
         match self.mouse {
             Some((p, _)) if p == pos => {}
-            _ => self.mouse = Some((pos, now_ms)),
+            // The first sample is a position, not a movement.
+            None => self.mouse = Some((pos, None)),
+            Some(_) => self.mouse = Some((pos, Some(now_ms))),
         }
     }
     /// Milliseconds since the mouse last moved, `None` if it was never seen to move.
     pub fn mouse_moved_ago(&self, now_ms: u64) -> Option<u64> {
-        self.mouse.map(|(_, at)| now_ms.saturating_sub(at))
+        self.mouse
+            .and_then(|(_, at)| at)
+            .map(|at| now_ms.saturating_sub(at))
     }
     pub fn mouse_pos(&self) -> Option<(i32, i32)> {
         self.mouse.map(|m| m.0)
