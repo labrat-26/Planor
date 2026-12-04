@@ -3143,19 +3143,18 @@ impl RenderState {
                         && let Some(draw) =
                             Self::sprite_draw(host, sp, (tile.id, tile.cookie), tile.rect, t)
                     {
+                        // The real window waits parked while the sprite plays; record it where it really is.
+                        let waiting = parked_target_rect_for_monitor(
+                            park,
+                            tile.rect,
+                            host.b,
+                            bound,
+                            &all_monitors,
+                        );
                         scratch.sprites.push(draw);
-                        scratch.next.insert(tile.id, tile.rect);
+                        scratch.next.insert(tile.id, waiting);
                         scratch.keep.insert(tile.id);
-                        scratch.placements.push((
-                            tile.id,
-                            parked_target_rect_for_monitor(
-                                park,
-                                tile.rect,
-                                host.b,
-                                bound,
-                                &all_monitors,
-                            ),
-                        ));
+                        scratch.placements.push((tile.id, waiting));
                         if let Some(color) = tile.color {
                             scratch
                                 .lines
@@ -3786,6 +3785,21 @@ impl RenderState {
                 &mut scratch.landing,
                 &mut scratch.async_landing,
             );
+            // A window Planor animated with a sprite lands the moment the sprite ends, with a synchronous move: it
+            // has no stand-in to hold over an asynchronous landing, and a window just restored from the taskbar did
+            // not honour the asynchronous move in time (the landing timed out and it stayed parked).
+            if t >= 1. && !s.sprites.is_empty() {
+                let to_land: Vec<Placement> = scratch
+                    .landing
+                    .iter()
+                    .chain(scratch.async_landing.iter())
+                    .copied()
+                    .filter(|p| s.sprites.iter().any(|sp| sp.id == p.0))
+                    .collect();
+                if !to_land.is_empty() {
+                    let _ = win32::place(&to_land);
+                }
+            }
             let start = Instant::now();
             // Hole-only and focus-only refreshes carry `action == "idle"` and `!force_place`:
             // skip OS window placement only when every target (including parked windows at `park`)

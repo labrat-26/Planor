@@ -25,7 +25,14 @@ fn animated_daemon(label: &str) -> Daemon {
     // 600 ms instead of 180: the capture loop reads whole frames on the CPU (~25 ms each), and the colour boxes only
     // see a window above ~78% opacity. A slower run samples the same animation more densely; its shape is unchanged.
     let cfg = cfg
-        .replace("native_replacement = false", "native_replacement = true")
+        .replace(
+            "native_replacement = false",
+            if std::env::var_os("PLANOR_ANIM_BASELINE").is_some() {
+                "native_replacement = false"
+            } else {
+                "native_replacement = true"
+            },
+        )
         .replace("duration_ms = 180", "duration_ms = 600");
     assert!(
         cfg.contains("duration_ms = 600"),
@@ -145,5 +152,68 @@ fn close_shrinks_the_snapshot_away() {
         0,
         "expected the closed window gone when settled"
     );
+    d.stop();
+}
+
+fn show(w: &Sentinel, cmd: i32) {
+    unsafe { ShowWindow(w.hwnd as _, cmd) };
+}
+
+/// Frames of window 2 that are partly scaled: wider than a tenth and narrower than 95% of `full`.
+fn partial_frames(seen: &[Boxes], full: i32) -> usize {
+    seen.iter()
+        .filter(|f| {
+            let w = bw(f[2]);
+            w > full / 10 && w < full * 95 / 100
+        })
+        .count()
+}
+
+#[test]
+#[ignore]
+fn minimize_shrinks_the_snapshot_and_restore_grows_it_back() {
+    let (mut ws, mut d, cap) = two_settled("anim-minimize");
+    ws.push(Sentinel::new(2, 0));
+    thread::sleep(Duration::from_millis(1000));
+    let full = bw(frames(&cap, 100).last().unwrap()[2]);
+    assert!(
+        full > 100,
+        "precondition: window 2 visible, observed width {full}"
+    );
+
+    let w2 = ws.pop().unwrap();
+    let w2 = thread::scope(|_| {
+        show(&w2, SW_MINIMIZE);
+        w2
+    });
+    let seen = frames(&cap, 800);
+    let n = partial_frames(&seen, full);
+    assert!(
+        n >= 2,
+        "expected at least 2 frames where the minimizing window is partly shrunk, observed {n} of {} frames; widths {:?}",
+        seen.len(),
+        seen.iter().map(|f| bw(f[2])).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        bw(seen.last().unwrap()[2]),
+        0,
+        "expected the minimized window gone when settled"
+    );
+
+    show(&w2, SW_RESTORE);
+    let seen = frames(&cap, 1000);
+    let n = partial_frames(&seen, full);
+    assert!(
+        n >= 2,
+        "expected at least 2 frames where the restoring window is partly grown, observed {n} of {} frames; widths {:?}",
+        seen.len(),
+        seen.iter().map(|f| bw(f[2])).collect::<Vec<_>>()
+    );
+    let end = bw(seen.last().unwrap()[2]);
+    assert!(
+        end > full * 9 / 10,
+        "expected the restored window back at full width (~{full}), observed {end}"
+    );
+    ws.push(w2);
     d.stop();
 }
