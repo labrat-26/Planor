@@ -77,13 +77,27 @@ Decisions made while building:
   asynchronous landing used for scrolls left a just-restored window parked (found by the live minimize/restore test).
 - **Rollout default stays off** (`native_replacement = false`): see "Not verified" below.
 
+## Added after the first pass
+
+- **Default is now ON** (`native_replacement = true`; an older planor.toml without the key gets it too). The full
+  live suite passes with it on (84 of 85, the one flaky test is pre-existing: #160).
+- **Fullscreen never fades** and freezes the pre-switch picture (the window resizes itself at that moment and the frames
+  captured mid-resize were blank).
+- **Fallback semantics:** the per-window switch is tried first; the global per-user setting is applied once per session
+  and given back on `stop`, `pause` and exit. The daemon remembers what the user had, and another daemon reads the saved
+  value instead of mistaking the first one's fallback for reduced motion. Programs in `exclude_apps`, reduced motion and
+  the per-effect switch keep the native animation (no animation would otherwise play at all).
+- **Snapshots are warmed** for visible tiles from the render loop's idle poll, within the 256 MB budget.
+- **DWM accepts the per-window switch** for Chrome, Edge, Firefox, Explorer and the others in the live probe
+  (`tests/native_switch_probe.rs`). Elevated windows were not in the probe.
+
 ## Not verified
 
 - Only one 60 Hz screen was available: no high-refresh run, no portrait rotation live, no multi-monitor live.
 - The display-topology tests (`scn_display`) were skipped on purpose (they change the owner's screen setup).
-- The live capture tests run at 600 ms (the CPU capture loop is too slow for 180 ms); only the budget test runs at 180 ms.
-- Chrome, Edge, Firefox and Electron: whether DWM accepts the per-window switch for them is not measured.
-- The global HKCU fallback is never exercised live (test daemons must not touch the user's settings).
+- The live capture tests run at 1500 ms (the CPU capture loop is too slow for 180 ms); only the budget test runs at 180 ms.
+- Elevated (admin) windows: whether DWM refuses the per-window switch for them was not measured (the fallback covers it).
+- `scn_drag::resize_by_edge_drag` is flaky on dev too (#160).
 
 ## Open items
 
