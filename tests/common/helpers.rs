@@ -667,11 +667,16 @@ impl Capture {
                         (mapped.pData as *const u8).add(y as usize * mapped.RowPitch as usize).cast::<u32>(),
                         desc.Width as usize,
                     );
+                    // A border row is a HORIZONTAL edge: at least 40% of the pixels in the column are the border colour.
+                    // (A lone blue pixel or a short run is another app's UI, which would otherwise count as the border.)
+                    let (mut hits, mut total) = (0usize, 0usize);
                     for (x, px) in row.iter().enumerate().step_by(step) {
                         let c = px & 0xffffff;
-                        let near_border = (0..3).all(|i| (((c >> (8 * i)) & 0xff) as i32 - ((rgb >> (8 * i)) & 0xff) as i32).abs() <= tol);
-                        if near_border && (x as i32) >= border_x.0 && (x as i32) < border_x.1 {
-                            border = grow(border, x as i32, y);
+                        if (x as i32) >= border_x.0 && (x as i32) < border_x.1 {
+                            total += 1;
+                            if (0..3).all(|i| (((c >> (8 * i)) & 0xff) as i32 - ((rgb >> (8 * i)) & 0xff) as i32).abs() <= tol) {
+                                hits += 1;
+                            }
                         }
                         let near = |s: u32| {
                             (0..3).all(|i| {
@@ -682,6 +687,9 @@ impl Capture {
                         if let Some(k) = SENTINEL_RGB.iter().position(|&s| near(s)) {
                             sent[k] = grow(sent[k], x as i32, y);
                         }
+                    }
+                    if total > 0 && hits * 100 >= total * 40 {
+                        border = grow(grow(border, border_x.0, y), border_x.1 - 1, y);
                     }
                 }
                 self.ctx.Unmap(&copy, 0);
