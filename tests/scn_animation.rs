@@ -610,28 +610,82 @@ fn the_border_travels_with_a_window_sliding_out() {
     d.stop();
 }
 
-/// Prints the window's height in every captured frame while it opens (PLANOR_ANIM_HEIGHTS=1), to look for a flash.
+/// A window that was already on screen and only moves (a neighbour opens or closes) must stay fully visible for the whole
+/// animation. Right after the animation starts it used to vanish for 3 or 4 frames (the wallpaper showed through): the
+/// moving neighbours were parked before the overlay's first frame was composed.
+fn assert_never_blank(seen: &[Boxes], i: usize, full_w: i32, what: &str) {
+    let widths: Vec<i32> = seen.iter().map(|f| bw(f[i])).collect();
+    let bad: Vec<(usize, i32)> = widths
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|&(_, w)| w < full_w * 9 / 10)
+        .collect();
+    assert!(
+        bad.is_empty(),
+        "{what}: window {i} (a window that only moves, {full_w} px wide) went blank or shrank in {} frames: {bad:?}\nall widths: {widths:?}",
+        bad.len()
+    );
+}
+
 #[test]
 #[ignore]
-fn print_open_heights() {
-    let (mut ws, mut d, cap) = two_settled("anim-heights");
+fn a_window_that_only_moves_never_flashes_blank_when_a_neighbour_opens() {
+    let (mut ws, mut d, cap) = two_settled("anim-noflash-open");
+    let full_w = bw(frames_area(&cap, 150).last().unwrap()[1]);
+    assert!(
+        full_w > 100,
+        "precondition: window 1 in view, observed {full_w}"
+    );
     let maker = thread::spawn(|| {
-        thread::sleep(Duration::from_millis(100));
+        thread::sleep(Duration::from_millis(60));
         Sentinel::new(2, 0)
     });
     let seen = frames_area(&cap, 2200);
     ws.push(maker.join().unwrap());
-    println!(
-        "HEIGHTS {:?}",
-        seen.iter().map(|f| bh(f[2])).collect::<Vec<_>>()
+    assert_never_blank(&seen, 1, full_w, "open");
+    d.stop();
+}
+
+#[test]
+#[ignore]
+fn a_window_that_only_moves_never_flashes_blank_when_a_neighbour_closes() {
+    let (mut ws, mut d, cap) = two_settled("anim-noflash-close");
+    ws.push(Sentinel::new(2, 0));
+    thread::sleep(Duration::from_millis(1800));
+    let full_w = bw(frames_area(&cap, 150).last().unwrap()[1]);
+    assert!(
+        full_w > 100,
+        "precondition: window 1 in view, observed {full_w}"
     );
-    println!(
-        "WIDTHS0 {:?}",
-        seen.iter().map(|f| bw(f[0])).collect::<Vec<_>>()
-    );
-    println!(
-        "WIDTHS1 {:?}",
-        seen.iter().map(|f| bw(f[1])).collect::<Vec<_>>()
-    );
+    drop(ws.pop().unwrap());
+    let seen = frames_area(&cap, 2200);
+    assert_never_blank(&seen, 1, full_w, "close");
+    d.stop();
+}
+
+/// Evidence: writes the frames of an open (and a close) to PLANOR_FRAMES_DIR as BMPs.
+#[test]
+#[ignore]
+fn dump_open_and_close_frames() {
+    let dir = PathBuf::from(std::env::var("PLANOR_FRAMES_DIR").expect("set PLANOR_FRAMES_DIR"));
+    fs::create_dir_all(&dir).unwrap();
+    let (mut ws, mut d, cap) = two_settled("anim-dump");
+    let work = primary_work();
+    let (y0, y1) = (0, work.bottom - primary_monitor().0.top);
+    let maker = thread::spawn(|| {
+        thread::sleep(Duration::from_millis(60));
+        Sentinel::new(2, 0)
+    });
+    for i in 0..44 {
+        let _ = cap.save_bmp(&dir.join(format!("open-{i:02}.bmp")), 4, y0, y1);
+    }
+    ws.push(maker.join().unwrap());
+    thread::sleep(Duration::from_millis(2500));
+    let w2 = ws.pop().unwrap();
+    drop(w2);
+    for i in 0..44 {
+        let _ = cap.save_bmp(&dir.join(format!("close-{i:02}.bmp")), 4, y0, y1);
+    }
     d.stop();
 }

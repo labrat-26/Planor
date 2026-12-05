@@ -691,6 +691,62 @@ impl Capture {
             result
         }
     }
+    /// Write the next desktop frame to `path` as a 24-bit BMP, keeping every `step`-th pixel (evidence for the eye, not
+    /// for assertions). Rows `y0..y1` only.
+    fn save_bmp(&self, path: &Path, step: usize, y0: i32, y1: i32) -> windows::core::Result<()> {
+        unsafe {
+            let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+            let mut res = None;
+            self.dupl.AcquireNextFrame(250, &mut info, &mut res)?;
+            let result = (|| {
+                let tex: ID3D11Texture2D = res.unwrap().cast()?;
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                tex.GetDesc(&mut desc);
+                desc.Usage = D3D11_USAGE_STAGING;
+                desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as _;
+                desc.BindFlags = 0;
+                desc.MiscFlags = 0;
+                let mut copy = None;
+                self.dev.CreateTexture2D(&desc, None, Some(&mut copy))?;
+                let copy = copy.unwrap();
+                self.ctx.CopyResource(&copy, &tex);
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                self.ctx.Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+                let step = step.max(1);
+                let (y0, y1) = (y0.max(0), (desc.Height as i32).min(y1));
+                let w = (desc.Width as usize).div_ceil(step);
+                let h = ((y1 - y0).max(0) as usize).div_ceil(step);
+                let pad = (4 - (w * 3) % 4) % 4;
+                let mut out = Vec::with_capacity(54 + (w * 3 + pad) * h);
+                let size = (54 + (w * 3 + pad) * h) as u32;
+                out.extend_from_slice(b"BM");
+                out.extend_from_slice(&size.to_le_bytes());
+                out.extend_from_slice(&[0, 0, 0, 0, 54, 0, 0, 0, 40, 0, 0, 0]);
+                out.extend_from_slice(&(w as i32).to_le_bytes());
+                out.extend_from_slice(&(h as i32).to_le_bytes());
+                out.extend_from_slice(&[1, 0, 24, 0, 0, 0, 0, 0]);
+                out.extend_from_slice(&(((w * 3 + pad) * h) as u32).to_le_bytes());
+                out.extend_from_slice(&[0; 16]);
+                for row in (0..h).rev() {
+                    let y = y0 + (row * step) as i32;
+                    let line = std::slice::from_raw_parts(
+                        (mapped.pData as *const u8).add(y as usize * mapped.RowPitch as usize).cast::<u32>(),
+                        desc.Width as usize,
+                    );
+                    for x in (0..desc.Width as usize).step_by(step) {
+                        let c = line[x];
+                        out.extend_from_slice(&[(c & 0xff) as u8, ((c >> 8) & 0xff) as u8, ((c >> 16) & 0xff) as u8]);
+                    }
+                    out.extend(std::iter::repeat_n(0u8, pad));
+                }
+                self.ctx.Unmap(&copy, 0);
+                fs::write(path, out).ok();
+                Ok(())
+            })();
+            let _ = self.dupl.ReleaseFrame();
+            result
+        }
+    }
     /// Duplicate whichever DXGI output is the primary monitor, found by matching its desktop rectangle. Fails with a
     /// clear message when the primary monitor is not attached to the default adapter.
     fn open_primary_auto() -> windows::core::Result<Self> {
