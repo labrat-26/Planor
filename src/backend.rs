@@ -158,6 +158,11 @@ impl WindowBackend for Win32Backend {
     }
 
     fn restore_window_placement(&self, id: isize, s: &Saved) -> bool {
+        // SetWindowPlacement / SetWindowPos on a hung app's window block until the app pumps messages, which froze
+        // `planor stop` (#133). Leave it in the journal; a later stop or start restores it.
+        if win32::is_hung(id) {
+            return false;
+        }
         win32::unpark(id);
         unsafe {
             let h = id as HWND;
@@ -496,6 +501,8 @@ pub(crate) mod sim {
         pub cookie: usize,
         pub elevated: bool,
         pub in_movesize: Option<bool>,
+        /// Simulates a hung app (IsHungAppWindow): synchronous placement calls on it would block the caller.
+        pub hung: bool,
     }
 
     impl SimWindow {
@@ -528,6 +535,7 @@ pub(crate) mod sim {
                 cookie: 0,
                 elevated: false,
                 in_movesize: None,
+                hung: false,
             }
         }
     }
@@ -784,6 +792,9 @@ pub(crate) mod sim {
             let Some(w) = g.windows.get_mut(&id) else {
                 return false;
             };
+            if w.hung {
+                return false;
+            }
             let [nl, nt, nr, nb] = s.normal;
             w.normal_rect = Rect {
                 x: nl,

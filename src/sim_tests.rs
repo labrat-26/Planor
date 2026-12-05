@@ -13360,3 +13360,45 @@ fn scrolling_a_portrait_strip_never_resizes_edge_windows() {
     }
     h.stop_clean();
 }
+
+/// #133: `planor stop` left the daemon running when one window could not be restored (a hung app, or one that refuses
+/// SetWindowPlacement): `Journal::restore` returned "restoration incomplete", `Command::Stop` failed, and the pipe server
+/// only exits on a successful stop. Stop must restore every other window, keep the failed one in the recovery journal
+/// (so a later `planor stop` / start recovers it), and report success so the daemon exits.
+#[test]
+fn stop_succeeds_and_keeps_an_unrestorable_window_in_the_journal() {
+    let mut h =
+        SimHarness::with_setup(three_monitor_rig(), test_cfg(), setup_multi_monitor_windows);
+    h.settle();
+    let original_102 = Rect {
+        x: 500,
+        y: 100,
+        w: 600,
+        h: 400,
+    };
+    assert!(h.engine.journal.entries.contains_key(&101));
+    assert!(h.engine.journal.entries.contains_key(&102));
+    h.desktop
+        .0
+        .lock()
+        .unwrap()
+        .windows
+        .get_mut(&101)
+        .unwrap()
+        .hung = true;
+    let reply = h
+        .engine
+        .command(Command::Stop, &h.reload_tx)
+        .expect("stop must succeed so the daemon exits, even when a window cannot be restored");
+    h.stopped = true;
+    assert!(
+        reply.contains("1 window"),
+        "the reply names the windows left in the journal: {reply:?}"
+    );
+    assert_eq!(h.rect(102), original_102, "every other window is restored");
+    assert!(
+        h.engine.journal.entries.contains_key(&101),
+        "the hung window stays in the recovery journal"
+    );
+    assert!(!h.engine.journal.entries.contains_key(&102));
+}

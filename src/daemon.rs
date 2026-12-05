@@ -18,6 +18,9 @@ pub(crate) struct Saved {
     pub rect: [i32; 4],
     pub topmost: bool,
 }
+/// Longest the daemon thread waits for the renderer to acknowledge a clear or stop. The renderer can be blocked in a
+/// placement call on a hung window; past this the daemon carries on (and `planor stop` still exits, #133).
+pub(crate) const RENDERER_ACK_TIMEOUT: Duration = Duration::from_secs(3);
 pub(crate) struct Journal {
     pub path: PathBuf,
     pub entries: BTreeMap<isize, Saved>,
@@ -943,8 +946,18 @@ impl<B: WindowBackend> Engine<B> {
             Command::Stop => {
                 self.clear_scroll_state();
                 self.paused = true;
-                self.clear()?;
-                self.journal.restore(&self.backend)?
+                // A failed renderer clear must not keep the daemon alive either (#133): restore regardless.
+                let _ = self.clear();
+                // A window that cannot be restored (hung app, refused placement) stays in the recovery journal for
+                // the next `planor stop` / start. Stop still succeeds: the pipe server only exits on a successful
+                // stop, so failing here left the daemon running (#133).
+                if self.journal.restore(&self.backend).is_err() {
+                    let kept = self.journal.entries.len();
+                    return Ok(format!(
+                        "stopped; {kept} window(s) could not be restored and stay in the recovery journal \
+                         (run `planor stop` again to retry)"
+                    ));
+                }
             }
             Command::Reload => {
                 self.cfg = self.backend.load_config()?;
@@ -2814,7 +2827,8 @@ impl<B: WindowBackend> Engine<B> {
         self.last_cue = None;
         let (tx, rx) = crossbeam_channel::bounded(1);
         self.renderer.send(render::Message::Clear(tx))?;
-        rx.recv()?;
+        // Bounded: a renderer stuck on a hung window must not freeze the daemon thread (#133).
+        rx.recv_timeout(RENDERER_ACK_TIMEOUT)?;
         Ok(())
     }
     fn pin(&mut self) {
@@ -5716,7 +5730,7 @@ pub fn run() -> Result<()> {
     })();
     let (tx, rx) = crossbeam_channel::bounded(1);
     let _ = engine.renderer.send(render::Message::Stop(tx));
-    let _ = rx.recv();
+    let _ = rx.recv_timeout(RENDERER_ACK_TIMEOUT);
     let restored = engine.journal.restore(&engine.backend);
     if let Ok(dir) = folder("LOCALAPPDATA") {
         win32::restore_system(&dir.join("system-settings.json"));
