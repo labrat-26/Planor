@@ -1803,6 +1803,33 @@ mod park_tests {
         assert!(!touch(p, &m[1]) && !touch(p, &m[2]));
     }
     #[test]
+    fn each_monitor_of_the_rig_parks_on_its_own_free_edge() {
+        // #132: a parked Edge at (2552,-1440,..) looked like the wrong monitor, but its strip lived on the top monitor
+        // (expected rects at y=-1440 in that run). Every window must park touching only the monitor its logical park
+        // rectangle belongs to, on each monitor of the owner's rig.
+        let m = vec![
+            r(0, 0, 1920, 1200),
+            r(0, -1440, 2560, 1440),
+            r(-1440, -1859, 1440, 2560),
+        ];
+        // The daemon's logical park rect for a tile of each monitor: x = park column, y from park_y_for_monitor.
+        for (i, mon) in m.iter().enumerate() {
+            let y = crate::render::park_y_for_monitor(3584, *mon, *mon, &m);
+            let logical = r(3584, y, 957.min(mon.w), 1140.min(mon.h));
+            let p = physical_park_rect(logical, &m)
+                .unwrap_or_else(|| panic!("monitor {i} has a free edge"));
+            assert!(
+                touch(p, mon),
+                "monitor {i}: parks on its own monitor: {p:?}"
+            );
+            for (j, other) in m.iter().enumerate() {
+                if j != i {
+                    assert!(!touch(p, other), "monitor {i}: touches monitor {j}: {p:?}");
+                }
+            }
+        }
+    }
+    #[test]
     fn the_park_threshold_matches_the_daemon_park_column() {
         let m = vec![r(0, 0, 1920, 1080)];
         assert_eq!(park_threshold(&m), 1920 + 1024 - 2);
