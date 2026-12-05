@@ -3154,19 +3154,39 @@ impl RenderState {
                                 covered_visual = true;
                                 any_cover_active = true;
                                 scratch.next.insert(tile.id, tile.rect);
+                                // While the window's own slide plays, the card slides with it (and so does its border): at the
+                                // final slot it hid the neighbour that was still moving out from under it (the flash seen right
+                                // after an open starts) and drew the focus border ahead of the window.
+                                let shown = s
+                                    .sprites
+                                    .iter()
+                                    .find(|sp| sp.id == tile.id)
+                                    .filter(|_| t < 1.)
+                                    .map(|sp| {
+                                        let f = planor::anim::snap(
+                                            sp.from,
+                                            sp.to,
+                                            planor::anim::sample(sp.effect, sp.from, sp.to, t).rect,
+                                        );
+                                        Rect {
+                                            x: f.x as i32,
+                                            y: f.y as i32,
+                                            w: f.w as i32,
+                                            h: f.h as i32,
+                                        }
+                                    })
+                                    .unwrap_or(tile.rect);
                                 scratch.cards.push(CardDraw {
                                     rect: Rect {
-                                        x: tile.rect.x - host.b.x,
-                                        y: tile.rect.y - host.b.y,
-                                        ..tile.rect
+                                        x: shown.x - host.b.x,
+                                        y: shown.y - host.b.y,
+                                        ..shown
                                     },
                                     spinner_alpha: vis.spinner_alpha,
                                     spinner_angle_rad: vis.spinner_angle_rad,
                                 });
                                 if let Some(color) = tile.color {
-                                    scratch
-                                        .lines
-                                        .push(border_line(tile.rect, color, bound, host.b));
+                                    scratch.lines.push(border_line(shown, color, bound, host.b));
                                 }
                                 scratch.cover_placements.push((tile.id, tile.rect));
                                 if t >= 1. && !s.live {
