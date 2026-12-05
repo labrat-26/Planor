@@ -93,174 +93,6 @@ fn two_settled(label: &str) -> (Vec<Sentinel>, Daemon, Capture) {
 
 #[test]
 #[ignore]
-fn open_grows_a_snapshot_into_the_slot() {
-    let (mut ws, mut d, cap) = two_settled("anim-open");
-    // Create the window 100 ms into the sampling so the first frames show the desktop before it.
-    let maker = thread::spawn(|| {
-        thread::sleep(Duration::from_millis(100));
-        Sentinel::new(2, 0)
-    });
-    let seen = frames(&cap, 800);
-    ws.push(maker.join().unwrap());
-    if std::env::var_os("PLANOR_ANIM_DEBUG").is_some() {
-        for (i, f) in seen.iter().enumerate() {
-            eprintln!("frame {i}: s0={:?} s1={:?} s2={:?}", f[0], f[1], f[2]);
-        }
-    }
-    let last = seen.last().expect("no frames captured");
-    let final_w = bw(last[2]);
-    assert!(
-        final_w > 100,
-        "expected the new window visible when settled, observed width {final_w} (boxes {last:?})"
-    );
-    assert_smooth(
-        &seen.iter().map(|f| bw(f[2])).collect::<Vec<_>>(),
-        final_w,
-        "open",
-    );
-    let partial = seen
-        .iter()
-        .filter(|f| {
-            let w = bw(f[2]);
-            w > final_w / 10 && w < final_w * 95 / 100
-        })
-        .count();
-    assert!(
-        partial >= 2,
-        "expected at least 2 frames where the new window is partly grown (open animation), observed {partial} of {} frames; widths {:?}",
-        seen.len(),
-        seen.iter().map(|f| bw(f[2])).collect::<Vec<_>>()
-    );
-    d.stop();
-}
-
-#[test]
-#[ignore]
-fn close_shrinks_the_snapshot_away() {
-    let (mut ws, mut d, cap) = two_settled("anim-close");
-    ws.push(Sentinel::new(2, 0));
-    thread::sleep(Duration::from_millis(900));
-    let settled = frames(&cap, 100);
-    let full = bw(settled.last().unwrap()[2]);
-    assert!(
-        full > 100,
-        "precondition: window 2 visible, observed width {full}"
-    );
-    let w = ws.pop().unwrap();
-    drop(w);
-    let seen = frames(&cap, 700);
-    assert_smooth(
-        &seen.iter().map(|f| bw(f[2])).collect::<Vec<_>>(),
-        full,
-        "close",
-    );
-    let partial = seen
-        .iter()
-        .filter(|f| {
-            let w = bw(f[2]);
-            w > full / 10 && w < full * 95 / 100
-        })
-        .count();
-    assert!(
-        partial >= 2,
-        "expected at least 2 frames where the closing window is partly shrunk, observed {partial} of {} frames; widths {:?}",
-        seen.len(),
-        seen.iter().map(|f| bw(f[2])).collect::<Vec<_>>()
-    );
-    assert_eq!(
-        bw(seen.last().unwrap()[2]),
-        0,
-        "expected the closed window gone when settled"
-    );
-    d.stop();
-}
-
-fn show(w: &Sentinel, cmd: i32) {
-    unsafe { ShowWindow(w.hwnd as _, cmd) };
-}
-
-/// LLM-free direction check on one window's width across captured frames. Only the solid part of the motion is
-/// judged (width above half of `full`): a half-faded sprite falls under the colour-match threshold, so its measured
-/// box is noise. Within that part the width must move one way only (no flicker back and forth). How evenly frames
-/// arrive is judged separately, from the daemon's own frame telemetry (`animations_stay_inside_the_gpu_and_frame_budgets`).
-fn assert_smooth(widths: &[i32], full: i32, what: &str) {
-    let solid: Vec<i32> = widths
-        .iter()
-        .copied()
-        .filter(|&w| w > full / 2 && w < full * 98 / 100)
-        .collect();
-    if solid.len() < 3 {
-        return;
-    }
-    let up = solid.windows(2).filter(|p| p[1] > p[0] + 2).count();
-    let down = solid.windows(2).filter(|p| p[1] + 2 < p[0]).count();
-    assert!(
-        up == 0 || down == 0,
-        "{what}: the width flickers back and forth while moving: {solid:?}"
-    );
-}
-
-/// Frames of window 2 that are partly scaled: wider than a tenth and narrower than 95% of `full`.
-fn partial_frames(seen: &[Boxes], full: i32) -> usize {
-    seen.iter()
-        .filter(|f| {
-            let w = bw(f[2]);
-            w > full / 10 && w < full * 95 / 100
-        })
-        .count()
-}
-
-#[test]
-#[ignore]
-fn minimize_shrinks_the_snapshot_and_restore_grows_it_back() {
-    let (mut ws, mut d, cap) = two_settled("anim-minimize");
-    ws.push(Sentinel::new(2, 0));
-    thread::sleep(Duration::from_millis(1000));
-    let full = bw(frames(&cap, 100).last().unwrap()[2]);
-    assert!(
-        full > 100,
-        "precondition: window 2 visible, observed width {full}"
-    );
-
-    let w2 = ws.pop().unwrap();
-    let w2 = thread::scope(|_| {
-        show(&w2, SW_MINIMIZE);
-        w2
-    });
-    let seen = frames(&cap, 800);
-    let n = partial_frames(&seen, full);
-    assert!(
-        n >= 2,
-        "expected at least 2 frames where the minimizing window is partly shrunk, observed {n} of {} frames; widths {:?}",
-        seen.len(),
-        seen.iter().map(|f| bw(f[2])).collect::<Vec<_>>()
-    );
-    assert_eq!(
-        bw(seen.last().unwrap()[2]),
-        0,
-        "expected the minimized window gone when settled"
-    );
-
-    show(&w2, SW_RESTORE);
-    let seen = frames(&cap, 1000);
-    let n = partial_frames(&seen, full);
-    assert!(
-        n >= 2,
-        "expected at least 2 frames where the restoring window is partly grown, observed {n} of {} frames; widths {:?}",
-        seen.len(),
-        seen.iter().map(|f| bw(f[2])).collect::<Vec<_>>()
-    );
-    let end = bw(seen.last().unwrap()[2]);
-    assert!(
-        end > full * 9 / 10,
-        "expected the restored window back at full width (~{full}), observed {end}"
-    );
-    ws.push(w2);
-    d.stop();
-}
-
-#[test]
-#[ignore]
 fn fullscreen_grows_the_snapshot_to_the_monitor_and_back() {
     let (ws, mut d, cap) = two_settled("anim-fullscreen");
     let (mon, _) = primary_monitor();
@@ -479,5 +311,327 @@ fn opening_and_closing_many_windows_at_once_ends_with_every_window_placed() {
     ws.truncate(4);
     frames(&cap, 2000);
     assert_placed_as_expected(&d, &ws, "after closing 6 windows at once");
+    d.stop();
+}
+
+// ---- the animations as the owner specified them (docs/animation.html) -------------------------------------------------
+// A slide keeps the window's size and moves it, so its colour box keeps its WIDTH while its HEIGHT grows (sliding in
+// from above, clipped by the monitor edge) or shrinks (sliding down past the taskbar). Boxes cover the whole work area.
+
+/// Frames over the work area (above the taskbar), every 8th pixel.
+fn frames_area(cap: &Capture, ms: u64) -> Vec<Boxes> {
+    let bottom = primary_work().bottom - primary_monitor().0.top;
+    let until = Instant::now() + Duration::from_millis(ms);
+    let mut out = Vec::new();
+    while Instant::now() < until {
+        if let Ok((_t, _w, _h, boxes)) = cap.boxes_sampled(bottom, 8) {
+            out.push(boxes);
+        }
+    }
+    out
+}
+fn bh(b: BBox) -> i32 {
+    b.map_or(0, |r| r.3 - r.1)
+}
+/// Frames of window `i` whose box is partly in view (taller than a tenth, shorter than 95% of `full_h`).
+fn partial_h(seen: &[Boxes], i: usize, full_h: i32) -> Vec<(i32, i32)> {
+    seen.iter()
+        .map(|f| (bw(f[i]), bh(f[i])))
+        .filter(|&(_, h)| h > full_h / 10 && h < full_h * 95 / 100)
+        .collect()
+}
+fn assert_pure_slide(part: &[(i32, i32)], full_w: i32, what: &str) {
+    for &(w, _) in part {
+        assert!(
+            (w - full_w).abs() <= 24,
+            "{what}: the window changed width ({w} vs {full_w}) while sliding: {part:?}"
+        );
+    }
+}
+
+#[test]
+#[ignore]
+fn a_new_window_slides_in_from_above_at_full_size() {
+    let (mut ws, mut d, cap) = two_settled("anim-open");
+    let maker = thread::spawn(|| {
+        thread::sleep(Duration::from_millis(100));
+        Sentinel::new(2, 0)
+    });
+    let seen = frames_area(&cap, 2200);
+    ws.push(maker.join().unwrap());
+    let last = seen.last().expect("no frames captured");
+    let (full_w, full_h) = (bw(last[2]), bh(last[2]));
+    assert!(
+        full_w > 100 && full_h > 100,
+        "expected window 2 in view when settled, observed {last:?}"
+    );
+    let part = partial_h(&seen, 2, full_h);
+    assert!(
+        part.len() >= 2,
+        "expected at least 2 frames with the window partly slid in, observed {} of {}; heights {:?}",
+        part.len(),
+        seen.len(),
+        seen.iter().map(|f| bh(f[2])).collect::<Vec<_>>()
+    );
+    assert_pure_slide(&part, full_w, "open");
+    let hs: Vec<i32> = seen.iter().map(|f| bh(f[2])).filter(|&h| h > 0).collect();
+    assert!(
+        hs.windows(2).all(|p| p[1] + 16 >= p[0]),
+        "open: the window must only slide in, never back out: {hs:?}"
+    );
+    d.stop();
+}
+
+#[test]
+#[ignore]
+fn a_closing_window_slides_back_out_through_the_top() {
+    let (mut ws, mut d, cap) = two_settled("anim-close");
+    ws.push(Sentinel::new(2, 0));
+    thread::sleep(Duration::from_millis(1800));
+    let settled = frames_area(&cap, 150);
+    let (full_w, full_h) = (
+        bw(settled.last().unwrap()[2]),
+        bh(settled.last().unwrap()[2]),
+    );
+    assert!(
+        full_w > 100 && full_h > 100,
+        "precondition: window 2 in view, observed {:?}",
+        settled.last()
+    );
+    drop(ws.pop().unwrap());
+    let seen = frames_area(&cap, 2200);
+    let part = partial_h(&seen, 2, full_h);
+    assert!(
+        part.len() >= 2,
+        "expected at least 2 frames with the window partly slid out, observed {} of {}; heights {:?}",
+        part.len(),
+        seen.len(),
+        seen.iter().map(|f| bh(f[2])).collect::<Vec<_>>()
+    );
+    assert_pure_slide(&part, full_w, "close");
+    assert_eq!(
+        bh(seen.last().unwrap()[2]),
+        0,
+        "expected the closed window gone when settled"
+    );
+    d.stop();
+}
+
+#[test]
+#[ignore]
+fn minimize_slides_down_past_the_taskbar_and_unminimize_slides_back_up() {
+    let (mut ws, mut d, cap) = two_settled("anim-minimize");
+    ws.push(Sentinel::new(2, 0));
+    thread::sleep(Duration::from_millis(1800));
+    let settled = frames_area(&cap, 150);
+    let (full_w, full_h) = (
+        bw(settled.last().unwrap()[2]),
+        bh(settled.last().unwrap()[2]),
+    );
+    assert!(
+        full_w > 100 && full_h > 100,
+        "precondition: window 2 in view, observed {:?}",
+        settled.last()
+    );
+    let w2 = ws.pop().unwrap();
+    show(&w2, SW_MINIMIZE);
+    let seen = frames_area(&cap, 2200);
+    let part = partial_h(&seen, 2, full_h);
+    assert!(
+        part.len() >= 2,
+        "expected at least 2 frames with the window partly slid down, observed {} of {}; heights {:?}",
+        part.len(),
+        seen.len(),
+        seen.iter().map(|f| bh(f[2])).collect::<Vec<_>>()
+    );
+    assert_pure_slide(&part, full_w, "minimize");
+    assert_eq!(
+        bh(seen.last().unwrap()[2]),
+        0,
+        "expected the minimized window gone when settled"
+    );
+    show(&w2, SW_RESTORE);
+    let seen = frames_area(&cap, 2200);
+    let part = partial_h(&seen, 2, full_h);
+    assert!(
+        part.len() >= 2,
+        "expected at least 2 frames with the window partly slid up, observed {} of {}; heights {:?}",
+        part.len(),
+        seen.len(),
+        seen.iter().map(|f| bh(f[2])).collect::<Vec<_>>()
+    );
+    assert_pure_slide(&part, full_w, "unminimize");
+    let end = bh(seen.last().unwrap()[2]);
+    assert!(
+        end > full_h * 9 / 10,
+        "expected the window back in view (~{full_h}), observed {end}"
+    );
+    ws.push(w2);
+    d.stop();
+}
+
+#[test]
+#[ignore]
+fn the_maximize_button_resizes_the_window_smoothly_and_back() {
+    let (ws, mut d, cap) = two_settled("anim-maxbtn");
+    let w1 = &ws[1];
+    unsafe {
+        keybd_event_tap();
+        SetForegroundWindow(w1.hwnd as _);
+    }
+    thread::sleep(Duration::from_millis(500));
+    let tile = bw(frames_area(&cap, 150).last().unwrap()[1]);
+    let work_w = primary_work().right - primary_work().left;
+    assert!(
+        tile > 100 && tile < work_w * 3 / 4,
+        "precondition: window 1 is a half-screen tile, observed {tile}"
+    );
+    let partial = |seen: &[Boxes], lo: i32, hi: i32| {
+        seen.iter()
+            .filter(|f| bw(f[1]) > lo && bw(f[1]) < hi)
+            .count()
+    };
+    show(w1, SW_MAXIMIZE);
+    let seen = frames_area(&cap, 2200);
+    let n = partial(&seen, tile + 40, work_w - 40);
+    assert!(
+        n >= 2,
+        "expected at least 2 frames between the tile ({tile}) and the work area ({work_w}) while maximizing, observed {n} of {}; widths {:?}",
+        seen.len(),
+        seen.iter().map(|f| bw(f[1])).collect::<Vec<_>>()
+    );
+    let end = bw(seen.last().unwrap()[1]);
+    assert!(
+        end > work_w - 60,
+        "expected the window to fill the work area (~{work_w}), observed {end}"
+    );
+    show(w1, SW_MAXIMIZE);
+    let seen = frames_area(&cap, 2200);
+    let n = partial(&seen, tile + 40, work_w - 40);
+    assert!(
+        n >= 2,
+        "expected at least 2 frames while unmaximizing, observed {n} of {}; widths {:?}",
+        seen.len(),
+        seen.iter().map(|f| bw(f[1])).collect::<Vec<_>>()
+    );
+    let end = bw(seen.last().unwrap()[1]);
+    assert!(
+        (end - tile).abs() <= 24,
+        "expected the previous size ({tile}) back, observed {end}"
+    );
+    d.stop();
+}
+
+fn show(w: &Sentinel, cmd: i32) {
+    unsafe { ShowWindow(w.hwnd as _, cmd) };
+}
+
+/// The focus border (a solid blue) must travel WITH a sliding window: during the slide its box may not reach beyond the
+/// window's own colour box (the border used to sit at the final slot while the picture was still on its way in).
+fn border_vs_window(cap: &Capture, ms: u64, win: usize, column: (i32, i32)) -> Vec<(BBox, BBox)> {
+    let bottom = primary_work().bottom - primary_monitor().0.top;
+    let until = Instant::now() + Duration::from_millis(ms);
+    let mut out = Vec::new();
+    while Instant::now() < until {
+        // The border and the window are read from ONE frame (two captures a frame apart disagree by a frame of travel),
+        // and the border only inside the window's own column (after a close the border moves to the neighbour).
+        let Ok((boxes, border)) = cap.boxes_and_colour(bottom, 4, 0x3b82f6, 40, column) else {
+            continue;
+        };
+        out.push((border, boxes[win]));
+    }
+    out
+}
+/// For every frame where the window is partly slid (not absent, not settled) a border in its column must not be taller
+/// than the window itself. Returns how many such frames there were.
+fn assert_border_follows(frames: &[(BBox, BBox)], full_h: i32, what: &str) {
+    let mut mid_slide = 0;
+    for (border, win) in frames {
+        let Some(w) = win else { continue };
+        let wh = w.3 - w.1;
+        if wh <= 0 || wh > full_h * 95 / 100 {
+            continue;
+        }
+        mid_slide += 1;
+        if let Some(b) = border {
+            let bh = b.3 - b.1;
+            assert!(
+                bh <= wh + 24,
+                "{what}: the border ({bh} px tall, {border:?}) reaches beyond the sliding window ({wh} px tall, {win:?})"
+            );
+        }
+    }
+    assert!(
+        mid_slide >= 2,
+        "{what}: expected at least 2 frames mid-slide, saw {mid_slide} of {}",
+        frames.len()
+    );
+}
+
+#[test]
+#[ignore]
+fn the_border_travels_with_a_window_sliding_in() {
+    let (mut ws, mut d, cap) = two_settled("anim-border-open");
+    let maker = thread::spawn(|| {
+        thread::sleep(Duration::from_millis(100));
+        Sentinel::new(2, 0)
+    });
+    // Window 2 will take the right half: its column is x 960..1920 on a 1920 px work area.
+    let seen = border_vs_window(&cap, 2200, 2, (900, 1930));
+    ws.push(maker.join().unwrap());
+    let full_h = seen
+        .iter()
+        .filter_map(|(_, w)| w.map(|w| w.3 - w.1))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        full_h > 100,
+        "expected window 2 to come into view, observed {:?}",
+        seen.last()
+    );
+    assert_border_follows(&seen, full_h, "open");
+    d.stop();
+}
+
+#[test]
+#[ignore]
+fn the_border_travels_with_a_window_sliding_out() {
+    let (mut ws, mut d, cap) = two_settled("anim-border-close");
+    ws.push(Sentinel::new(2, 0));
+    thread::sleep(Duration::from_millis(1800));
+    let full_h = {
+        let f = frames_area(&cap, 150);
+        bh(f.last().unwrap()[2])
+    };
+    assert!(full_h > 100, "precondition: window 2 in view");
+    drop(ws.pop().unwrap());
+    let seen = border_vs_window(&cap, 2200, 2, (900, 1930));
+    assert_border_follows(&seen, full_h, "close");
+    d.stop();
+}
+
+/// Prints the window's height in every captured frame while it opens (PLANOR_ANIM_HEIGHTS=1), to look for a flash.
+#[test]
+#[ignore]
+fn print_open_heights() {
+    let (mut ws, mut d, cap) = two_settled("anim-heights");
+    let maker = thread::spawn(|| {
+        thread::sleep(Duration::from_millis(100));
+        Sentinel::new(2, 0)
+    });
+    let seen = frames_area(&cap, 2200);
+    ws.push(maker.join().unwrap());
+    println!(
+        "HEIGHTS {:?}",
+        seen.iter().map(|f| bh(f[2])).collect::<Vec<_>>()
+    );
+    println!(
+        "WIDTHS0 {:?}",
+        seen.iter().map(|f| bw(f[0])).collect::<Vec<_>>()
+    );
+    println!(
+        "WIDTHS1 {:?}",
+        seen.iter().map(|f| bw(f[1])).collect::<Vec<_>>()
+    );
     d.stop();
 }

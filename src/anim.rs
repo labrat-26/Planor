@@ -125,6 +125,28 @@ pub fn sample(_effect: Effect, from: Rect, to: Rect, p: f64) -> Frame {
     }
 }
 
+/// Put a sampled rectangle on whole pixels. A fractional offset makes Direct2D resample the picture, which smears a
+/// window's title bar and text. A slide (same size at both ends) keeps its exact size and only its position is
+/// rounded; a resize rounds every edge, so the picture grows pixel by pixel without a shimmering border.
+pub fn snap(from: Rect, to: Rect, r: RectF) -> RectF {
+    if from.w == to.w && from.h == to.h {
+        return RectF {
+            x: r.x.round(),
+            y: r.y.round(),
+            w: from.w as f32,
+            h: from.h as f32,
+        };
+    }
+    let (x0, y0) = (r.x.round(), r.y.round());
+    let (x1, y1) = ((r.x + r.w).round(), (r.y + r.h).round());
+    RectF {
+        x: x0,
+        y: y0,
+        w: x1 - x0,
+        h: y1 - y0,
+    }
+}
+
 /// Eased progress of an animation `elapsed_ms` into a `duration_ms` timeline (1 when it has no duration).
 pub fn progress(elapsed_ms: u64, duration_ms: u64, spring: bool) -> f64 {
     if duration_ms == 0 {
@@ -283,6 +305,50 @@ pub const STALL_LIMIT_FRAMES: u32 = 2;
 
 pub fn should_snap(missed: u32) -> bool {
     missed >= STALL_LIMIT_FRAMES
+}
+
+/// How many minimized windows keep their snapshot (a texture each, so this bounds GPU memory next to the byte budget).
+pub const MAX_KEPT_SNAPSHOTS: usize = 6;
+
+/// The windows whose capture picture is kept while they are not in the scene: a minimized window is gone from the
+/// tiles, but its unminimize slide needs a picture from its first frame (a parked window gets no new capture frame
+/// until something repaints it, so asking for one at restore time left the slide empty on about one run in four).
+/// Pure bookkeeping, fed once per scene.
+#[derive(Default, Debug)]
+pub struct KeptSnapshots {
+    /// Oldest first.
+    ids: Vec<isize>,
+}
+
+impl KeptSnapshots {
+    /// `sprites` are this scene's animations, `tiles` the windows currently tiled.
+    pub fn observe(&mut self, sprites: &[Sprite], tiles: &[isize]) {
+        for sp in sprites {
+            match sp.effect {
+                Effect::Minimize => {
+                    self.ids.retain(|&i| i != sp.id);
+                    self.ids.push(sp.id);
+                }
+                // Restored (the live tile keeps its own picture from here) or closed (nothing left to restore).
+                Effect::Restore | Effect::Close => self.ids.retain(|&i| i != sp.id),
+                _ => {}
+            }
+        }
+        // Back among the tiles without a sprite (an animation that was skipped): no longer "away".
+        self.ids.retain(|i| !tiles.contains(i));
+        while self.ids.len() > MAX_KEPT_SNAPSHOTS {
+            self.ids.remove(0);
+        }
+    }
+    pub fn contains(&self, id: isize) -> bool {
+        self.ids.contains(&id)
+    }
+    pub fn len(&self) -> usize {
+        self.ids.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
 }
 
 /// What the daemon remembers between scenes to plan animations. Pure bookkeeping: the clock is passed in

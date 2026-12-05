@@ -565,3 +565,89 @@ fn a_mouse_that_was_never_seen_moving_is_not_recent() {
     p.observe_mouse((140, 100), 7_000);
     assert_eq!(p.mouse_moved_ago(7_500), Some(500), "a real move is recent");
 }
+
+// ---- a minimized window keeps its snapshot so the unminimize slide has a picture to show ----
+
+fn sprite(id: isize, effect: Effect) -> Sprite {
+    Sprite {
+        id,
+        effect,
+        from: r(0, 0, 10, 10),
+        to: r(0, 10, 10, 10),
+    }
+}
+
+#[test]
+fn a_minimized_windows_snapshot_is_kept_until_it_is_restored() {
+    let mut k = KeptSnapshots::default();
+    k.observe(&[sprite(5, Effect::Minimize)], &[1, 2]);
+    assert!(k.contains(5), "kept after the minimize sprite ends");
+    k.observe(&[], &[1, 2]);
+    assert!(k.contains(5), "still kept while it stays minimized");
+    k.observe(&[sprite(5, Effect::Restore)], &[1, 2]);
+    assert!(
+        !k.contains(5),
+        "the restore takes it over; the live tile keeps it from then on"
+    );
+}
+
+#[test]
+fn a_kept_snapshot_is_dropped_when_the_window_is_back_among_the_tiles_or_gone() {
+    let mut k = KeptSnapshots::default();
+    k.observe(&[sprite(5, Effect::Minimize)], &[]);
+    k.observe(&[], &[5]);
+    assert!(!k.contains(5), "visible again (restored without a sprite)");
+    k.observe(&[sprite(6, Effect::Minimize)], &[]);
+    k.observe(&[sprite(6, Effect::Close)], &[]);
+    assert!(!k.contains(6), "closed while minimized: nothing to restore");
+}
+
+#[test]
+fn only_a_few_snapshots_are_kept_oldest_dropped_first() {
+    let mut k = KeptSnapshots::default();
+    for id in 0..(MAX_KEPT_SNAPSHOTS as isize + 3) {
+        k.observe(&[sprite(id, Effect::Minimize)], &[]);
+    }
+    assert!(
+        !k.contains(0) && !k.contains(1) && !k.contains(2),
+        "the oldest are gone"
+    );
+    assert!(
+        k.contains(MAX_KEPT_SNAPSHOTS as isize + 2),
+        "the newest is kept"
+    );
+    assert_eq!(k.len(), MAX_KEPT_SNAPSHOTS);
+}
+
+// ---- whole pixels: a fractional offset smears a window's title bar and text ----
+
+#[test]
+fn a_slide_lands_on_whole_pixels_and_keeps_its_exact_size() {
+    let (from, to) = (r(960, -1032, 957, 1032), r(960, 0, 957, 1032));
+    for i in 0..=40 {
+        let f = sample(Effect::Open, from, to, i as f64 / 40.);
+        let s = snap(from, to, f.rect);
+        assert_eq!(
+            (s.w, s.h),
+            (957., 1032.),
+            "a slide never resizes the picture"
+        );
+        assert_eq!(
+            (s.x.fract(), s.y.fract()),
+            (0., 0.),
+            "whole pixels at step {i}: {s:?}"
+        );
+    }
+}
+
+#[test]
+fn a_resize_snaps_every_edge_to_a_whole_pixel() {
+    let (from, to) = (r(0, 0, 957, 1032), r(0, 0, 1920, 1032));
+    for i in 0..=40 {
+        let f = sample(Effect::FullscreenEnter, from, to, i as f64 / 40.);
+        let s = snap(from, to, f.rect);
+        for v in [s.x, s.y, s.w, s.h, s.x + s.w, s.y + s.h] {
+            assert_eq!(v.fract(), 0., "step {i}: {s:?}");
+        }
+    }
+}

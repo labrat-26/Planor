@@ -584,6 +584,113 @@ fn cursor_to_primary() {
     unsafe { SetCursorPos((r.left + r.right) / 2, (r.top + r.bottom) / 2) };
 }
 impl Capture {
+    /// Bounding box (output pixels) of the pixels close to `rgb` (0xRRGGBB, each channel within `tol`) in rows
+    /// `y0..y1`, looking at every `step`-th pixel. Used to find the focus border, which is a solid colour.
+    fn colour_box(&self, rgb: u32, tol: i32, y0: i32, y1: i32, step: usize) -> windows::core::Result<BBox> {
+        unsafe {
+            let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+            let mut res = None;
+            self.dupl.AcquireNextFrame(250, &mut info, &mut res)?;
+            let result = (|| {
+                let tex: ID3D11Texture2D = res.unwrap().cast()?;
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                tex.GetDesc(&mut desc);
+                desc.Usage = D3D11_USAGE_STAGING;
+                desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as _;
+                desc.BindFlags = 0;
+                desc.MiscFlags = 0;
+                let mut copy = None;
+                self.dev.CreateTexture2D(&desc, None, Some(&mut copy))?;
+                let copy = copy.unwrap();
+                self.ctx.CopyResource(&copy, &tex);
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                self.ctx.Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+                let mut out: BBox = None;
+                let step = step.max(1);
+                for y in (y0.max(0)..(desc.Height as i32).min(y1)).step_by(step) {
+                    let row = std::slice::from_raw_parts(
+                        (mapped.pData as *const u8).add(y as usize * mapped.RowPitch as usize).cast::<u32>(),
+                        desc.Width as usize,
+                    );
+                    for (x, px) in row.iter().enumerate().step_by(step) {
+                        let c = px & 0xffffff;
+                        let near = (0..3).all(|i| (((c >> (8 * i)) & 0xff) as i32 - ((rgb >> (8 * i)) & 0xff) as i32).abs() <= tol);
+                        if near {
+                            let x = x as i32;
+                            out = Some(match out {
+                                None => (x, y, x + 1, y + 1),
+                                Some((l, t, r, b)) => (l.min(x), t.min(y), r.max(x + 1), b.max(y + 1)),
+                            });
+                        }
+                    }
+                }
+                self.ctx.Unmap(&copy, 0);
+                Ok(out)
+            })();
+            let _ = self.dupl.ReleaseFrame();
+            result
+        }
+    }
+    /// One captured frame, two answers: the sentinel colour boxes (as `boxes_sampled`) and the box of the pixels near `rgb`
+    /// (the focus border). Both come from the SAME frame, so a window sliding at several px per frame and its border
+    /// can be compared without one of them being a frame older.
+    fn boxes_and_colour(&self, max_y: i32, step: usize, rgb: u32, tol: i32, border_x: (i32, i32)) -> windows::core::Result<([BBox; 3], BBox)> {
+        unsafe {
+            let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+            let mut res = None;
+            self.dupl.AcquireNextFrame(250, &mut info, &mut res)?;
+            let result = (|| {
+                let tex: ID3D11Texture2D = res.unwrap().cast()?;
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                tex.GetDesc(&mut desc);
+                desc.Usage = D3D11_USAGE_STAGING;
+                desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as _;
+                desc.BindFlags = 0;
+                desc.MiscFlags = 0;
+                let mut copy = None;
+                self.dev.CreateTexture2D(&desc, None, Some(&mut copy))?;
+                let copy = copy.unwrap();
+                self.ctx.CopyResource(&copy, &tex);
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                self.ctx.Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+                let mut sent: [BBox; 3] = [None; 3];
+                let mut border: BBox = None;
+                let step = step.max(1);
+                let grow = |b: BBox, x: i32, y: i32| -> BBox {
+                    Some(match b {
+                        None => (x, y, x + 1, y + 1),
+                        Some((l, t, r, bt)) => (l.min(x), t.min(y), r.max(x + 1), bt.max(y + 1)),
+                    })
+                };
+                for y in (0..(desc.Height as i32).min(max_y)).step_by(step) {
+                    let row = std::slice::from_raw_parts(
+                        (mapped.pData as *const u8).add(y as usize * mapped.RowPitch as usize).cast::<u32>(),
+                        desc.Width as usize,
+                    );
+                    for (x, px) in row.iter().enumerate().step_by(step) {
+                        let c = px & 0xffffff;
+                        let near_border = (0..3).all(|i| (((c >> (8 * i)) & 0xff) as i32 - ((rgb >> (8 * i)) & 0xff) as i32).abs() <= tol);
+                        if near_border && (x as i32) >= border_x.0 && (x as i32) < border_x.1 {
+                            border = grow(border, x as i32, y);
+                        }
+                        let near = |s: u32| {
+                            (0..3).all(|i| {
+                                let (p, t) = (((c >> (8 * i)) & 0xff) as i32, ((s >> (8 * i)) & 0xff) as i32);
+                                if t == 0 { p <= 14 } else { p <= t && p * 100 >= t * 78 }
+                            })
+                        };
+                        if let Some(k) = SENTINEL_RGB.iter().position(|&s| near(s)) {
+                            sent[k] = grow(sent[k], x as i32, y);
+                        }
+                    }
+                }
+                self.ctx.Unmap(&copy, 0);
+                Ok((sent, border))
+            })();
+            let _ = self.dupl.ReleaseFrame();
+            result
+        }
+    }
     /// Duplicate whichever DXGI output is the primary monitor, found by matching its desktop rectangle. Fails with a
     /// clear message when the primary monitor is not attached to the default adapter.
     fn open_primary_auto() -> windows::core::Result<Self> {

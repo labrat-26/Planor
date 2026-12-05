@@ -2290,6 +2290,8 @@ struct RenderState {
     current: HashMap<isize, Rect>,
     origins: HashMap<isize, Rect>,
     live_ids: HashSet<isize>,
+    /// Minimized windows whose capture picture is kept for their unminimize slide (see `anim::KeptSnapshots`).
+    kept_snaps: planor::anim::KeptSnapshots,
     last_live_present: Option<Instant>,
     open_landing: Option<OpenLanding>,
     open_landed: Option<u64>,
@@ -2345,6 +2347,7 @@ impl RenderState {
             current: HashMap::new(),
             origins: HashMap::new(),
             live_ids: HashSet::new(),
+            kept_snaps: Default::default(),
             last_live_present: None,
             open_landing: None,
             open_landed: None,
@@ -2787,9 +2790,13 @@ impl RenderState {
             // removed/resized Host automatically releases its frame pools, textures, and cooldowns.
             self.hosts
                 .retain(|k, h| s.monitors.iter().any(|(n, _, b)| n == k && b == &h.b));
+            let tile_ids: Vec<isize> = s.tiles.iter().map(|t| t.id).collect();
+            self.kept_snaps.observe(&s.sprites, &tile_ids);
+            let kept = &self.kept_snaps;
             for (name, host) in &mut self.hosts {
                 host.pictures.retain(|&(id, c), _| {
                     s.sprites.iter().any(|sp| sp.id == id)
+                        || kept.contains(id)
                         || s.tiles
                             .iter()
                             .any(|t| t.id == id && t.cookie == c && &t.monitor == name)
@@ -3016,6 +3023,11 @@ impl RenderState {
                 proxy_blit_rects(visible, visible, size, insets, origin)?.0
             };
             let frame = planor::anim::sample(sp.effect, sp.from, sp.to, t);
+            // Whole pixels only: a fractional offset made Direct2D resample the picture and smear the title bar.
+            let frame = planor::anim::Frame {
+                rect: planor::anim::snap(sp.from, sp.to, frame.rect),
+                ..frame
+            };
             Some(SpriteDraw {
                 dst: planor::anim::RectF {
                     x: frame.rect.x - origin.0 as f32,
@@ -3236,10 +3248,21 @@ impl RenderState {
                         scratch.next.insert(tile.id, waiting);
                         scratch.keep.insert(tile.id);
                         scratch.placements.push((tile.id, waiting));
+                        // The border travels with the window: at the sprite's current rectangle, not at the final slot
+                        // (it sat at the slot while the window was still sliding in, and showed ahead of it).
                         if let Some(color) = tile.color {
-                            scratch
-                                .lines
-                                .push(border_line(tile.rect, color, bound, host.b));
+                            let f = planor::anim::snap(
+                                sp.from,
+                                sp.to,
+                                planor::anim::sample(sp.effect, sp.from, sp.to, t).rect,
+                            );
+                            let at = Rect {
+                                x: f.x as i32,
+                                y: f.y as i32,
+                                w: f.w as i32,
+                                h: f.h as i32,
+                            };
+                            scratch.lines.push(border_line(at, color, bound, host.b));
                         }
                         continue;
                     }
