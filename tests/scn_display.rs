@@ -538,3 +538,28 @@ fn topology_events_while_dragging() {
     }
     d.stop();
 }
+
+/// #134: topology switches go through SetDisplayConfig (no Win+P flyout left on screen), never DisplaySwitch.exe.
+#[test]
+fn topology_switch_uses_the_api_not_the_win_p_flyout() {
+    use windows_sys::Win32::Devices::Display::{
+        SDC_APPLY, SDC_TOPOLOGY_EXTEND, SDC_TOPOLOGY_INTERNAL,
+    };
+    assert_eq!(
+        topology_flags(Topology::Internal),
+        SDC_APPLY | SDC_TOPOLOGY_INTERNAL
+    );
+    assert_eq!(
+        topology_flags(Topology::Extend),
+        SDC_APPLY | SDC_TOPOLOGY_EXTEND
+    );
+    let helpers = include_str!("common/helpers.rs");
+    let launches = helpers
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//") && l.contains("Command::new(\"DisplaySwitch"))
+        .count();
+    assert_eq!(
+        launches, 0,
+        "DisplaySwitch.exe opens the Win+P flyout (#134)"
+    );
+}

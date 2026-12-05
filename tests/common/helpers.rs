@@ -827,18 +827,48 @@ fn monitor_of(w: &Sentinel) -> Option<usize> {
         .filter(|(_, m)| overlap(&v, &m.0) > 0)
         .map(|(i, _)| i)
 }
-/// Restores the extended multi-display layout when dropped (use around any DisplaySwitch test).
+/// Restores the extended multi-display layout when dropped (use around any display-topology test).
+///
+/// Uses `SetDisplayConfig` with a database topology, not `DisplaySwitch.exe`: DisplaySwitch opens the Win+P "Project"
+/// flyout, which stayed on screen after the test and failed every later capture-based test at a constant percentage
+/// (#134). The API switches topology with no UI.
 struct DisplayGuard;
 impl DisplayGuard {
     fn internal_only() -> Self {
-        let _ = Command::new("DisplaySwitch.exe").arg("/internal").status();
+        set_topology(Topology::Internal);
         Self
     }
 }
 impl Drop for DisplayGuard {
     fn drop(&mut self) {
-        let _ = Command::new("DisplaySwitch.exe").arg("/extend").status();
+        set_topology(Topology::Extend);
         thread::sleep(Duration::from_secs(4));
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Topology {
+    Internal,
+    Extend,
+}
+/// `SetDisplayConfig` flags applying the stored `topology` (what Win+P would pick, with no flyout).
+fn topology_flags(topology: Topology) -> u32 {
+    use windows_sys::Win32::Devices::Display::{SDC_APPLY, SDC_TOPOLOGY_EXTEND, SDC_TOPOLOGY_INTERNAL};
+    SDC_APPLY
+        | match topology {
+            Topology::Internal => SDC_TOPOLOGY_INTERNAL,
+            Topology::Extend => SDC_TOPOLOGY_EXTEND,
+        }
+}
+/// Switch the display topology with no UI; returns the Win32 status (0 = ERROR_SUCCESS).
+fn set_topology(topology: Topology) -> i32 {
+    unsafe {
+        windows_sys::Win32::Devices::Display::SetDisplayConfig(
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            topology_flags(topology),
+        )
     }
 }
 /// Poll until `f` is true or `secs` elapse; returns the final value (never panics).
