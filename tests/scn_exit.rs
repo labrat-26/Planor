@@ -15,8 +15,69 @@ fn make_windows(n: usize) -> Vec<Sentinel> {
     (0..n).map(|i| Sentinel::new(i, 0)).collect()
 }
 
-fn journal_path(d: &Daemon) -> std::path::PathBuf {
-    d.dir.join("planor/recovery.json")
+fn db_path(d: &Daemon) -> std::path::PathBuf {
+    d.dir.join("planor/planor.db")
+}
+
+/// Rows in the crash-recovery journal (`recovery_windows` in planor.db; recovery.json no longer exists).
+fn journal_dump(d: &Daemon) -> String {
+    let Ok(c) = rusqlite::Connection::open_with_flags(
+        db_path(d),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ) else {
+        return "no db".into();
+    };
+    let mut st = c
+        .prepare("SELECT hwnd, raw_json FROM recovery_windows")
+        .unwrap();
+    st.query_map([], |r| {
+        Ok(format!(
+            "{}:{}",
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?
+        ))
+    })
+    .unwrap()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" | ")
+}
+
+fn journal_rows(d: &Daemon) -> i64 {
+    match rusqlite::Connection::open_with_flags(
+        db_path(d),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ) {
+        Ok(c) => c
+            .query_row("SELECT COUNT(*) FROM recovery_windows", [], |r| r.get(0))
+            .unwrap_or(0),
+        Err(_) => 0,
+    }
+}
+
+/// Seeds the recovery journal before the daemon starts: (hwnd, raw entry JSON).
+fn seed_journal(d: &Daemon, rows: &[(isize, serde_json::Value)]) {
+    std::fs::create_dir_all(db_path(d).parent().unwrap()).unwrap();
+    let c = rusqlite::Connection::open(db_path(d)).unwrap();
+    c.execute_batch(
+        "CREATE TABLE IF NOT EXISTS recovery_windows (hwnd INTEGER PRIMARY KEY, rect_left INTEGER NOT NULL,          rect_top INTEGER NOT NULL, rect_right INTEGER NOT NULL, rect_bottom INTEGER NOT NULL, show_cmd INTEGER NOT NULL,          was_maximized INTEGER NOT NULL DEFAULT 0, desktop_id TEXT, raw_json TEXT NOT NULL, captured_at_ms INTEGER NOT NULL);",
+    )
+    .unwrap();
+    for (hwnd, v) in rows {
+        let rect = v["rect"].as_array().unwrap();
+        c.execute(
+            "INSERT OR REPLACE INTO recovery_windows VALUES(?1,?2,?3,?4,?5,1,0,NULL,?6,0)",
+            rusqlite::params![
+                *hwnd as i64,
+                rect[0].as_i64().unwrap(),
+                rect[1].as_i64().unwrap(),
+                rect[2].as_i64().unwrap(),
+                rect[3].as_i64().unwrap(),
+                v.to_string()
+            ],
+        )
+        .unwrap();
+    }
 }
 
 /// The user-visible part of a placement: [flags, showCmd, rcNormalPosition l, t, r, b].
@@ -231,22 +292,20 @@ fn stop_checked(d: &mut Daemon) {
 
 /// Rewrites `tile_existing_on_startup` in the test daemon's config.
 fn set_tile_on_startup(d: &Daemon, on: bool) {
-    let path = d.dir.join("planor/planor.toml");
-    let text = fs::read_to_string(&path).unwrap();
-    let (from, to) = if on {
-        ("false", "true")
-    } else {
-        ("true", "false")
-    };
-    let updated = text.replace(
-        &format!("tile_existing_on_startup = {from}"),
-        &format!("tile_existing_on_startup = {to}"),
-    );
-    assert!(
-        updated.contains(&format!("tile_existing_on_startup = {to}")),
-        "test bug: config has no `tile_existing_on_startup` key to set to {to}"
-    );
-    fs::write(path, updated).unwrap();
+    // Settings live in planor.db (planor.toml no longer exists); a seeded row survives the daemon's own seeding.
+    std::fs::create_dir_all(db_path(d).parent().unwrap()).unwrap();
+    let c = rusqlite::Connection::open(db_path(d)).unwrap();
+    c.execute_batch(
+        "CREATE TABLE IF NOT EXISTS settings (section TEXT NOT NULL, key TEXT NOT NULL, value_type TEXT NOT NULL, \
+         value TEXT NOT NULL, default_value TEXT, min_value TEXT, max_value TEXT, updated_at_ms INTEGER NOT NULL, \
+         PRIMARY KEY (section, key));",
+    )
+    .unwrap();
+    c.execute(
+        "INSERT OR REPLACE INTO settings(section, key, value_type, value, updated_at_ms) VALUES('layout','tile_existing_on_startup','bool',?1,0)",
+        [if on { "true" } else { "false" }],
+    )
+    .unwrap();
 }
 
 /// Sends a chord without the 700 ms settle that `press` adds.
@@ -282,8 +341,8 @@ fn stop_with_many_windows() {
     stop_checked(&mut d);
     restored(&ws, &before);
     assert!(
-        !journal_path(&d).exists(),
-        "expected recovery.json removed after stop, observed it still present"
+        journal_rows(&d) == 0,
+        "expected recovery journal emptied after stop, observed it still present"
     );
 }
 
@@ -308,8 +367,8 @@ fn panic_hotkey() {
     );
     restored(&ws, &before);
     assert!(
-        !journal_path(&d).exists(),
-        "expected recovery.json removed after panic hotkey, observed it still present"
+        journal_rows(&d) == 0,
+        "expected recovery journal emptied after panic hotkey, observed it still present"
     );
 }
 
@@ -330,8 +389,8 @@ fn kill_then_restart_recovers() {
     scroll_right(3);
     d.kill();
     assert!(
-        journal_path(&d).exists(),
-        "expected recovery.json present after kill, observed it missing"
+        journal_rows(&d) > 0,
+        "expected recovery journal rows present after kill, observed it missing"
     );
     let parked = count_parked(&ws);
     assert!(
@@ -424,8 +483,8 @@ fn stop_during_animation() {
     stop_checked(&mut d);
     restored(&ws, &before);
     assert!(
-        !journal_path(&d).exists(),
-        "expected recovery.json removed after stop during animation, observed it still present"
+        journal_rows(&d) == 0,
+        "expected recovery journal emptied after stop during animation, observed it still present"
     );
 }
 
@@ -469,8 +528,8 @@ fn close_some_windows_then_stop() {
     stop_checked(&mut d);
     restored_labeled(&kept, &kept_before, &labels);
     assert!(
-        !journal_path(&d).exists(),
-        "expected recovery.json removed after stop, observed it still present"
+        journal_rows(&d) == 0,
+        "expected recovery journal emptied after stop, observed it still present"
     );
 }
 
@@ -581,10 +640,7 @@ fn stale_journal_entry() {
         "rect": before.0,
         "topmost": false
     });
-    let mut map = serde_json::Map::new();
-    map.insert(dead_id.to_string(), dead);
-    map.insert(w.hwnd.to_string(), live);
-    fs::write(journal_path(&d), serde_json::to_vec(&map).unwrap()).unwrap();
+    seed_journal(&d, &[(dead_id, dead), (w.hwnd as isize, live)]);
 
     d.start();
     assert!(
@@ -594,8 +650,10 @@ fn stale_journal_entry() {
     eventually(5, || check_window(&w, 0, &before).is_ok());
     restored(std::slice::from_ref(&w), &[before]);
     assert!(
-        !journal_path(&d).exists(),
-        "expected recovery.json removed once stale and live entries were handled, observed it still present"
+        journal_rows(&d) == 0,
+        "expected recovery journal emptied once stale and live entries were handled, observed {} row(s): {}",
+        journal_rows(&d),
+        journal_dump(&d)
     );
     stop_checked(&mut d);
 }
@@ -643,7 +701,7 @@ fn stop_without_daemon_rescues_windows() {
     );
     restored(&ws, &before);
     assert!(
-        !journal_path(&d).exists(),
+        journal_rows(&d) == 0,
         "expected recovery.json deleted by `planor stop` with no daemon, observed it still present"
     );
 }
@@ -719,8 +777,8 @@ fn ctrl_break_restores_before_exit() {
     );
     restored(&ws, &before);
     assert!(
-        !journal_path(&d).exists(),
-        "expected recovery.json removed before the process exited after CTRL_BREAK, observed it still present"
+        journal_rows(&d) == 0,
+        "expected recovery journal emptied before the process exited after CTRL_BREAK, observed it still present"
     );
 }
 
@@ -780,7 +838,7 @@ fn exit_restores_windows_on_many_monitors() {
     stop_checked(&mut d);
     restored(&ws, &before);
     assert!(
-        !journal_path(&d).exists(),
-        "expected recovery.json removed after stop on multiple monitors, observed it still present"
+        journal_rows(&d) == 0,
+        "expected recovery journal emptied after stop on multiple monitors, observed it still present"
     );
 }
