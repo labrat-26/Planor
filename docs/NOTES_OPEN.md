@@ -9,7 +9,6 @@ Generated from [notes.json](notes.json) via `node scripts/planor.mts notes gener
 | N-007 | 02:10:35.676 | not sure where the window went | open: bundle 021035675-not-sure-where-the-window-went |
 | N-010 | 02:15:15.683 | sometimes it drops by itself . not sure why | open: bundle 021515682-sometimes-it-drops-by-itself-not-s |
 | N-011 | 02:15:41.695 | it should have the 1/4 space made for the drop preview | open: bundle 021541694-it-should-have-the-1-4-space-made-fo |
-| N-018 | 03:23:09.159 | not sure why the bottom window on portrait disspeared | open: bundle 032309158-not-sure-why-the-bottom-window-on-po |
 | N-034 | 21:49:01.382 | when scrolling , the fi | open: frames.0 bundle 214901381-when-scrolling-the-fi |
 | N-037 | 21:53:34.273 | you should be able to group with a cideo | open: frames.0 bundle 215334273-you-should-be-able-to-group-with-a-c |
 | N-038 | 21:54:06.311 | deplay in scaling when video and some windows are moved screens | open: frames.0 bundle 215406310-deplay-in-scaling-when-video-and-som |
@@ -30,6 +29,7 @@ Generated from [notes.json](notes.json) via `node scripts/planor.mts notes gener
 | N-015 | 03:20:55.779 | sometimes , the a windw flashes for some reason. this is not the only movment. | `tests/scn_animation.rs::a_window_that_only_moves_never_flashes_blank_when_a_neighbour_opens` |
 | N-016 | 03:21:50.193 | animation or clipping escpailly on quick and short animations | `tests/scn_animation.rs::a_window_that_only_moves_never_flashes_blank_when_a_neighbour_closes` |
 | N-017 | 03:22:22.996 | scrolling up and how on portrait window edge do not resize | `src/sim_tests.rs::scrolling_a_portrait_strip_never_resizes_edge_windows` |
+| N-018 | 03:23:09.159 | not sure why the bottom window on portrait disspeared | `src/sim_tests.rs::no_portrait_window_that_overlaps_the_monitor_disappears_while_scrolling` |
 | N-019 | 03:23:41.985 | not sure why the scroll switched to step and is not continous | `src/sim_tests.rs::high_refresh_and_vrr_momentum_steps_smoothly_on_both_orientations` |
 | N-020 | 03:24:23.034 | not sure why a change in this screen causes the gap in the right side to display differently with a color | `tests/scn_drag.rs::a_drag_on_one_screen_leaves_the_other_screen_alone` |
 | N-021 | 03:25:28.973 | if a screen aleady take the entire screen , clicking on maximize should reduce it by 50 % in space if no previous position exists | `tests/core.rs::maximize_on_a_full_screen_column_with_no_prior_halves_it` |

@@ -136,8 +136,9 @@
       "id": "N-018",
       "time_utc": "03:23:09.159",
       "text": "not sure why the bottom window on portrait disspeared",
-      "status": "open",
-      "note": "bundle 032309158-not-sure-why-the-bottom-window-on-po"
+      "status": "fixed",
+      "note": "bundle 032309158-not-sure-why-the-bottom-window-on-po",
+      "test": "src/sim_tests.rs::no_portrait_window_that_overlaps_the_monitor_disappears_while_scrolling"
     },
     {
       "id": "N-019",

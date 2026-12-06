@@ -14212,3 +14212,35 @@ fn context_menus_and_the_copy_dialog_are_never_covered_by_the_overlay() {
     );
     h.stop_clean();
 }
+
+/// N-018: scrolling a portrait strip must never make a window that still overlaps the monitor disappear: every tile whose
+/// slot intersects the work area is drawn in the scene (the bottom window included), at every offset.
+#[test]
+fn no_portrait_window_that_overlaps_the_monitor_disappears_while_scrolling() {
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    let key = (1, "MON2".to_string());
+    for step in 0..14 {
+        h.engine.strips.get_mut(&key).unwrap().offset = step * 110;
+        h.engine.dirty = true;
+        h.settle_quiet();
+        let (area, slots) = {
+            let s = &h.engine.strips[&key];
+            (s.area, s.rects(96))
+        };
+        let drawn: Vec<isize> = {
+            let d = h.desktop.0.lock().unwrap();
+            d.scenes.last().unwrap().tiles.iter().map(|t| t.0).collect()
+        };
+        for (id, r) in slots {
+            let overlaps = r.x < area.x + area.w
+                && r.x + r.w > area.x
+                && r.y < area.y + area.h
+                && r.y + r.h > area.y;
+            assert!(
+                !overlaps || drawn.contains(&id),
+                "expected window {id} ({r:?}) overlapping the portrait area {area:?} to be drawn at offset step {step}, observed drawn {drawn:?}"
+            );
+        }
+    }
+    h.stop_clean();
+}
