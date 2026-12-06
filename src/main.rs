@@ -38,6 +38,18 @@ use windows_sys::Win32::{
     UI::HiDpi::*,
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+/// CLI output that never panics. `println!` panics when stdout is a closed pipe ("failed printing to stdout: The pipe
+/// has been ended", os error 109): a caller that stops reading (a script piping to `Select-Object -First`, a killed
+/// parent) crashed `planor` and wrote crash.log (N-030 bundle). Write errors are ignored instead.
+macro_rules! println {
+    () => { $crate::out_line(::std::io::stdout(), "") };
+    ($($arg:tt)*) => { $crate::out_line(::std::io::stdout(), &format!($($arg)*)) };
+}
+/// Write `line` and a newline to `w`, ignoring errors (closed pipe, no console).
+pub(crate) fn out_line(mut w: impl std::io::Write, line: &str) {
+    let _ = writeln!(w, "{line}");
+    let _ = w.flush();
+}
 /// Optional isolation suffix so test daemons never share the pipe or mutex of a real session.
 fn instance() -> String {
     std::env::var("PLANOR_INSTANCE")
@@ -962,5 +974,26 @@ mod tests {
         });
         assert_eq!(client(&name, &Command::Pause).unwrap(), expected);
         worker.join().unwrap().unwrap()
+    }
+}
+#[cfg(test)]
+mod out_tests {
+    /// A writer whose reader went away: every write fails like a closed pipe (os error 109).
+    struct ClosedPipe;
+    impl std::io::Write for ClosedPipe {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::from_raw_os_error(109))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::Error::from_raw_os_error(109))
+        }
+    }
+    #[test]
+    fn cli_output_to_a_closed_pipe_does_not_panic() {
+        // N-030 crash.log: `planor::main` panicked in `std::io::stdio::print_to` ("The pipe has been ended").
+        super::out_line(ClosedPipe, "state");
+        let mut buf = Vec::new();
+        super::out_line(&mut buf, "ok");
+        assert_eq!(buf, b"ok\n");
     }
 }
