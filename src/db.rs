@@ -1216,11 +1216,29 @@ pub fn recovery_load_all(path: &Path) -> Result<Vec<(isize, String)>> {
     Ok(out)
 }
 
+/// A plain connection for the recovery journal: the schema already exists (the journal was loaded through
+/// `open_or_create`), so re-running the schema and the settings seeding on every save (about 14 ms, on the daemon
+/// thread, before a new window is parked) is skipped (#162).
+pub fn recovery_connection(path: &Path) -> Result<Connection> {
+    let conn = Connection::open(path)?;
+    conn.execute_batch(
+        "PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;",
+    )?;
+    Ok(conn)
+}
+
 pub fn recovery_replace_all(
     path: &Path,
     entries: &[(isize, i32, i32, i32, i32, i32, bool, Option<&str>, String)],
 ) -> Result<()> {
     let mut conn = open_or_create(path)?;
+    recovery_replace_all_on(&mut conn, entries)
+}
+
+pub fn recovery_replace_all_on(
+    conn: &mut Connection,
+    entries: &[(isize, i32, i32, i32, i32, i32, bool, Option<&str>, String)],
+) -> Result<()> {
     let now = now_unix_ms();
     let tx = conn.transaction()?;
     tx.execute("DELETE FROM recovery_windows", [])?;

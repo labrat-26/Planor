@@ -26,6 +26,8 @@ pub(crate) struct Journal {
     pub entries: BTreeMap<isize, Saved>,
     defer_save: bool,
     dirty_save: bool,
+    /// Kept open between saves: a new connection per save cost ~14 ms on the daemon thread (#162).
+    conn: Option<rusqlite::Connection>,
 }
 impl Journal {
     pub(crate) fn open(path: PathBuf) -> Result<Self> {
@@ -49,6 +51,7 @@ impl Journal {
             entries,
             defer_save: false,
             dirty_save: false,
+            conn: None,
         })
     }
     pub(crate) fn begin_batch(&mut self) {
@@ -87,7 +90,18 @@ impl Journal {
                     ))
                 })
                 .collect();
-            crate::db::recovery_replace_all(&self.path, &rows)?;
+            if self.conn.is_none() {
+                self.conn = crate::db::recovery_connection(&self.path).ok();
+            }
+            let saved = match self.conn.as_mut() {
+                Some(c) => crate::db::recovery_replace_all_on(c, &rows),
+                None => crate::db::recovery_replace_all(&self.path, &rows),
+            };
+            if saved.is_err() {
+                // A broken cached connection (file replaced, disk error): reopen from scratch next time.
+                self.conn = None;
+                return crate::db::recovery_replace_all(&self.path, &rows);
+            }
             return Ok(());
         }
         if self.entries.is_empty() {
@@ -885,6 +899,16 @@ impl<B: WindowBackend> Engine<B> {
         let mut origin = None;
         let open_animated = self.anim_wanted(planor::anim::Effect::Open, id);
         if open_animated {
+            // Move the new window off screen at once, before the renderer stages it: until then the real window shows at
+            // its native size and place for a compositor frame (#162). Same size, so the renderer still sees a newborn.
+            let park = self
+                .displays
+                .iter()
+                .map(|m| m.2.x + m.2.w)
+                .max()
+                .unwrap_or(0)
+                + 1024;
+            let _ = self.backend.place_async(&[(id, Rect { x: park, ..rect })]);
             origin = self.anim_origin(&name);
             self.anim.request(planor::anim::Request {
                 id,

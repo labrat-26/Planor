@@ -379,6 +379,18 @@ fn a_new_window_slides_in_from_above_at_full_size() {
         seen.len(),
         seen.iter().map(|f| bh(f[2])).collect::<Vec<_>>()
     );
+    if part.iter().any(|&(w, _)| (w - full_w).abs() > 24) {
+        let first = seen.iter().position(|f| bh(f[2]) > 0).unwrap_or(0);
+        eprintln!("OPEN_FRAMES first visible = {first}");
+        for (n, f) in seen
+            .iter()
+            .enumerate()
+            .skip(first.saturating_sub(1))
+            .take(6)
+        {
+            eprintln!("OPEN_FRAME {n}: w0={:?} w1={:?} w2={:?}", f[0], f[1], f[2]);
+        }
+    }
     assert_pure_slide(&part, full_w, "open");
     let hs: Vec<i32> = seen.iter().map(|f| bh(f[2])).filter(|&h| h > 0).collect();
     assert!(
