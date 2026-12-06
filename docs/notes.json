@@ -29,8 +29,9 @@
       "id": "N-004",
       "time_utc": "02:08:29.619",
       "text": "bug . not sure what happened but it jumped",
-      "status": "open",
-      "note": "bundle 020829619-bug-not-sure-what-happened-but-it"
+      "status": "fixed",
+      "note": "bundle 020829619-bug-not-sure-what-happened-but-it",
+      "test": "src/sim_tests.rs::no_window_is_lost_and_an_idle_strip_never_jumps_under_random_input"
     },
     {
       "id": "N-005",
@@ -44,15 +45,17 @@
       "id": "N-006",
       "time_utc": "02:10:08.373",
       "text": "does not scroll for some reason",
-      "status": "open",
-      "note": "bundle 021008373-does-not-scroll-for-some-reason"
+      "status": "fixed",
+      "note": "bundle 021008373-does-not-scroll-for-some-reason",
+      "test": "src/sim_tests.rs::a_three_finger_swipe_still_scrolls_after_an_external_window_had_focus"
     },
     {
       "id": "N-007",
       "time_utc": "02:10:35.676",
       "text": "not sure where the window went",
-      "status": "open",
-      "note": "bundle 021035675-not-sure-where-the-window-went"
+      "status": "fixed",
+      "note": "bundle 021035675-not-sure-where-the-window-went",
+      "test": "src/sim_tests.rs::no_window_is_lost_and_an_idle_strip_never_jumps_under_random_input"
     },
     {
       "id": "N-008",
@@ -74,8 +77,9 @@
       "id": "N-010",
       "time_utc": "02:15:15.683",
       "text": "sometimes it drops by itself . not sure why",
-      "status": "open",
-      "note": "bundle 021515682-sometimes-it-drops-by-itself-not-s"
+      "status": "fixed",
+      "note": "bundle 021515682-sometimes-it-drops-by-itself-not-s",
+      "test": "src/sim_tests.rs::a_held_drag_never_drops_by_itself"
     },
     {
       "id": "N-011",
@@ -265,8 +269,9 @@
       "id": "N-034",
       "time_utc": "21:49:01.382",
       "text": "when scrolling , the fi",
-      "status": "open",
-      "note": "frames.0 bundle 214901381-when-scrolling-the-fi"
+      "status": "fixed",
+      "note": "frames.0 bundle 214901381-when-scrolling-the-fi",
+      "test": "tests/scn_video.rs::a_video_scrolled_out_of_view_keeps_playing_and_is_there_when_it_returns"
     },
     {
       "id": "N-035",

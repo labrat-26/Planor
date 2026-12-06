@@ -4,11 +4,6 @@ Generated from [notes.json](notes.json) via `node scripts/planor.mts notes gener
 
 | ID | Time (UTC) | Note | State |
 |---|---|---|---|
-| N-004 | 02:08:29.619 | bug . not sure what happened but it jumped | open: bundle 020829619-bug-not-sure-what-happened-but-it |
-| N-006 | 02:10:08.373 | does not scroll for some reason | open: bundle 021008373-does-not-scroll-for-some-reason |
-| N-007 | 02:10:35.676 | not sure where the window went | open: bundle 021035675-not-sure-where-the-window-went |
-| N-010 | 02:15:15.683 | sometimes it drops by itself . not sure why | open: bundle 021515682-sometimes-it-drops-by-itself-not-s |
-| N-034 | 21:49:01.382 | when scrolling , the fi | open: frames.0 bundle 214901381-when-scrolling-the-fi |
 
 ## Fixed (guarded by regression tests)
 
@@ -17,9 +12,13 @@ Generated from [notes.json](notes.json) via `node scripts/planor.mts notes gener
 | N-001 | 02:04:08.869 | the window should not appear in the next screen when dragged by trackpad since the trackpad has fling. | `src/sim_tests.rs::keep_off_other_monitors_pushes_a_carried_window_back_to_its_own_screen` |
 | N-002 | 02:05:54.973 | when in the middle, the top window should go up, middle should be the dropzone and then bottom down. baiscly the dropzone moves with the other windows animating around it without changing their geometry. | `src/sim_tests.rs::a_middle_slot_opens_the_stack_symmetrically` |
 | N-003 | 02:07:29.933 | when in group mode and as soon as a move is in a direction, display the dropzone of the next window | `src/sim_tests.rs::group_mode_shows_the_zone_from_the_first_movement_and_holds_the_neighbours` |
+| N-004 | 02:08:29.619 | bug . not sure what happened but it jumped | `src/sim_tests.rs::no_window_is_lost_and_an_idle_strip_never_jumps_under_random_input` |
 | N-005 | 02:09:50.775 | when scrolling in drop , do not squeze the drop zone because the next window is not fully visible. it should be the same , it makes it predictable. | `src/sim_tests.rs::the_group_mode_zone_keeps_its_size_when_the_next_window_is_partly_off_screen` |
+| N-006 | 02:10:08.373 | does not scroll for some reason | `src/sim_tests.rs::a_three_finger_swipe_still_scrolls_after_an_external_window_had_focus` |
+| N-007 | 02:10:35.676 | not sure where the window went | `src/sim_tests.rs::no_window_is_lost_and_an_idle_strip_never_jumps_under_random_input` |
 | N-008 | 02:11:21.315 | no drop zone | `tests/scn_drag.rs::drop_box_is_drawn_while_hovering_the_middle_of_a_neighbour` |
 | N-009 | 02:13:14.482 | when starting to move a group , animate and folde the extra members behind the primary. do not change the size d the primary | `tests/scn_drag.rs::a_carried_group_folds_behind_the_dragged_window_without_resizing_it` |
+| N-010 | 02:15:15.683 | sometimes it drops by itself . not sure why | `src/sim_tests.rs::a_held_drag_never_drops_by_itself` |
 | N-011 | 02:15:41.695 | it should have the 1/4 space made for the drop preview | `src/sim_tests.rs::drop_box_shows_only_in_the_middle_range_and_clears_on_drop` |
 | N-012 | 03:16:19.490 | bad animation on folding . fold behind like a deck of cards. Unflold when released. Like slide the top and bottom towards the center until they are invisible. some of portrait but right and left | `tests/scn_drag.rs::a_carried_group_folds_behind_the_dragged_window_without_resizing_it` |
 | N-013 | 03:17:43.293 | when moving , prevent the app underneeth from revicinf mouse and keyboard input | `src/win32.rs::a_move_swallows_plain_typing_but_not_chords_or_escape` |
@@ -43,6 +42,7 @@ Generated from [notes.json](notes.json) via `node scripts/planor.mts notes gener
 | N-031 | 20:46:00.006 | video stops on the scrolled window form webcam preview on google meets | `tests/scn_video.rs::edge_keeps_painting_while_parked` |
 | N-032 | 20:46:33.654 | all videos freeze and have a black screen | `tests/scn_video.rs::edge_keeps_painting_while_parked` |
 | N-033 | 20:47:54.397 | Also the video when scrolling in google meets goes gray | `tests/scn_video.rs::edge_keeps_painting_while_parked` |
+| N-034 | 21:49:01.382 | when scrolling , the fi | `tests/scn_video.rs::a_video_scrolled_out_of_view_keeps_playing_and_is_there_when_it_returns` |
 | N-035 | 21:49:37.315 | when scrolling , the full screen video no longer updates and goes black when not centered | `tests/scn_video.rs::edge_keeps_painting_while_parked` |
 | N-036 | 21:51:43.595 | video is also not working correctly when tiled | `tests/scn_video.rs::edge_keeps_painting_while_parked` |
 | N-037 | 21:53:34.273 | you should be able to group with a cideo | `tests/scn_video.rs::a_video_window_groups_with_its_neighbour_and_keeps_presenting` |

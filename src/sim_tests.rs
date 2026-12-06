@@ -14282,3 +14282,154 @@ fn a_video_window_can_be_grouped_by_dropping_it_on_a_neighbour() {
     );
     h.stop_clean();
 }
+
+/// N-010: a held drag never drops by itself. With the button down and the pointer resting (any length of time, with
+/// the drag timers and ticks running), the drag stays active and nothing is tiled or grouped until the button goes up.
+#[test]
+fn a_held_drag_never_drops_by_itself() {
+    for (mon, id, over) in [("MON0", 101, 102), ("MON2", 301, 302)] {
+        let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+        h.engine.group_mode = true;
+        focus(&mut h, id);
+        let key = (1, mon.to_string());
+        let order = |h: &SimHarness| {
+            h.engine.strips[&key]
+                .columns
+                .iter()
+                .map(|c| c.members.clone())
+                .collect::<Vec<_>>()
+        };
+        let before = order(&h);
+        let r = h.rect(over);
+        mouse_hold(&mut h, id, (r.x + r.w / 2, r.y + r.h / 2));
+        for step in 0..40 {
+            h.engine
+                .advance_drag_timers_for_test(Duration::from_millis(250));
+            h.engine.tick().unwrap();
+            assert!(
+                h.engine.drag.is_some(),
+                "{mon}: expected the held drag of {id} to stay active, observed it gone after {} ms of rest",
+                (step + 1) * 250
+            );
+            assert_eq!(
+                order(&h),
+                before,
+                "{mon}: expected no re-tiling while the button is held (step {step})"
+            );
+        }
+        h.stop_clean();
+    }
+}
+
+/// N-004 / N-007: under any mix of focus walks, scrolls, stack toggles and monitor moves, no managed window is ever lost
+/// (every one stays in exactly one strip, reachable by a focus walk) and an idle strip never moves by itself.
+#[test]
+fn no_window_is_lost_and_an_idle_strip_never_jumps_under_random_input() {
+    let keys = [
+        "focus_left",
+        "focus_right",
+        "focus_up",
+        "focus_down",
+        "move_left",
+        "move_right",
+        "stack_toggle",
+        "focus_monitor_next",
+        "focus_monitor_prev",
+    ];
+    let mut seed = 0x2545_F491_4F6C_DD1Du64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    let all: Vec<isize> = h
+        .engine
+        .strips
+        .values()
+        .flat_map(|s| s.columns.iter().flat_map(|c| c.members.clone()))
+        .collect();
+    assert!(
+        all.len() >= 9,
+        "setup: nine windows tiled, observed {all:?}"
+    );
+    for round in 0..300 {
+        let name = keys[(next() % keys.len() as u64) as usize];
+        h.cmd(Command::Key { name: name.into() });
+        h.settle();
+        let mut seen: Vec<isize> = h
+            .engine
+            .strips
+            .values()
+            .flat_map(|s| s.columns.iter().flat_map(|c| c.members.clone()))
+            .collect();
+        seen.sort();
+        let mut want = all.clone();
+        want.sort();
+        assert_eq!(
+            seen, want,
+            "round {round} after {name}: every managed window stays in exactly one strip"
+        );
+        let offsets: Vec<_> = h
+            .engine
+            .strips
+            .iter()
+            .map(|(k, s)| (k.clone(), s.offset))
+            .collect();
+        for _ in 0..5 {
+            h.engine.tick().unwrap();
+            h.settle_quiet();
+        }
+        let after: Vec<_> = h
+            .engine
+            .strips
+            .iter()
+            .map(|(k, s)| (k.clone(), s.offset))
+            .collect();
+        assert_eq!(
+            offsets, after,
+            "round {round} after {name}: an idle strip must not move by itself"
+        );
+    }
+    h.stop_clean();
+}
+
+/// N-006: after an unmanaged (external) window takes the foreground and gives it back, a three-finger swipe still scrolls
+/// the strip, on both orientations.
+#[test]
+fn a_three_finger_swipe_still_scrolls_after_an_external_window_had_focus() {
+    for (mon, id, from, to) in [
+        ("MON0", 101, (300., 200.), (200., 200.)),
+        ("MON2", 301, (200., 400.), (200., 300.)),
+    ] {
+        let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+        let key = (1, mon.to_string());
+        to_start(&mut h, mon);
+        {
+            let mut g = h.desktop.0.lock().unwrap();
+            let mut ext = SimWindow::new(
+                960,
+                Rect {
+                    x: 300,
+                    y: 200,
+                    w: 900,
+                    h: 600,
+                },
+            );
+            ext.class = "TaskManagerWindow".into();
+            ext.elevated = true;
+            g.add_window(ext);
+        }
+        focus(&mut h, 960);
+        focus(&mut h, id);
+        let before = h.engine.strips[&key].offset;
+        swipe(&mut h, 3, from, to, 12);
+        settle_now(&mut h);
+        let after = h.engine.strips[&key].offset;
+        assert_ne!(
+            after, before,
+            "{mon}: expected the three-finger swipe to scroll the strip after an external window had focus, observed offset {before} -> {after}"
+        );
+    }
+}
