@@ -439,18 +439,14 @@ impl WindowBackend for Win32Backend {
     }
 
     fn disable_native_animations_globally(&self) {
-        if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
-            win32::disable_native_animations_globally(
-                &std::path::Path::new(&dir).join("system-settings.json"),
-            );
+        if let Ok(path) = crate::db::resolve_db_path() {
+            win32::disable_native_animations_globally(&path);
         }
     }
 
     fn restore_native_animations_globally(&self) {
-        if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
-            win32::restore_native_animations(
-                &std::path::Path::new(&dir).join("system-settings.json"),
-            );
+        if let Ok(path) = crate::db::resolve_db_path() {
+            win32::restore_native_animations(&path);
         }
     }
 

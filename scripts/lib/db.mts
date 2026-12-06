@@ -1,0 +1,468 @@
+import fs from "node:fs";
+import path from "node:path";
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import { execFileSync } from "node:child_process";
+
+export type SqlCell = string | number | boolean | null;
+export type SqlRow = Record<string, SqlCell>;
+
+export interface QueryPreset {
+  name: string;
+  description: string;
+}
+
+export interface SqlQueryOutput {
+  rows: SqlRow[];
+  count: number;
+  truncated: boolean;
+}
+
+export interface PresetRowsOutput {
+  preset: string;
+  count: number;
+  rows: SqlRow[];
+}
+
+export interface SettingsQueryOutput {
+  non_default_settings: SqlRow[];
+  window_rules: SqlRow[];
+}
+
+export interface IncidentQueryOutput {
+  incident: SqlRow | null;
+  marks: SqlRow[];
+  traces: SqlRow[];
+}
+
+export interface LiveDaemonStatus {
+  running: boolean;
+  pid?: number;
+  uptime_ms?: number;
+  paused?: boolean;
+  stalls?: number;
+  monitors?: number;
+  tiles?: number;
+}
+
+export interface DbCounts {
+  sessions: number;
+  screens: number;
+  windows_seen: number;
+  notes: number;
+  incidents: number;
+  exceptions: number;
+  traces: number;
+  spans: number;
+  marks: number;
+  render_frames: number;
+  video_frames: number;
+  findings: number;
+}
+
+export interface DoctorReport {
+  db_path: string;
+  size_mb: number;
+  wal_mb: number;
+  integrity: string;
+  live_daemon: LiveDaemonStatus;
+  counts: DbCounts;
+  latest_session: SqlRow | null;
+  screens: SqlRow[];
+  elevated_apps: SqlRow[];
+  recent_exceptions: SqlRow[];
+  recent_stalls: SqlRow[];
+  recent_flags: SqlRow[];
+  worst_spans: SqlRow[];
+  counter_peaks: SqlRow | null;
+}
+
+export type PremadeQueryOutput =
+  | QueryPreset[]
+  | DoctorReport
+  | SettingsQueryOutput
+  | IncidentQueryOutput
+  | PresetRowsOutput;
+
+export const PREMADE_QUERIES: QueryPreset[] = [
+  { name: "list", description: "List all built-in diagnostic query presets" },
+  { name: "health", description: "One-shot health digest: session env, screens, crashes, stalls, worst spans, counter peaks" },
+  { name: "screens", description: "Display topology: resolution, work area, DPI/scale%, refresh Hz, orientation, taskbar, park edge" },
+  { name: "apps", description: "Observed windows: hwnd, pid, process, exe_path, is_elevated (admin), DPI, min/max bounds, rule" },
+  { name: "elevated", description: "Elevated/Administrator windows only (instant UIPI triage)" },
+  { name: "crashes", description: "Panics, Win32/D3D/DXGI errors, and UIPI denials from exceptions" },
+  { name: "stalls", description: "Watchdog STALL, SLOW, JANK, and INVARIANT marks" },
+  { name: "spans", description: "Min / avg / max timings per profiler span (v_span_stats)" },
+  { name: "counters", description: "Min / avg / max CPU %, RAM, GDI/USER/handles, VRAM, and DWM compose FPS (v_counter_stats)" },
+  { name: "notes", description: "Win+W notes and incidents with 2-minute evidence counts (v_incident_summary)" },
+  { name: "incident", description: "Relative-ms trace & mark timeline around --incident <id>" },
+  { name: "latency", description: "Worst render-flush to screen-present latencies (v_frame_latency)" },
+  { name: "settings", description: "Non-default settings (with default/min/max) and active window rules" },
+  { name: "timeline", description: "Unified chronological timeline of exceptions, marks, and notes" },
+  { name: "flags", description: "Auto-flagger rule violations (border clipping, bad placement, overlaps, rule mismatches)" },
+  { name: "sessions", description: "Recent daemon sessions (pid, version, installed, elevated, OS build, monitors, exit reason)" },
+];
+
+export function resolveDbPath(root: string, explicit?: string): string {
+  if (explicit && explicit.trim().length > 0) return path.resolve(explicit);
+  if (process.env.PLANOR_DB_PATH) return path.resolve(process.env.PLANOR_DB_PATH);
+  const candidates = [
+    path.join(root, "target", "release", "planor.db"),
+    path.join(root, "target", "debug", "planor.db"),
+    process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, "Planor", "planor.db") : "",
+  ].filter(Boolean);
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  return candidates[0];
+}
+
+function openReadOnly(dbPath: string): DatabaseSync {
+  if (!fs.existsSync(dbPath)) {
+    throw new Error(`planor.db not found at ${dbPath} (pass --db <path> or start planor.exe once)`);
+  }
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  db.exec("PRAGMA query_only = ON; PRAGMA busy_timeout = 5000;");
+  return db;
+}
+
+function sanitizeCell(v: unknown): SqlCell {
+  if (v === null || v === undefined) return null;
+  if (v instanceof Uint8Array) return `<blob ${v.byteLength} bytes>`;
+  if (typeof v === "bigint") return Number(v);
+  if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") return v;
+  return String(v);
+}
+
+function queryRows(db: DatabaseSync, sql: string, params: SQLInputValue[] = [], limit = 100): SqlRow[] {
+  try {
+    const stmt = db.prepare(sql);
+    const raw = stmt.all(...params) as Record<string, unknown>[];
+    return raw.slice(0, limit).map((row) => {
+      const out: SqlRow = {};
+      for (const [k, v] of Object.entries(row)) {
+        out[k] = sanitizeCell(v);
+      }
+      return out;
+    });
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.includes("no such table") || msg.includes("no such column")) {
+      return [];
+    }
+    throw err;
+  }
+}
+
+function countQuery(db: DatabaseSync, sql: string): number {
+  try {
+    const r = db.prepare(sql).get() as { n?: number | bigint } | undefined;
+    return Number(r?.n ?? 0);
+  } catch {
+    return 0;
+  }
+}
+
+export function runReadOnlySql(dbPath: string, sql: string, limit = 100): SqlQueryOutput {
+  const db = openReadOnly(dbPath);
+  try {
+    const stmt = db.prepare(sql);
+    const raw = stmt.all() as Record<string, unknown>[];
+    const truncated = raw.length > limit;
+    const rows = raw.slice(0, limit).map((row) => {
+      const out: SqlRow = {};
+      for (const [k, v] of Object.entries(row)) out[k] = sanitizeCell(v);
+      return out;
+    });
+    return { rows, count: rows.length, truncated };
+  } finally {
+    db.close();
+  }
+}
+
+export function runDoctor(root: string, dbPath: string): DoctorReport {
+  const db = openReadOnly(dbPath);
+  try {
+    const integrityRow = db.prepare("PRAGMA integrity_check").get() as Record<string, unknown> | undefined;
+    const integrity = String(integrityRow?.integrity_check ?? "unknown");
+    const sizeBytes = fs.statSync(dbPath).size;
+    const walPath = `${dbPath}-wal`;
+    const walBytes = fs.existsSync(walPath) ? fs.statSync(walPath).size : 0;
+
+    let liveDaemon: LiveDaemonStatus = { running: false };
+    const releaseExe = path.join(root, "target", "release", "planor.exe");
+    if (fs.existsSync(releaseExe)) {
+      try {
+        const raw = execFileSync(releaseExe, ["state", "--json"], {
+          encoding: "utf8",
+          timeout: 2500,
+          stdio: ["ignore", "pipe", "ignore"],
+        });
+        const st = JSON.parse(raw) as Record<string, unknown>;
+        liveDaemon = {
+          running: true,
+          pid: Number(st.pid ?? 0),
+          uptime_ms: Number(st.uptime_ms ?? 0),
+          paused: Boolean(st.paused),
+          stalls: Number(st.stalls ?? 0),
+          monitors: Array.isArray(st.monitors) ? st.monitors.length : 0,
+          tiles: Array.isArray(st.tiles) ? st.tiles.length : 0,
+        };
+      } catch {
+        liveDaemon = { running: false };
+      }
+    }
+
+    const latestSession =
+      queryRows(
+        db,
+        `SELECT id, pid, app_version, is_installed, is_elevated, os_build, cpu_cores, monitor_count,
+                dark_mode, reduced_motion, exit_reason, obs_written, obs_dropped
+         FROM sessions ORDER BY id DESC LIMIT 1`,
+        [],
+        1,
+      )[0] ?? null;
+
+    const screens = queryRows(
+      db,
+      `SELECT monitor_index, device_name, x, y, w, h, dpi, scale_pct, refresh_hz,
+              orientation, is_primary, taskbar_edge, taskbar_px, park_edge
+       FROM screens WHERE session_id = (SELECT MAX(session_id) FROM screens)
+       ORDER BY monitor_index`,
+      [],
+      16,
+    );
+
+    const elevatedApps = queryRows(
+      db,
+      `SELECT process_name, exe_path, hwnd FROM windows_seen WHERE is_elevated = 1 LIMIT 10`,
+      [],
+      10,
+    );
+
+    const recentExceptions = queryRows(
+      db,
+      `SELECT id, kind, thread_name, location, message FROM exceptions ORDER BY id DESC LIMIT 5`,
+      [],
+      5,
+    );
+
+    const recentStalls = queryRows(
+      db,
+      `SELECT name, cat, detail FROM marks WHERE name IN ('STALL', 'JANK', 'INVARIANT') ORDER BY id DESC LIMIT 5`,
+      [],
+      5,
+    );
+
+    const recentFlags = queryRows(
+      db,
+      `SELECT id, rule_code, severity, layer, effort_level, process_name, window_hwnd, occurrences, incident_id, detail
+       FROM verification_findings ORDER BY id DESC LIMIT 8`,
+      [],
+      8,
+    );
+
+    const worstSpans = queryRows(
+      db,
+      `SELECT name, sample_count, min_us, avg_us, max_us FROM v_span_stats
+       WHERE session_id = (SELECT MAX(id) FROM sessions)
+       ORDER BY max_us DESC LIMIT 6`,
+      [],
+      6,
+    );
+
+    const counterPeaks =
+      queryRows(db, `SELECT * FROM v_counter_stats ORDER BY session_id DESC LIMIT 1`, [], 1)[0] ??
+      null;
+
+    return {
+      db_path: dbPath,
+      size_mb: Number((sizeBytes / (1024 * 1024)).toFixed(2)),
+      wal_mb: Number((walBytes / (1024 * 1024)).toFixed(2)),
+      integrity,
+      live_daemon: liveDaemon,
+      counts: {
+        sessions: countQuery(db, "SELECT COUNT(*) AS n FROM sessions"),
+        screens: countQuery(db, "SELECT COUNT(*) AS n FROM screens"),
+        windows_seen: countQuery(db, "SELECT COUNT(*) AS n FROM windows_seen"),
+        notes: countQuery(db, "SELECT COUNT(*) AS n FROM notes"),
+        incidents: countQuery(db, "SELECT COUNT(*) AS n FROM incidents"),
+        exceptions: countQuery(db, "SELECT COUNT(*) AS n FROM exceptions"),
+        traces: countQuery(db, "SELECT COUNT(*) AS n FROM traces"),
+        spans: countQuery(db, "SELECT COUNT(*) AS n FROM spans"),
+        marks: countQuery(db, "SELECT COUNT(*) AS n FROM marks"),
+        render_frames: countQuery(db, "SELECT COUNT(*) AS n FROM render_frames"),
+        video_frames: countQuery(db, "SELECT COUNT(*) AS n FROM video_frames"),
+        findings: countQuery(db, "SELECT COUNT(*) AS n FROM verification_findings"),
+      },
+      latest_session: latestSession,
+      screens,
+      elevated_apps: elevatedApps,
+      recent_exceptions: recentExceptions,
+      recent_stalls: recentStalls,
+      recent_flags: recentFlags,
+      worst_spans: worstSpans,
+      counter_peaks: counterPeaks,
+    };
+  } finally {
+    db.close();
+  }
+}
+
+export function runPremadeQuery(
+  root: string,
+  dbPath: string,
+  preset: string,
+  incidentId?: number,
+  limit = 50,
+): PremadeQueryOutput {
+  const lim = Math.max(1, Math.min(500, Math.trunc(limit)));
+  if (preset === "list") return PREMADE_QUERIES;
+  if (preset === "health") return runDoctor(root, dbPath);
+
+  const db = openReadOnly(dbPath);
+  try {
+    if (preset === "settings") {
+      return {
+        non_default_settings: queryRows(
+          db,
+          `SELECT section, key, value, default_value, min_value, max_value
+           FROM settings WHERE value != default_value ORDER BY section, key LIMIT ?`,
+          [lim],
+          lim,
+        ),
+        window_rules: queryRows(
+          db,
+          `SELECT id, priority, process_pattern, class_pattern, action, enabled
+           FROM window_rules ORDER BY priority, id LIMIT ?`,
+          [lim],
+          lim,
+        ),
+      };
+    }
+
+    if (preset === "incident") {
+      if (!incidentId || !Number.isFinite(incidentId)) {
+        throw new Error("preset 'incident' requires --incident <id>");
+      }
+      const id = Math.trunc(incidentId);
+      return {
+        incident:
+          queryRows(db, `SELECT * FROM v_incident_summary WHERE id = ? LIMIT 1`, [id], 1)[0] ?? null,
+        marks: queryRows(
+          db,
+          `SELECT ROUND((m.qpc_us - i.trigger_qpc_us)/1000.0, 1) AS rel_ms, m.name, m.cat, m.detail
+           FROM marks m
+           JOIN incidents i ON i.id = ? AND m.session_id = i.session_id
+            AND m.qpc_us BETWEEN i.window_start_qpc_us AND i.window_end_qpc_us
+           ORDER BY m.qpc_us ASC LIMIT ?`,
+          [id, lim],
+          lim,
+        ),
+        traces: queryRows(
+          db,
+          `SELECT ROUND((t.qpc_us - i.trigger_qpc_us)/1000.0, 1) AS rel_ms, t.tid, t.level, t.category, t.message
+           FROM traces t
+           JOIN incidents i ON i.id = ? AND t.session_id = i.session_id
+            AND t.qpc_us BETWEEN i.window_start_qpc_us AND i.window_end_qpc_us
+           ORDER BY t.qpc_us ASC LIMIT ?`,
+          [id, lim],
+          lim,
+        ),
+      };
+    }
+
+    const sqlMap: Record<string, string> = {
+      screens: `SELECT session_id, monitor_index, device_name, x, y, w, h, work_x, work_y, work_w, work_h,
+                       dpi, scale_pct, refresh_hz, orientation, is_primary, taskbar_edge, taskbar_px, park_edge
+                FROM screens WHERE session_id = (SELECT MAX(session_id) FROM screens)
+                ORDER BY monitor_index ASC LIMIT ?`,
+      apps: `SELECT hwnd, pid, process_name, exe_path, is_elevated, dpi, style, ex_style,
+                    min_w, min_h, max_w, max_h, rule_action
+             FROM windows_seen ORDER BY last_seen_qpc DESC LIMIT ?`,
+      elevated: `SELECT hwnd, pid, process_name, exe_path, dpi, min_w, min_h, rule_action
+                 FROM windows_seen WHERE is_elevated = 1 ORDER BY last_seen_qpc DESC LIMIT ?`,
+      crashes: `SELECT id, session_id, created_at_ms, kind, thread_name, location, error_code, hwnd,
+                       exe_path, message, SUBSTR(backtrace, 1, 600) AS backtrace_head
+                FROM exceptions ORDER BY id DESC LIMIT ?`,
+      stalls: `SELECT id, session_id, qpc_us, name, cat, tid, detail
+               FROM marks WHERE name IN ('STALL', 'SLOW', 'JANK', 'INVARIANT')
+               ORDER BY id DESC LIMIT ?`,
+      spans: `SELECT session_id, name, cat, sample_count, min_us, avg_us, max_us
+              FROM v_span_stats WHERE session_id = (SELECT MAX(id) FROM sessions)
+              ORDER BY max_us DESC LIMIT ?`,
+      counters: `SELECT * FROM v_counter_stats ORDER BY session_id DESC LIMIT ?`,
+      notes: `SELECT * FROM v_incident_summary ORDER BY created_at_ms DESC LIMIT ?`,
+      latency: `SELECT video_frame_id, session_id, monitor_index, seq, render_frame_id, flush_to_present_us
+                FROM v_frame_latency WHERE flush_to_present_us IS NOT NULL
+                ORDER BY flush_to_present_us DESC LIMIT ?`,
+      timeline: `SELECT 'exception' AS kind, session_id, qpc_us, kind AS tag, message AS detail FROM exceptions
+                 UNION ALL
+                 SELECT 'mark' AS kind, session_id, qpc_us, name AS tag, detail FROM marks
+                 UNION ALL
+                 SELECT 'note' AS kind, session_id, trigger_qpc_us AS qpc_us, slug AS tag, text AS detail FROM notes
+                 ORDER BY qpc_us DESC LIMIT ?`,
+      flags: `SELECT id, session_id, rule_code, severity, layer, effort_level, process_name, window_hwnd,
+                     occurrences, expected_rect_json, actual_rect_json, incident_id, status, detail
+              FROM verification_findings ORDER BY id DESC LIMIT ?`,
+      sessions: `SELECT id, pid, app_version, is_installed, is_elevated, os_build, cpu_cores,
+                        monitor_count, dark_mode, reduced_motion, exit_reason, obs_written, obs_dropped
+                 FROM sessions ORDER BY id DESC LIMIT ?`,
+    };
+
+    const sql = sqlMap[preset];
+    if (!sql) {
+      throw new Error(`Unknown preset "${preset}". Run: node scripts/planor.mts q list`);
+    }
+    const rows = queryRows(db, sql, [lim], lim);
+    return { preset, count: rows.length, rows };
+  } finally {
+    db.close();
+  }
+}
+
+export function formatDbDigest(root: string, dbPath: string): string[] {
+  const doc = runDoctor(root, dbPath);
+  const c = doc.counts;
+  const lines: string[] = [];
+  lines.push(
+    `DB: ${doc.db_path} (${doc.size_mb} MB, wal=${doc.wal_mb} MB, integrity=${doc.integrity})`,
+  );
+  lines.push(
+    doc.live_daemon.running
+      ? `Daemon: RUNNING pid=${doc.live_daemon.pid} monitors=${doc.live_daemon.monitors} tiles=${doc.live_daemon.tiles} paused=${doc.live_daemon.paused} stalls=${doc.live_daemon.stalls}`
+      : `Daemon: not running`,
+  );
+  lines.push(
+    `Counts: sessions=${c.sessions} screens=${c.screens} apps=${c.windows_seen} notes=${c.notes} incidents=${c.incidents} exceptions=${c.exceptions} flags=${c.findings} traces=${c.traces} spans=${c.spans} marks=${c.marks} vf=${c.video_frames}`,
+  );
+  for (const s of doc.screens) {
+    lines.push(
+      `  screen[${s.monitor_index}] ${s.device_name} ${s.w}x${s.h}@${s.refresh_hz ?? "?"}Hz ${s.orientation} ${s.scale_pct}% primary=${s.is_primary} taskbar=${s.taskbar_edge}(${s.taskbar_px}px) park=${s.park_edge}`,
+    );
+  }
+  if (doc.recent_exceptions.length > 0) {
+    lines.push("Recent exceptions:");
+    for (const e of doc.recent_exceptions) {
+      lines.push(`  #${e.id} [${e.kind}] ${e.location} (${e.thread_name}): ${e.message}`);
+    }
+  }
+  if (doc.recent_flags.length > 0) {
+    lines.push("Recent auto-flagger violations:");
+    for (const f of doc.recent_flags) {
+      lines.push(`  #${f.id} [${f.severity}/${f.layer}] ${f.rule_code} x${f.occurrences} (${f.process_name ?? "?"}): ${f.detail}`);
+    }
+  }
+  if (doc.recent_stalls.length > 0) {
+    lines.push("Recent marks:");
+    for (const m of doc.recent_stalls) {
+      lines.push(`  ${m.name} [${m.cat}] ${m.detail}`);
+    }
+  }
+  if (doc.worst_spans.length > 0) {
+    lines.push("Top spans (by max_us):");
+    for (const sp of doc.worst_spans) {
+      lines.push(`  ${sp.name} n=${sp.sample_count} min=${sp.min_us}us avg=${sp.avg_us}us max=${sp.max_us}us`);
+    }
+  }
+  return lines;
+}

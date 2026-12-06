@@ -101,12 +101,25 @@ pub fn active() -> bool {
     ACTIVE.load(Ordering::Relaxed)
 }
 
+/// True when render frames should be collected either for an active obs.jsonl run
+/// or for SQLite `render_frames` persistence.
+#[inline]
+pub fn frames_active() -> bool {
+    active() || (crate::db::writer_is_active() && crate::db::current_diag().eff_render_frames())
+}
+
 fn queue() -> &'static ArrayQueue<Record> {
     QUEUE.get_or_init(|| ArrayQueue::new(QUEUE_CAP))
 }
 
 #[inline]
 pub fn emit(r: Record) {
+    if let Record::Frame(ref f) = r
+        && crate::db::writer_is_active()
+        && crate::db::current_diag().eff_render_frames()
+    {
+        crate::db::emit(crate::db::DbEvent::RenderFrame(f.clone()));
+    }
     if !active() {
         return;
     }
@@ -143,6 +156,15 @@ pub fn trace(line: &str) {
             ring.pop_front();
         }
         ring.push_back((t, tid, line.to_string()));
+    }
+    if crate::db::writer_is_active() && crate::db::current_diag().eff_traces() {
+        crate::db::emit(crate::db::DbEvent::Trace {
+            qpc_us: t,
+            tid,
+            level: "info",
+            category: "diag",
+            message: line.to_string(),
+        });
     }
     if active() {
         emit(Record::Trace {

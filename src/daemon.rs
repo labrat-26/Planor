@@ -29,10 +29,20 @@ pub(crate) struct Journal {
 }
 impl Journal {
     pub(crate) fn open(path: PathBuf) -> Result<Self> {
-        let entries = match fs::read(&path) {
-            Ok(data) => serde_json::from_slice(&data)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
-            Err(e) => return Err(e.into()),
+        let entries = if path.extension().and_then(|e| e.to_str()) == Some("db") {
+            let mut map = BTreeMap::new();
+            for (hwnd, raw) in crate::db::recovery_load_all(&path)? {
+                if let Ok(saved) = serde_json::from_str::<Saved>(&raw) {
+                    map.insert(hwnd, saved);
+                }
+            }
+            map
+        } else {
+            match fs::read(&path) {
+                Ok(data) => serde_json::from_slice(&data)?,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
+                Err(e) => return Err(e.into()),
+            }
         };
         Ok(Self {
             path,
@@ -57,6 +67,29 @@ impl Journal {
             return Ok(());
         }
         let _span = perf::SpanGuard::new(perf::SpanKind::DaemonJournal);
+        if self.path.extension().and_then(|e| e.to_str()) == Some("db") {
+            let rows: Vec<_> = self
+                .entries
+                .iter()
+                .filter_map(|(&hwnd, s)| {
+                    let raw = serde_json::to_string(s).ok()?;
+                    let was_max = s.show == 3; // SW_SHOWMAXIMIZED
+                    Some((
+                        hwnd,
+                        s.normal[0],
+                        s.normal[1],
+                        s.normal[2],
+                        s.normal[3],
+                        s.show as i32,
+                        was_max,
+                        None::<&str>,
+                        raw,
+                    ))
+                })
+                .collect();
+            crate::db::recovery_replace_all(&self.path, &rows)?;
+            return Ok(());
+        }
         if self.entries.is_empty() {
             if self.path.exists() {
                 fs::remove_file(&self.path)?
@@ -102,6 +135,41 @@ impl Journal {
             },
         );
         self.save()?;
+        if crate::db::writer_is_active() && crate::db::current_diag().eff_traces() {
+            let (exe_path, is_elevated) = crate::db::query_process_debug_info(info.pid);
+            let proc_name = backend.process_name(id);
+            let (dpi, style, ex_style) = unsafe {
+                use windows_sys::Win32::UI::{
+                    HiDpi::GetDpiForWindow,
+                    WindowsAndMessaging::{GWL_EXSTYLE, GWL_STYLE, GetWindowLongW},
+                };
+                let d = GetDpiForWindow(id as _);
+                (
+                    if d > 0 { Some(d) } else { None },
+                    Some(GetWindowLongW(id as _, GWL_STYLE) as u32),
+                    Some(GetWindowLongW(id as _, GWL_EXSTYLE) as u32),
+                )
+            };
+            crate::db::emit(crate::db::DbEvent::WindowSeen(crate::db::WindowSeenRow {
+                hwnd: id,
+                pid: info.pid,
+                process_name: proc_name,
+                exe_path,
+                window_class: String::new(),
+                title: String::new(),
+                is_elevated,
+                is_cloaked: false,
+                dpi,
+                style,
+                ex_style,
+                min_w: Some(info.min[0]),
+                min_h: Some(info.min[1]),
+                max_w: Some(info.max[0]),
+                max_h: Some(info.max[1]),
+                rule_action: Some("tile".into()),
+                qpc_us: crate::perf::qpc_us(),
+            }));
+        }
         backend.set_recovery_cookie(id, cookie)?;
         Ok(())
     }
@@ -271,10 +339,17 @@ impl HotCfg {
             swipe_fling_enabled: touchpad["swipe_fling_enabled"].as_bool() == Some(true),
             swipe_fling_speed: touchpad["swipe_fling_speed"].as_integer().unwrap_or(900) as f64,
             win_wheel_step_px: mouse["win_wheel_step_px"].as_integer().unwrap_or(240) as f64,
-            max_log_bytes: (diagnostics["max_log_mb"].as_integer().unwrap_or(25) as u64)
+            max_log_bytes: (diagnostics
+                .get("max_log_mb")
+                .or_else(|| diagnostics.get("max_db_mb"))
+                .and_then(|v| v.as_integer())
+                .unwrap_or(25) as u64)
                 * 1024
                 * 1024,
-            max_log_files: diagnostics["max_log_files"].as_integer().unwrap_or(3) as usize,
+            max_log_files: diagnostics
+                .get("max_log_files")
+                .and_then(|v| v.as_integer())
+                .unwrap_or(3) as usize,
         }
     }
 
@@ -545,6 +620,7 @@ pub(crate) struct Engine<B: WindowBackend> {
     pub edge_frac: f64,
     pub drag: Option<DragSession>,
     pub last_scan: Instant,
+    pub last_flagger: Instant,
     pub placed: HashMap<isize, (u64, Rect)>,
     pub covering: HashMap<isize, Instant>,
     pub max_refresh_hz: f64,
@@ -644,6 +720,7 @@ impl<B: WindowBackend> Engine<B> {
             edge_frac: 0.,
             drag: None,
             last_scan: Instant::now(),
+            last_flagger: Instant::now(),
             placed: Default::default(),
             covering: HashMap::new(),
             max_refresh_hz,
@@ -1080,7 +1157,11 @@ impl<B: WindowBackend> Engine<B> {
                 self.cfg = self.backend.load_config()?;
                 self.hot = HotCfg::from_toml(&self.cfg);
                 self.config_version += 1;
-                perf::set_diag_enabled(self.cfg["diagnostics"]["enabled"].as_bool() == Some(true));
+                let diag_cfg = crate::db::DiagnosticsConfig::from_toml(&self.cfg);
+                self.diag.enabled = diag_cfg.eff_spans();
+                perf::set_diag_enabled(diag_cfg.eff_spans());
+                crate::db::update_live_diag(diag_cfg.clone());
+                crate::recorder::sync_with_config(&diag_cfg, crate::test_mode());
                 let _ = reload.send(self.cfg.clone());
                 for s in self.strips.values_mut() {
                     s.gap = self.hot.gap_px;
@@ -1204,6 +1285,38 @@ impl<B: WindowBackend> Engine<B> {
                 };
             }
             Command::Diag { action } => return self.diag.command(action),
+            Command::Db { action } => {
+                return match action {
+                    crate::DbAction::Export { dest } => {
+                        crate::db::export_live(dest.clone()).map_err(io::Error::other)?;
+                        Ok(format!("exported {}", dest.display()))
+                    }
+                    crate::DbAction::Import { src } => {
+                        crate::recorder::stop();
+                        crate::db::import_live(src.clone()).map_err(io::Error::other)?;
+                        self.cfg = self.backend.load_config()?;
+                        self.hot = HotCfg::from_toml(&self.cfg);
+                        self.config_version += 1;
+                        let diag_cfg = crate::db::DiagnosticsConfig::from_toml(&self.cfg);
+                        self.diag.enabled = diag_cfg.eff_spans();
+                        perf::set_diag_enabled(diag_cfg.eff_spans());
+                        crate::db::update_live_diag(diag_cfg.clone());
+                        crate::recorder::sync_with_config(&diag_cfg, crate::test_mode());
+                        let _ = reload.send(self.cfg.clone());
+                        for s in self.strips.values_mut() {
+                            s.gap = self.hot.gap_px;
+                        }
+                        self.force_place = true;
+                        self.reveal();
+                        Ok(format!("imported {} and reloaded", src.display()))
+                    }
+                    crate::DbAction::Prune => {
+                        let stats = crate::db::prune_live().map_err(io::Error::other)?;
+                        Ok(serde_json::to_string_pretty(&stats)?)
+                    }
+                    _ => Ok("runs in the client".into()),
+                };
+            }
             _ => return Err("command unavailable".into()),
         }
         Ok("ok".into())
@@ -1443,6 +1556,10 @@ impl<B: WindowBackend> Engine<B> {
             "active_monitor": self.active,
             "park_x": park_x,
             "stalls": perf::stall_count(),
+            "video_recorder_running": crate::recorder::is_running(),
+            "auto_flagger_level": crate::db::current_diag().eff_flagger_level().as_str(),
+            "auto_flagger_pixel_running": crate::recorder::is_pixel_flagger_running(),
+            "auto_flagger_flags": crate::flagger::total_flags(),
             "monitors": monitors,
             "strips": strips_json,
             "tiles": tiles_json,
@@ -1717,7 +1834,280 @@ impl<B: WindowBackend> Engine<B> {
         if self.drag.is_some() && !self.blocked() {
             self.drag_update_inner(true, true)
         }
+        self.run_auto_flagger();
         Ok(())
+    }
+    fn run_auto_flagger(&mut self) {
+        let diag = crate::db::current_diag();
+        let level = diag.eff_flagger_level();
+        if level == crate::db::FlaggerLevel::Off || self.paused || self.locked {
+            crate::flagger::clear_scene();
+            return;
+        }
+        let Some(interval) = crate::flagger::daemon_poll_interval(level) else {
+            return;
+        };
+        if self.last_flagger.elapsed() < interval {
+            return;
+        }
+        self.last_flagger = Instant::now();
+
+        let deep_os = level >= crate::db::FlaggerLevel::Standard;
+        let settled = self.drag.is_none()
+            && self.pad.is_none()
+            && self.inertia.is_none()
+            && self.settle.is_none()
+            && !self.dirty
+            && !self.last_scene_live;
+        let stack_peek = self.cfg["layout"]["stack_peek_px"]
+            .as_integer()
+            .unwrap_or(DEFAULT_STACK_PEEK as i64) as i32;
+        let stroke_px = self.cfg["borders"]["width_px"].as_integer().unwrap_or(3) as i32;
+        let focused_rgb = self.cfg["borders"]["focused_color"]
+            .as_str()
+            .and_then(crate::flagger::parse_hex_rgb)
+            .unwrap_or([0x3B, 0x82, 0xF6]);
+        let stacked_rgb = self.cfg["borders"]["stacked_color"]
+            .as_str()
+            .and_then(crate::flagger::parse_hex_rgb)
+            .unwrap_or([0xA8, 0x55, 0xF7]);
+        let pinned_rgb = self.cfg["borders"]["pinned_color"]
+            .as_str()
+            .and_then(crate::flagger::parse_hex_rgb)
+            .unwrap_or([0xF5, 0x9E, 0x0B]);
+
+        let monitors: Vec<crate::flagger::MonitorSnap> = self
+            .displays
+            .iter()
+            .enumerate()
+            .map(|(idx, (name, work, bounds))| crate::flagger::MonitorSnap {
+                index: idx as i64,
+                name: name.clone(),
+                bounds: *bounds,
+                work: *work,
+                taskbar_rects: crate::flagger::taskbar_rects_for_monitor(*bounds, *work),
+            })
+            .collect();
+
+        let focused_id = self.managed_foreground_id(self.last_foreground);
+        let mut tiles = Vec::new();
+        let mut borders = Vec::new();
+
+        for ((desk, name), strip) in &self.strips {
+            if Some(*desk) != self.desktop {
+                continue;
+            }
+            let mon_idx = monitors
+                .iter()
+                .find(|m| &m.name == name)
+                .map(|m| m.index)
+                .unwrap_or(0);
+            let mon_bounds = self
+                .displays
+                .iter()
+                .find(|m| &m.0 == name)
+                .map(|m| m.2)
+                .unwrap_or(strip.area);
+            for (id, mut rect) in strip.rects(stack_peek) {
+                let Some((ci, member_idx)) = strip.locate(id) else {
+                    continue;
+                };
+                let fullscreen = strip.fullscreen_id() == Some(id);
+                if fullscreen {
+                    if strip.area.horizontal() {
+                        rect.y = mon_bounds.y;
+                        rect.h = mon_bounds.h;
+                    } else {
+                        rect.x = mon_bounds.x;
+                        rect.w = mon_bounds.w;
+                    }
+                }
+                let bound = if fullscreen { mon_bounds } else { strip.area };
+                let preview = strip.columns[ci].members[strip.columns[ci].active] != id;
+                let hidden = !strip.columns[ci].shown(member_idx);
+                let clipped = rect.x < bound.x
+                    || rect.y < bound.y
+                    || rect.x + rect.w > bound.x + bound.w
+                    || rect.y + rect.h > bound.y + bound.h;
+                let parked = hidden || preview || clipped;
+                let is_focused =
+                    focused_id == Some(id) && name == &self.active && strip.active() == Some(id);
+                let proc_name = {
+                    let p = self.backend.process_name(id);
+                    if p.is_empty() { None } else { Some(p) }
+                };
+                let rule_action = self.matching_rule_action(id, proc_name.as_deref());
+                let (actual_os, is_elevated, is_cloaked, is_minimized, is_alive, is_on_desk) =
+                    if deep_os {
+                        (
+                            self.backend.frame(id),
+                            self.backend
+                                .get_window_pid(id)
+                                .and_then(crate::db::is_process_elevated),
+                            self.backend.is_cloaked(id),
+                            self.backend.is_iconic(id),
+                            self.backend.is_window(id),
+                            self.backend.on_current_desktop(id),
+                        )
+                    } else {
+                        (None, None, false, false, true, true)
+                    };
+                if !fullscreen && !parked && !hidden {
+                    let b_rgb = if strip.columns[ci].members.len() > 1
+                        && !preview
+                        && focused_id.is_some_and(|f| strip.columns[ci].members.contains(&f))
+                    {
+                        Some(stacked_rgb)
+                    } else if is_focused {
+                        Some(focused_rgb)
+                    } else {
+                        None
+                    };
+                    if let Some(rgb) = b_rgb {
+                        borders.push(crate::flagger::BorderSnap {
+                            hwnd: id,
+                            monitor_index: mon_idx,
+                            rect: actual_os.unwrap_or(rect),
+                            stroke_px,
+                            rgb,
+                        });
+                    }
+                }
+                tiles.push(crate::flagger::TileSnap {
+                    hwnd: id,
+                    monitor_index: mon_idx,
+                    monitor_name: name.clone(),
+                    expected: rect,
+                    actual_os,
+                    parked,
+                    hidden,
+                    fullscreen,
+                    focused: is_focused,
+                    stacked_inactive: preview,
+                    process_name: proc_name,
+                    rule_action,
+                    is_elevated,
+                    is_cloaked,
+                    is_minimized,
+                    is_alive,
+                    is_on_current_desktop: is_on_desk,
+                });
+            }
+        }
+        for &id in &self.pinned {
+            if let Some(r) = self.backend.frame(id) {
+                let mon_idx = monitors
+                    .iter()
+                    .find(|m| {
+                        r.x >= m.bounds.x
+                            && r.x < m.bounds.x + m.bounds.w
+                            && r.y >= m.bounds.y
+                            && r.y < m.bounds.y + m.bounds.h
+                    })
+                    .map(|m| m.index)
+                    .unwrap_or(0);
+                borders.push(crate::flagger::BorderSnap {
+                    hwnd: id,
+                    monitor_index: mon_idx,
+                    rect: r,
+                    stroke_px,
+                    rgb: pinned_rgb,
+                });
+            }
+        }
+
+        let mut unmanaged_above = Vec::new();
+        if deep_os && let Some(only) = self.backend.holes_class_filter() {
+            let park_x = self
+                .displays
+                .iter()
+                .map(|m| m.2.x + m.2.w)
+                .max()
+                .unwrap_or(0)
+                + 1024;
+            let mut managed_above: Vec<Rect> = Vec::new();
+            for w in self.backend.windows() {
+                let is_managed = self.owning(w).is_some_and(|k| Some(k.0) == self.desktop)
+                    || (self.pinned.contains(&w) && self.backend.on_current_desktop(w));
+                if is_managed {
+                    if self.backend.is_visible(w)
+                        && !self.backend.is_iconic(w)
+                        && !self.backend.is_cloaked(w)
+                        && let Some(r) = self.backend.frame(w)
+                        && r.x < park_x - 2
+                    {
+                        managed_above.push(r);
+                    }
+                    continue;
+                }
+                if self.owning(w).is_some() || self.pinned.contains(&w) || self.lifted == Some(w) {
+                    continue;
+                }
+                if !self.backend.overlay_occluder(w) {
+                    continue;
+                }
+                if !only.as_ref().is_none_or(|c| self.backend.class_of(w) == *c) {
+                    continue;
+                }
+                let Some(r) = self.backend.frame(w) else {
+                    continue;
+                };
+                let p = self.backend.process_name(w);
+                let pname = if p.is_empty() { None } else { Some(p) };
+                for piece in subtract_rects(r, &managed_above) {
+                    if self.displays.iter().any(|m| {
+                        piece.x < m.2.x + m.2.w
+                            && piece.x + piece.w > m.2.x
+                            && piece.y < m.2.y + m.2.h
+                            && piece.y + piece.h > m.2.y
+                    }) {
+                        unmanaged_above.push(crate::flagger::UnmanagedSnap {
+                            hwnd: w,
+                            rect: piece,
+                            process_name: pname.clone(),
+                        });
+                    }
+                }
+            }
+        }
+
+        let snap = crate::flagger::SceneSnapshot {
+            qpc_us: perf::qpc_us(),
+            seq: self.seq as i64,
+            settled,
+            monitors,
+            tiles,
+            borders,
+            holes: self.last_holes.clone(),
+            unmanaged_above,
+        };
+        crate::flagger::evaluate_and_emit_daemon(&snap, &diag);
+        if level >= crate::db::FlaggerLevel::Deep {
+            crate::flagger::publish_scene(Arc::new(snap));
+        } else {
+            crate::flagger::clear_scene();
+        }
+    }
+    fn matching_rule_action(&self, id: isize, proc_name: Option<&str>) -> Option<String> {
+        let rules = self.cfg.get("rules")?.as_array()?;
+        let cls = self.backend.class_of(id);
+        for r in rules {
+            let p_pat = r.get("process").and_then(|v| v.as_str());
+            let c_pat = r.get("class").and_then(|v| v.as_str());
+            if p_pat.is_none() && c_pat.is_none() {
+                continue;
+            }
+            let p_ok =
+                p_pat.is_none_or(|pat| proc_name.is_some_and(|p| p.eq_ignore_ascii_case(pat)));
+            let c_ok = c_pat.is_none_or(|pat| cls.eq_ignore_ascii_case(pat));
+            if p_ok && c_ok {
+                return r
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+            }
+        }
+        None
     }
     /// Write a finished `planor gestures record` capture: one meta line, then one line per event in time
     /// order: `contacts` frames (an empty `pts` is a lift), `button` clicks and `mark` step labels, each with
@@ -1933,6 +2323,60 @@ impl<B: WindowBackend> Engine<B> {
             }
         }
         self.displays_arc = Arc::from(self.displays.as_slice());
+        if old != self.displays && crate::db::writer_is_active() {
+            let now_qpc = crate::perf::qpc_us();
+            let all_bounds: Vec<Rect> = self.displays.iter().map(|m| m.2).collect();
+            for (idx, (dev, work, bounds)) in self.displays.iter().enumerate() {
+                let (dpi, hz) =
+                    crate::db::query_screen_metrics(dev, bounds.x, bounds.y, bounds.w, bounds.h);
+                let scale_pct = ((dpi as f64 / 96.0) * 100.0).round() as u32;
+                let orientation = if bounds.w >= bounds.h {
+                    "landscape"
+                } else {
+                    "portrait"
+                };
+                let (taskbar_edge, taskbar_px) = if work.y + work.h < bounds.y + bounds.h {
+                    ("bottom", (bounds.y + bounds.h) - (work.y + work.h))
+                } else if work.y > bounds.y {
+                    ("top", work.y - bounds.y)
+                } else if work.x > bounds.x {
+                    ("left", work.x - bounds.x)
+                } else if work.x + work.w < bounds.x + bounds.w {
+                    ("right", (bounds.x + bounds.w) - (work.x + work.w))
+                } else {
+                    ("none", 0)
+                };
+                let park_edge = if all_bounds
+                    .iter()
+                    .any(|o| o != bounds && o.x >= bounds.x + bounds.w)
+                {
+                    "bottom"
+                } else {
+                    "right"
+                };
+                crate::db::emit(crate::db::DbEvent::Screen(crate::db::ScreenRow {
+                    monitor_index: idx as i64,
+                    qpc_us: now_qpc,
+                    device_name: dev.clone(),
+                    x: bounds.x,
+                    y: bounds.y,
+                    w: bounds.w,
+                    h: bounds.h,
+                    work_x: work.x,
+                    work_y: work.y,
+                    work_w: work.w,
+                    work_h: work.h,
+                    dpi,
+                    scale_pct,
+                    refresh_hz: hz,
+                    orientation,
+                    is_primary: bounds.x == 0 && bounds.y == 0,
+                    taskbar_edge,
+                    taskbar_px,
+                    park_edge: park_edge.to_string(),
+                }));
+            }
+        }
         for ((_, name), s) in &mut self.strips {
             if let Some((_, area, _)) = self.displays.iter().find(|m| &m.0 == name) {
                 s.set_area(*area);
@@ -5795,18 +6239,17 @@ pub fn run() -> Result<()> {
     let _mutex = unsafe { File::from_raw_handle(mutex) };
     let backend = Win32Backend;
     let mut server = PipeServer::new(&pipe_name())?;
-    let mut journal = Journal::open(folder("LOCALAPPDATA")?.join("recovery.json"))?;
+    crate::db::install_panic_hook();
+    let db_path = crate::db::resolve_db_path()?;
+    let mut journal = Journal::open(db_path.clone())?;
     journal.restore(&backend)?;
-    win32::tweak_system(&folder("LOCALAPPDATA")?.join("system-settings.json"));
+    win32::tweak_system(&db_path);
     let cfg = config()?;
-    if !crate::test_mode() {
-        // Hand edits of planor.toml apply live, like changes made in the settings window.
-        crate::config_watch::spawn(folder("APPDATA")?.join("planor.toml"), || {
-            let _ = client(&pipe_name(), &Command::Reload);
-        });
-    }
+    let diag_cfg = crate::db::DiagnosticsConfig::from_toml(&cfg);
+    crate::db::start_live_writer(db_path.clone(), diag_cfg.clone())?;
+    crate::recorder::sync_with_config(&diag_cfg, crate::test_mode());
     crate::tray::spawn();
-    let diag = diag::Telemetry::new(cfg["diagnostics"]["enabled"].as_bool().unwrap());
+    let diag = diag::Telemetry::new(diag_cfg.eff_spans());
     perf::init(diag.enabled);
     perf::register_thread("daemon");
     let _watchdog = watchdog::Watchdog::start(diag.enabled, crate::test_mode());
@@ -5901,6 +6344,7 @@ pub fn run() -> Result<()> {
         edge_frac: 0.,
         drag: None,
         last_scan: Instant::now(),
+        last_flagger: Instant::now(),
         placed: Default::default(),
         covering: HashMap::new(),
         max_refresh_hz,
@@ -5926,6 +6370,7 @@ pub fn run() -> Result<()> {
             engine.layout()?;
             let ipc_done = if server.connected
                 || server.has_pending_write()
+                || server.has_pending_async()
                 || last_ipc_poll.elapsed() >= Duration::from_millis(4)
             {
                 last_ipc_poll = Instant::now();
@@ -5971,30 +6416,30 @@ pub fn run() -> Result<()> {
             } else {
                 _hi_res = None;
             }
-            crossbeam_channel::select! {recv(events)->e=>match e?{Event::Stop=>break,Event::Key(k) if k=="panic_exit"=>break,e if !server.closing=>{let t=Instant::now();let name=e.name();if (engine.diag.enabled||crate::obs::active())&&!matches!(name,"frame"|"contacts"){let detail=match &e{Event::Window(k,id)=>format!(" {k:#x} {id}"),Event::Rejected(s,v)=>format!(" seq={s} n={} first={:?}",v.len(),v.first()),Event::Peek(id)=>format!(" {id}"),_=>String::new()};diag::trace(format!("EV {name}{detail}"))}let _span=perf::SpanGuard::new(perf::SpanKind::DaemonEvent);engine.event(e);slow(name,t)},_=>()},recv(tick)->_=>{if !server.closing{let t=Instant::now();let _span=perf::SpanGuard::new(perf::SpanKind::DaemonTick);engine.tick()?;slow("tick",t)}},recv(if engine.wants_fast_tick(){&fast}else{&never})->_=>{if !server.closing{engine.fast_tick()}}}
+            crossbeam_channel::select! {recv(events)->e=>match e?{Event::Stop=>break,Event::Key(k) if k=="panic_exit"=>break,e if !server.closing=>{let t=Instant::now();let name=e.name();if (engine.diag.enabled||crate::obs::active())&&!matches!(name,"frame"|"contacts"){let detail=match &e{Event::Window(k,id)=>format!(" {k:#x} {id}"),Event::Rejected(s,v)=>format!(" seq={s} n={} first={:?}",v.len(),v.first()),Event::Peek(id)=>format!(" {id}"),_=>String::new()};diag::trace(format!("EV {name}{detail}"))}let _span=perf::SpanGuard::new(perf::SpanKind::DaemonEvent);engine.event(e);slow(name,t)},_=>()},recv(tick)->_=>{if !server.closing{let t=Instant::now();let _span=perf::SpanGuard::new(perf::SpanKind::DaemonTick);engine.tick()?;slow("tick",t)}},recv(if engine.wants_fast_tick()||server.has_pending_async(){&fast}else{&never})->_=>{if !server.closing&&engine.wants_fast_tick(){engine.fast_tick()}}}
         }
         Ok(())
     })();
     let (tx, rx) = crossbeam_channel::bounded(1);
     let _ = engine.renderer.send(render::Message::Stop(tx));
     let _ = rx.recv_timeout(RENDERER_ACK_TIMEOUT);
+    crate::recorder::stop();
     let restored = engine.journal.restore(&engine.backend);
-    if let Ok(dir) = folder("LOCALAPPDATA") {
-        win32::restore_system(&dir.join("system-settings.json"));
-    }
+    win32::restore_system(&db_path);
+    crate::db::stop_live_writer("clean");
     win32::SHUTDOWN_DONE.store(true, std::sync::atomic::Ordering::Release);
     restored?;
     result
 }
 /// Rescue path for `planor stop` when no daemon is running: restore every window recorded by a
-/// previous (crashed or force-killed) session and delete the journal.
+/// previous (crashed or force-killed) session and clear the recovery journal.
 pub fn recover() -> Result<usize> {
-    win32::restore_system(&folder("LOCALAPPDATA")?.join("system-settings.json"));
-    let path = folder("LOCALAPPDATA")?.join("recovery.json");
-    if !path.exists() {
+    let db_path = crate::db::resolve_db_path()?;
+    win32::restore_system(&db_path);
+    if !db_path.exists() {
         return Ok(0);
     }
-    let mut journal = Journal::open(path)?;
+    let mut journal = Journal::open(db_path)?;
     let count = journal.entries.len();
     journal.restore(&Win32Backend)?;
     Ok(count)

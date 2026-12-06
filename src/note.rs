@@ -209,7 +209,7 @@ unsafe fn present(h: HWND) {
 /// open, bring that one to the cursor instead of ignoring the key: a box that ended up hidden or off
 /// screen used to make Win+W do nothing for the rest of the session.
 pub fn open() {
-    if crate::test_mode() {
+    if crate::test_mode() || !crate::db::current_diag().eff_win_w() {
         return;
     }
     if OPEN.swap(true, AcqRel) {
@@ -539,42 +539,49 @@ pub fn write_bundle(
     Ok(bundle_dir)
 }
 
+fn encode_png_rgba_bytes(w: u32, h: u32, rgba: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut encoder = png::Encoder::new(&mut out, w, h);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().ok()?;
+    writer.write_image_data(rgba).ok()?;
+    drop(writer);
+    Some(out)
+}
+
 fn save_note_bundle(text: &str) {
+    let trigger_qpc_us = perf::qpc_us();
     // Allow DestroyWindow repaint to settle so the note input box does not occlude the desktop screenshot.
     std::thread::sleep(std::time::Duration::from_millis(80));
-    let Ok(base_dir) = folder("LOCALAPPDATA") else {
-        return;
-    };
     let shot = capture_desktop_rgb();
+    let (screenshot_png, screenshot_w, screenshot_h) = match shot {
+        Some((w, h, rgba)) => (encode_png_rgba_bytes(w, h, &rgba), Some(w), Some(h)),
+        None => (None, None, None),
+    };
     let state_json = client(&pipe_name(), &Command::State { json: true })
         .unwrap_or_else(|e| format!("{{\"error\":{e:?}}}"));
     let perf_json = serde_json::to_string_pretty(&perf::build_report(None))
         .unwrap_or_else(|_| "{}".to_string());
-    let trace_json = serde_json::to_string(&perf::export_chrome_trace(Some(15)))
-        .unwrap_or_else(|_| "{}".to_string());
-    let obs_jsonl = perf::export_obs_snapshot(&base_dir, Some(60));
-    let shot_ref = shot.as_ref().map(|(w, h, b)| (*w, *h, b.as_slice()));
-    let Ok(bundle_dir) = write_bundle(
-        &base_dir,
-        text,
-        &state_json,
-        &perf_json,
-        &trace_json,
-        &obs_jsonl,
-        shot_ref,
-    ) else {
-        return;
-    };
-    if let Some(rec) = watchdog::find_planor_rec() {
-        let _ = std::process::Command::new(rec)
-            .args(["dump", "--out"])
-            .arg(bundle_dir.join("video"))
-            .args(["--reason", "note", "--pipe", "ring"])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
+    let slug = sanitize_slug(text);
+    perf::record_instant("NOTE", "note", text.to_string());
+    match crate::db::record_incident(crate::db::IncidentRequest {
+        kind: "note".to_string(),
+        slug: slug.clone(),
+        note_text: Some(text.to_string()),
+        trigger_qpc_us,
+        state_json: Some(state_json),
+        perf_json: Some(perf_json),
+        screenshot_png,
+        screenshot_w,
+        screenshot_h,
+        thread_name: None,
+        stall_ms: None,
+        stall_span: None,
+    }) {
+        Ok(id) => diag::trace(format!("NOTE_INCIDENT id={id} slug={slug}")),
+        Err(e) => diag::trace(format!("NOTE_INCIDENT failed: {e}")),
     }
-    diag::trace(format!("NOTE_BUNDLE {}", bundle_dir.display()));
 }
 
 #[cfg(test)]

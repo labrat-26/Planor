@@ -1,104 +1,80 @@
-# Planor: notes for agents
+# Planor: Mandatory Rules & Agent Playbook
 
-Planor is a Windows 11 headless scrolling tiling window manager (Rust 2024). Crate root: `src/` (daemon, core layout,
-render overlay, win32), `tests/` (unit `core.rs` + live scenario tests), `tools/planor-rec/` (screen recorder and
-visual verifier), `docs/` (plans, results, notes).
+Planor is a Windows 11 headless scrolling tiling window manager (**Rust 2024**).
+Crate root: `src/` (daemon, core layout, SQLite DB, embedded DXGI recorder, render overlay, win32, tray, settings UI), `tests/` (unit `core.rs` + live scenario tests), `tools/planor-rec/` (screen capture library & visual verifier), `scripts/` (Node.js native TypeScript `.mts` automation), `docs/` (schemas, playbooks, notes).
 
-## Run tests: always through the script
+## Strict Two-Language & Single-DB Policy (Mandatory for All Agents)
 
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\verify.ps1 -Tier unit            # seconds; core, prop_core, sim_tests, lib/bin, planor-rec
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\verify.ps1 -Tier unit -Parallel  # parallel unit targets (MaxJobs=4 default)
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\verify.ps1 -Tier fast -Perf      # unit + 4 quick live smoke checks + budgets
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\verify.ps1 -Tier smoke -Perf     # unit + 1 test per scenario (-NoDisplaySwitch skips DisplaySwitch)
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\verify.ps1 -Only scn_drag        # filter by file or test name (supports comma-separated tokens)
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\verify.ps1 -Changed -Tier unit   # run only tests mapped in scripts\test-map.json
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\verify.ps1 -Tier smoke -Cache    # skip unchanged passing tests via SHA-256 cache
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\clean-sessions.ps1 -KeepVerify 3 # prune stale verify/stall/temp artifacts safely
+1. **App = Rust only.** All daemon, layout, Win32, UI, recorder, and SQLite code lives in Rust (`src/`, `tools/planor-rec/`).
+2. **Scripting = Node.js native TypeScript (`.mts`) only.** Node runs `.mts` directly without compiling (`node scripts/planor.mts <cmd>`).
+   - **Never create `.ps1`, `.bat`, `.cmd`, `.py`, or loose shell scripts.** The pre-commit hook blocks staged `.ps1` files.
+   - Add reusable tooling as subcommands under `scripts/planor.mts` / `scripts/lib/*.mts` using Node built-ins only (`node:sqlite`, `node:fs`, `node:path`, `node:child_process`) — zero `npm install`, zero `node_modules`.
+3. **Persistence = Single portable SQLite database (`planor.db`) only.**
+   - Store **all** runtime state, settings, rules, crash recovery, OS backups, sessions, screen topology, observed apps (`windows_seen`), panics/errors (`exceptions`), traces, profiler spans, marks, OS/GPU counters, render frames, embedded video frames, Win+W notes, 2-minute continuous-trace incidents, and recorded gestures in `planor.db` (`docs/DB_SCHEMA.sql`).
+   - **Never introduce new `.toml`, `.json`, `.log`, or bundle directories on disk for runtime data.**
+   - Path resolution (`src/db.rs::resolve_db_path`): `PLANOR_DB_PATH` → `%LOCALAPPDATA%\planor\planor.db` (isolated `PLANOR_INSTANCE`) → `%LOCALAPPDATA%\Planor\planor.db` (installed) → `<exe_dir>\planor.db` (portable/dev). Auto-created with defaults if missing.
+4. **Always query `planor.db` with premade queries — never dump raw logs.**
+
+## Essential Commands (Always Use `node scripts/planor.mts`)
+
+```bash
+# Build & test (owner rule: rebuilds & restarts target/release/planor.exe first; --no-restart only if asked)
+node scripts/planor.mts verify --tier unit --parallel   # seconds: core, prop_core, sim_tests, bin, lib, planor-rec
+node scripts/planor.mts verify --tier fast              # unit + 4 quick live smoke checks
+node scripts/planor.mts verify --changed --tier unit    # only tests mapped in scripts/test-map.json
+node scripts/planor.mts verify --tier live --only scn_drag
+node scripts/planor.mts rebuild                         # safe stop -> cargo build --release -> start hidden -> verify ready
+
+# Portable SQLite tracing & premade agent queries (works via Node node:sqlite OR planor.exe db)
+node scripts/planor.mts doctor [--db path/to/planor.db] # 1-shot health: integrity, daemon, screens, crashes, stalls, spans
+node scripts/planor.mts q list                          # list all 15 built-in diagnostic presets
+node scripts/planor.mts q health                        # same as doctor
+node scripts/planor.mts q screens                       # resolution, work area, DPI/scale%, Hz, orientation, taskbar, park edge
+node scripts/planor.mts q apps                          # observed windows: exe_path, is_elevated (admin), DPI, min/max bounds
+node scripts/planor.mts q elevated                      # elevated/admin windows only (UIPI triage)
+node scripts/planor.mts q crashes                       # panics & errors from exceptions table (with backtraces)
+node scripts/planor.mts q stalls                        # watchdog STALL / SLOW / JANK / INVARIANT marks
+node scripts/planor.mts q spans                         # min / avg / max profiler span latencies (v_span_stats)
+node scripts/planor.mts q counters                      # min / avg / max CPU, RAM, GDI, USER, handles, VRAM, DWM FPS
+node scripts/planor.mts q notes                         # Win+W notes & 2m incident evidence counts
+node scripts/planor.mts q incident --incident 1         # relative-ms trace & mark timeline around incident #1
+node scripts/planor.mts q latency                       # render flush-to-present latency (v_frame_latency)
+node scripts/planor.mts q settings                      # non-default settings (with min/max/default) & window_rules
+node scripts/planor.mts q timeline                      # unified chronological timeline (exceptions + marks + notes)
+node scripts/planor.mts sql "SELECT ..." [--db <file>]  # read-only SQL query (compact JSON)
+node scripts/planor.mts digest --db [path]              # <=60-line LLM summary (also --verify / --perf / --log)
+
+# Work journal, tracked notes, cleanup & hooks
+node scripts/planor.mts journal show                    # run first when resuming or picking up dirty work
+node scripts/planor.mts journal log --step "..." --status working|done|blocked|handoff --agent pi --details "..." --verified "..."
+node scripts/planor.mts notes check                     # verify docs/notes.json <-> docs/NOTES_OPEN.md & regression links
+node scripts/planor.mts notes generate                  # regenerate docs/NOTES_OPEN.md
+node scripts/planor.mts clean --keep-verify 3           # prune stale build/verify runs & temp test dirs
+node scripts/planor.mts hooks install                   # install .git/hooks/pre-commit
 ```
 
-Test daemons default to `PLANOR_TEST_MODE=1` (skipping global hotkeys, LL hooks reinstall, raw input, and Win+W dialogs) and use PID-scoped `PlanorSentinel_p<pid>` window rules, so normal live tests run cleanly alongside the user's real `planor.exe` and parallel-safe live batches (`-Parallel`). `verify.ps1` only stops/restarts `target\release\planor.exe` around the 3 exclusive tests (`scn_taskbar::clicking_a_peek_reveals_that_window`, `scn_exit::panic_hotkey`, `scn_exit::ctrl_break_restores_before_exit`). Note: `scripts\verify.ps1` runs serial by default as the reference; `-Parallel` parallelizes unit targets and an explicit allowlist of non-key, non-cursor, non-DXGI live tests before running remaining tests serially.
+The Rust binary exposes the exact same portable DB interface without Node:
+`target\release\planor.exe db path | doctor | summary | q <preset> | incidents | dump-incident <id> --out <dir> [--frames] | sql "<SELECT>" | export <dest.db> | import <src.db> | prune | set-diag <key> <val>`.
 
-To rebuild and restart the real daemon cleanly:
+## Core Rules
 
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\rebuild-daemon.ps1
-```
+- **Owner rule — rebuild & restart before tests**: `node scripts/planor.mts verify` always runs `rebuild` first and aborts if the daemon does not answer `state --json`. Use `--no-restart` only when asked.
+- **Journal every batch of steps**: Run `node scripts/planor.mts journal show` when starting/resuming and `journal log` before/after edits, test runs, and before stopping.
+- **Test isolation**: Test daemons default to `PLANOR_TEST_MODE=1` and PID-scoped `PlanorSentinel_p<pid>` rules, with DB isolated inside the test temp dir (`PLANOR_INSTANCE`). Live tests (`--ignored --test-threads=1`) use the real desktop: do not touch mouse/keyboard while they run.
+- **No weakening tests**: Never weaken or delete a test to make it pass. Change an assertion only when provably stale vs intended behaviour, and explain why.
+- **Report only what you ran**: "Not verified" is valid and required. Give exact pass/fail counts.
+- **Headless daemon logging**: Put debugging output behind `diag::trace` (flows into SQLite `traces`) and fatal/Win32 errors into `db::record_exception`; never add `println!` to daemon/runtime modules (enforced by pre-commit hook).
+- **No LLM in visual verifier**: `tools/planor-rec` must never call an LLM. Wallpaper stays `RGB(0,0,90)`.
+- **Pre-commit hook** (`node scripts/planor.mts hooks install`): enforces `cargo fmt --all -- --check`, blocks `.ps1` additions, blocks `println!` in runtime modules, runs `core`, `prop_core`, `sim_tests`, and runs `node scripts/planor.mts notes check`.
 
-Manual stop/start (if ever needed by hand): `target\release\planor.exe stop` then
-`Start-Process -FilePath C:\Users\rmand\Projects\PlanorV2\target\release\planor.exe -ArgumentList "start" -WindowStyle Hidden`
-and confirm one `planor.exe` runs. The release exe cannot be rebuilt while the daemon runs.
+## Diagnostics, Embedded Video Recorder & Export/Import
 
-Live tests (`--ignored --test-threads=1`) use the real desktop and DXGI capture: do not use the machine while they run,
-and expect other windows to interfere. Failures re-run with `PLANOR_RECORD=1` by default and save trace/digest/recording evidence under `build\verify\<stamp>\<test>\`.
+- **App Menu & Settings Controls**: Both **Tray Icon → Diagnostics** (`src/tray.rs`) and **Settings → Diagnostics** (`src/settings_ui.rs`) toggle every debugging tool live (`enabled`, `continuous_traces`, `video_recorder_enabled`, `traces_enabled`, `spans_enabled`, `render_frames_enabled`, `watchdog_enabled`, `win_w_enabled`) and provide **Export DB...** (online `VACUUM INTO`) and **Import DB...** (validated replace + live hot-reload).
+- **Continuous Traces (1m pre + 1m post Win+W)**: Unpinned rolling rows auto-prune past `pre_window_sec + 5s` (default 65s) and `max_db_mb`. Triggering Win+W or a watchdog stall creates an `incidents` row spanning `[T - 60s, T + 60s]`, pins all pre-window rows + referenced video keyframes immediately, and keeps pinning incoming rows until `T + 60s`.
+- **Embedded DXGI Video Recorder** (`src/recorder.rs`): Uses `planor_rec::capture` inside `planor.exe` (no external `planor-rec.exe` or `ffmpeg`) with `lz4_delta` / `lz4_bgra` / `png` codecs and configurable FPS & scale.
 
-## Rules
+## Key References
 
-- **Every test run first rebuilds and restarts the binary** (owner rule): `scripts\verify.ps1` runs `scripts\rebuild-daemon.ps1` before
-  any tier and aborts if the daemon does not come back. Use `-NoRestart` only when the owner asks. When running a test outside
-  `verify.ps1`, run `scripts\rebuild-daemon.ps1` first.
-- **Journal every batch of steps**: Log what you are working on at each batch of steps using
-  `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\ai-journal.ps1 -Step "..." -Status working|done|blocked|handoff -Agent <name> -Details "..." -Next "..." -Verified "..."`
-  (before/after edits, test runs, and before stopping or handing off). When resuming a session or picking up dirty work,
-  run `scripts\ai-journal.ps1 -Show` first. Entries are stored under `build\ai-journal\` (`journal.jsonl` + `CURRENT.md`).
-- **Delegate heavy logs & images to the cheapest subagent**: Run builds/tests/feel runs, filter raw logs/traces, and
-  inspect screenshots/images through the smallest/cheapest subagent model (`flash_lite` / Haiku) so only filtered
-  relevant lines, metrics, and findings enter the main context.
-- Never weaken or delete a test to make it pass. Change an assertion only when it is provably stale versus the intended
-  behaviour, and say which one and why.
-- Report only what you ran. "Not verified" is a valid and required answer. Give exact counts and failure messages.
-- Use git: commit before risky changes, `git diff` / `git bisect` to find a regression. Do not rewrite history.
-- Put debugging output behind `diag::trace` (streams to `obs.jsonl` / in-memory obs ring); do not
-  add `println!` to the daemon (it is headless).
-- The visual verifier in `tools/planor-rec` must never call an LLM.
-- Wallpaper must stay RGB(0,0,90): the recorder classifies pixels against it.
-
-## Known state & references
-
-- Intended behaviour & schemas: `tests/core.rs` (`scroll_states_spec.json`), `docs/TEST_PLAN.md`, `docs/STATE_SCHEMA.md`,
-  `docs/MOCKUP_DECISIONS.md`, `docs/ARCHITECTURE.md`, and `docs/TASK_BRIEF_TEMPLATE.md` (for delegated agent briefs).
-- Tracked user notes live in `docs/notes.json` (regenerated into `docs/NOTES_OPEN.md` via `scripts/notes.ps1 -Generate`,
-  verified via `scripts/notes.ps1 -Check`). Win+W saves a diagnostic bundle under `%LOCALAPPDATA%\planor\bundles\<stamp>-<slug>\`
-  (note, screenshot PNG, `state.json`, `perf.json`, `perf.trace.json`, `obs.jsonl`, plus optional ring video dump).
-- Known flaky: `drag_to_portrait_monitor` (passes alone). Check `build\verify\latest.md` for the current table.
-- Pre-commit hook (`scripts/install-hooks.ps1`): fails unless `cargo fmt --all -- --check` is clean (run `cargo fmt --all`),
-  checks no `println!` in `src/{backend,daemon,render,win32,perf,watchdog}.rs`,
-  runs `core`, `prop_core`, and simulated daemon tests (`sim_tests`), and checks `notes.ps1 -Check`.
-
-## Profiling, state & ring capture
-
-- **Tray icon, settings window, install** (all in the one `planor.exe`): the daemon shows a notification-area icon (`src/tray.rs`:
-  Pause/Resume, Configure, Exit; off in test mode). Configure, `planor settings` and `planor config` open the settings window
-  (`src/settings_ui.rs`, Windows 11 Settings style: GDI+ cards, switches, light/dark/accent follow the system; `PLANOR_THEME=light|dark`
-  forces a theme for screenshots). Its pages come from `planor.example.toml` through `src/settings_model.rs` (same `valid_value` as the
-  daemon, comment-preserving `toml_edit` save), plus a Rules page and an Install page. Changes save after 250 ms and reload the daemon;
-  `src/config_watch.rs` also reloads on hand edits of `%APPDATA%\planor\planor.toml`. Install (`src/install.rs`) copies the exe to
-  `%LOCALAPPDATA%\Planor\planor.exe` (override with `PLANOR_INSTALL_DIR`), and autostart (`HKCU\...\Run\Planor`) is only possible from
-  that installed copy. Icon: `assets/planor.ico` (regenerate with `scripts\make-icon.ps1`), embedded through `planor.rc`.
-- `planor gestures record <name> [--seconds 15] [--out f]`: capture real touchpad frames into an `events.jsonl` fixture; copy it to
-  `tests/fixtures/gestures/recorded/`, where `sim_tests::recorded_gestures_replay_on_landscape_and_portrait` replays it on both
-  orientations.
-- `planor state --json`: dump live monitors, strips, active/parked tiles, expected rects, and config version.
-- `planor perf [--json | --trace <file> | --bundle <dir> | --from-obs <obs.jsonl> | --reset]`: QPC span latency percentiles (p50/p95/p99/max),
-  CPU/RAM/GDI/USER/handles, GPU (`gpu.draw` GPU time per overlay draw, engine %, VRAM, DWM compose fps vs refresh Hz), Chrome/Perfetto JSON traces, and budgets (`startup <600ms`, `render.scene <16ms`,
-  `gesture_to_place <16ms`, `hook <5ms`). Watchdog emits `STALL <thread> <ms>` marks and saves `%LOCALAPPDATA%\planor\stalls\`.
-- Unified QPC observation stream: `planor obs start <dir>` / `stop` / `status` / `snapshot` writes `obs.jsonl` (`trace`, `span`, `mark`, `counters`, `frame`). No separate `trace.log` is written to disk.
-- Rolling ring capture & correlation: `planor-rec ring [--seconds 10 --fps 30 --source dxgi|synthetic]`, `planor-rec ring-status`,
-  `planor-rec dump --out <dir>`, `planor-rec stop --pipe ring`. Build `run.db` and correlate findings with QPC spans via `planor-rec rundb <dir> [--obs <obs.jsonl>] --correlate`.
-
-## Read data through the digest, not raw logs
-
-Raw traces, recorder reports and cargo logs are huge. Shrink them first (or have a small/cheapest subagent model like `flash_lite` / Haiku run the script, inspect screenshots, and filter down to relevant lines/metrics — scripts run with
-`powershell -NoProfile -ExecutionPolicy Bypass -File scripts\<name>.ps1`, since script execution is disabled by default):
-
-```powershell
-scripts\digest.ps1                    # latest verify results: failures, flakes, perf budgets
-scripts\digest.ps1 -Perf [perf.json]  # OS counters, budget verdicts, and top spans (<= 20 lines)
-scripts\digest.ps1 -Bundle <dir>      # Win+W note bundle or watchdog stall bundle (<= 20 lines)
-scripts\digest.ps1 -Log <test log>    # failing assertion and context
-scripts\digest.ps1 -Verify <dir>      # verify.json or watch.json summary (<= 20 lines)
-scripts\digest.ps1 -Trace <obs.jsonl> # obs.jsonl latencies, STALL/JANK/SLOW lines collapsed, notes
-scripts\compare-runs.ps1              # delta between two results.json runs + p99 perf shifts
-```
-
-Add `-Max N` to cap the output. Open a raw file only for the one thing the digest points at.
+- Full LLM playbook & SQL recipes: `docs/LLM_DIAGNOSTICS_GUIDE.md`
+- Unified 26-table SQLite schema: `docs/DB_SCHEMA.sql`
+- Architecture & state contracts: `docs/ARCHITECTURE.md`, `docs/STATE_SCHEMA.md`, `docs/TEST_PLAN.md`, `tests/core.rs` (`docs/scroll_states_spec.json`)

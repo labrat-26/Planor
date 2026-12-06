@@ -94,9 +94,40 @@ swipe_fling_speed = 900
 win_wheel_step_px = 240
 
 [diagnostics]
-enabled = false
-max_log_mb = 25
-max_log_files = 3
+# Master switch for all debugging and tracing tools saved to planor.db.
+enabled = true
+# Record diagnostic trace and log lines into SQLite.
+traces_enabled = true
+# Record profiler timing spans, OS/GPU counters, and frame telemetry.
+spans_enabled = true
+# Record overlay render frames, window placements, proxies, holes, and borders.
+render_frames_enabled = false
+# Run the embedded DXGI desktop video recorder and save frames into SQLite.
+video_recorder_enabled = false
+# Freeze watchdog: detect daemon/render stalls and save stall incidents.
+watchdog_enabled = true
+# Enable the Win+W diagnostic note shortcut and popup.
+win_w_enabled = true
+# Continuous traces: maintain a rolling evidence window and preserve 1 minute before and 1 minute after Win+W.
+continuous_traces = false
+# Seconds of rolling evidence retained before a Win+W invocation.
+pre_window_sec = 60
+# Seconds of evidence kept after a Win+W invocation.
+post_window_sec = 60
+# Embedded video recorder target frame rate (1..=60).
+video_fps = 15
+# Embedded video frame codec ("lz4_delta", "lz4_bgra", or "png").
+video_codec = "lz4_delta"
+# Downscale percentage for rolling video frames (25..=100).
+video_scale_percent = 50
+# Soft size limit in MB for unpinned rolling evidence in planor.db.
+max_db_mb = 512
+# Live rule-violation auto-flagger CPU effort level:
+# "off" (0% CPU), "light" (in-memory geometry/rules on settle), "standard" (+ Win32 OS rects & Z-order border-clip),
+# "deep" (+ pixel-level border-clip scan ~4 Hz via DXGI), "full" (+ every DXGI frame & auto-pin incidents).
+auto_flagger_level = "off"
+# Automatically pin a diagnostic incident window when a high-severity rule violation is flagged (always on in "full").
+auto_flagger_pin_incidents = false
 
 [hotkeys]
 # Win+W (diagnostic note) only reacts to physical keypresses: Win+W sent by key-injecting tools
