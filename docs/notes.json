@@ -288,8 +288,9 @@
       "id": "N-037",
       "time_utc": "21:53:34.273",
       "text": "you should be able to group with a cideo",
-      "status": "open",
-      "note": "frames.0 bundle 215334273-you-should-be-able-to-group-with-a-c"
+      "status": "fixed",
+      "note": "frames.0 bundle 215334273-you-should-be-able-to-group-with-a-c",
+      "test": "tests/scn_video.rs::a_video_window_groups_with_its_neighbour_and_keeps_presenting"
     },
     {
       "id": "N-038",

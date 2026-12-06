@@ -1994,3 +1994,50 @@ fn edge_keeps_painting_while_parked() {
 fn firefox_keeps_painting_while_parked() {
     browser_keeps_painting_while_parked("firefox");
 }
+
+/// N-037: a window owning a D3D11 flip-model swapchain (a video) groups with its neighbour like any other tile, keeps its
+/// size, and keeps presenting while grouped.
+#[test]
+#[ignore]
+fn a_video_window_groups_with_its_neighbour_and_keeps_presenting() {
+    aware();
+    let s0 = Sentinel::at(0, 0, 40, 40);
+    let video = VideoWindow::new(120, 80, 640, 480);
+    let mut d = Daemon::new_animated("video-group");
+    tile_video_class(&d);
+    d.start();
+    assert!(
+        wait_settled(&d, 2, Duration::from_secs(6)),
+        "the two windows did not settle"
+    );
+    claim_fg(video.hwnd);
+    assert!(
+        wait_settled(&d, 2, Duration::from_secs(4)),
+        "layout did not settle after focusing the video"
+    );
+    thread::sleep(Duration::from_millis(300));
+    let before = video.presents();
+    assert!(d.call_args(&["key", "stack_toggle"]), "stack_toggle failed");
+    thread::sleep(Duration::from_millis(900));
+    let st = daemon_state(&d);
+    let grouped = st["strips"][0]["columns"].as_array().is_some_and(|cols| {
+        cols.iter().any(|c| {
+            let m: Vec<i64> = c["members"]
+                .as_array()
+                .map(|m| m.iter().filter_map(|v| v.as_i64()).collect())
+                .unwrap_or_default();
+            m.contains(&(video.hwnd as i64)) && m.contains(&(s0.hwnd as i64))
+        })
+    });
+    assert!(
+        grouped,
+        "expected the video window and its neighbour in one group, observed {}",
+        st["strips"][0]["columns"]
+    );
+    let after = video.presents();
+    assert!(
+        after > before + 10,
+        "expected the grouped video to keep presenting (> 10 frames), observed {} new frames",
+        after - before
+    );
+}

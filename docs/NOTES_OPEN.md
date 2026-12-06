@@ -9,7 +9,6 @@ Generated from [notes.json](notes.json) via `node scripts/planor.mts notes gener
 | N-007 | 02:10:35.676 | not sure where the window went | open: bundle 021035675-not-sure-where-the-window-went |
 | N-010 | 02:15:15.683 | sometimes it drops by itself . not sure why | open: bundle 021515682-sometimes-it-drops-by-itself-not-s |
 | N-034 | 21:49:01.382 | when scrolling , the fi | open: frames.0 bundle 214901381-when-scrolling-the-fi |
-| N-037 | 21:53:34.273 | you should be able to group with a cideo | open: frames.0 bundle 215334273-you-should-be-able-to-group-with-a-c |
 | N-038 | 21:54:06.311 | deplay in scaling when video and some windows are moved screens | open: frames.0 bundle 215406310-deplay-in-scaling-when-video-and-som |
 
 ## Fixed (guarded by regression tests)
@@ -47,3 +46,4 @@ Generated from [notes.json](notes.json) via `node scripts/planor.mts notes gener
 | N-033 | 20:47:54.397 | Also the video when scrolling in google meets goes gray | `tests/scn_video.rs::edge_keeps_painting_while_parked` |
 | N-035 | 21:49:37.315 | when scrolling , the full screen video no longer updates and goes black when not centered | `tests/scn_video.rs::edge_keeps_painting_while_parked` |
 | N-036 | 21:51:43.595 | video is also not working correctly when tiled | `tests/scn_video.rs::edge_keeps_painting_while_parked` |
+| N-037 | 21:53:34.273 | you should be able to group with a cideo | `tests/scn_video.rs::a_video_window_groups_with_its_neighbour_and_keeps_presenting` |

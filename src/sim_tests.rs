@@ -14244,3 +14244,41 @@ fn no_portrait_window_that_overlaps_the_monitor_disappears_while_scrolling() {
     }
     h.stop_clean();
 }
+
+/// N-037: a video window (a browser / player window that is mostly a GPU surface, here a class used by video players) must
+/// be groupable like any other tile: dropping it over the middle of a neighbour with the group modifier makes a group.
+#[test]
+fn a_video_window_can_be_grouped_by_dropping_it_on_a_neighbour() {
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    h.engine.group_mode = true;
+    {
+        let mut g = h.desktop.0.lock().unwrap();
+        for id in [101, 102] {
+            let w = g.windows.get_mut(&id).unwrap();
+            w.class = "Chrome_WidgetWin_1".into();
+            w.process = "chrome.exe".into();
+        }
+    }
+    let key = (1, "MON0".to_string());
+    focus(&mut h, 101);
+    let rb = h.rect(102);
+    mouse_drag(&mut h, 101, (rb.x + rb.w / 2, rb.y + rb.h / 2));
+    h.engine.tick().unwrap();
+    h.engine
+        .advance_drag_timers_for_test(Duration::from_millis(300));
+    h.engine.tick().unwrap();
+    h.desktop.0.lock().unwrap().keys_down.insert(0x10);
+    h.engine.tick().unwrap();
+    drop_now(&mut h, 101);
+    let st = &h.engine.strips[&key];
+    let (c, _) = st.locate(101).expect("101 is still tiled");
+    assert!(
+        st.columns[c].members.contains(&102),
+        "expected the video window 101 grouped with 102 after the modifier drop, observed columns {:?}",
+        st.columns
+            .iter()
+            .map(|c| c.members.clone())
+            .collect::<Vec<_>>()
+    );
+    h.stop_clean();
+}
