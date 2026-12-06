@@ -14150,3 +14150,65 @@ fn anim_the_mouse_rule_only_applies_while_the_replacement_is_on() {
         "today's behaviour is untouched when it is off"
     );
 }
+
+/// N-025 / N-026: a right-click menu (`#32768`) and the file-copy dialog (`OperationStatusWindow`) that overlap a
+/// tile must never sit under Planor's border / overlay: each punches a hole where it is, like any occluder.
+#[test]
+fn context_menus_and_the_copy_dialog_are_never_covered_by_the_overlay() {
+    let menu_rect = Rect {
+        x: 500,
+        y: 300,
+        w: 220,
+        h: 300,
+    };
+    let copy_rect = Rect {
+        x: 900,
+        y: 200,
+        w: 480,
+        h: 160,
+    };
+    let mut h = SimHarness::with_setup(primary_only_rig(), test_cfg(), |sim| {
+        for (i, id) in [101, 102, 103].into_iter().enumerate() {
+            sim.add_window(SimWindow::new(
+                id,
+                Rect {
+                    x: 100 + 300 * i as i32,
+                    y: 100,
+                    w: 800,
+                    h: 700,
+                },
+            ));
+        }
+        let mut menu = SimWindow::new(950, menu_rect);
+        menu.class = "#32768".into();
+        menu.topmost = true;
+        menu.toolwindow = true;
+        sim.add_window(menu);
+        let mut copy = SimWindow::new(951, copy_rect);
+        copy.class = "OperationStatusWindow".into();
+        sim.add_window(copy);
+        sim.foreground = 102;
+    });
+    h.engine.expire_timers_for_test();
+    h.engine.tick().unwrap();
+    h.settle_quiet();
+    let holes = h
+        .desktop
+        .0
+        .lock()
+        .unwrap()
+        .scenes
+        .last()
+        .unwrap()
+        .holes
+        .clone();
+    assert!(
+        holes.contains(&menu_rect),
+        "expected the context menu {menu_rect:?} to punch an overlay hole, observed holes {holes:?}"
+    );
+    assert!(
+        holes.contains(&copy_rect),
+        "expected the copy dialog {copy_rect:?} to punch an overlay hole, observed holes {holes:?}"
+    );
+    h.stop_clean();
+}

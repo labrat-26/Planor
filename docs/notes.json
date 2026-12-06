@@ -58,8 +58,9 @@
       "id": "N-008",
       "time_utc": "02:11:21.315",
       "text": "no drop zone",
-      "status": "open",
-      "note": "bundle 021121315-no-drop-zone"
+      "status": "fixed",
+      "note": "bundle 021121315-no-drop-zone",
+      "test": "tests/scn_drag.rs::drop_box_is_drawn_while_hovering_the_middle_of_a_neighbour"
     },
     {
       "id": "N-009",
@@ -187,15 +188,17 @@
       "id": "N-025",
       "time_utc": "05:03:41.733",
       "text": "the left click menus is under the boarder",
-      "status": "open",
-      "note": "frames.0 bundle 050341732-the-left-click-menus-is-under-the-bo"
+      "status": "fixed",
+      "note": "frames.0 bundle 050341732-the-left-click-menus-is-under-the-bo",
+      "test": "src/sim_tests.rs::context_menus_and_the_copy_dialog_are_never_covered_by_the_overlay"
     },
     {
       "id": "N-026",
       "time_utc": "05:04:06.733",
       "text": "also the copy modal . check modals",
-      "status": "open",
-      "note": "frames.0 bundle 050406730-also-the-copy-modal-check-modals"
+      "status": "fixed",
+      "note": "frames.0 bundle 050406730-also-the-copy-modal-check-modals",
+      "test": "src/sim_tests.rs::context_menus_and_the_copy_dialog_are_never_covered_by_the_overlay"
     },
     {
       "id": "N-027",
