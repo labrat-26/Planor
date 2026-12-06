@@ -2041,3 +2041,120 @@ fn a_video_window_groups_with_its_neighbour_and_keeps_presenting() {
         after - before
     );
 }
+
+/// N-038: a video window dragged to another screen must reach its destination slot size and keep presenting without a
+/// long scaling delay: its client reaches the final size within 600 ms of the drop and never stops presenting for more
+/// than 400 ms (the cover holds at most 320 ms).
+#[test]
+#[ignore]
+fn a_video_moved_to_another_screen_scales_without_a_long_delay() {
+    aware();
+    let ms = mons();
+    if ms.len() < 2 {
+        println!("SKIPPED_ONE_MONITOR");
+        return;
+    }
+    let (_, wr) = ms[1];
+    let resident = Sentinel::at(0, 0, wr.left + 100, wr.top + 100);
+    let video = VideoWindow::new(120, 80, 640, 480);
+    let mut d = Daemon::new_animated("video-transfer");
+    tile_video_class(&d);
+    d.start();
+    assert!(
+        wait_settled(&d, 2, Duration::from_secs(6)),
+        "the windows did not settle"
+    );
+    thread::sleep(Duration::from_millis(400));
+    let r = video.rect();
+    let from = ((r.left + r.right) / 2, r.top + 12);
+    let to = (wr.right - 6, (wr.top + wr.bottom) / 2);
+    let mut cursor = POINT::default();
+    unsafe { GetCursorPos(&mut cursor) };
+    unsafe { SetCursorPos(from.0, from.1) };
+    thread::sleep(Duration::from_millis(80));
+    unsafe {
+        windows_sys::Win32::UI::Input::KeyboardAndMouse::mouse_event(
+            windows_sys::Win32::UI::Input::KeyboardAndMouse::MOUSEEVENTF_LEFTDOWN,
+            0,
+            0,
+            0,
+            0,
+        )
+    };
+    thread::sleep(Duration::from_millis(80));
+    for i in 1..=20 {
+        unsafe {
+            SetCursorPos(
+                from.0 + (to.0 - from.0) * i / 20,
+                from.1 + (to.1 - from.1) * i / 20,
+            )
+        };
+        thread::sleep(Duration::from_millis(15));
+    }
+    thread::sleep(Duration::from_millis(250));
+    unsafe {
+        windows_sys::Win32::UI::Input::KeyboardAndMouse::mouse_event(
+            windows_sys::Win32::UI::Input::KeyboardAndMouse::MOUSEEVENTF_LEFTUP,
+            0,
+            0,
+            0,
+            0,
+        )
+    };
+    let dropped = Instant::now();
+    let mut last_presents = video.presents();
+    let mut last_change = Instant::now();
+    let mut longest_gap = Duration::ZERO;
+    let mut settled_at: Option<Duration> = None;
+    let mut prev_rect = video.rect();
+    let mut stable_since = Instant::now();
+    while dropped.elapsed() < Duration::from_millis(1500) {
+        let p = video.presents();
+        if p != last_presents {
+            longest_gap = longest_gap.max(last_change.elapsed());
+            last_presents = p;
+            last_change = Instant::now();
+        }
+        let now = video.rect();
+        if now.left != prev_rect.left
+            || now.top != prev_rect.top
+            || now.right != prev_rect.right
+            || now.bottom != prev_rect.bottom
+        {
+            prev_rect = now;
+            stable_since = Instant::now();
+        } else if settled_at.is_none() && stable_since.elapsed() > Duration::from_millis(150) {
+            settled_at = Some(dropped.elapsed() - Duration::from_millis(150));
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    unsafe { SetCursorPos(cursor.x, cursor.y) };
+    let on_target = monitor_of_rect(&video.rect()) == Some(1);
+    assert!(
+        on_target,
+        "expected the video on monitor 1 after the drop, observed rect {:?}",
+        {
+            let r = video.rect();
+            [r.left, r.top, r.right, r.bottom]
+        }
+    );
+    let settled = settled_at.expect("the video never stopped moving or resizing");
+    assert!(
+        settled < Duration::from_millis(600),
+        "expected the video at its final size within 600 ms of the drop, observed {settled:?}"
+    );
+    assert!(
+        longest_gap < Duration::from_millis(400),
+        "expected the video to keep presenting (no gap over 400 ms), observed a {longest_gap:?} gap"
+    );
+    drop(resident);
+}
+
+fn monitor_of_rect(v: &RECT) -> Option<usize> {
+    mons()
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, m)| overlap(v, &m.0))
+        .filter(|(_, m)| overlap(v, &m.0) > 0)
+        .map(|(i, _)| i)
+}

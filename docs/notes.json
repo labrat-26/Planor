@@ -296,8 +296,9 @@
       "id": "N-038",
       "time_utc": "21:54:06.311",
       "text": "deplay in scaling when video and some windows are moved screens",
-      "status": "open",
-      "note": "frames.0 bundle 215406310-deplay-in-scaling-when-video-and-som"
+      "status": "fixed",
+      "note": "frames.0 bundle 215406310-deplay-in-scaling-when-video-and-som",
+      "test": "tests/scn_video.rs::a_video_moved_to_another_screen_scales_without_a_long_delay"
     }
   ]
 }
