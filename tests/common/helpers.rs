@@ -254,6 +254,96 @@ fn copy_dir_recursive(src: &Path, dst: &Path) {
     }
 }
 
+fn db_path(d: &Daemon) -> std::path::PathBuf {
+    d.dir.join("planor/planor.db")
+}
+
+/// Rows in the recovery journal of the daemon dir `dir` (no DB yet = no rows).
+fn journal_rows_at(dir: &Path) -> i64 {
+    match rusqlite::Connection::open_with_flags(dir.join("planor/planor.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) {
+        Ok(c) => c.query_row("SELECT COUNT(*) FROM recovery_windows", [], |r| r.get(0)).unwrap_or(0),
+        Err(_) => 0,
+    }
+}
+
+/// Rows in the crash-recovery journal (`recovery_windows` in planor.db; recovery.json no longer exists).
+fn journal_dump(d: &Daemon) -> String {
+    let Ok(c) = rusqlite::Connection::open_with_flags(
+        db_path(d),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ) else {
+        return "no db".into();
+    };
+    let mut st = c
+        .prepare("SELECT hwnd, raw_json FROM recovery_windows")
+        .unwrap();
+    st.query_map([], |r| {
+        Ok(format!(
+            "{}:{}",
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?
+        ))
+    })
+    .unwrap()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" | ")
+}
+
+fn journal_rows(d: &Daemon) -> i64 {
+    match rusqlite::Connection::open_with_flags(
+        db_path(d),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ) {
+        Ok(c) => c
+            .query_row("SELECT COUNT(*) FROM recovery_windows", [], |r| r.get(0))
+            .unwrap_or(0),
+        Err(_) => 0,
+    }
+}
+
+/// Seeds the recovery journal before the daemon starts: (hwnd, raw entry JSON).
+fn seed_journal(d: &Daemon, rows: &[(isize, serde_json::Value)]) {
+    std::fs::create_dir_all(db_path(d).parent().unwrap()).unwrap();
+    let c = rusqlite::Connection::open(db_path(d)).unwrap();
+    c.execute_batch(
+        "CREATE TABLE IF NOT EXISTS recovery_windows (hwnd INTEGER PRIMARY KEY, rect_left INTEGER NOT NULL,          rect_top INTEGER NOT NULL, rect_right INTEGER NOT NULL, rect_bottom INTEGER NOT NULL, show_cmd INTEGER NOT NULL,          was_maximized INTEGER NOT NULL DEFAULT 0, desktop_id TEXT, raw_json TEXT NOT NULL, captured_at_ms INTEGER NOT NULL);",
+    )
+    .unwrap();
+    for (hwnd, v) in rows {
+        let rect = v["rect"].as_array().unwrap();
+        c.execute(
+            "INSERT OR REPLACE INTO recovery_windows VALUES(?1,?2,?3,?4,?5,1,0,NULL,?6,0)",
+            rusqlite::params![
+                *hwnd as i64,
+                rect[0].as_i64().unwrap(),
+                rect[1].as_i64().unwrap(),
+                rect[2].as_i64().unwrap(),
+                rect[3].as_i64().unwrap(),
+                v.to_string()
+            ],
+        )
+        .unwrap();
+    }
+}
+
+fn set_tile_on_startup(d: &Daemon, on: bool) {
+    // Settings live in planor.db (planor.toml no longer exists); a seeded row survives the daemon's own seeding.
+    std::fs::create_dir_all(db_path(d).parent().unwrap()).unwrap();
+    let c = rusqlite::Connection::open(db_path(d)).unwrap();
+    c.execute_batch(
+        "CREATE TABLE IF NOT EXISTS settings (section TEXT NOT NULL, key TEXT NOT NULL, value_type TEXT NOT NULL, \
+         value TEXT NOT NULL, default_value TEXT, min_value TEXT, max_value TEXT, updated_at_ms INTEGER NOT NULL, \
+         PRIMARY KEY (section, key));",
+    )
+    .unwrap();
+    c.execute(
+        "INSERT OR REPLACE INTO settings(section, key, value_type, value, updated_at_ms) VALUES('layout','tile_existing_on_startup','bool',?1,0)",
+        [if on { "true" } else { "false" }],
+    )
+    .unwrap();
+}
+
 fn copy_daemon_evidence(planor_dir: &Path, dest_dir: &Path) {
     let _ = fs::create_dir_all(dest_dir);
     for name in [
@@ -434,7 +524,7 @@ impl Drop for Daemon {
                 copy_daemon_evidence(&self.dir.join("planor"), &dest);
             }
         }
-        if !self.dir.join("planor/recovery.json").exists() {
+        if journal_rows_at(&self.dir) == 0 {
             let _ = fs::remove_dir_all(&self.dir);
         }
     }

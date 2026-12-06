@@ -383,15 +383,7 @@ fn offline_then_kill_recover() {
     assert_layout_restored(&m0);
 
     // Restart without re-tiling so the check measures recovery only (same as S3).
-    let path = d.dir.join("planor/planor.toml");
-    fs::write(
-        &path,
-        fs::read_to_string(&path).unwrap().replace(
-            "tile_existing_on_startup = true",
-            "tile_existing_on_startup = false",
-        ),
-    )
-    .unwrap();
+    set_tile_on_startup(&d, false);
     d.start();
     assert!(
         wait_settled(&d, 0, Duration::from_millis(2500)),

@@ -12,7 +12,7 @@ fn stop_restores_exact_rect() {
     d.stop();
     assert_eq!(w.rect(), before);
     assert_eq!(w.placement(), saved);
-    assert!(!d.dir.join("planor/recovery.json").exists())
+    assert_eq!(journal_rows(&d), 0)
 }
 #[test]
 #[ignore]
@@ -27,16 +27,8 @@ fn forced_kill_recovery() {
         unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN) };
     wait(|| w.rect()[0] >= right);
     d.kill();
-    assert!(d.dir.join("planor/recovery.json").exists());
-    let path = d.dir.join("planor/planor.toml");
-    fs::write(
-        &path,
-        fs::read_to_string(&path).unwrap().replace(
-            "tile_existing_on_startup = true",
-            "tile_existing_on_startup = false",
-        ),
-    )
-    .unwrap();
+    assert!(journal_rows(&d) > 0);
+    set_tile_on_startup(&d, false);
     d.start();
     wait(|| w.rect() == before);
     d.stop();
