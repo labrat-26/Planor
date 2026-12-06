@@ -40,6 +40,12 @@ fn animated_daemon(label: &str) -> Daemon {
                 std::env::var("PLANOR_ANIM_MS").unwrap_or_else(|_| "1500".into())
             ),
         );
+    // These tests measure the animation itself, so they must not depend on the machine's Windows "Animation effects"
+    // setting (reduced motion would otherwise suppress every slide).
+    let cfg = cfg.replace(
+        "follow_reduced_motion = true",
+        "follow_reduced_motion = false",
+    );
     let ms = std::env::var("PLANOR_ANIM_MS").unwrap_or_else(|_| "1500".into());
     assert!(
         cfg.contains(&format!("duration_ms = {ms}")),
