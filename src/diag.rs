@@ -7,8 +7,26 @@ pub struct Frame {
     pub render_us: u64,
     pub interval_us: u64,
     pub placement_us: u64,
+    /// Legacy name kept for old traces: from the start of placement to the end of the frame (placement + DwmFlush +
+    /// bookkeeping). It never measured thumbnails alone (#136 was first misread that way); use the split below.
     pub thumbnail_us: u64,
+    /// Building the overlay hosts (stand-ins, thumbnails, borders) before any window is placed.
+    pub build_us: u64,
+    /// Waiting in DwmFlush for the next composition: vsync wait, not work. A long flush with short build and placement
+    /// means the frame missed a composition rather than doing too much.
+    pub flush_us: u64,
     pub retries: u32,
+}
+/// Split one frame into build / placement / flush / rest (µs), from the frame start, placement start and end instants
+/// plus the measured placement and flush durations. `rest` is everything else (bookkeeping, obs records).
+pub fn frame_split(
+    frame_us: u64,
+    build_us: u64,
+    placement_us: u64,
+    flush_us: u64,
+) -> (u64, u64, u64, u64) {
+    let rest = frame_us.saturating_sub(build_us + placement_us + flush_us);
+    (build_us, placement_us, flush_us, rest)
 }
 pub struct Telemetry {
     pub enabled: bool,
@@ -119,6 +137,20 @@ pub fn trace(line: impl AsRef<str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_frame_splits_into_build_placement_flush_and_rest() {
+        // #136: a 40 ms frame that spent 2 ms building, 1 ms placing and 33 ms in DwmFlush missed compositions; it
+        // did not do 40 ms of thumbnail work, which the old `thumbnail_us` (placement start to end) suggested.
+        assert_eq!(
+            frame_split(40_000, 2_000, 1_000, 33_000),
+            (2_000, 1_000, 33_000, 4_000)
+        );
+        assert_eq!(
+            frame_split(5_000, 2_000, 2_000, 2_000).3,
+            0,
+            "rest never underflows"
+        );
+    }
     #[test]
     fn caps() {
         let d = std::env::temp_dir().join(format!("planor-log-{}", std::process::id()));

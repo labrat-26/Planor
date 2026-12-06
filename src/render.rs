@@ -3851,10 +3851,12 @@ impl RenderState {
         } = info;
         unsafe {
             std::mem::swap(&mut self.current, &mut self.scratch.next);
-            {
+            let flush_us = {
                 let _fspan = crate::perf::SpanGuard::new(crate::perf::SpanKind::RenderDwmFlush);
+                let f = Instant::now();
                 DwmFlush();
-            }
+                f.elapsed().as_micros() as u64
+            };
             if crate::obs::active() {
                 let (dwm_frame, dwm_refresh, dwm_compose_qpc_us, dwm_missed, dwm_dropped) =
                     win32::dwm_frame_counters().unwrap_or_default();
@@ -3895,6 +3897,8 @@ impl RenderState {
                     render_us: time.elapsed().as_micros() as _,
                     placement_us,
                     thumbnail_us: render_start.elapsed().as_micros() as _,
+                    build_us: render_start.saturating_duration_since(time).as_micros() as _,
+                    flush_us,
                     retries,
                 }));
             }
