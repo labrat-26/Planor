@@ -13,15 +13,17 @@
       "id": "N-002",
       "time_utc": "02:05:54.973",
       "text": "when in the middle, the top window should go up, middle should be the dropzone and then bottom down. baiscly the dropzone moves with the other windows animating around it without changing their geometry.",
-      "status": "open",
-      "note": "bundle 020554973-when-in-the-middle-the-top-window-s"
+      "status": "fixed",
+      "note": "bundle 020554973-when-in-the-middle-the-top-window-s",
+      "test": "src/sim_tests.rs::a_middle_slot_opens_the_stack_symmetrically"
     },
     {
       "id": "N-003",
       "time_utc": "02:07:29.933",
       "text": "when in group mode and as soon as a move is in a direction, display the dropzone of the next window",
-      "status": "open",
-      "note": "bundle 020729932-when-in-group-mode-and-as-soon-as-a"
+      "status": "fixed",
+      "note": "bundle 020729932-when-in-group-mode-and-as-soon-as-a",
+      "test": "src/sim_tests.rs::group_mode_shows_the_zone_from_the_first_movement_and_holds_the_neighbours"
     },
     {
       "id": "N-004",
@@ -197,8 +199,9 @@
       "id": "N-027",
       "time_utc": "15:15:55.176",
       "text": "no window should be behind any tiled window",
-      "status": "open",
-      "note": "frames.0 bundle 151555175-no-window-should-be-behind-any-tiled"
+      "status": "fixed",
+      "note": "frames.0 bundle 151555175-no-window-should-be-behind-any-tiled",
+      "test": "src/sim_tests.rs::an_unmanaged_window_found_behind_a_tile_is_raised_above_every_tile"
     },
     {
       "id": "N-028",
