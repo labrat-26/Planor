@@ -19,6 +19,10 @@ use windows_sys::Win32::{
 pub enum TrayAction {
     TogglePause,
     Configure,
+    ToggleDiag(&'static str),
+    SetFlaggerLevel(&'static str),
+    ExportDb,
+    ImportDb,
     Exit,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,6 +30,15 @@ pub struct MenuItem {
     pub id: u32,
     pub label: &'static str,
     /// `None` with an empty label is a separator.
+    pub action: Option<TrayAction>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiagMenuItem {
+    pub id: u32,
+    pub label: &'static str,
+    pub checked: bool,
+    /// `None` is a separator.
     pub action: Option<TrayAction>,
 }
 
@@ -54,6 +67,198 @@ pub fn menu_model(paused: bool) -> Vec<MenuItem> {
         },
     ]
 }
+
+/// Submenu items under `Diagnostics`: quick on/off switches for every debugging tool, continuous
+/// 1m-pre/1m-post Win+W tracing, plus Export/Import of the portable SQLite database.
+pub fn diagnostics_menu_model(d: &crate::db::DiagnosticsConfig) -> Vec<DiagMenuItem> {
+    vec![
+        DiagMenuItem {
+            id: 1101,
+            label: "Diagnostics Enabled (Master)",
+            checked: d.enabled,
+            action: Some(TrayAction::ToggleDiag("enabled")),
+        },
+        DiagMenuItem {
+            id: 1102,
+            label: "Continuous Traces (1m pre / 1m post Win+W)",
+            checked: d.continuous_traces,
+            action: Some(TrayAction::ToggleDiag("continuous_traces")),
+        },
+        DiagMenuItem {
+            id: 1100,
+            label: "",
+            checked: false,
+            action: None,
+        },
+        DiagMenuItem {
+            id: 1103,
+            label: "Embedded Video Recorder",
+            checked: d.video_recorder_enabled,
+            action: Some(TrayAction::ToggleDiag("video_recorder_enabled")),
+        },
+        DiagMenuItem {
+            id: 1104,
+            label: "Traces & Logs",
+            checked: d.traces_enabled,
+            action: Some(TrayAction::ToggleDiag("traces_enabled")),
+        },
+        DiagMenuItem {
+            id: 1105,
+            label: "Profiler Spans & Counters",
+            checked: d.spans_enabled,
+            action: Some(TrayAction::ToggleDiag("spans_enabled")),
+        },
+        DiagMenuItem {
+            id: 1106,
+            label: "Overlay Render Frames",
+            checked: d.render_frames_enabled,
+            action: Some(TrayAction::ToggleDiag("render_frames_enabled")),
+        },
+        DiagMenuItem {
+            id: 1107,
+            label: "Freeze Watchdog",
+            checked: d.watchdog_enabled,
+            action: Some(TrayAction::ToggleDiag("watchdog_enabled")),
+        },
+        DiagMenuItem {
+            id: 1108,
+            label: "Win+W Diagnostic Notes",
+            checked: d.win_w_enabled,
+            action: Some(TrayAction::ToggleDiag("win_w_enabled")),
+        },
+        DiagMenuItem {
+            id: 1109,
+            label: "",
+            checked: false,
+            action: None,
+        },
+        DiagMenuItem {
+            id: 1110,
+            label: "Export Database...",
+            checked: false,
+            action: Some(TrayAction::ExportDb),
+        },
+        DiagMenuItem {
+            id: 1111,
+            label: "Import Database...",
+            checked: false,
+            action: Some(TrayAction::ImportDb),
+        },
+    ]
+}
+
+/// Submenu items under `Diagnostics -> Auto-Flagger Effort`: selectable CPU effort tiers.
+pub fn flagger_menu_model(d: &crate::db::DiagnosticsConfig) -> Vec<DiagMenuItem> {
+    let cur = crate::db::FlaggerLevel::from_str_lossy(&d.auto_flagger_level);
+    vec![
+        DiagMenuItem {
+            id: 1201,
+            label: "Off (0% CPU)",
+            checked: cur == crate::db::FlaggerLevel::Off,
+            action: Some(TrayAction::SetFlaggerLevel("off")),
+        },
+        DiagMenuItem {
+            id: 1202,
+            label: "Light (geometry & rules, ~0% CPU)",
+            checked: cur == crate::db::FlaggerLevel::Light,
+            action: Some(TrayAction::SetFlaggerLevel("light")),
+        },
+        DiagMenuItem {
+            id: 1203,
+            label: "Standard (+ OS rects & border-clip, <0.3% CPU)",
+            checked: cur == crate::db::FlaggerLevel::Standard,
+            action: Some(TrayAction::SetFlaggerLevel("standard")),
+        },
+        DiagMenuItem {
+            id: 1204,
+            label: "Deep (+ pixel scan ~4 Hz, ~1-2% CPU)",
+            checked: cur == crate::db::FlaggerLevel::Deep,
+            action: Some(TrayAction::SetFlaggerLevel("deep")),
+        },
+        DiagMenuItem {
+            id: 1205,
+            label: "Full (+ every frame & auto-pin, ~2-5% CPU)",
+            checked: cur == crate::db::FlaggerLevel::Full,
+            action: Some(TrayAction::SetFlaggerLevel("full")),
+        },
+        DiagMenuItem {
+            id: 1200,
+            label: "",
+            checked: false,
+            action: None,
+        },
+        DiagMenuItem {
+            id: 1206,
+            label: "Auto-Pin Incidents on Error Flag",
+            checked: d.auto_flagger_pin_incidents || cur == crate::db::FlaggerLevel::Full,
+            action: Some(TrayAction::ToggleDiag("auto_flagger_pin_incidents")),
+        },
+    ]
+}
+
+/// Native Windows Save-File dialog for exporting `planor.db`.
+pub fn pick_export_db_path(owner: HWND) -> Option<std::path::PathBuf> {
+    use windows_sys::Win32::UI::Controls::Dialogs::{
+        GetSaveFileNameW, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+    let mut buf = [0u16; 1024];
+    for (slot, ch) in buf.iter_mut().zip("planor-export.db".encode_utf16()) {
+        *slot = ch;
+    }
+    let filter: Vec<u16> = "SQLite Database (*.db)\0*.db\0All Files (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let title = wide("Export Planor Database");
+    let def_ext = wide("db");
+    unsafe {
+        let mut ofn: OPENFILENAMEW = std::mem::zeroed();
+        ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+        ofn.hwndOwner = owner;
+        ofn.lpstrFilter = filter.as_ptr();
+        ofn.lpstrFile = buf.as_mut_ptr();
+        ofn.nMaxFile = buf.len() as u32;
+        ofn.lpstrTitle = title.as_ptr();
+        ofn.lpstrDefExt = def_ext.as_ptr();
+        ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+        if GetSaveFileNameW(&mut ofn) != 0 {
+            let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            return Some(std::path::PathBuf::from(String::from_utf16_lossy(
+                &buf[..end],
+            )));
+        }
+    }
+    None
+}
+
+/// Native Windows Open-File dialog for importing a `.db` file to replace `planor.db`.
+pub fn pick_import_db_path(owner: HWND) -> Option<std::path::PathBuf> {
+    use windows_sys::Win32::UI::Controls::Dialogs::{
+        GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+    let mut buf = [0u16; 1024];
+    let filter: Vec<u16> = "SQLite Database (*.db)\0*.db\0All Files (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let title = wide("Import Planor Database (replaces current DB)");
+    unsafe {
+        let mut ofn: OPENFILENAMEW = std::mem::zeroed();
+        ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+        ofn.hwndOwner = owner;
+        ofn.lpstrFilter = filter.as_ptr();
+        ofn.lpstrFile = buf.as_mut_ptr();
+        ofn.nMaxFile = buf.len() as u32;
+        ofn.lpstrTitle = title.as_ptr();
+        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+        if GetOpenFileNameW(&mut ofn) != 0 {
+            let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            return Some(std::path::PathBuf::from(String::from_utf16_lossy(
+                &buf[..end],
+            )));
+        }
+    }
+    None
+}
+
 pub fn tooltip(paused: bool) -> String {
     if paused {
         "Planor (paused)".into()
@@ -94,6 +299,62 @@ pub fn run_action(action: TrayAction) -> Result<()> {
                 .arg("settings")
                 .creation_flags(0x0800_0000)
                 .spawn()?;
+            Ok(())
+        }
+        TrayAction::ToggleDiag(key) => {
+            let cur = crate::db::current_diag();
+            let next = match key {
+                "enabled" => !cur.enabled,
+                "continuous_traces" => !cur.continuous_traces,
+                "video_recorder_enabled" => !cur.video_recorder_enabled,
+                "traces_enabled" => !cur.traces_enabled,
+                "spans_enabled" => !cur.spans_enabled,
+                "render_frames_enabled" => !cur.render_frames_enabled,
+                "watchdog_enabled" => !cur.watchdog_enabled,
+                "win_w_enabled" => !cur.win_w_enabled,
+                "auto_flagger_pin_incidents" => !cur.auto_flagger_pin_incidents,
+                _ => return Ok(()),
+            };
+            let path = crate::db::resolve_db_path()?;
+            crate::db::set_setting(&path, "diagnostics", key, &toml::Value::Boolean(next))?;
+            let _ = client(&pipe_name(), &Command::Reload);
+            Ok(())
+        }
+        TrayAction::SetFlaggerLevel(level) => {
+            let path = crate::db::resolve_db_path()?;
+            crate::db::set_setting(
+                &path,
+                "diagnostics",
+                "auto_flagger_level",
+                &toml::Value::String(level.to_string()),
+            )?;
+            let _ = client(&pipe_name(), &Command::Reload);
+            Ok(())
+        }
+        TrayAction::ExportDb => {
+            std::thread::spawn(|| {
+                if let Some(dest) = pick_export_db_path(std::ptr::null_mut()) {
+                    let cmd = Command::Db {
+                        action: crate::DbAction::Export { dest },
+                    };
+                    if let Err(e) = client(&pipe_name(), &cmd) {
+                        crate::diag::trace(format!("tray: export db failed: {e}"));
+                    }
+                }
+            });
+            Ok(())
+        }
+        TrayAction::ImportDb => {
+            std::thread::spawn(|| {
+                if let Some(src) = pick_import_db_path(std::ptr::null_mut()) {
+                    let cmd = Command::Db {
+                        action: crate::DbAction::Import { src },
+                    };
+                    if let Err(e) = client(&pipe_name(), &cmd) {
+                        crate::diag::trace(format!("tray: import db failed: {e}"));
+                    }
+                }
+            });
             Ok(())
         }
         TrayAction::Exit => client(&pipe_name(), &Command::Stop).map(|_| ()),
@@ -142,10 +403,61 @@ fn show_menu(hwnd: HWND) {
     let paused = query_paused();
     update_tooltip(hwnd, paused);
     let model = menu_model(paused);
+    let cur_diag = crate::db::current_diag();
+    let diag_model = diagnostics_menu_model(&cur_diag);
+    let flagger_model = flagger_menu_model(&cur_diag);
     unsafe {
         let menu = CreatePopupMenu();
+        let diag_sub = CreatePopupMenu();
+        let flagger_sub = CreatePopupMenu();
+        for item in &flagger_model {
+            if item.action.is_none() {
+                AppendMenuW(flagger_sub, MF_SEPARATOR, 0, std::ptr::null());
+            } else {
+                let flags = MF_STRING
+                    | if item.checked {
+                        MF_CHECKED
+                    } else {
+                        MF_UNCHECKED
+                    };
+                AppendMenuW(
+                    flagger_sub,
+                    flags,
+                    item.id as usize,
+                    wide(item.label).as_ptr(),
+                );
+            }
+        }
+        for item in &diag_model {
+            if item.id == 1109 {
+                AppendMenuW(
+                    diag_sub,
+                    MF_POPUP,
+                    flagger_sub as usize,
+                    wide("Auto-Flagger Effort").as_ptr(),
+                );
+                AppendMenuW(diag_sub, MF_SEPARATOR, 0, std::ptr::null());
+            } else if item.action.is_none() {
+                AppendMenuW(diag_sub, MF_SEPARATOR, 0, std::ptr::null());
+            } else {
+                let flags = MF_STRING
+                    | if item.checked {
+                        MF_CHECKED
+                    } else {
+                        MF_UNCHECKED
+                    };
+                AppendMenuW(diag_sub, flags, item.id as usize, wide(item.label).as_ptr());
+            }
+        }
         for item in &model {
             if item.action.is_none() {
+                // Insert the Diagnostics submenu right above the separator before Exit.
+                AppendMenuW(
+                    menu,
+                    MF_POPUP,
+                    diag_sub as usize,
+                    wide("Diagnostics").as_ptr(),
+                );
                 AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
             } else {
                 AppendMenuW(menu, MF_STRING, item.id as usize, wide(item.label).as_ptr());
@@ -165,11 +477,23 @@ fn show_menu(hwnd: HWND) {
         );
         DestroyMenu(menu);
         PostMessageW(hwnd, WM_NULL, 0, 0);
-        if let Some(action) = model
+        let action = model
             .iter()
             .find(|i| i.id == picked as u32)
             .and_then(|i| i.action)
-        {
+            .or_else(|| {
+                diag_model
+                    .iter()
+                    .find(|i| i.id == picked as u32)
+                    .and_then(|i| i.action)
+            })
+            .or_else(|| {
+                flagger_model
+                    .iter()
+                    .find(|i| i.id == picked as u32)
+                    .and_then(|i| i.action)
+            });
+        if let Some(action) = action {
             act(hwnd, action);
         }
     }

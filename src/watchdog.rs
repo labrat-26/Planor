@@ -3,8 +3,6 @@
 
 use crate::{diag, perf};
 use std::{
-    path::PathBuf,
-    process::{Command, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -22,67 +20,24 @@ fn stall_threshold_us() -> i64 {
         * 1000
 }
 
-pub(crate) fn find_planor_rec() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("PLANOR_REC_BIN") {
-        let p = PathBuf::from(p);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        let sibling = dir.join("planor-rec.exe");
-        if sibling.is_file() {
-            return Some(sibling);
-        }
-    }
-    let manifest_rel =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tools/planor-rec-bin/planor-rec.exe");
-    if manifest_rel.is_file() {
-        return Some(manifest_rel);
-    }
-    None
-}
-
 fn write_stall_bundle(thread_name: &'static str, stalled_ms: i64, span_name: &'static str) {
-    let Ok(dir) = crate::folder("LOCALAPPDATA") else {
-        return;
-    };
-    let stamp = diag::stamp().replace([':', '.'], "");
-    let bundle_dir = dir.join("stalls").join(format!("{stamp}-{thread_name}"));
-    if std::fs::create_dir_all(&bundle_dir).is_err() {
-        return;
-    }
-    let _ = std::fs::write(
-        bundle_dir.join("stall.txt"),
-        format!(
-            "thread={thread_name}\nstalled_ms={stalled_ms}\nspan={span_name}\nqpc_us={}\n",
-            perf::qpc_us()
-        ),
-    );
-    let obs_jsonl = perf::export_obs_snapshot(&bundle_dir, Some(30));
-    let _ = std::fs::write(bundle_dir.join("obs.jsonl"), obs_jsonl);
-    if let Ok(json) = serde_json::to_string_pretty(&perf::build_report(None)) {
-        let _ = std::fs::write(bundle_dir.join("perf.json"), json);
-    }
-    if let Ok(trace) = serde_json::to_string(&perf::export_chrome_trace(Some(15))) {
-        let _ = std::fs::write(bundle_dir.join("perf.trace.json"), trace);
-    }
-    if let Some(rec) = find_planor_rec() {
-        let _ = Command::new(rec)
-            .args(["dump", "--out"])
-            .arg(bundle_dir.join("video"))
-            .args([
-                "--reason",
-                &format!("stall-{thread_name}-{span_name}"),
-                "--pipe",
-                "ring",
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
+    let trigger_qpc_us = perf::qpc_us();
+    let perf_json = serde_json::to_string_pretty(&perf::build_report(None)).ok();
+    let slug = format!("stall-{thread_name}");
+    let _ = crate::db::record_incident(crate::db::IncidentRequest {
+        kind: "stall".to_string(),
+        slug,
+        note_text: None,
+        trigger_qpc_us,
+        state_json: None,
+        perf_json,
+        screenshot_png: None,
+        screenshot_w: None,
+        screenshot_h: None,
+        thread_name: Some(thread_name.to_string()),
+        stall_ms: Some(stalled_ms),
+        stall_span: Some(span_name.to_string()),
+    });
 }
 
 pub struct Watchdog {
@@ -107,8 +62,14 @@ impl Watchdog {
                     break;
                 }
                 ticks += 1;
-                if ticks.is_multiple_of(5) || crate::obs::active() {
+                let live_diag = crate::db::current_diag();
+                if (live_diag.eff_spans() || crate::obs::active())
+                    && (ticks.is_multiple_of(5) || crate::obs::active())
+                {
                     perf::sample_counters();
+                }
+                if !test_mode && crate::db::writer_is_active() && !live_diag.eff_watchdog() {
+                    continue;
                 }
                 let now = perf::qpc_us();
                 let check = [
@@ -140,7 +101,7 @@ impl Watchdog {
                             "watchdog",
                             format!("thread={name} ms={gap_ms} span={span_name}"),
                         );
-                        if diag_enabled {
+                        if diag_enabled || live_diag.eff_traces() {
                             diag::trace(format!("STALL {name} {gap_ms} ms span={span_name}"));
                         }
                         if !test_mode && now - last_bundle_us >= 15_000_000 {

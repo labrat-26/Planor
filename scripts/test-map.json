@@ -37,7 +37,7 @@
       "live": []
     },
     {
-      "pattern": "^src/(perf|watchdog)\\.rs$",
+      "pattern": "^src/(perf|watchdog|db|recorder|obs|diag|gpu)\\.rs$",
       "unit": ["--bin planor (sim_tests)", "--bin planor (other)"],
       "live": ["live::perf_spans_and_budgets"]
     },

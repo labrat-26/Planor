@@ -51,7 +51,13 @@ fn to_edit(v: &toml::Value) -> toml_edit::Item {
 
 impl Model {
     pub fn load(path: &Path) -> Result<Self> {
-        let text = std::fs::read_to_string(path).unwrap_or_else(|_| crate::EXAMPLE.to_string());
+        let text = if path.extension().and_then(|e| e.to_str()) == Some("db") {
+            let conn = crate::db::open_or_create(path)?;
+            let val = crate::db::load_config_toml(&conn)?;
+            toml::to_string_pretty(&val)?
+        } else {
+            std::fs::read_to_string(path).unwrap_or_else(|_| crate::EXAMPLE.to_string())
+        };
         Self::from_text(path, &text)
     }
 
@@ -208,10 +214,15 @@ impl Model {
     }
 
     pub fn save(&mut self) -> Result<()> {
-        if let Some(dir) = self.path.parent() {
-            std::fs::create_dir_all(dir)?;
+        if self.path.extension().and_then(|e| e.to_str()) == Some("db") {
+            let val: toml::Value = toml::from_str(&self.doc.to_string())?;
+            crate::db::save_config_toml(&self.path, &val)?;
+        } else {
+            if let Some(dir) = self.path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            std::fs::write(&self.path, self.doc.to_string())?;
         }
-        std::fs::write(&self.path, self.doc.to_string())?;
         self.dirty = false;
         Ok(())
     }
@@ -283,14 +294,23 @@ impl Model {
     /// Re-read the file, dropping the in-memory document: a save then starts from what is on disk, so a
     /// hand edit made while the window was open is kept.
     pub fn reload_from_disk(&mut self) -> Result<()> {
-        let text = std::fs::read_to_string(&self.path)?;
+        let text = if self.path.extension().and_then(|e| e.to_str()) == Some("db") {
+            let conn = crate::db::open_or_create(&self.path)?;
+            let val = crate::db::load_config_toml(&conn)?;
+            toml::to_string_pretty(&val)?
+        } else {
+            std::fs::read_to_string(&self.path)?
+        };
         self.doc = text.parse()?;
         self.dirty = false;
         Ok(())
     }
 
-    /// `Some(message)` when the file exists but is not valid TOML (the window then refuses to edit it).
+    /// `Some(message)` when the file exists but cannot be opened/parsed.
     pub fn load_error(path: &Path) -> Option<String> {
+        if path.extension().and_then(|e| e.to_str()) == Some("db") {
+            return crate::db::open_or_create(path).err().map(|e| e.to_string());
+        }
         let text = std::fs::read_to_string(path).ok()?;
         text.parse::<DocumentMut>().err().map(|e| e.to_string())
     }

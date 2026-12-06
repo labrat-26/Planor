@@ -1092,14 +1092,26 @@ pub fn disable_native_animations_globally(system_backup: &std::path::Path) {
     if !instance().is_empty() {
         return; // isolated test daemons must not touch the user's settings
     }
-    let path = animation_backup_path(system_backup);
-    if !path.exists() {
+    let is_db = system_backup.extension().and_then(|e| e.to_str()) == Some("db");
+    let has_backup = if is_db {
+        crate::db::system_backup_get(system_backup, "animations")
+            .ok()
+            .flatten()
+            .is_some()
+    } else {
+        animation_backup_path(system_backup).exists()
+    };
+    if !has_backup {
         let saved = AnimationBackup {
             min_animate: min_animate(),
             client_area: raw_os_animations_enabled(),
         };
-        if let Ok(json) = serde_json::to_vec(&saved) {
-            let _ = std::fs::write(&path, json);
+        if let Ok(json) = serde_json::to_string(&saved) {
+            if is_db {
+                let _ = crate::db::system_backup_set(system_backup, "animations", &json);
+            } else {
+                let _ = std::fs::write(animation_backup_path(system_backup), json);
+            }
         }
     }
     set_min_animate(false);
@@ -1107,16 +1119,24 @@ pub fn disable_native_animations_globally(system_backup: &std::path::Path) {
 }
 /// Put back what `disable_native_animations_globally` changed. False when nothing was saved.
 pub fn restore_native_animations(system_backup: &std::path::Path) -> bool {
-    let path = animation_backup_path(system_backup);
-    let Some(saved) = std::fs::read(&path)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<AnimationBackup>(&b).ok())
-    else {
+    let is_db = system_backup.extension().and_then(|e| e.to_str()) == Some("db");
+    let raw = if is_db {
+        crate::db::system_backup_get(system_backup, "animations")
+            .ok()
+            .flatten()
+    } else {
+        std::fs::read_to_string(animation_backup_path(system_backup)).ok()
+    };
+    let Some(saved) = raw.and_then(|s| serde_json::from_str::<AnimationBackup>(&s).ok()) else {
         return false;
     };
     set_min_animate(saved.min_animate);
     set_client_area_animation(saved.client_area);
-    let _ = std::fs::remove_file(path);
+    if is_db {
+        let _ = crate::db::system_backup_delete(system_backup, "animations");
+    } else {
+        let _ = std::fs::remove_file(animation_backup_path(system_backup));
+    }
     true
 }
 /// The gesture values live in the registry, but Windows only re-reads them when the touchpad settings
@@ -1156,7 +1176,16 @@ pub fn tweak_system(backup: &std::path::Path) {
     if !instance().is_empty() {
         return; // isolated test daemons must not touch the user's settings
     }
-    if !backup.exists() {
+    let is_db = backup.extension().and_then(|e| e.to_str()) == Some("db");
+    let has_backup = if is_db {
+        crate::db::system_backup_get(backup, "system")
+            .ok()
+            .flatten()
+            .is_some()
+    } else {
+        backup.exists()
+    };
+    if !has_backup {
         let mut values: Vec<(String, String, Option<u32>)> = vec![];
         for (k, n) in SYSTEM_DWORDS {
             if !values.iter().any(|(a, b, _)| a == k && b == n) {
@@ -1167,8 +1196,12 @@ pub fn tweak_system(backup: &std::path::Path) {
             snap: snap_active(),
             values,
         };
-        if let Ok(json) = serde_json::to_vec(&saved) {
-            let _ = std::fs::write(backup, json);
+        if let Ok(json) = serde_json::to_string(&saved) {
+            if is_db {
+                let _ = crate::db::system_backup_set(backup, "system", &json);
+            } else {
+                let _ = std::fs::write(backup, json);
+            }
         }
     }
     set_snap(false);
@@ -1178,19 +1211,28 @@ pub fn tweak_system(backup: &std::path::Path) {
 }
 /// Put back what `tweak_system` changed. Returns false when there was nothing to restore.
 pub fn restore_system(backup: &std::path::Path) -> bool {
-    // The animation fallback has its own backup file; it is restored whether or not the snap backup exists.
+    // The animation fallback has its own backup key; it is restored whether or not the snap backup exists.
     let animations = restore_native_animations(backup);
-    let Some(saved) = std::fs::read(backup)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<SystemBackup>(&b).ok())
-    else {
+    let is_db = backup.extension().and_then(|e| e.to_str()) == Some("db");
+    let raw = if is_db {
+        crate::db::system_backup_get(backup, "system")
+            .ok()
+            .flatten()
+    } else {
+        std::fs::read_to_string(backup).ok()
+    };
+    let Some(saved) = raw.and_then(|s| serde_json::from_str::<SystemBackup>(&s).ok()) else {
         return animations;
     };
     set_snap(saved.snap);
     for (k, n, v) in &saved.values {
         reg_set(k, n, *v);
     }
-    let _ = std::fs::remove_file(backup);
+    if is_db {
+        let _ = crate::db::system_backup_delete(backup, "system");
+    } else {
+        let _ = std::fs::remove_file(backup);
+    }
     refresh_touchpad();
     true
 }

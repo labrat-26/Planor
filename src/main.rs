@@ -2,8 +2,10 @@ mod backend;
 mod config_watch;
 mod cue;
 mod daemon;
+mod db;
 mod diag;
 mod fault;
+mod flagger;
 mod gpu;
 mod group_badge;
 mod guide;
@@ -12,6 +14,7 @@ mod install;
 mod note;
 mod obs;
 mod perf;
+mod recorder;
 mod render;
 mod settings_model;
 mod settings_ui;
@@ -83,19 +86,15 @@ fn folder(var: &str) -> Result<PathBuf> {
     Ok(dir)
 }
 fn config() -> Result<toml::Value> {
-    let path = folder("APPDATA")?.join("planor.toml");
-    match File::create_new(&path) {
-        Ok(mut f) => f.write_all(EXAMPLE.as_bytes())?,
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
-        Err(e) => return Err(e.into()),
-    };
-    parse(&fs::read_to_string(path)?)
+    db::load_active_config()
 }
 /// Choices for the settings that take one of a few words (offered by the settings window).
 pub(crate) fn choices(key: &str) -> Option<&'static [&'static str]> {
     match key {
         "curve" => Some(&["ease_out_cubic", "spring"]),
         "drag_stack_modifier" => Some(&["Shift", "Ctrl", "Alt"]),
+        "video_codec" => Some(&["lz4_delta", "lz4_bgra", "png"]),
+        "auto_flagger_level" => Some(&["off", "light", "standard", "deep", "full"]),
         _ => None,
     }
 }
@@ -107,12 +106,18 @@ pub(crate) const REMOVED_KEYS: &[&str] = &[
     "group_hover_color",
     "drag_vacancy_delay_ms",
     "drag_dwell_ms",
+    "max_log_mb",
+    "max_log_files",
 ];
 
 /// Largest accepted integer for setting `k` (the single source for validation, stepping and range hints).
 pub(crate) fn int_max(k: &str) -> i64 {
     match k {
         "drag_edge_scroll_percent" => 40,
+        "video_fps" => 60,
+        "video_scale_percent" => 100,
+        "pre_window_sec" | "post_window_sec" => 600,
+        "max_db_mb" => 16384,
         _ => 100000,
     }
 }
@@ -240,6 +245,11 @@ enum Command {
     Settings,
     /// Same as `settings` (kept so older habits and scripts keep working).
     Config,
+    /// Manage and query the unified portable SQLite database (planor.db).
+    Db {
+        #[command(subcommand)]
+        action: DbAction,
+    },
 }
 #[derive(Subcommand, Serialize, Deserialize, Debug)]
 enum ObsAction {
@@ -309,6 +319,68 @@ enum Diagnostic {
     Off,
     Live,
     Export { path: PathBuf },
+}
+#[derive(Subcommand, Serialize, Deserialize, Debug)]
+enum DbAction {
+    /// Print the active planor.db path.
+    Path,
+    /// Print a concise LLM-friendly summary of planor.db (sizes, counts, recent notes, marks, slow spans).
+    Summary {
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List Win+W notes and watchdog stall incidents with their 2-minute evidence counts.
+    Incidents {
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Extract an incident's note, screenshot PNG, state/perf JSON, traces, marks, and optional decoded video frames.
+    DumpIncident {
+        id: i64,
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        frames: bool,
+    },
+    /// Export a clean standalone copy of planor.db (safe while daemon is running).
+    Export { dest: PathBuf },
+    /// Validate and import a .db file, replacing the active planor.db and hot-reloading the daemon.
+    Import { src: PathBuf },
+    /// Run a read-only SQL SELECT query against planor.db and print compact JSON rows.
+    Sql {
+        query: String,
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+    },
+    /// Prune expired unpinned rolling rows and run incremental vacuum.
+    Prune,
+    /// Set a [diagnostics] setting in planor.db and reload the running daemon.
+    SetDiag { key: String, value: String },
+    /// Run a premade agent diagnostic query preset (`list`, `health`, `screens`, `apps`, `elevated`, `crashes`, `stalls`, `spans`, `counters`, `notes`, `incident`, `latency`, `settings`, `timeline`, `sessions`).
+    Q {
+        preset: String,
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        incident: Option<i64>,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Run a one-shot health & environment doctor report against planor.db.
+    Doctor {
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
 }
 #[derive(ValueEnum, Clone, Serialize, Deserialize, Debug)]
 enum Switch {
@@ -400,6 +472,10 @@ struct PipeServer {
     sent: usize,
     started: std::time::Instant,
     closing: bool,
+    pending: Option<(
+        crossbeam_channel::Receiver<std::result::Result<String, String>>,
+        bool,
+    )>,
 }
 impl PipeServer {
     fn new(name: &str) -> Result<Self> {
@@ -415,10 +491,14 @@ impl PipeServer {
             sent: 0,
             started: std::time::Instant::now(),
             closing: false,
+            pending: None,
         })
     }
     fn has_pending_write(&self) -> bool {
         self.sent < self.reply.len()
+    }
+    fn has_pending_async(&self) -> bool {
+        self.pending.is_some()
     }
     fn reset(&mut self) {
         unsafe {
@@ -426,7 +506,8 @@ impl PipeServer {
         }
         self.connected = false;
         self.reply.clear();
-        self.sent = 0
+        self.sent = 0;
+        self.pending = None;
     }
     fn poll(&mut self, mut handle: impl FnMut(Command) -> Result<String>) -> Result<bool> {
         let h = self.file.as_raw_handle();
@@ -450,6 +531,7 @@ impl PipeServer {
         let mut available = 0;
         let mut prefix = [0; 4];
         let mut n = 0;
+        let max_secs = if self.pending.is_some() { 35 } else { 10 };
         if unsafe {
             PeekNamedPipe(
                 h,
@@ -460,12 +542,42 @@ impl PipeServer {
                 null_mut(),
             )
         } == 0
-            || self.started.elapsed().as_secs() > 10
+            || self.started.elapsed().as_secs() > max_secs
         {
             self.reset();
             return Ok(self.closing);
         }
-        if self.reply.is_empty() && n == 4 {
+        if self.reply.is_empty()
+            && let Some((ref rx, _)) = self.pending
+        {
+            match rx.try_recv() {
+                Ok(mut result) => {
+                    let reload_on_ok = self.pending.take().is_some_and(|(_, r)| r);
+                    _span = Some(perf::SpanGuard::new(perf::SpanKind::DaemonIpc));
+                    if reload_on_ok
+                        && result.is_ok()
+                        && let Err(e) = handle(Command::Reload)
+                    {
+                        result = Err(e.to_string());
+                    }
+                    let body = serde_json::to_vec(&result)?;
+                    self.reply
+                        .extend_from_slice(&(body.len() as u32).to_le_bytes());
+                    self.reply.extend(body);
+                }
+                Err(crossbeam_channel::TryRecvError::Empty) => return Ok(false),
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    self.pending = None;
+                    let result: std::result::Result<String, String> =
+                        Err("background database command terminated unexpectedly".into());
+                    let body = serde_json::to_vec(&result)?;
+                    self.reply
+                        .extend_from_slice(&(body.len() as u32).to_le_bytes());
+                    self.reply.extend(body);
+                }
+            }
+        }
+        if self.reply.is_empty() && self.pending.is_none() && n == 4 {
             let len = u32::from_le_bytes(prefix);
             if len > 65536 {
                 self.reset();
@@ -473,20 +585,74 @@ impl PipeServer {
             }
             if available >= 4 + len {
                 _span = Some(perf::SpanGuard::new(perf::SpanKind::DaemonIpc));
-                let result = read_frame(&mut self.file)
-                    .and_then(|data| Ok(serde_json::from_slice::<Command>(&data)?))
-                    .and_then(|cmd| {
-                        let stop = matches!(cmd, Command::Stop)
-                            || matches!(&cmd, Command::Key { name } if name == "panic_exit");
-                        let result = handle(cmd);
-                        self.closing = stop && result.is_ok();
-                        result
-                    })
-                    .map_err(|e| e.to_string());
-                let body = serde_json::to_vec(&result)?;
-                self.reply
-                    .extend_from_slice(&(body.len() as u32).to_le_bytes());
-                self.reply.extend(body)
+                let parsed = read_frame(&mut self.file)
+                    .and_then(|data| Ok(serde_json::from_slice::<Command>(&data)?));
+                match parsed {
+                    Ok(Command::Db {
+                        action: DbAction::Export { dest },
+                    }) => {
+                        let (tx, rx) = crossbeam_channel::bounded(1);
+                        let _ =
+                            std::thread::Builder::new()
+                                .name("db-export".into())
+                                .spawn(move || {
+                                    let res = crate::db::export_live(dest.clone())
+                                        .map(|()| format!("exported {}", dest.display()));
+                                    let _ = tx.send(res);
+                                });
+                        self.pending = Some((rx, false));
+                        return Ok(false);
+                    }
+                    Ok(Command::Db {
+                        action: DbAction::Import { src },
+                    }) => {
+                        let (tx, rx) = crossbeam_channel::bounded(1);
+                        let _ =
+                            std::thread::Builder::new()
+                                .name("db-import".into())
+                                .spawn(move || {
+                                    crate::recorder::stop();
+                                    let res = crate::db::import_live(src.clone()).map(|()| {
+                                        format!("imported {} and reloaded", src.display())
+                                    });
+                                    let _ = tx.send(res);
+                                });
+                        self.pending = Some((rx, true));
+                        return Ok(false);
+                    }
+                    Ok(Command::Db {
+                        action: DbAction::Prune,
+                    }) => {
+                        let (tx, rx) = crossbeam_channel::bounded(1);
+                        let _ =
+                            std::thread::Builder::new()
+                                .name("db-prune".into())
+                                .spawn(move || {
+                                    let res = crate::db::prune_live().and_then(|stats| {
+                                        serde_json::to_string_pretty(&stats)
+                                            .map_err(|e| e.to_string())
+                                    });
+                                    let _ = tx.send(res);
+                                });
+                        self.pending = Some((rx, false));
+                        return Ok(false);
+                    }
+                    other => {
+                        let result = other
+                            .and_then(|cmd| {
+                                let stop = matches!(cmd, Command::Stop)
+                                    || matches!(&cmd, Command::Key { name } if name == "panic_exit");
+                                let result = handle(cmd);
+                                self.closing = stop && result.is_ok();
+                                result
+                            })
+                            .map_err(|e| e.to_string());
+                        let body = serde_json::to_vec(&result)?;
+                        self.reply
+                            .extend_from_slice(&(body.len() as u32).to_le_bytes());
+                        self.reply.extend(body)
+                    }
+                }
             }
         }
         if self.sent < self.reply.len() && _span.is_none() {
@@ -730,9 +896,8 @@ fn main() -> Result<()> {
             unsafe { note::run() };
             Ok(())
         }
-        Command::Settings | Command::Config => {
-            settings_ui::run(&folder("APPDATA")?.join("planor.toml"))
-        }
+        Command::Settings | Command::Config => settings_ui::run(&db::resolve_db_path()?),
+        Command::Db { action } => handle_db_cli(action),
         Command::Gestures {
             action:
                 GestureAction::Record {
@@ -839,6 +1004,155 @@ fn analyze_gestures(file: &std::path::Path) -> Result<()> {
         segs.len()
     );
     Ok(())
+}
+
+fn handle_db_cli(action: DbAction) -> Result<()> {
+    match action {
+        DbAction::Path => {
+            println!("{}", db::resolve_db_path()?.display());
+            Ok(())
+        }
+        DbAction::Summary { db, json } => {
+            let path = db.unwrap_or(db::resolve_db_path()?);
+            let s = db::build_summary(&path)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&s)?);
+            } else {
+                println!("{}", db::format_summary_text(&s));
+            }
+            Ok(())
+        }
+        DbAction::Incidents { db, limit, json } => {
+            let path = db.unwrap_or(db::resolve_db_path()?);
+            let list = db::list_incidents(&path, limit)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&list)?);
+            } else if list.is_empty() {
+                println!("No incidents or notes recorded in {}", path.display());
+            } else {
+                for row in &list {
+                    println!(
+                        "#{} [{}] {} ({}) traces={} marks={} rf={} vf={} {}",
+                        row["id"],
+                        row["kind"].as_str().unwrap_or(""),
+                        row["slug"].as_str().unwrap_or(""),
+                        row["status"].as_str().unwrap_or(""),
+                        row["trace_count"],
+                        row["mark_count"],
+                        row["render_frame_count"],
+                        row["video_frame_count"],
+                        row["note_text"].as_str().unwrap_or(""),
+                    );
+                }
+            }
+            Ok(())
+        }
+        DbAction::DumpIncident {
+            id,
+            db,
+            out,
+            frames,
+        } => {
+            let path = db.unwrap_or(db::resolve_db_path()?);
+            println!("{}", db::dump_incident(&path, id, &out, frames)?);
+            Ok(())
+        }
+        DbAction::Export { dest } => {
+            let cmd = Command::Db {
+                action: DbAction::Export { dest: dest.clone() },
+            };
+            match client(&pipe_name(), &cmd) {
+                Ok(msg) => {
+                    println!("{msg}");
+                    Ok(())
+                }
+                Err(_) => {
+                    let path = db::resolve_db_path()?;
+                    db::export_db_file(&path, &dest).map_err(io::Error::other)?;
+                    println!("exported {} -> {}", path.display(), dest.display());
+                    Ok(())
+                }
+            }
+        }
+        DbAction::Import { src } => {
+            let cmd = Command::Db {
+                action: DbAction::Import { src: src.clone() },
+            };
+            match client(&pipe_name(), &cmd) {
+                Ok(msg) => {
+                    println!("{msg}");
+                    Ok(())
+                }
+                Err(_) => {
+                    let path = db::resolve_db_path()?;
+                    db::import_db_file_offline(&path, &src).map_err(io::Error::other)?;
+                    println!("imported {} -> {}", src.display(), path.display());
+                    Ok(())
+                }
+            }
+        }
+        DbAction::Sql { query, db, limit } => {
+            let path = db.unwrap_or(db::resolve_db_path()?);
+            println!("{}", db::query_readonly_json(&path, &query, limit)?);
+            Ok(())
+        }
+        DbAction::Prune => {
+            let cmd = Command::Db {
+                action: DbAction::Prune,
+            };
+            match client(&pipe_name(), &cmd) {
+                Ok(msg) => println!("{msg}"),
+                Err(_) => {
+                    let stats = db::prune_live().map_err(io::Error::other)?;
+                    println!("{}", serde_json::to_string_pretty(&stats)?);
+                }
+            }
+            Ok(())
+        }
+        DbAction::SetDiag { key, value } => {
+            let example: toml::Value = toml::from_str(EXAMPLE)?;
+            let def = example
+                .get("diagnostics")
+                .and_then(|t| t.get(&key))
+                .ok_or_else(|| format!("unknown diagnostics key: {key}"))?;
+            let parsed = match def {
+                toml::Value::Boolean(_) => toml::Value::Boolean(matches!(
+                    value.to_ascii_lowercase().as_str(),
+                    "true" | "1" | "on" | "yes"
+                )),
+                toml::Value::Integer(_) => toml::Value::Integer(value.parse::<i64>()?),
+                toml::Value::Float(_) => toml::Value::Float(value.parse::<f64>()?),
+                toml::Value::String(_) => toml::Value::String(value.clone()),
+                _ => return Err("unsupported setting type".into()),
+            };
+            if !valid_value(&key, def, &parsed) {
+                return Err(format!("invalid value {value:?} for diagnostics.{key}").into());
+            }
+            let path = db::resolve_db_path()?;
+            db::set_setting(&path, "diagnostics", &key, &parsed)?;
+            let _ = client(&pipe_name(), &Command::Reload);
+            println!("diagnostics.{key} = {parsed}");
+            Ok(())
+        }
+        DbAction::Q {
+            preset,
+            db,
+            incident,
+            limit,
+        } => {
+            let path = db.unwrap_or(db::resolve_db_path()?);
+            println!(
+                "{}",
+                db::run_premade_query(&path, &preset, incident, limit)?
+            );
+            Ok(())
+        }
+        DbAction::Doctor { db } => {
+            let path = db.unwrap_or(db::resolve_db_path()?);
+            println!("{}", db::run_doctor(&path)?);
+            Ok(())
+        }
+    }
 }
 fn record_gestures(name: String, seconds: u64, out: Option<PathBuf>, passive: bool) -> Result<()> {
     let slug: String = name

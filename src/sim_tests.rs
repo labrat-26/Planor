@@ -11811,7 +11811,7 @@ fn stack_trigger_requests_the_drag_reflow_animation_at_once() {
                 "no drag_reflow scene; actions: {:?}",
                 g.scenes[before..]
                     .iter()
-                    .map(|s| (s.action.clone(), s.duration))
+                    .map(|s| (s.action, s.duration))
                     .collect::<Vec<_>>()
             )
         });

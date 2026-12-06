@@ -44,6 +44,17 @@ impl Telemetry {
     pub fn record(&self, f: Frame) {
         if self.enabled {
             self.ring.force_push(f);
+            if crate::db::writer_is_active() && crate::db::current_diag().eff_spans() {
+                crate::db::emit(crate::db::DbEvent::FrameTelemetry {
+                    qpc_us: crate::perf::qpc_us(),
+                    input_to_present_us: f.input_to_present_us,
+                    render_us: f.render_us,
+                    interval_us: f.interval_us,
+                    placement_us: f.placement_us,
+                    thumbnail_us: f.thumbnail_us,
+                    retries: f.retries,
+                });
+            }
         }
     }
     pub fn command(&mut self, action: Diagnostic) -> Result<String> {

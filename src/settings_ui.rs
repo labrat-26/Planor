@@ -228,6 +228,7 @@ const RULE_BASE: usize = 5000;
 const ADD_BASE: usize = 6000;
 const ADD_ERR: usize = 100_000;
 const INSTALL_BASE: usize = 7000;
+const DB_BASE: usize = 8000;
 const WM_INSTALL_DONE: u32 = WM_APP + 2;
 const WM_UNINSTALL_DONE: u32 = WM_APP + 3;
 
@@ -284,6 +285,7 @@ struct State {
     new_action: crate::settings_model::RuleAction,
     install: InstallView,
     install_note: String,
+    db_note: String,
     install_busy: bool,
     delete_config: bool,
     save_error: bool,
@@ -803,6 +805,9 @@ fn build_page(st: &mut State) {
                 reset,
             });
             y += h + gap;
+        }
+        if page == "diagnostics" {
+            y = build_diagnostics_db_card(st, y);
         }
     }
     st.content_h = y + s(24);
@@ -1558,8 +1563,148 @@ fn job_done(st: &mut State, msg: u32, ok: bool, text: String) {
     unsafe { PostMessageW(st.hwnd, WM_CLOSE, 0, 0) };
 }
 
+fn build_diagnostics_db_card(st: &mut State, y: i32) -> i32 {
+    let dpi = st.dpi;
+    let s = |px: i32| mul(px, dpi);
+    let body = st.fonts.body;
+    let db_path = st.model.path.clone();
+    let stats_line = match crate::db::build_summary(&db_path) {
+        Ok(sum) => format!(
+            "{} ({:.2} MB) — {} sessions, {} notes, {} incidents, {} video frames",
+            db_path.display(),
+            sum.size_bytes as f64 / (1024.0 * 1024.0),
+            sum.sessions,
+            sum.notes,
+            sum.incidents,
+            sum.video_frames,
+        ),
+        Err(_) => format!("{}", db_path.display()),
+    };
+    let desc = if st.db_note.is_empty() {
+        format!(
+            "{stats_line}\nExport creates a clean standalone copy. Import replaces the active database and reloads Planor."
+        )
+    } else {
+        format!("{stats_line}\n{}", st.db_note)
+    };
+    let g = geo(st, y, &desc, s(128), s(128));
+    let export_btn = child(
+        st,
+        "BUTTON",
+        "Export DB...",
+        BS_OWNERDRAW as u32 | WS_TABSTOP,
+        0,
+        g.ctl,
+        DB_BASE,
+        body,
+    );
+    let import_btn = child(
+        st,
+        "BUTTON",
+        "Import DB...",
+        BS_OWNERDRAW as u32 | WS_TABSTOP,
+        0,
+        g.reset,
+        DB_BASE + 1,
+        body,
+    );
+    unsafe {
+        SetWindowSubclass(export_btn, Some(hover_proc), 2, 0);
+        SetWindowSubclass(import_btn, Some(hover_proc), 2, 0);
+    }
+    st.rows.push(Row {
+        entry: None,
+        err_key: None,
+        card: g.card,
+        title: "Portable SQLite database".into(),
+        title_rc: g.title_rc,
+        desc,
+        desc_rc: g.desc_rc,
+        field: None,
+        swatch: false,
+        ctl: export_btn,
+        reset: import_btn,
+    });
+    g.card.bottom + s(6)
+}
+
+fn db_command(st: &mut State, id: usize, code: u32) {
+    if code != BN_CLICKED {
+        return;
+    }
+    let owner = st.hwnd;
+    match id - DB_BASE {
+        0 => {
+            if let Some(dest) = crate::tray::pick_export_db_path(owner) {
+                let st = state();
+                let cmd = crate::Command::Db {
+                    action: crate::DbAction::Export { dest: dest.clone() },
+                };
+                let res: std::result::Result<String, String> =
+                    crate::client(&crate::pipe_name(), &cmd)
+                        .map_err(|e| e.to_string())
+                        .or_else(|_| {
+                            crate::db::export_db_file(&st.model.path, &dest)
+                                .map(|()| format!("exported {}", dest.display()))
+                        });
+                st.db_note = match res {
+                    Ok(_) => format!("Exported database to {}", dest.display()),
+                    Err(e) => format!("Export failed: {e}"),
+                };
+                build_page(st);
+            }
+        }
+        _ => {
+            if let Some(src) = crate::tray::pick_import_db_path(owner) {
+                let asked = unsafe {
+                    MessageBoxW(
+                        owner,
+                        wide("Import this database? It will replace your active planor.db (settings, notes, traces, and frames) and reload Planor.").as_ptr(),
+                        wide("Import Planor Database").as_ptr(),
+                        MB_OKCANCEL | MB_ICONWARNING,
+                    )
+                };
+                if asked == IDOK {
+                    let st = state();
+                    let cmd = crate::Command::Db {
+                        action: crate::DbAction::Import { src: src.clone() },
+                    };
+                    let res: std::result::Result<String, String> =
+                        crate::client(&crate::pipe_name(), &cmd)
+                            .map_err(|e| e.to_string())
+                            .or_else(|_| {
+                                crate::db::import_db_file_offline(&st.model.path, &src)
+                                    .map(|()| format!("imported {}", src.display()))
+                            });
+                    match res {
+                        Ok(_) => {
+                            let _ = st.model.reload_from_disk();
+                            st.db_note = format!("Imported database from {}", src.display());
+                        }
+                        Err(e) => {
+                            st.db_note = format!("Import failed: {e}");
+                        }
+                    }
+                    build_page(st);
+                }
+            }
+        }
+    }
+}
+
+fn paint_db(st: &State, c: &Canvas, rc: RECT, id: usize, hot: bool) {
+    match id - DB_BASE {
+        0 => paint_text_button(st, c, rc, "Export DB...", hot, true),
+        _ => paint_text_button(st, c, rc, "Import DB...", hot, false),
+    }
+}
+
 fn row_command(st: &mut State, id: usize, code: u32) {
     if st.quiet || id < ROW_BASE {
+        return;
+    }
+    if id >= DB_BASE {
+        db_command(st, id, code);
         return;
     }
     if id >= INSTALL_BASE {
@@ -1916,7 +2061,9 @@ fn draw_item(st: &State, d: &DRAWITEMSTRUCT) {
     let focus = d.itemState & ODS_FOCUS != 0 && d.itemState & ODS_NOFOCUSRECT == 0;
     buffered(d.hDC, rc, |c| {
         c.fill(rc, pal.card);
-        if id >= INSTALL_BASE {
+        if id >= DB_BASE {
+            paint_db(st, c, rc, id, hot);
+        } else if id >= INSTALL_BASE {
             paint_install(st, c, rc, id, hot, hover, d.itemState & ODS_DISABLED != 0);
         } else if id >= ADD_BASE {
             match id - ADD_BASE {
@@ -2561,6 +2708,7 @@ pub fn run(path: &Path) -> Result<()> {
             new_action: crate::settings_model::RuleAction::Ignore,
             install: install_view(),
             install_note: String::new(),
+            db_note: String::new(),
             install_busy: false,
             delete_config: false,
             save_error: false,

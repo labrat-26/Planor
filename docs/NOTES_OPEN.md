@@ -1,6 +1,6 @@
-﻿# Open Win+W notes
+# Open Win+W notes
 
-Generated from [notes.json](notes.json) via `scripts\notes.ps1 -Generate`. Diagnostic bundles live in `%LOCALAPPDATA%\planor\bundles` (`obs.jsonl`, QPC clock).
+Generated from [notes.json](notes.json) via `node scripts/planor.mts notes generate`. Live Win+W notes and 2-minute evidence windows live in `planor.db` (`notes` + `incidents` tables).
 
 | ID | Time (UTC) | Note | State |
 |---|---|---|---|

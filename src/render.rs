@@ -3860,7 +3860,7 @@ impl RenderState {
                                             dst_r
                                         };
                                     scratch.backing.push((drawn, src_r, bitmap.clone()));
-                                    if crate::obs::active() {
+                                    if crate::obs::frames_active() {
                                         let d = Rect {
                                             x: dst_r.x + host.b.x,
                                             y: dst_r.y + host.b.y,
@@ -3877,7 +3877,7 @@ impl RenderState {
                                 host.hide_thumbnail(tile.id);
                             } else {
                                 scratch.thumb_rects.push(c);
-                                if crate::obs::active()
+                                if crate::obs::frames_active()
                                     && let Some((src_r, dst_r)) =
                                         host.thumbs.get(&tile.id).and_then(|t| t.blit)
                                 {
@@ -4039,7 +4039,7 @@ impl RenderState {
                     }
                 } else {
                     host.want_visible = true;
-                    if crate::obs::active() {
+                    if crate::obs::frames_active() {
                         let solid_w = (width.floor() as i32).clamp(1, 16) as u8;
                         let rad_px = (radius.ceil() as i32).clamp(0, 64) as u8;
                         for l in &scratch.lines {
@@ -4621,7 +4621,7 @@ impl RenderState {
                 DwmFlush();
                 f.elapsed().as_micros() as u64
             };
-            if crate::obs::active() {
+            if crate::obs::frames_active() {
                 let (dwm_frame, dwm_refresh, dwm_compose_qpc_us, dwm_missed, dwm_dropped) =
                     win32::dwm_frame_counters().unwrap_or_default();
                 crate::obs::emit(crate::obs::Record::Frame(crate::obs::FrameRecord {

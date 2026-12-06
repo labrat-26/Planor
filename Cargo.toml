@@ -25,3 +25,6 @@ tracing="0.1"
 windows58={package="windows",version="0.58",features=["Win32_Foundation"]}
 png = "0.18"
 toml_edit = "0.25.20"
+rusqlite = { version = "0.37", features = ["bundled", "backup"] }
+lz4_flex = { version = "0.14.2", default-features = false, features = ["std"] }
+planor-rec = { path = "tools/planor-rec" }

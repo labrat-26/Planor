@@ -559,12 +559,12 @@ impl Drop for SpanGuard {
 #[inline]
 fn push_span(kind: SpanKind, start_qpc_us: i64, dur_us: u64, arg: u64) {
     let tid = current_tid();
+    let frame = if kind.is_render_thread() || matches!(kind, SpanKind::GpuDraw) {
+        crate::obs::frame_id()
+    } else {
+        0
+    };
     if crate::obs::active() {
-        let frame = if kind.is_render_thread() || matches!(kind, SpanKind::GpuDraw) {
-            crate::obs::frame_id()
-        } else {
-            0
-        };
         crate::obs::emit(crate::obs::Record::Span {
             t: start_qpc_us,
             dur: dur_us,
@@ -573,6 +573,17 @@ fn push_span(kind: SpanKind, start_qpc_us: i64, dur_us: u64, arg: u64) {
             tid,
             arg,
             frame,
+        });
+    }
+    if crate::db::writer_is_active() && crate::db::current_diag().eff_spans() {
+        crate::db::emit(crate::db::DbEvent::Span {
+            qpc_us: start_qpc_us,
+            dur_us,
+            name: kind.name(),
+            cat: kind.category(),
+            tid,
+            arg,
+            render_frame_id: frame,
         });
     }
     let _ = store().queue.force_push(SpanRecord {
@@ -625,12 +636,23 @@ pub fn mark_first_place_done() {
 
 pub fn record_instant(name: &'static str, cat: &'static str, detail: impl Into<String>) {
     let detail = detail.into();
+    let now = qpc_us();
+    let tid = current_tid();
     if crate::obs::active() {
         crate::obs::emit(crate::obs::Record::Mark {
-            t: qpc_us(),
+            t: now,
             name,
             cat,
-            tid: current_tid(),
+            tid,
+            detail: detail.clone(),
+        });
+    }
+    if crate::db::writer_is_active() && crate::db::current_diag().eff_spans() {
+        crate::db::emit(crate::db::DbEvent::Mark {
+            qpc_us: now,
+            name,
+            cat,
+            tid,
             detail: detail.clone(),
         });
     }
@@ -710,10 +732,30 @@ pub fn sample_counters() {
         os_handles: handles,
         gpu,
     };
-    if crate::obs::active()
+    let need_obs = crate::obs::active();
+    let need_db = crate::db::writer_is_active() && crate::db::current_diag().eff_spans();
+    if (need_obs || need_db)
         && let Ok(v) = serde_json::to_value(&sample)
     {
-        crate::obs::emit(crate::obs::Record::Counters { t: now, sample: v });
+        if need_db {
+            crate::db::emit(crate::db::DbEvent::Counters {
+                qpc_us: now,
+                cpu_pct: Some(sample.cpu_pct),
+                ram_bytes: Some((sample.working_set_mb * 1024.0 * 1024.0) as i64),
+                gdi_objs: Some(sample.gdi_objects as i64),
+                user_objs: Some(sample.user_objects as i64),
+                handles: Some(sample.os_handles as i64),
+                gpu_draw_us: None,
+                gpu_engine_pct: sample.gpu.engine_pct,
+                vram_bytes: sample.gpu.local_mb.map(|mb| (mb * 1024.0 * 1024.0) as i64),
+                dwm_fps: sample.gpu.dwm_compose_fps,
+                refresh_hz: sample.gpu.dwm_refresh_hz,
+                sample_json: v.to_string(),
+            });
+        }
+        if need_obs {
+            crate::obs::emit(crate::obs::Record::Counters { t: now, sample: v });
+        }
     }
     agg.counters.push_back(sample);
 }

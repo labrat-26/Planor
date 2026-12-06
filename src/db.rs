@@ -1,0 +1,3768 @@
+//! Unified SQLite persistence (`planor.db`): settings, window rules, crash recovery, OS backup,
+//! sessions, traces, profiler spans, marks, OS/GPU counters, frame telemetry, overlay render
+//! frames, embedded DXGI video frames, Win+W notes & 2-minute continuous-trace incidents,
+//! recorded gestures, verification findings, and online export/import.
+//!
+//! Architecture:
+//! - WAL mode (`journal_mode=WAL`, `synchronous=NORMAL`, `auto_vacuum=INCREMENTAL`).
+//! - Hot paths (daemon, render, input, embedded video recorder) push typed `DbEvent`s onto a
+//!   bounded lock-free `ArrayQueue` (never blocking window placement or DWM compositing).
+//! - One dedicated `db-writer` thread batches inserts into transactions every ~50 ms, pins
+//!   `[T - pre_window_sec, T + post_window_sec]` around Win+W notes and watchdog stalls,
+//!   prunes expired unpinned rows, and executes safe online `Export` / `Import` swaps.
+
+use crate::{Result, valid_value};
+use crossbeam_channel::{Receiver, Sender, bounded};
+use crossbeam_queue::ArrayQueue;
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+pub const SCHEMA_SQL: &str = include_str!("../docs/DB_SCHEMA.sql");
+pub const SCHEMA_VERSION: i64 = 2;
+const EVENT_QUEUE_CAP: usize = 65_536;
+const BATCH_INTERVAL_MS: u64 = 50;
+const PRUNE_INTERVAL_SECS: u64 = 5;
+
+pub fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Resolve the active `planor.db` path:
+/// 1. `PLANOR_DB_PATH` environment variable (tests / explicit override)
+/// 2. Isolated instance (`PLANOR_INSTANCE` set): `%LOCALAPPDATA%\planor\planor.db`
+/// 3. Installed executable (`%LOCALAPPDATA%\Planor\planor.exe`): `%LOCALAPPDATA%\Planor\planor.db`
+/// 4. Portable / dev executable: `<exe_dir>\planor.db`
+pub fn resolve_db_path() -> Result<PathBuf> {
+    if let Some(p) = std::env::var_os("PLANOR_DB_PATH") {
+        let pb = PathBuf::from(p);
+        if !pb.as_os_str().is_empty() {
+            return Ok(pb);
+        }
+    }
+    if !crate::instance().is_empty() {
+        return Ok(crate::folder("LOCALAPPDATA")?.join("planor.db"));
+    }
+    if crate::install::running_is_installed() {
+        let dir = crate::install::install_dir()?;
+        fs::create_dir_all(&dir)?;
+        return Ok(dir.join("planor.db"));
+    }
+    let exe = std::env::current_exe()?;
+    let dir = exe
+        .parent()
+        .ok_or("cannot resolve executable directory for planor.db")?;
+    Ok(dir.join("planor.db"))
+}
+
+/// Selectable CPU effort tier for the live rule-violation auto-flagger.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum FlaggerLevel {
+    Off,
+    Light,
+    Standard,
+    Deep,
+    Full,
+}
+
+impl FlaggerLevel {
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "light" => Self::Light,
+            "standard" => Self::Standard,
+            "deep" => Self::Deep,
+            "full" => Self::Full,
+            _ => Self::Off,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Light => "light",
+            Self::Standard => "standard",
+            Self::Deep => "deep",
+            Self::Full => "full",
+        }
+    }
+}
+
+/// Effective diagnostics configuration loaded from the `settings` table (`[diagnostics]`).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DiagnosticsConfig {
+    pub enabled: bool,
+    pub traces_enabled: bool,
+    pub spans_enabled: bool,
+    pub render_frames_enabled: bool,
+    pub video_recorder_enabled: bool,
+    pub watchdog_enabled: bool,
+    pub win_w_enabled: bool,
+    pub continuous_traces: bool,
+    pub pre_window_sec: u64,
+    pub post_window_sec: u64,
+    pub video_fps: u32,
+    pub video_codec: String,
+    pub video_scale_percent: u32,
+    pub max_db_mb: u64,
+    pub auto_flagger_level: String,
+    pub auto_flagger_pin_incidents: bool,
+}
+
+impl Default for DiagnosticsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            traces_enabled: true,
+            spans_enabled: true,
+            render_frames_enabled: false,
+            video_recorder_enabled: false,
+            watchdog_enabled: true,
+            win_w_enabled: true,
+            continuous_traces: false,
+            pre_window_sec: 60,
+            post_window_sec: 60,
+            video_fps: 15,
+            video_codec: "lz4_delta".to_string(),
+            video_scale_percent: 50,
+            max_db_mb: 512,
+            auto_flagger_level: "off".to_string(),
+            auto_flagger_pin_incidents: false,
+        }
+    }
+}
+
+impl DiagnosticsConfig {
+    pub fn from_toml(cfg: &toml::Value) -> Self {
+        let d = Self::default();
+        let Some(t) = cfg.get("diagnostics").and_then(|v| v.as_table()) else {
+            return d;
+        };
+        let b = |k: &str, def: bool| t.get(k).and_then(|v| v.as_bool()).unwrap_or(def);
+        let u = |k: &str, def: u64| {
+            t.get(k)
+                .and_then(|v| v.as_integer())
+                .map(|n| n.max(0) as u64)
+                .unwrap_or(def)
+        };
+        let s = |k: &str, def: &str| t.get(k).and_then(|v| v.as_str()).unwrap_or(def).to_string();
+        Self {
+            enabled: b("enabled", d.enabled),
+            traces_enabled: b("traces_enabled", d.traces_enabled),
+            spans_enabled: b("spans_enabled", d.spans_enabled),
+            render_frames_enabled: b("render_frames_enabled", d.render_frames_enabled),
+            video_recorder_enabled: b("video_recorder_enabled", d.video_recorder_enabled),
+            watchdog_enabled: b("watchdog_enabled", d.watchdog_enabled),
+            win_w_enabled: b("win_w_enabled", d.win_w_enabled),
+            continuous_traces: b("continuous_traces", d.continuous_traces),
+            pre_window_sec: u("pre_window_sec", d.pre_window_sec).clamp(5, 600),
+            post_window_sec: u("post_window_sec", d.post_window_sec).clamp(0, 600),
+            video_fps: (u("video_fps", d.video_fps as u64) as u32).clamp(1, 60),
+            video_codec: s("video_codec", &d.video_codec),
+            video_scale_percent: (u("video_scale_percent", d.video_scale_percent as u64) as u32)
+                .clamp(25, 100),
+            max_db_mb: u("max_db_mb", d.max_db_mb).clamp(32, 16_384),
+            auto_flagger_level: FlaggerLevel::from_str_lossy(&s(
+                "auto_flagger_level",
+                &d.auto_flagger_level,
+            ))
+            .as_str()
+            .to_string(),
+            auto_flagger_pin_incidents: b(
+                "auto_flagger_pin_incidents",
+                d.auto_flagger_pin_incidents,
+            ),
+        }
+    }
+
+    pub fn eff_flagger_level(&self) -> FlaggerLevel {
+        if !self.enabled {
+            return FlaggerLevel::Off;
+        }
+        FlaggerLevel::from_str_lossy(&self.auto_flagger_level)
+    }
+    pub fn eff_flagger_pixel(&self) -> bool {
+        self.eff_flagger_level() >= FlaggerLevel::Deep
+    }
+    pub fn eff_flagger_pin(&self) -> bool {
+        self.enabled
+            && (self.auto_flagger_pin_incidents || self.eff_flagger_level() == FlaggerLevel::Full)
+    }
+
+    pub fn eff_traces(&self) -> bool {
+        self.enabled && self.traces_enabled
+    }
+    pub fn eff_spans(&self) -> bool {
+        self.enabled && self.spans_enabled
+    }
+    pub fn eff_render_frames(&self) -> bool {
+        self.enabled && self.render_frames_enabled
+    }
+    pub fn eff_video_recorder(&self) -> bool {
+        self.enabled && self.video_recorder_enabled
+    }
+    pub fn eff_watchdog(&self) -> bool {
+        self.enabled && self.watchdog_enabled
+    }
+    pub fn eff_win_w(&self) -> bool {
+        self.enabled && self.win_w_enabled
+    }
+    pub fn eff_continuous(&self) -> bool {
+        self.enabled && self.continuous_traces
+    }
+}
+
+/// A window matching rule persisted in `window_rules`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbRule {
+    pub id: i64,
+    pub priority: i64,
+    pub process_pattern: Option<String>,
+    pub class_pattern: Option<String>,
+    pub action: String,
+    pub enabled: bool,
+}
+
+/// Monitor metadata saved in `video_monitors`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VideoMonitorRow {
+    pub monitor_index: i64,
+    pub device_name: String,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub rotation: i32,
+    pub refresh_hz: Option<f64>,
+    pub dpi: Option<i32>,
+    pub is_primary: bool,
+}
+
+/// Captured desktop frame sent from the embedded DXGI recorder to the DB writer.
+#[derive(Clone, Debug)]
+pub struct VideoFrameRow {
+    pub monitor_index: i64,
+    pub seq: i64,
+    pub qpc_us: i64,
+    pub present_qpc_us: i64,
+    pub accumulated_frames: i64,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub pixel_format: &'static str,
+    pub codec: &'static str,
+    pub is_keyframe: bool,
+    pub keyframe_seq: Option<i64>,
+    pub dirty_rects_json: Option<String>,
+    pub raw_size: i64,
+    pub payload: Vec<u8>,
+}
+
+/// Trigger payload for a Win+W note or watchdog stall incident.
+#[derive(Clone, Debug)]
+pub struct IncidentRequest {
+    pub kind: String,
+    pub slug: String,
+    pub note_text: Option<String>,
+    pub trigger_qpc_us: i64,
+    pub state_json: Option<String>,
+    pub perf_json: Option<String>,
+    pub screenshot_png: Option<Vec<u8>>,
+    pub screenshot_w: Option<u32>,
+    pub screenshot_h: Option<u32>,
+    pub thread_name: Option<String>,
+    pub stall_ms: Option<i64>,
+    pub stall_span: Option<String>,
+}
+
+/// Lightweight telemetry event pushed onto the lock-free DB writer queue.
+#[derive(Clone, Debug)]
+pub enum DbEvent {
+    Trace {
+        qpc_us: i64,
+        tid: u32,
+        level: &'static str,
+        category: &'static str,
+        message: String,
+    },
+    Span {
+        qpc_us: i64,
+        dur_us: u64,
+        name: &'static str,
+        cat: &'static str,
+        tid: u32,
+        arg: u64,
+        render_frame_id: u64,
+    },
+    Mark {
+        qpc_us: i64,
+        name: &'static str,
+        cat: &'static str,
+        tid: u32,
+        detail: String,
+    },
+    Counters {
+        qpc_us: i64,
+        cpu_pct: Option<f64>,
+        ram_bytes: Option<i64>,
+        gdi_objs: Option<i64>,
+        user_objs: Option<i64>,
+        handles: Option<i64>,
+        gpu_draw_us: Option<f64>,
+        gpu_engine_pct: Option<f64>,
+        vram_bytes: Option<i64>,
+        dwm_fps: Option<f64>,
+        refresh_hz: Option<f64>,
+        sample_json: String,
+    },
+    FrameTelemetry {
+        qpc_us: i64,
+        input_to_present_us: Option<u64>,
+        render_us: u64,
+        interval_us: u64,
+        placement_us: u64,
+        thumbnail_us: u64,
+        retries: u32,
+    },
+    RenderFrame(crate::obs::FrameRecord),
+    VideoMonitor(VideoMonitorRow),
+    VideoFrame(VideoFrameRow),
+    WindowSeen(WindowSeenRow),
+    Exception(ExceptionRow),
+    Screen(ScreenRow),
+    Finding(FindingRow),
+}
+
+/// Screen / monitor topology persisted to `screens` on startup and every display change.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ScreenRow {
+    pub monitor_index: i64,
+    pub qpc_us: i64,
+    pub device_name: String,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub work_x: i32,
+    pub work_y: i32,
+    pub work_w: i32,
+    pub work_h: i32,
+    pub dpi: u32,
+    pub scale_pct: u32,
+    pub refresh_hz: Option<f64>,
+    pub orientation: &'static str,
+    pub is_primary: bool,
+    pub taskbar_edge: &'static str,
+    pub taskbar_px: i32,
+    pub park_edge: String,
+}
+
+/// Query per-monitor DPI and refresh Hz, resolving the GDI device name (`\\.\DISPLAYn`) via
+/// `GetMonitorInfoW` so PnP monitor paths (`\\?\DISPLAY#...`) also report accurate refresh rates.
+pub fn query_screen_metrics(
+    device_name: &str,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+) -> (u32, Option<f64>) {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Gdi::{
+        DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW,
+        MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromRect,
+    };
+    use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    unsafe {
+        let rc = RECT {
+            left: x,
+            top: y,
+            right: x + w,
+            bottom: y + h,
+        };
+        let hmon = MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST);
+        let (mut dx, mut dy) = (96u32, 96u32);
+        let dpi = if !hmon.is_null()
+            && GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) == 0
+            && dx > 0
+        {
+            dx
+        } else {
+            96
+        };
+        let mut dm: DEVMODEW = std::mem::zeroed();
+        dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+        let mut hz = None;
+        if !hmon.is_null() {
+            let mut info: MONITORINFOEXW = std::mem::zeroed();
+            info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+            if GetMonitorInfoW(hmon, &mut info.monitorInfo) != 0
+                && EnumDisplaySettingsW(info.szDevice.as_ptr(), ENUM_CURRENT_SETTINGS, &mut dm) != 0
+                && dm.dmDisplayFrequency > 1
+            {
+                hz = Some(dm.dmDisplayFrequency as f64);
+            }
+        }
+        if hz.is_none() && !device_name.is_empty() {
+            let dev_w = crate::wide(device_name);
+            if EnumDisplaySettingsW(dev_w.as_ptr(), ENUM_CURRENT_SETTINGS, &mut dm) != 0
+                && dm.dmDisplayFrequency > 1
+            {
+                hz = Some(dm.dmDisplayFrequency as f64);
+            }
+        }
+        (dpi, hz)
+    }
+}
+
+/// Observed window & app metadata persisted to `windows_seen` (exe path, admin/UIPI, min/max).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WindowSeenRow {
+    pub hwnd: isize,
+    pub pid: u32,
+    pub process_name: String,
+    pub exe_path: String,
+    pub window_class: String,
+    pub title: String,
+    pub is_elevated: Option<bool>,
+    pub is_cloaked: bool,
+    pub dpi: Option<u32>,
+    pub style: Option<u32>,
+    pub ex_style: Option<u32>,
+    pub min_w: Option<i32>,
+    pub min_h: Option<i32>,
+    pub max_w: Option<i32>,
+    pub max_h: Option<i32>,
+    pub rule_action: Option<String>,
+    pub qpc_us: i64,
+}
+
+/// Auto-flagger / verifier rule-violation finding stored in `verification_findings`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FindingRow {
+    pub monitor_index: i64,
+    pub seq: i64,
+    pub qpc_us: i64,
+    pub rule_code: String,
+    pub severity: String,
+    pub layer: String,
+    pub effort_level: String,
+    pub window_hwnd: Option<isize>,
+    pub process_name: Option<String>,
+    pub expected_rect_json: Option<String>,
+    pub actual_rect_json: Option<String>,
+    pub detail: String,
+    pub incident_id: Option<i64>,
+}
+
+/// Panic, Win32/D3D/DXGI error, or UIPI elevation denial saved to `exceptions`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExceptionRow {
+    pub qpc_us: i64,
+    pub created_at_ms: i64,
+    pub kind: String,
+    pub thread_name: String,
+    pub location: String,
+    pub error_code: Option<i64>,
+    pub hwnd: Option<isize>,
+    pub exe_path: Option<String>,
+    pub message: String,
+    pub backtrace: String,
+}
+
+/// Query whether a Windows process (or current process if `pid == 0`) is running elevated (Admin).
+pub fn is_process_elevated(pid: u32) -> Option<bool> {
+    use windows_sys::Win32::{
+        Foundation::CloseHandle,
+        Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation},
+        System::Threading::{
+            GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+        },
+    };
+    unsafe {
+        let (proc_h, close_proc) = if pid == 0 {
+            (GetCurrentProcess(), false)
+        } else {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                return None;
+            }
+            (h, true)
+        };
+        let mut token = std::ptr::null_mut();
+        let ok = OpenProcessToken(proc_h, TOKEN_QUERY, &mut token) != 0;
+        let mut elevated = None;
+        if ok && !token.is_null() {
+            let mut info = TOKEN_ELEVATION { TokenIsElevated: 0 };
+            let mut ret_len = 0u32;
+            if GetTokenInformation(
+                token,
+                TokenElevation,
+                (&mut info as *mut TOKEN_ELEVATION).cast(),
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut ret_len,
+            ) != 0
+            {
+                elevated = Some(info.TokenIsElevated != 0);
+            }
+            CloseHandle(token);
+        }
+        if close_proc {
+            CloseHandle(proc_h);
+        }
+        elevated
+    }
+}
+
+/// Full executable path + admin elevation status for a given process ID.
+pub fn query_process_debug_info(pid: u32) -> (String, Option<bool>) {
+    use windows_sys::Win32::{
+        Foundation::CloseHandle,
+        System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+        },
+    };
+    let exe_path = unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            String::new()
+        } else {
+            let mut buf = [0u16; 1024];
+            let mut len = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0;
+            CloseHandle(h);
+            if ok {
+                String::from_utf16_lossy(&buf[..len as usize])
+            } else {
+                String::new()
+            }
+        }
+    };
+    (exe_path, is_process_elevated(pid))
+}
+
+fn os_build_string() -> String {
+    use windows_sys::Win32::System::Registry::{
+        HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, REG_SZ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+    };
+    unsafe {
+        let mut key = std::ptr::null_mut();
+        let sub = crate::wide(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion");
+        if RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            sub.as_ptr(),
+            0,
+            KEY_QUERY_VALUE,
+            &mut key,
+        ) != 0
+        {
+            return String::new();
+        }
+        let read_sz = |name: &str| -> String {
+            let wname = crate::wide(name);
+            let (mut ty, mut len) = (0u32, 0u32);
+            if RegQueryValueExW(
+                key,
+                wname.as_ptr(),
+                std::ptr::null(),
+                &mut ty,
+                std::ptr::null_mut(),
+                &mut len,
+            ) != 0
+                || ty != REG_SZ
+                || len < 2
+            {
+                return String::new();
+            }
+            let mut buf = vec![0u16; (len as usize / 2) + 1];
+            let mut sz = (buf.len() * 2) as u32;
+            if RegQueryValueExW(
+                key,
+                wname.as_ptr(),
+                std::ptr::null(),
+                &mut ty,
+                buf.as_mut_ptr().cast(),
+                &mut sz,
+            ) != 0
+            {
+                return String::new();
+            }
+            let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            String::from_utf16_lossy(&buf[..end])
+        };
+        let product = read_sz("ProductName");
+        let display = read_sz("DisplayVersion");
+        let build = read_sz("CurrentBuildNumber");
+        RegCloseKey(key);
+        format!("{product} {display} (build {build})")
+            .trim()
+            .to_string()
+    }
+}
+
+fn setting_bounds(key: &str, v: &toml::Value) -> (Option<String>, Option<String>) {
+    match v {
+        toml::Value::Integer(_) => {
+            let min = match key {
+                "video_fps" => 1,
+                "video_scale_percent" => 25,
+                "pre_window_sec" => 5,
+                "max_db_mb" => 32,
+                _ => 0,
+            };
+            (Some(min.to_string()), Some(crate::int_max(key).to_string()))
+        }
+        toml::Value::Float(_) => {
+            let max = if key == "default_tile_share" {
+                Some("1.0".to_string())
+            } else {
+                None
+            };
+            (Some("0.01".to_string()), max)
+        }
+        _ => (None, None),
+    }
+}
+
+/// Record a panic, Win32/D3D error, or UIPI denial into `exceptions` (live or direct).
+pub fn record_exception(row: ExceptionRow) {
+    if WRITER_ACTIVE.load(Ordering::Relaxed) {
+        emit(DbEvent::Exception(row));
+        return;
+    }
+    if let Ok(path) = resolve_db_path()
+        && let Ok(conn) = open_or_create(&path)
+    {
+        let _ = conn.execute(
+            "INSERT INTO exceptions
+             (session_id, qpc_us, created_at_ms, kind, thread_name, location, error_code, hwnd, exe_path, message, backtrace, pinned)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1)",
+            params![
+                current_session_id(),
+                row.qpc_us,
+                row.created_at_ms,
+                row.kind,
+                row.thread_name,
+                row.location,
+                row.error_code,
+                row.hwnd.map(|h| h as i64),
+                row.exe_path,
+                row.message,
+                row.backtrace
+            ],
+        );
+    }
+}
+
+/// Install a panic hook that persists panics + backtraces directly into SQLite `exceptions`.
+pub fn install_panic_hook() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let msg = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "panic".to_string()
+        };
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_default();
+        let thread_name = thread::current().name().unwrap_or("unnamed").to_string();
+        let bt = std::backtrace::Backtrace::force_capture().to_string();
+        let row = ExceptionRow {
+            qpc_us: crate::perf::qpc_us(),
+            created_at_ms: now_unix_ms(),
+            kind: "panic".to_string(),
+            thread_name,
+            location,
+            error_code: None,
+            hwnd: None,
+            exe_path: std::env::current_exe()
+                .ok()
+                .map(|p| p.to_string_lossy().to_string()),
+            message: msg,
+            backtrace: bt,
+        };
+        // Write directly so a panic on any thread persists even if the writer thread dies.
+        if let Ok(path) = resolve_db_path()
+            && let Ok(conn) = Connection::open(&path)
+        {
+            let _ = conn.execute(
+                "INSERT INTO exceptions
+                 (session_id, qpc_us, created_at_ms, kind, thread_name, location, error_code, hwnd, exe_path, message, backtrace, pinned)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1)",
+                params![
+                    current_session_id(),
+                    row.qpc_us,
+                    row.created_at_ms,
+                    row.kind,
+                    row.thread_name,
+                    row.location,
+                    row.error_code,
+                    row.hwnd.map(|h| h as i64),
+                    row.exe_path,
+                    row.message,
+                    row.backtrace
+                ],
+            );
+        }
+        prev(info);
+    }));
+}
+
+enum ControlMsg {
+    UpdateDiag(DiagnosticsConfig),
+    RecordIncident {
+        req: IncidentRequest,
+        reply: Sender<std::result::Result<i64, String>>,
+    },
+    Export {
+        dest: PathBuf,
+        reply: Sender<std::result::Result<(), String>>,
+    },
+    Import {
+        src: PathBuf,
+        reply: Sender<std::result::Result<(), String>>,
+    },
+    Prune {
+        reply: Sender<std::result::Result<PruneStats, String>>,
+    },
+    Flush {
+        reply: Sender<()>,
+    },
+    Shutdown {
+        exit_reason: String,
+        reply: Sender<()>,
+    },
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PruneStats {
+    pub traces_deleted: usize,
+    pub spans_deleted: usize,
+    pub marks_deleted: usize,
+    pub counters_deleted: usize,
+    pub telemetry_deleted: usize,
+    pub render_frames_deleted: usize,
+    pub video_frames_deleted: usize,
+}
+
+// -----------------------------------------------------------------------------
+// Open / Initialize / Seed
+// -----------------------------------------------------------------------------
+
+fn encode_toml_value(v: &toml::Value) -> Option<(&'static str, String)> {
+    match v {
+        toml::Value::Boolean(b) => Some(("bool", if *b { "true" } else { "false" }.to_string())),
+        toml::Value::Integer(i) => Some(("int", i.to_string())),
+        toml::Value::Float(f) => Some(("float", format!("{f}"))),
+        toml::Value::String(s) => Some(("string", s.clone())),
+        _ => None,
+    }
+}
+
+fn decode_toml_value(ty: &str, raw: &str) -> Option<toml::Value> {
+    match ty {
+        "bool" => raw.parse::<bool>().ok().map(toml::Value::Boolean),
+        "int" => raw.parse::<i64>().ok().map(toml::Value::Integer),
+        "float" => raw.parse::<f64>().ok().map(toml::Value::Float),
+        "string" => Some(toml::Value::String(raw.to_string())),
+        _ => None,
+    }
+}
+
+/// Open `path`, creating it and seeding default settings & rules if it does not exist yet.
+/// Also idempotently ensures schema tables/indexes and backfills any newly added default keys.
+pub fn open_or_create(path: &Path) -> Result<Connection> {
+    let is_new = !path.exists();
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let mut conn = Connection::open(path)?;
+    if !is_new {
+        migrate_v1_to_v2(&mut conn)?;
+    }
+    conn.execute_batch(SCHEMA_SQL)?;
+    ensure_seeded(&mut conn, is_new)?;
+
+    // In isolated test mode (`PLANOR_INSTANCE` set), if the test harness wrote a legacy
+    // `APPDATA\planor\planor.toml`, import its overrides on first DB creation so existing
+    // integration tests keep working seamlessly.
+    if is_new
+        && !crate::instance().is_empty()
+        && let Ok(app_dir) = crate::folder("APPDATA")
+    {
+        let legacy = app_dir.join("planor.toml");
+        if legacy.is_file()
+            && let Ok(text) = fs::read_to_string(&legacy)
+        {
+            let _ = import_toml_str(&mut conn, &text);
+        }
+    }
+    Ok(conn)
+}
+
+fn migrate_v1_to_v2(conn: &mut Connection) -> Result<()> {
+    let has_findings: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='verification_findings')",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        != 0;
+    if has_findings {
+        let mut stmt = conn.prepare("PRAGMA table_info(verification_findings)")?;
+        let existing: std::collections::HashSet<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .flatten()
+            .collect();
+        drop(stmt);
+        let add_cols: &[(&str, &str)] = &[
+            ("severity", "TEXT NOT NULL DEFAULT 'warning'"),
+            ("layer", "TEXT NOT NULL DEFAULT 'geometry'"),
+            ("effort_level", "TEXT NOT NULL DEFAULT 'standard'"),
+            ("rule_code", "TEXT NOT NULL DEFAULT ''"),
+            ("process_name", "TEXT"),
+            ("expected_rect_json", "TEXT"),
+            ("actual_rect_json", "TEXT"),
+            ("incident_id", "INTEGER"),
+            ("occurrences", "INTEGER NOT NULL DEFAULT 1"),
+            ("first_qpc_us", "INTEGER NOT NULL DEFAULT 0"),
+            ("last_qpc_us", "INTEGER NOT NULL DEFAULT 0"),
+            ("status", "TEXT NOT NULL DEFAULT 'open'"),
+        ];
+        for (col, decl) in add_cols {
+            if !existing.contains(*col) {
+                conn.execute(
+                    &format!("ALTER TABLE verification_findings ADD COLUMN {col} {decl}"),
+                    [],
+                )?;
+            }
+        }
+        let _ = conn.execute(
+            "UPDATE verification_findings
+             SET rule_code = CASE WHEN rule_code = '' THEN kind ELSE rule_code END,
+                 first_qpc_us = CASE WHEN first_qpc_us = 0 THEN present_qpc_us ELSE first_qpc_us END,
+                 last_qpc_us = CASE WHEN last_qpc_us = 0 THEN present_qpc_us ELSE last_qpc_us END",
+            [],
+        );
+    }
+
+    let inc_sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='incidents'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(sql) = inc_sql
+        && !sql.contains("'flag'")
+    {
+        conn.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             BEGIN IMMEDIATE;
+             CREATE TABLE incidents_v2 (
+                 id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+                 session_id          INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                 kind                TEXT NOT NULL CHECK (kind IN ('note', 'stall', 'manual', 'crash', 'flag')),
+                 slug                TEXT NOT NULL,
+                 created_at_ms       INTEGER NOT NULL,
+                 trigger_qpc_us      INTEGER NOT NULL,
+                 window_start_qpc_us INTEGER NOT NULL,
+                 window_end_qpc_us   INTEGER NOT NULL,
+                 status              TEXT NOT NULL DEFAULT 'capturing_post'
+                                     CHECK (status IN ('capturing_post', 'complete', 'interrupted')),
+                 state_json          TEXT,
+                 perf_json           TEXT,
+                 screenshot_png      BLOB,
+                 screenshot_w        INTEGER,
+                 screenshot_h        INTEGER,
+                 thread_name         TEXT,
+                 stall_ms            INTEGER,
+                 stall_span          TEXT
+             );
+             INSERT INTO incidents_v2
+             SELECT id, session_id, kind, slug, created_at_ms, trigger_qpc_us, window_start_qpc_us,
+                    window_end_qpc_us, status, state_json, perf_json, screenshot_png, screenshot_w,
+                    screenshot_h, thread_name, stall_ms, stall_span
+             FROM incidents;
+             DROP VIEW IF EXISTS v_incident_summary;
+             DROP TABLE incidents;
+             ALTER TABLE incidents_v2 RENAME TO incidents;
+             COMMIT;
+             PRAGMA foreign_keys = ON;",
+        )?;
+    }
+    Ok(())
+}
+
+fn ensure_seeded(conn: &mut Connection, is_new: bool) -> Result<()> {
+    let now = now_unix_ms();
+    let tx = conn.transaction()?;
+    tx.execute(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?1)",
+        params![SCHEMA_VERSION.to_string()],
+    )?;
+    tx.execute(
+        "INSERT OR IGNORE INTO meta(key, value) VALUES('config_version', '1')",
+        [],
+    )?;
+    tx.execute(
+        "INSERT OR IGNORE INTO meta(key, value) VALUES('created_at_ms', ?1)",
+        params![now.to_string()],
+    )?;
+    tx.execute(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES('app_version', ?1)",
+        params![env!("CARGO_PKG_VERSION")],
+    )?;
+
+    let example: toml::Table = toml::from_str(crate::EXAMPLE)?;
+    {
+        let mut ins = tx.prepare(
+            "INSERT OR IGNORE INTO settings
+             (section, key, value_type, value, default_value, min_value, max_value, updated_at_ms)
+             VALUES(?1, ?2, ?3, ?4, ?4, ?5, ?6, ?7)",
+        )?;
+        for (section, val) in &example {
+            if section == "rules" {
+                continue;
+            }
+            let Some(tbl) = val.as_table() else {
+                continue;
+            };
+            for (k, v) in tbl {
+                if let Some((ty, s)) = encode_toml_value(v) {
+                    let (min_v, max_v) = setting_bounds(k, v);
+                    ins.execute(params![section, k, ty, s, min_v, max_v, now])?;
+                }
+            }
+        }
+    }
+
+    let rules_count: i64 = tx.query_row("SELECT COUNT(*) FROM window_rules", [], |r| r.get(0))?;
+    if is_new
+        && rules_count == 0
+        && let Some(rows) = example.get("rules").and_then(|v| v.as_array())
+    {
+        let mut ins = tx.prepare(
+            "INSERT INTO window_rules(priority, process_pattern, class_pattern, action, enabled, created_at_ms, updated_at_ms)
+             VALUES(?1, ?2, ?3, ?4, 1, ?5, ?5)",
+        )?;
+        for (idx, r) in rows.iter().enumerate() {
+            let process = r.get("process").and_then(|v| v.as_str());
+            let class = r.get("class").and_then(|v| v.as_str());
+            let action = r.get("action").and_then(|v| v.as_str()).unwrap_or("ignore");
+            if (process.is_some() || class.is_some())
+                && matches!(action, "ignore" | "float" | "tile")
+            {
+                ins.execute(params![idx as i64, process, class, action, now])?;
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Import settings and `[[rules]]` from a TOML string into `conn`, validating every value.
+pub fn import_toml_str(conn: &mut Connection, text: &str) -> Result<()> {
+    let example: toml::Value = toml::from_str(crate::EXAMPLE)?;
+    let incoming: toml::Table = toml::from_str(text)?;
+    let now = now_unix_ms();
+    let tx = conn.transaction()?;
+
+    {
+        let mut up = tx.prepare(
+            "INSERT INTO settings(section, key, value_type, value, updated_at_ms)
+             VALUES(?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(section, key) DO UPDATE SET
+               value_type = excluded.value_type,
+               value = excluded.value,
+               updated_at_ms = excluded.updated_at_ms",
+        )?;
+        for (section, val) in &incoming {
+            if section == "rules" {
+                continue;
+            }
+            let Some(tbl) = val.as_table() else {
+                continue;
+            };
+            let Some(def_tbl) = example.get(section).and_then(|v| v.as_table()) else {
+                continue;
+            };
+            for (k, v) in tbl {
+                if let Some(def) = def_tbl.get(k)
+                    && valid_value(k, def, v)
+                    && let Some((ty, s)) = encode_toml_value(v)
+                {
+                    up.execute(params![section, k, ty, s, now])?;
+                }
+            }
+        }
+    }
+
+    if let Some(rows) = incoming.get("rules").and_then(|v| v.as_array()) {
+        tx.execute("DELETE FROM window_rules", [])?;
+        let mut ins = tx.prepare(
+            "INSERT INTO window_rules(priority, process_pattern, class_pattern, action, enabled, created_at_ms, updated_at_ms)
+             VALUES(?1, ?2, ?3, ?4, 1, ?5, ?5)",
+        )?;
+        for (idx, r) in rows.iter().enumerate() {
+            let process = r.get("process").and_then(|v| v.as_str());
+            let class = r.get("class").and_then(|v| v.as_str());
+            let action = r.get("action").and_then(|v| v.as_str()).unwrap_or("");
+            if (process.is_some() || class.is_some())
+                && matches!(action, "ignore" | "float" | "tile")
+            {
+                ins.execute(params![idx as i64, process, class, action, now])?;
+            }
+        }
+    }
+    bump_config_version_tx(&tx)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn bump_config_version_tx(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<u64> {
+    let cur: u64 = tx
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'config_version'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(1);
+    let next = cur + 1;
+    tx.execute(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES('config_version', ?1)",
+        params![next.to_string()],
+    )?;
+    Ok(next)
+}
+
+/// Load the complete daemon config as a validated `toml::Value` merged over `EXAMPLE` defaults.
+pub fn load_config_toml(conn: &Connection) -> Result<toml::Value> {
+    let mut cfg: toml::Value = toml::from_str(crate::EXAMPLE)?;
+    let mut stmt = conn.prepare("SELECT section, key, value_type, value FROM settings")?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    })?;
+    for row in rows.flatten() {
+        let (section, key, ty, raw) = row;
+        if let Some(val) = decode_toml_value(&ty, &raw)
+            && let Some(tbl) = cfg.get_mut(&section).and_then(|v| v.as_table_mut())
+            && let Some(old) = tbl.get(&key)
+            && valid_value(&key, old, &val)
+        {
+            tbl.insert(key, val);
+        }
+    }
+
+    let rules = load_rules(conn)?;
+    let mut arr = Vec::with_capacity(rules.len());
+    for r in rules {
+        if !r.enabled {
+            continue;
+        }
+        let mut t = toml::Table::new();
+        if let Some(p) = r.process_pattern {
+            t.insert("process".into(), toml::Value::String(p));
+        }
+        if let Some(c) = r.class_pattern {
+            t.insert("class".into(), toml::Value::String(c));
+        }
+        t.insert("action".into(), toml::Value::String(r.action));
+        arr.push(toml::Value::Table(t));
+    }
+    cfg["rules"] = toml::Value::Array(arr);
+    Ok(cfg)
+}
+
+/// Convenience: resolve `planor.db`, auto-create if absent, and load config.
+pub fn load_active_config() -> Result<toml::Value> {
+    let path = resolve_db_path()?;
+    let conn = open_or_create(&path)?;
+    load_config_toml(&conn)
+}
+
+/// Update one setting in `planor.db` and bump `config_version`.
+pub fn set_setting(path: &Path, section: &str, key: &str, v: &toml::Value) -> Result<u64> {
+    let (ty, raw) = encode_toml_value(v).ok_or("unsupported setting value type")?;
+    let mut conn = open_or_create(path)?;
+    let now = now_unix_ms();
+    let tx = conn.transaction()?;
+    tx.execute(
+        "INSERT INTO settings(section, key, value_type, value, updated_at_ms)
+         VALUES(?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(section, key) DO UPDATE SET
+           value_type = excluded.value_type,
+           value = excluded.value,
+           updated_at_ms = excluded.updated_at_ms",
+        params![section, key, ty, raw, now],
+    )?;
+    let ver = bump_config_version_tx(&tx)?;
+    tx.commit()?;
+    Ok(ver)
+}
+
+/// Replace all scalar settings & window rules from a `toml::Value` (used by `settings_model`).
+pub fn save_config_toml(path: &Path, cfg: &toml::Value) -> Result<u64> {
+    let mut conn = open_or_create(path)?;
+    let now = now_unix_ms();
+    let tx = conn.transaction()?;
+    if let Some(root) = cfg.as_table() {
+        {
+            let mut up = tx.prepare(
+                "INSERT INTO settings(section, key, value_type, value, updated_at_ms)
+                 VALUES(?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(section, key) DO UPDATE SET
+                   value_type = excluded.value_type,
+                   value = excluded.value,
+                   updated_at_ms = excluded.updated_at_ms",
+            )?;
+            for (section, val) in root {
+                if section == "rules" {
+                    continue;
+                }
+                let Some(tbl) = val.as_table() else {
+                    continue;
+                };
+                for (k, v) in tbl {
+                    if let Some((ty, s)) = encode_toml_value(v) {
+                        up.execute(params![section, k, ty, s, now])?;
+                    }
+                }
+            }
+        }
+        if let Some(rows) = root.get("rules").and_then(|v| v.as_array()) {
+            tx.execute("DELETE FROM window_rules", [])?;
+            let mut ins = tx.prepare(
+                "INSERT INTO window_rules(priority, process_pattern, class_pattern, action, enabled, created_at_ms, updated_at_ms)
+                 VALUES(?1, ?2, ?3, ?4, 1, ?5, ?5)",
+            )?;
+            for (idx, r) in rows.iter().enumerate() {
+                let process = r.get("process").and_then(|v| v.as_str());
+                let class = r.get("class").and_then(|v| v.as_str());
+                let action = r.get("action").and_then(|v| v.as_str()).unwrap_or("");
+                if (process.is_some() || class.is_some())
+                    && matches!(action, "ignore" | "float" | "tile")
+                {
+                    ins.execute(params![idx as i64, process, class, action, now])?;
+                }
+            }
+        }
+    }
+    let ver = bump_config_version_tx(&tx)?;
+    tx.commit()?;
+    Ok(ver)
+}
+
+pub fn load_rules(conn: &Connection) -> Result<Vec<DbRule>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, priority, process_pattern, class_pattern, action, enabled
+         FROM window_rules ORDER BY priority ASC, id ASC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(DbRule {
+            id: r.get(0)?,
+            priority: r.get(1)?,
+            process_pattern: r.get(2)?,
+            class_pattern: r.get(3)?,
+            action: r.get(4)?,
+            enabled: r.get::<_, i64>(5)? != 0,
+        })
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+// -----------------------------------------------------------------------------
+// Crash Recovery & OS System Backup (replaces recovery.json & system-settings.json)
+// -----------------------------------------------------------------------------
+
+pub fn recovery_load_all(path: &Path) -> Result<Vec<(isize, String)>> {
+    let conn = open_or_create(path)?;
+    let mut stmt = conn.prepare("SELECT hwnd, raw_json FROM recovery_windows")?;
+    let rows = stmt.query_map([], |r| {
+        Ok((r.get::<_, i64>(0)? as isize, r.get::<_, String>(1)?))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+pub fn recovery_replace_all(
+    path: &Path,
+    entries: &[(isize, i32, i32, i32, i32, i32, bool, Option<&str>, String)],
+) -> Result<()> {
+    let mut conn = open_or_create(path)?;
+    let now = now_unix_ms();
+    let tx = conn.transaction()?;
+    tx.execute("DELETE FROM recovery_windows", [])?;
+    {
+        let mut ins = tx.prepare(
+            "INSERT INTO recovery_windows
+             (hwnd, rect_left, rect_top, rect_right, rect_bottom, show_cmd, was_maximized, desktop_id, raw_json, captured_at_ms)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        )?;
+        for (hwnd, l, t, r, b, show_cmd, max, desk, raw) in entries {
+            ins.execute(params![
+                *hwnd as i64,
+                l,
+                t,
+                r,
+                b,
+                show_cmd,
+                if *max { 1 } else { 0 },
+                desk,
+                raw,
+                now
+            ])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn system_backup_get(path: &Path, key: &str) -> Result<Option<String>> {
+    let conn = open_or_create(path)?;
+    let val = conn
+        .query_row(
+            "SELECT original_json FROM system_backup WHERE key = ?1",
+            params![key],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?;
+    Ok(val)
+}
+
+pub fn system_backup_set(path: &Path, key: &str, original_json: &str) -> Result<()> {
+    let conn = open_or_create(path)?;
+    conn.execute(
+        "INSERT OR REPLACE INTO system_backup(key, original_json, modified_at_ms) VALUES(?1, ?2, ?3)",
+        params![key, original_json, now_unix_ms()],
+    )?;
+    Ok(())
+}
+
+pub fn system_backup_delete(path: &Path, key: &str) -> Result<()> {
+    let conn = open_or_create(path)?;
+    conn.execute("DELETE FROM system_backup WHERE key = ?1", params![key])?;
+    Ok(())
+}
+
+// -----------------------------------------------------------------------------
+// Recorded Gestures (replaces %LOCALAPPDATA%\planor\gestures\*.jsonl)
+// -----------------------------------------------------------------------------
+
+pub fn save_gesture_recording(
+    path: &Path,
+    name: &str,
+    duration_ms: i64,
+    passive: bool,
+    source: &str,
+    meta_json: &str,
+    events: &[(i64, &str, String)],
+) -> Result<i64> {
+    let mut conn = open_or_create(path)?;
+    let session_id = current_session_id();
+    let tx = conn.transaction()?;
+    tx.execute(
+        "INSERT INTO gesture_recordings(session_id, name, created_at_ms, duration_ms, passive, source, meta_json)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            session_id,
+            name,
+            now_unix_ms(),
+            duration_ms,
+            if passive { 1 } else { 0 },
+            source,
+            meta_json
+        ],
+    )?;
+    let rec_id = tx.last_insert_rowid();
+    {
+        let mut ins = tx.prepare(
+            "INSERT INTO gesture_events(recording_id, seq, qpc_us, kind, payload_json)
+             VALUES(?1, ?2, ?3, ?4, ?5)",
+        )?;
+        for (seq, (qpc_us, kind, payload)) in events.iter().enumerate() {
+            ins.execute(params![rec_id, seq as i64, qpc_us, kind, payload])?;
+        }
+    }
+    tx.commit()?;
+    Ok(rec_id)
+}
+
+// -----------------------------------------------------------------------------
+// Export & Import (Standalone + Live Daemon)
+// -----------------------------------------------------------------------------
+
+/// Validate a candidate SQLite database file before importing.
+pub fn validate_import_db(src: &Path) -> std::result::Result<(), String> {
+    if !src.is_file() {
+        return Err(format!("import file does not exist: {}", src.display()));
+    }
+    let conn = Connection::open_with_flags(src, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| format!("cannot open SQLite database: {e}"))?;
+    let integrity: String = conn
+        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+        .map_err(|e| format!("integrity_check failed: {e}"))?;
+    if integrity != "ok" {
+        return Err(format!("database integrity_check failed: {integrity}"));
+    }
+    let version: Option<String> = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'schema_version'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("missing or invalid meta table: {e}"))?;
+    let v = version
+        .and_then(|s| s.parse::<i64>().ok())
+        .ok_or_else(|| "database is missing meta.schema_version".to_string())?;
+    if v > SCHEMA_VERSION {
+        return Err(format!(
+            "database schema_version {v} is newer than supported version {SCHEMA_VERSION}"
+        ));
+    }
+    let _: i64 = conn
+        .query_row("SELECT COUNT(*) FROM settings", [], |r| r.get(0))
+        .map_err(|e| format!("missing settings table: {e}"))?;
+    Ok(())
+}
+
+/// Safe online export of `src_conn` into a standalone defragmented `.db` file (`dest`).
+pub fn export_connection(src_conn: &Connection, dest: &Path) -> std::result::Result<(), String> {
+    if let Some(parent) = dest.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| format!("create export dir failed: {e}"))?;
+    }
+    let tmp = dest.with_extension("db.export.tmp");
+    let _ = fs::remove_file(&tmp);
+    let tmp_str = tmp.to_string_lossy().to_string();
+    src_conn
+        .execute("VACUUM INTO ?1", params![tmp_str])
+        .map_err(|e| format!("SQLite VACUUM INTO failed: {e}"))?;
+    if dest.exists() {
+        fs::remove_file(dest).map_err(|e| format!("cannot overwrite destination: {e}"))?;
+    }
+    fs::rename(&tmp, dest).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("cannot move exported db into place: {e}")
+    })?;
+    Ok(())
+}
+
+/// Standalone export when daemon is not running (or directly from a DB path).
+pub fn export_db_file(active_path: &Path, dest: &Path) -> std::result::Result<(), String> {
+    let conn = open_or_create(active_path).map_err(|e| e.to_string())?;
+    export_connection(&conn, dest)
+}
+
+/// Replace `active_path` with validated `src` while no open handles exist on `active_path`.
+fn replace_db_file_offline(active_path: &Path, src: &Path) -> std::result::Result<(), String> {
+    validate_import_db(src)?;
+    if let Some(parent) = active_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| format!("create db dir failed: {e}"))?;
+    }
+    let bak = active_path.with_extension("db.import.bak");
+    let _ = fs::remove_file(&bak);
+    let had_existing = active_path.exists();
+    if had_existing {
+        fs::rename(active_path, &bak).map_err(|e| format!("backup active db failed: {e}"))?;
+    }
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = PathBuf::from(format!("{}{suffix}", active_path.to_string_lossy()));
+        let _ = fs::remove_file(sidecar);
+    }
+    if let Err(e) = fs::copy(src, active_path) {
+        if had_existing {
+            let _ = fs::rename(&bak, active_path);
+        }
+        return Err(format!("copy imported db failed: {e}"));
+    }
+    match open_or_create(active_path) {
+        Ok(conn) => {
+            drop(conn);
+            let _ = fs::remove_file(&bak);
+            Ok(())
+        }
+        Err(e) => {
+            let _ = fs::remove_file(active_path);
+            if had_existing {
+                let _ = fs::rename(&bak, active_path);
+            }
+            Err(format!("reopening imported db failed: {e}"))
+        }
+    }
+}
+
+/// Standalone import when daemon is not running.
+pub fn import_db_file_offline(active_path: &Path, src: &Path) -> std::result::Result<(), String> {
+    replace_db_file_offline(active_path, src)
+}
+
+// -----------------------------------------------------------------------------
+// Live Daemon Global DB Writer Thread
+// -----------------------------------------------------------------------------
+
+static WRITER_ACTIVE: AtomicBool = AtomicBool::new(false);
+static SESSION_ID: AtomicI64 = AtomicI64::new(0);
+static EVENTS_EMITTED: AtomicU64 = AtomicU64::new(0);
+static EVENTS_WRITTEN: AtomicU64 = AtomicU64::new(0);
+static EVENTS_DROPPED: AtomicU64 = AtomicU64::new(0);
+
+static EVENT_QUEUE: OnceLock<ArrayQueue<DbEvent>> = OnceLock::new();
+static LIVE_DIAG: OnceLock<Mutex<DiagnosticsConfig>> = OnceLock::new();
+static LIVE_HANDLE: Mutex<Option<LiveDbHandle>> = Mutex::new(None);
+
+struct LiveDbHandle {
+    path: PathBuf,
+    ctrl_tx: Sender<ControlMsg>,
+    thread: Option<JoinHandle<()>>,
+}
+
+fn event_queue() -> &'static ArrayQueue<DbEvent> {
+    EVENT_QUEUE.get_or_init(|| ArrayQueue::new(EVENT_QUEUE_CAP))
+}
+
+fn live_diag_lock() -> &'static Mutex<DiagnosticsConfig> {
+    LIVE_DIAG.get_or_init(|| Mutex::new(DiagnosticsConfig::default()))
+}
+
+pub fn current_diag() -> DiagnosticsConfig {
+    live_diag_lock()
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
+pub fn current_session_id() -> Option<i64> {
+    let id = SESSION_ID.load(Ordering::Relaxed);
+    if id > 0 { Some(id) } else { None }
+}
+
+pub fn writer_is_active() -> bool {
+    WRITER_ACTIVE.load(Ordering::Relaxed)
+}
+
+/// Non-blocking enqueue of a telemetry/video event from any daemon/render/recorder thread.
+#[inline]
+pub fn emit(ev: DbEvent) {
+    if !WRITER_ACTIVE.load(Ordering::Relaxed) {
+        return;
+    }
+    EVENTS_EMITTED.fetch_add(1, Ordering::Relaxed);
+    if event_queue().push(ev).is_err() {
+        EVENTS_DROPPED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Start the background SQLite writer thread for the running daemon session.
+pub fn start_live_writer(path: PathBuf, diag: DiagnosticsConfig) -> Result<i64> {
+    let mut guard = LIVE_HANDLE.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_some() {
+        return Ok(SESSION_ID.load(Ordering::Relaxed));
+    }
+    if let Ok(mut d) = live_diag_lock().lock() {
+        *d = diag.clone();
+    }
+    let conn = open_or_create(&path)?;
+    let session_id = insert_session(&conn)?;
+    SESSION_ID.store(session_id, Ordering::Release);
+    EVENTS_EMITTED.store(0, Ordering::Relaxed);
+    EVENTS_WRITTEN.store(0, Ordering::Relaxed);
+    EVENTS_DROPPED.store(0, Ordering::Relaxed);
+
+    let (ctrl_tx, ctrl_rx) = bounded::<ControlMsg>(64);
+    let writer_path = path.clone();
+    WRITER_ACTIVE.store(true, Ordering::Release);
+    let thread = thread::Builder::new()
+        .name("db-writer".into())
+        .spawn(move || {
+            crate::perf::register_thread("db-writer");
+            writer_loop(writer_path, conn, session_id, diag, ctrl_rx);
+        })?;
+    *guard = Some(LiveDbHandle {
+        path,
+        ctrl_tx,
+        thread: Some(thread),
+    });
+    Ok(session_id)
+}
+
+/// Update the live diagnostics config (hot reload / tray toggle).
+pub fn update_live_diag(diag: DiagnosticsConfig) {
+    if let Ok(mut d) = live_diag_lock().lock() {
+        *d = diag.clone();
+    }
+    let tx = LIVE_HANDLE
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|h| h.ctrl_tx.clone()));
+    if let Some(tx) = tx {
+        let _ = tx.send(ControlMsg::UpdateDiag(diag));
+    }
+}
+
+/// Record a Win+W note or watchdog stall incident, pinning `[T - pre_window, T + post_window]`.
+pub fn record_incident(req: IncidentRequest) -> std::result::Result<i64, String> {
+    let tx = LIVE_HANDLE
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|h| h.ctrl_tx.clone()));
+    if let Some(tx) = tx {
+        let (reply_tx, reply_rx) = bounded(1);
+        tx.send(ControlMsg::RecordIncident {
+            req,
+            reply: reply_tx,
+        })
+        .map_err(|e| format!("db-writer channel closed: {e}"))?;
+        return reply_rx
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|e| format!("db-writer timeout recording incident: {e}"))?;
+    }
+    // Fallback if called outside daemon writer (e.g. unit test or standalone CLI).
+    let path = resolve_db_path().map_err(|e| e.to_string())?;
+    let mut conn = open_or_create(&path).map_err(|e| e.to_string())?;
+    let session_id = insert_session(&conn).map_err(|e| e.to_string())?;
+    let diag = current_diag();
+    let (id, _) = insert_incident_and_pin(&mut conn, session_id, &diag, &req)?;
+    Ok(id)
+}
+
+/// Export the live daemon's SQLite database online (`VACUUM INTO`), or fallback offline.
+pub fn export_live(dest: PathBuf) -> std::result::Result<(), String> {
+    let tx = LIVE_HANDLE
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|h| h.ctrl_tx.clone()));
+    if let Some(tx) = tx {
+        let (reply_tx, reply_rx) = bounded(1);
+        tx.send(ControlMsg::Export {
+            dest,
+            reply: reply_tx,
+        })
+        .map_err(|e| format!("db-writer channel closed: {e}"))?;
+        return reply_rx
+            .recv_timeout(Duration::from_secs(30))
+            .map_err(|e| format!("db export timed out: {e}"))?;
+    }
+    let path = resolve_db_path().map_err(|e| e.to_string())?;
+    export_db_file(&path, &dest)
+}
+
+/// Import and replace the active database safely (closes live connection, swaps, reopens).
+pub fn import_live(src: PathBuf) -> std::result::Result<(), String> {
+    let tx = LIVE_HANDLE
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|h| h.ctrl_tx.clone()));
+    if let Some(tx) = tx {
+        let (reply_tx, reply_rx) = bounded(1);
+        tx.send(ControlMsg::Import {
+            src,
+            reply: reply_tx,
+        })
+        .map_err(|e| format!("db-writer channel closed: {e}"))?;
+        return reply_rx
+            .recv_timeout(Duration::from_secs(30))
+            .map_err(|e| format!("db import timed out: {e}"))?;
+    }
+    let path = resolve_db_path().map_err(|e| e.to_string())?;
+    import_db_file_offline(&path, &src)
+}
+
+pub fn prune_live() -> std::result::Result<PruneStats, String> {
+    let tx = LIVE_HANDLE
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|h| h.ctrl_tx.clone()));
+    if let Some(tx) = tx {
+        let (reply_tx, reply_rx) = bounded(1);
+        tx.send(ControlMsg::Prune { reply: reply_tx })
+            .map_err(|e| format!("db-writer channel closed: {e}"))?;
+        return reply_rx
+            .recv_timeout(Duration::from_secs(15))
+            .map_err(|e| format!("db prune timed out: {e}"))?;
+    }
+    let path = resolve_db_path().map_err(|e| e.to_string())?;
+    let mut conn = open_or_create(&path).map_err(|e| e.to_string())?;
+    let diag = current_diag();
+    prune_unpinned(&mut conn, &path, crate::perf::qpc_us(), &diag, true)
+}
+
+pub fn flush_live() {
+    let tx = LIVE_HANDLE
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|h| h.ctrl_tx.clone()));
+    if let Some(tx) = tx {
+        let (reply_tx, reply_rx) = bounded(1);
+        if tx.send(ControlMsg::Flush { reply: reply_tx }).is_ok() {
+            let _ = reply_rx.recv_timeout(Duration::from_secs(5));
+        }
+    }
+}
+
+pub fn stop_live_writer(exit_reason: &str) {
+    let handle = LIVE_HANDLE.lock().ok().and_then(|mut g| g.take());
+    WRITER_ACTIVE.store(false, Ordering::Release);
+    if let Some(mut h) = handle {
+        let (reply_tx, reply_rx) = bounded(1);
+        let _ = h.ctrl_tx.send(ControlMsg::Shutdown {
+            exit_reason: exit_reason.to_string(),
+            reply: reply_tx,
+        });
+        let _ = reply_rx.recv_timeout(Duration::from_secs(5));
+        if let Some(jh) = h.thread.take() {
+            let _ = jh.join();
+        }
+    }
+    SESSION_ID.store(0, Ordering::Release);
+}
+
+fn insert_session(conn: &Connection) -> Result<i64> {
+    let exe = std::env::current_exe()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let cwd = std::env::current_dir()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let elevated = is_process_elevated(0).unwrap_or(false);
+    let os_build = os_build_string();
+    let cpu_cores = std::thread::available_parallelism()
+        .map(|n| n.get() as i64)
+        .ok();
+    let monitor_count =
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetSystemMetrics(80) as i64 };
+    let dark_mode = if crate::theme::system_is_dark() {
+        1i64
+    } else {
+        0i64
+    };
+    let reduced_motion = if crate::win32::os_animations_enabled() {
+        0i64
+    } else {
+        1i64
+    };
+    conn.execute(
+        "INSERT INTO sessions
+         (pid, instance, exe_path, working_dir, app_version, is_installed, is_elevated,
+          os_build, cpu_cores, monitor_count, dark_mode, reduced_motion,
+          qpc_frequency, started_at_ms, started_qpc_us)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+        params![
+            std::process::id() as i64,
+            crate::instance(),
+            exe,
+            cwd,
+            env!("CARGO_PKG_VERSION"),
+            if crate::install::running_is_installed() {
+                1
+            } else {
+                0
+            },
+            if elevated { 1 } else { 0 },
+            os_build,
+            cpu_cores,
+            monitor_count,
+            dark_mode,
+            reduced_motion,
+            crate::perf::qpc_frequency(),
+            now_unix_ms(),
+            crate::perf::qpc_us(),
+        ],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+fn finalize_session(conn: &Connection, session_id: i64, exit_reason: &str) {
+    let _ = conn.execute(
+        "UPDATE sessions
+         SET ended_at_ms = ?1, ended_qpc_us = ?2, exit_reason = ?3,
+             obs_emitted = ?4, obs_written = ?5, obs_dropped = ?6
+         WHERE id = ?7",
+        params![
+            now_unix_ms(),
+            crate::perf::qpc_us(),
+            exit_reason,
+            EVENTS_EMITTED.load(Ordering::Relaxed) as i64,
+            EVENTS_WRITTEN.load(Ordering::Relaxed) as i64,
+            EVENTS_DROPPED.load(Ordering::Relaxed) as i64,
+            session_id
+        ],
+    );
+    let _ = conn.execute(
+        "UPDATE incidents SET status = 'interrupted'
+         WHERE session_id = ?1 AND status = 'capturing_post'",
+        params![session_id],
+    );
+}
+
+struct ActiveWindow {
+    incident_id: i64,
+    start_qpc_us: i64,
+    end_qpc_us: i64,
+}
+
+fn writer_loop(
+    path: PathBuf,
+    mut conn: Connection,
+    mut session_id: i64,
+    mut diag: DiagnosticsConfig,
+    ctrl_rx: Receiver<ControlMsg>,
+) {
+    let mut active_windows: Vec<ActiveWindow> = Vec::new();
+    let mut keyframe_row_ids: std::collections::HashMap<(i64, i64), i64> =
+        std::collections::HashMap::new();
+    let mut last_prune = Instant::now();
+    let mut batch: Vec<DbEvent> = Vec::with_capacity(512);
+
+    loop {
+        match ctrl_rx.recv_timeout(Duration::from_millis(BATCH_INTERVAL_MS)) {
+            Ok(ControlMsg::UpdateDiag(new_diag)) => {
+                diag = new_diag;
+            }
+            Ok(ControlMsg::RecordIncident { req, reply }) => {
+                drain_batch(&mut batch);
+                if !batch.is_empty() {
+                    let _ = flush_batch(
+                        &mut conn,
+                        session_id,
+                        &active_windows,
+                        &mut keyframe_row_ids,
+                        &mut batch,
+                    );
+                }
+                let res = insert_incident_and_pin(&mut conn, session_id, &diag, &req);
+                match res {
+                    Ok((id, maybe_win)) => {
+                        if let Some(w) = maybe_win {
+                            active_windows.push(w);
+                        }
+                        let _ = reply.send(Ok(id));
+                    }
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
+                    }
+                }
+            }
+            Ok(ControlMsg::Export { dest, reply }) => {
+                drain_batch(&mut batch);
+                if !batch.is_empty() {
+                    let _ = flush_batch(
+                        &mut conn,
+                        session_id,
+                        &active_windows,
+                        &mut keyframe_row_ids,
+                        &mut batch,
+                    );
+                }
+                let res = export_connection(&conn, &dest);
+                let _ = reply.send(res);
+            }
+            Ok(ControlMsg::Import { src, reply }) => {
+                drain_batch(&mut batch);
+                batch.clear();
+                if let Err(e) = validate_import_db(&src) {
+                    let _ = reply.send(Err(e));
+                    continue;
+                }
+                finalize_session(&conn, session_id, "db_import");
+                let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+                drop(conn);
+                let swap_res = replace_db_file_offline(&path, &src);
+                match open_or_create(&path) {
+                    Ok(new_conn) => {
+                        conn = new_conn;
+                        keyframe_row_ids.clear();
+                        active_windows.clear();
+                        if let Ok(new_sid) = insert_session(&conn) {
+                            session_id = new_sid;
+                            SESSION_ID.store(session_id, Ordering::Release);
+                        }
+                        if let Ok(cfg) = load_config_toml(&conn) {
+                            diag = DiagnosticsConfig::from_toml(&cfg);
+                            if let Ok(mut d) = live_diag_lock().lock() {
+                                *d = diag.clone();
+                            }
+                        }
+                        let _ = reply.send(swap_res);
+                    }
+                    Err(e) => {
+                        let _ = reply.send(Err(format!("reopen after import failed: {e}")));
+                        return;
+                    }
+                }
+            }
+            Ok(ControlMsg::Prune { reply }) => {
+                drain_batch(&mut batch);
+                if !batch.is_empty() {
+                    let _ = flush_batch(
+                        &mut conn,
+                        session_id,
+                        &active_windows,
+                        &mut keyframe_row_ids,
+                        &mut batch,
+                    );
+                }
+                let res = prune_unpinned(&mut conn, &path, crate::perf::qpc_us(), &diag, true);
+                let _ = reply.send(res);
+            }
+            Ok(ControlMsg::Flush { reply }) => {
+                drain_batch(&mut batch);
+                if !batch.is_empty() {
+                    let _ = flush_batch(
+                        &mut conn,
+                        session_id,
+                        &active_windows,
+                        &mut keyframe_row_ids,
+                        &mut batch,
+                    );
+                }
+                let _ = reply.send(());
+            }
+            Ok(ControlMsg::Shutdown { exit_reason, reply }) => {
+                drain_batch(&mut batch);
+                if !batch.is_empty() {
+                    let _ = flush_batch(
+                        &mut conn,
+                        session_id,
+                        &active_windows,
+                        &mut keyframe_row_ids,
+                        &mut batch,
+                    );
+                }
+                finalize_session(&conn, session_id, &exit_reason);
+                let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+                let _ = reply.send(());
+                return;
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                finalize_session(&conn, session_id, "disconnected");
+                return;
+            }
+        }
+
+        drain_batch(&mut batch);
+        if !batch.is_empty() {
+            let _ = flush_batch(
+                &mut conn,
+                session_id,
+                &active_windows,
+                &mut keyframe_row_ids,
+                &mut batch,
+            );
+        }
+
+        // Complete any post-trigger capture windows whose end timestamp has passed.
+        let now_qpc = crate::perf::qpc_us();
+        if !active_windows.is_empty() {
+            let mut completed = Vec::new();
+            active_windows.retain(|w| {
+                if now_qpc >= w.end_qpc_us {
+                    completed.push(w.incident_id);
+                    false
+                } else {
+                    true
+                }
+            });
+            for id in completed {
+                let _ = conn.execute(
+                    "UPDATE incidents SET status = 'complete' WHERE id = ?1",
+                    params![id],
+                );
+                let _ = pin_referenced_keyframes(&conn);
+            }
+        }
+
+        // Periodic rolling retention prune.
+        if last_prune.elapsed() >= Duration::from_secs(PRUNE_INTERVAL_SECS) {
+            last_prune = Instant::now();
+            let _ = prune_unpinned(&mut conn, &path, now_qpc, &diag, false);
+            // Keep keyframe lookup map bounded.
+            if keyframe_row_ids.len() > 2048 {
+                keyframe_row_ids.clear();
+            }
+        }
+    }
+}
+
+fn drain_batch(batch: &mut Vec<DbEvent>) {
+    while batch.len() < 4096 {
+        match event_queue().pop() {
+            Some(ev) => batch.push(ev),
+            None => break,
+        }
+    }
+}
+
+fn is_pinned(qpc_us: i64, windows: &[ActiveWindow]) -> i64 {
+    if windows
+        .iter()
+        .any(|w| qpc_us >= w.start_qpc_us && qpc_us <= w.end_qpc_us)
+    {
+        1
+    } else {
+        0
+    }
+}
+
+fn flush_batch(
+    conn: &mut Connection,
+    session_id: i64,
+    windows: &[ActiveWindow],
+    keyframe_row_ids: &mut std::collections::HashMap<(i64, i64), i64>,
+    batch: &mut Vec<DbEvent>,
+) -> rusqlite::Result<()> {
+    let count = batch.len() as u64;
+    let tx = conn.transaction()?;
+    {
+        let mut st_trace = tx.prepare_cached(
+            "INSERT INTO traces(session_id, qpc_us, tid, level, category, message, pinned)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )?;
+        let mut st_span = tx.prepare_cached(
+            "INSERT INTO spans(session_id, qpc_us, dur_us, name, cat, tid, arg, render_frame_id, pinned)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        )?;
+        let mut st_mark = tx.prepare_cached(
+            "INSERT INTO marks(session_id, qpc_us, name, cat, tid, detail, pinned)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )?;
+        let mut st_counters = tx.prepare_cached(
+            "INSERT INTO counters(session_id, qpc_us, cpu_pct, ram_bytes, gdi_objs, user_objs, handles,
+               gpu_draw_us, gpu_engine_pct, vram_bytes, dwm_fps, refresh_hz, sample_json, pinned)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        )?;
+        let mut st_ft = tx.prepare_cached(
+            "INSERT INTO frame_telemetry(session_id, qpc_us, input_to_present_us, render_us, interval_us,
+               placement_us, thumbnail_us, retries, pinned)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        )?;
+        let mut st_rf = tx.prepare_cached(
+            "INSERT OR REPLACE INTO render_frames(session_id, frame_id, qpc_us, start_qpc_us, flushed_qpc_us,
+               scene_epoch, dwm_frame, dwm_refresh, dwm_compose_qpc_us, dwm_missed, dwm_dropped,
+               holes_age_us, retries, pinned)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        )?;
+        let mut st_placed = tx.prepare_cached(
+            "INSERT INTO render_placed(session_id, frame_id, hwnd, x, y, w, h)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )?;
+        let mut st_proxy = tx.prepare_cached(
+            "INSERT INTO render_proxies(session_id, frame_id, hwnd, x, y, w, h, sx, sy, kind)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        )?;
+        let mut st_hole = tx.prepare_cached(
+            "INSERT INTO render_holes(session_id, frame_id, x, y, w, h)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+        )?;
+        let mut st_border = tx.prepare_cached(
+            "INSERT INTO render_borders(session_id, frame_id, x, y, w, h, clip_x, clip_y, clip_w, clip_h,
+               color_rgb, solid_w_px, radius_px)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        )?;
+        let mut st_vmon = tx.prepare_cached(
+            "INSERT OR REPLACE INTO video_monitors(session_id, monitor_index, device_name, x, y, w, h,
+               rotation, refresh_hz, dpi, is_primary)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        )?;
+        let mut st_vframe = tx.prepare_cached(
+            "INSERT OR REPLACE INTO video_frames(session_id, monitor_index, seq, qpc_us, present_qpc_us,
+               accumulated_frames, width, height, stride, pixel_format, codec, is_keyframe, keyframe_id,
+               dirty_rects_json, raw_size, payload, pinned)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+        )?;
+
+        for ev in batch.drain(..) {
+            match ev {
+                DbEvent::Trace {
+                    qpc_us,
+                    tid,
+                    level,
+                    category,
+                    message,
+                } => {
+                    st_trace.execute(params![
+                        session_id,
+                        qpc_us,
+                        tid as i64,
+                        level,
+                        category,
+                        message,
+                        is_pinned(qpc_us, windows)
+                    ])?;
+                }
+                DbEvent::Span {
+                    qpc_us,
+                    dur_us,
+                    name,
+                    cat,
+                    tid,
+                    arg,
+                    render_frame_id,
+                } => {
+                    st_span.execute(params![
+                        session_id,
+                        qpc_us,
+                        dur_us as i64,
+                        name,
+                        cat,
+                        tid as i64,
+                        arg as i64,
+                        render_frame_id as i64,
+                        is_pinned(qpc_us, windows)
+                    ])?;
+                }
+                DbEvent::Mark {
+                    qpc_us,
+                    name,
+                    cat,
+                    tid,
+                    detail,
+                } => {
+                    st_mark.execute(params![
+                        session_id,
+                        qpc_us,
+                        name,
+                        cat,
+                        tid as i64,
+                        detail,
+                        is_pinned(qpc_us, windows)
+                    ])?;
+                }
+                DbEvent::Counters {
+                    qpc_us,
+                    cpu_pct,
+                    ram_bytes,
+                    gdi_objs,
+                    user_objs,
+                    handles,
+                    gpu_draw_us,
+                    gpu_engine_pct,
+                    vram_bytes,
+                    dwm_fps,
+                    refresh_hz,
+                    sample_json,
+                } => {
+                    st_counters.execute(params![
+                        session_id,
+                        qpc_us,
+                        cpu_pct,
+                        ram_bytes,
+                        gdi_objs,
+                        user_objs,
+                        handles,
+                        gpu_draw_us,
+                        gpu_engine_pct,
+                        vram_bytes,
+                        dwm_fps,
+                        refresh_hz,
+                        sample_json,
+                        is_pinned(qpc_us, windows)
+                    ])?;
+                }
+                DbEvent::FrameTelemetry {
+                    qpc_us,
+                    input_to_present_us,
+                    render_us,
+                    interval_us,
+                    placement_us,
+                    thumbnail_us,
+                    retries,
+                } => {
+                    st_ft.execute(params![
+                        session_id,
+                        qpc_us,
+                        input_to_present_us.map(|v| v as i64),
+                        render_us as i64,
+                        interval_us as i64,
+                        placement_us as i64,
+                        thumbnail_us as i64,
+                        retries as i64,
+                        is_pinned(qpc_us, windows)
+                    ])?;
+                }
+                DbEvent::RenderFrame(f) => {
+                    let fid = f.frame as i64;
+                    st_rf.execute(params![
+                        session_id,
+                        fid,
+                        f.t,
+                        f.start,
+                        f.flushed,
+                        f.scene_epoch as i64,
+                        f.dwm_frame as i64,
+                        f.dwm_refresh as i64,
+                        f.dwm_compose_qpc_us,
+                        f.dwm_missed as i64,
+                        f.dwm_dropped as i64,
+                        f.holes_age_us,
+                        f.retries as i64,
+                        is_pinned(f.t, windows)
+                    ])?;
+                    for (hwnd, x, y, w, h) in f.placed {
+                        st_placed.execute(params![session_id, fid, hwnd as i64, x, y, w, h])?;
+                    }
+                    for (hwnd, x, y, w, h, sx, sy, kind) in f.proxies {
+                        st_proxy.execute(params![
+                            session_id,
+                            fid,
+                            hwnd as i64,
+                            x,
+                            y,
+                            w,
+                            h,
+                            sx,
+                            sy,
+                            kind as i64
+                        ])?;
+                    }
+                    for (x, y, w, h) in f.holes {
+                        st_hole.execute(params![session_id, fid, x, y, w, h])?;
+                    }
+                    for (x, y, w, h, cx, cy, cw, ch, col, sw, rad) in f.borders {
+                        st_border.execute(params![
+                            session_id, fid, x, y, w, h, cx, cy, cw, ch, col as i64, sw as i64,
+                            rad as i64
+                        ])?;
+                    }
+                }
+                DbEvent::VideoMonitor(m) => {
+                    st_vmon.execute(params![
+                        session_id,
+                        m.monitor_index,
+                        m.device_name,
+                        m.x,
+                        m.y,
+                        m.w,
+                        m.h,
+                        m.rotation,
+                        m.refresh_hz,
+                        m.dpi,
+                        if m.is_primary { 1 } else { 0 }
+                    ])?;
+                }
+                DbEvent::VideoFrame(vf) => {
+                    let kf_id = vf
+                        .keyframe_seq
+                        .and_then(|seq| keyframe_row_ids.get(&(vf.monitor_index, seq)).copied());
+                    st_vframe.execute(params![
+                        session_id,
+                        vf.monitor_index,
+                        vf.seq,
+                        vf.qpc_us,
+                        vf.present_qpc_us,
+                        vf.accumulated_frames,
+                        vf.width as i64,
+                        vf.height as i64,
+                        vf.stride as i64,
+                        vf.pixel_format,
+                        vf.codec,
+                        if vf.is_keyframe { 1 } else { 0 },
+                        kf_id,
+                        vf.dirty_rects_json,
+                        vf.raw_size,
+                        vf.payload,
+                        is_pinned(vf.qpc_us, windows)
+                    ])?;
+                    if vf.is_keyframe {
+                        let row_id = tx.last_insert_rowid();
+                        keyframe_row_ids.insert((vf.monitor_index, vf.seq), row_id);
+                    }
+                }
+                DbEvent::WindowSeen(w) => {
+                    let mut st_win = tx.prepare_cached(
+                        "INSERT INTO windows_seen
+                         (session_id, hwnd, pid, process_name, exe_path, window_class, title, is_elevated,
+                          is_cloaked, dpi, style, ex_style, min_w, min_h, max_w, max_h, rule_action,
+                          first_seen_qpc, last_seen_qpc)
+                         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?18)
+                         ON CONFLICT(session_id, hwnd) DO UPDATE SET
+                           pid = excluded.pid,
+                           process_name = COALESCE(NULLIF(excluded.process_name, ''), windows_seen.process_name),
+                           exe_path = COALESCE(NULLIF(excluded.exe_path, ''), windows_seen.exe_path),
+                           window_class = COALESCE(NULLIF(excluded.window_class, ''), windows_seen.window_class),
+                           title = COALESCE(NULLIF(excluded.title, ''), windows_seen.title),
+                           is_elevated = COALESCE(excluded.is_elevated, windows_seen.is_elevated),
+                           is_cloaked = excluded.is_cloaked,
+                           dpi = COALESCE(excluded.dpi, windows_seen.dpi),
+                           style = COALESCE(excluded.style, windows_seen.style),
+                           ex_style = COALESCE(excluded.ex_style, windows_seen.ex_style),
+                           min_w = COALESCE(excluded.min_w, windows_seen.min_w),
+                           min_h = COALESCE(excluded.min_h, windows_seen.min_h),
+                           max_w = COALESCE(excluded.max_w, windows_seen.max_w),
+                           max_h = COALESCE(excluded.max_h, windows_seen.max_h),
+                           rule_action = COALESCE(excluded.rule_action, windows_seen.rule_action),
+                           last_seen_qpc = excluded.last_seen_qpc",
+                    )?;
+                    st_win.execute(params![
+                        session_id,
+                        w.hwnd as i64,
+                        w.pid as i64,
+                        w.process_name,
+                        w.exe_path,
+                        w.window_class,
+                        w.title,
+                        w.is_elevated.map(|b| if b { 1 } else { 0 }),
+                        if w.is_cloaked { 1 } else { 0 },
+                        w.dpi.map(|v| v as i64),
+                        w.style.map(|v| v as i64),
+                        w.ex_style.map(|v| v as i64),
+                        w.min_w,
+                        w.min_h,
+                        w.max_w,
+                        w.max_h,
+                        w.rule_action,
+                        w.qpc_us,
+                    ])?;
+                }
+                DbEvent::Screen(sc) => {
+                    let mut st_sc = tx.prepare_cached(
+                        "INSERT OR REPLACE INTO screens
+                         (session_id, monitor_index, qpc_us, device_name, x, y, w, h,
+                          work_x, work_y, work_w, work_h, dpi, scale_pct, refresh_hz,
+                          orientation, is_primary, taskbar_edge, taskbar_px, park_edge)
+                         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+                    )?;
+                    st_sc.execute(params![
+                        session_id,
+                        sc.monitor_index,
+                        sc.qpc_us,
+                        sc.device_name,
+                        sc.x,
+                        sc.y,
+                        sc.w,
+                        sc.h,
+                        sc.work_x,
+                        sc.work_y,
+                        sc.work_w,
+                        sc.work_h,
+                        sc.dpi as i64,
+                        sc.scale_pct as i64,
+                        sc.refresh_hz,
+                        sc.orientation,
+                        if sc.is_primary { 1 } else { 0 },
+                        sc.taskbar_edge,
+                        sc.taskbar_px,
+                        sc.park_edge,
+                    ])?;
+                }
+                DbEvent::Exception(ex) => {
+                    let mut st_ex = tx.prepare_cached(
+                        "INSERT INTO exceptions
+                         (session_id, qpc_us, created_at_ms, kind, thread_name, location, error_code,
+                          hwnd, exe_path, message, backtrace, pinned)
+                         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1)",
+                    )?;
+                    st_ex.execute(params![
+                        session_id,
+                        ex.qpc_us,
+                        ex.created_at_ms,
+                        ex.kind,
+                        ex.thread_name,
+                        ex.location,
+                        ex.error_code,
+                        ex.hwnd.map(|h| h as i64),
+                        ex.exe_path,
+                        ex.message,
+                        ex.backtrace,
+                    ])?;
+                }
+                DbEvent::Finding(f) => {
+                    let hwnd_i64 = f.window_hwnd.map(|h| h as i64);
+                    let coalesce_after = f.qpc_us.saturating_sub(5_000_000);
+                    let existing_id: Option<i64> = {
+                        let mut st_find = tx.prepare_cached(
+                            "SELECT id FROM verification_findings
+                             WHERE session_id = ?1 AND rule_code = ?2
+                               AND ((?3 IS NULL AND window_hwnd IS NULL) OR window_hwnd = ?3)
+                               AND status = 'open'
+                               AND last_qpc_us >= ?4
+                             ORDER BY id DESC LIMIT 1",
+                        )?;
+                        st_find
+                            .query_row(
+                                params![session_id, f.rule_code, hwnd_i64, coalesce_after],
+                                |r| r.get(0),
+                            )
+                            .optional()?
+                    };
+                    if let Some(fid) = existing_id {
+                        let mut st_up = tx.prepare_cached(
+                            "UPDATE verification_findings
+                             SET occurrences = occurrences + 1,
+                                 last_qpc_us = ?1,
+                                 detail = ?2,
+                                 actual_rect_json = COALESCE(?3, actual_rect_json),
+                                 incident_id = COALESCE(incident_id, ?4)
+                             WHERE id = ?5",
+                        )?;
+                        st_up.execute(params![
+                            f.qpc_us,
+                            f.detail,
+                            f.actual_rect_json,
+                            f.incident_id,
+                            fid
+                        ])?;
+                    } else {
+                        let mut st_ins = tx.prepare_cached(
+                            "INSERT INTO verification_findings
+                             (session_id, monitor_index, seq, present_qpc_us, kind, severity, layer,
+                              effort_level, rule_code, window_hwnd, process_name, expected_rect_json,
+                              actual_rect_json, detail, incident_id, occurrences, first_qpc_us,
+                              last_qpc_us, status)
+                             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 1, ?4, ?4, 'open')",
+                        )?;
+                        st_ins.execute(params![
+                            session_id,
+                            f.monitor_index,
+                            f.seq,
+                            f.qpc_us,
+                            f.rule_code,
+                            f.severity,
+                            f.layer,
+                            f.effort_level,
+                            f.rule_code,
+                            hwnd_i64,
+                            f.process_name,
+                            f.expected_rect_json,
+                            f.actual_rect_json,
+                            f.detail,
+                            f.incident_id,
+                        ])?;
+                    }
+                }
+            }
+        }
+    }
+    tx.commit()?;
+    EVENTS_WRITTEN.fetch_add(count, Ordering::Relaxed);
+    Ok(())
+}
+
+fn insert_incident_and_pin(
+    conn: &mut Connection,
+    session_id: i64,
+    diag: &DiagnosticsConfig,
+    req: &IncidentRequest,
+) -> std::result::Result<(i64, Option<ActiveWindow>), String> {
+    let pre_us = (diag.pre_window_sec as i64) * 1_000_000;
+    let post_us = if diag.eff_continuous() {
+        (diag.post_window_sec as i64) * 1_000_000
+    } else {
+        0
+    };
+    let start_us = req.trigger_qpc_us.saturating_sub(pre_us);
+    let end_us = req.trigger_qpc_us.saturating_add(post_us);
+    let status = if post_us > 0 {
+        "capturing_post"
+    } else {
+        "complete"
+    };
+    let now = now_unix_ms();
+
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    tx.execute(
+        "INSERT INTO incidents
+         (session_id, kind, slug, created_at_ms, trigger_qpc_us, window_start_qpc_us, window_end_qpc_us,
+          status, state_json, perf_json, screenshot_png, screenshot_w, screenshot_h,
+          thread_name, stall_ms, stall_span)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+        params![
+            session_id,
+            req.kind,
+            req.slug,
+            now,
+            req.trigger_qpc_us,
+            start_us,
+            end_us,
+            status,
+            req.state_json,
+            req.perf_json,
+            req.screenshot_png,
+            req.screenshot_w.map(|v| v as i64),
+            req.screenshot_h.map(|v| v as i64),
+            req.thread_name,
+            req.stall_ms,
+            req.stall_span
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    let incident_id = tx.last_insert_rowid();
+
+    if let Some(note_text) = &req.note_text {
+        tx.execute(
+            "INSERT INTO notes(session_id, incident_id, created_at_ms, trigger_qpc_us, slug, text)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                session_id,
+                incident_id,
+                now,
+                req.trigger_qpc_us,
+                req.slug,
+                note_text
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+
+    // Immediately pin all pre-window evidence in `[start_us, trigger_qpc_us]`.
+    for table in [
+        "traces",
+        "spans",
+        "marks",
+        "counters",
+        "frame_telemetry",
+        "render_frames",
+        "video_frames",
+    ] {
+        let sql = format!(
+            "UPDATE {table} SET pinned = 1
+             WHERE session_id = ?1 AND pinned = 0 AND qpc_us BETWEEN ?2 AND ?3"
+        );
+        tx.execute(&sql, params![session_id, start_us, end_us])
+            .map_err(|e| e.to_string())?;
+    }
+
+    // Pin any keyframes referenced by pinned delta frames so every pinned clip decodes cleanly.
+    tx.execute(
+        "UPDATE video_frames SET pinned = 1
+         WHERE pinned = 0 AND id IN (
+           SELECT DISTINCT keyframe_id FROM video_frames
+           WHERE pinned = 1 AND keyframe_id IS NOT NULL
+         )",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
+
+    tx.commit().map_err(|e| e.to_string())?;
+
+    let win = if post_us > 0 {
+        Some(ActiveWindow {
+            incident_id,
+            start_qpc_us: start_us,
+            end_qpc_us: end_us,
+        })
+    } else {
+        None
+    };
+    Ok((incident_id, win))
+}
+
+fn pin_referenced_keyframes(conn: &Connection) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE video_frames SET pinned = 1
+         WHERE pinned = 0 AND id IN (
+           SELECT DISTINCT keyframe_id FROM video_frames
+           WHERE pinned = 1 AND keyframe_id IS NOT NULL
+         )",
+        [],
+    )
+}
+
+fn prune_unpinned(
+    conn: &mut Connection,
+    path: &Path,
+    now_qpc_us: i64,
+    diag: &DiagnosticsConfig,
+    force_all_unpinned: bool,
+) -> std::result::Result<PruneStats, String> {
+    let mut stats = PruneStats::default();
+    let keep_us = if force_all_unpinned {
+        0
+    } else if diag.eff_continuous() {
+        // Keep a 5-second safety cushion above `pre_window_sec` so a Win+W trigger never misses
+        // the leading edge of its 1-minute pre-window.
+        ((diag.pre_window_sec + 5) as i64) * 1_000_000
+    } else {
+        // Outside continuous mode, keep unpinned rolling traces/frames for 5 minutes unless capped.
+        300_i64 * 1_000_000
+    };
+    let cutoff = now_qpc_us.saturating_sub(keep_us);
+
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    if force_all_unpinned {
+        stats.traces_deleted = tx
+            .execute("DELETE FROM traces WHERE pinned = 0", [])
+            .unwrap_or(0);
+        stats.spans_deleted = tx
+            .execute("DELETE FROM spans WHERE pinned = 0", [])
+            .unwrap_or(0);
+        stats.marks_deleted = tx
+            .execute("DELETE FROM marks WHERE pinned = 0", [])
+            .unwrap_or(0);
+        stats.counters_deleted = tx
+            .execute("DELETE FROM counters WHERE pinned = 0", [])
+            .unwrap_or(0);
+        stats.telemetry_deleted = tx
+            .execute("DELETE FROM frame_telemetry WHERE pinned = 0", [])
+            .unwrap_or(0);
+        stats.render_frames_deleted = tx
+            .execute("DELETE FROM render_frames WHERE pinned = 0", [])
+            .unwrap_or(0);
+        stats.video_frames_deleted = tx
+            .execute("DELETE FROM video_frames WHERE pinned = 0", [])
+            .unwrap_or(0);
+    } else {
+        stats.traces_deleted = tx
+            .execute(
+                "DELETE FROM traces WHERE pinned = 0 AND qpc_us < ?1",
+                params![cutoff],
+            )
+            .unwrap_or(0);
+        stats.spans_deleted = tx
+            .execute(
+                "DELETE FROM spans WHERE pinned = 0 AND qpc_us < ?1",
+                params![cutoff],
+            )
+            .unwrap_or(0);
+        stats.marks_deleted = tx
+            .execute(
+                "DELETE FROM marks WHERE pinned = 0 AND qpc_us < ?1",
+                params![cutoff],
+            )
+            .unwrap_or(0);
+        stats.counters_deleted = tx
+            .execute(
+                "DELETE FROM counters WHERE pinned = 0 AND qpc_us < ?1",
+                params![cutoff],
+            )
+            .unwrap_or(0);
+        stats.telemetry_deleted = tx
+            .execute(
+                "DELETE FROM frame_telemetry WHERE pinned = 0 AND qpc_us < ?1",
+                params![cutoff],
+            )
+            .unwrap_or(0);
+        stats.render_frames_deleted = tx
+            .execute(
+                "DELETE FROM render_frames WHERE pinned = 0 AND qpc_us < ?1",
+                params![cutoff],
+            )
+            .unwrap_or(0);
+        stats.video_frames_deleted = tx
+            .execute(
+                "DELETE FROM video_frames WHERE pinned = 0 AND qpc_us < ?1",
+                params![cutoff],
+            )
+            .unwrap_or(0);
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+
+    // Soft cap enforcement: if DB exceeds `max_db_mb`, trim oldest unpinned video frames first.
+    let cap_bytes = diag.max_db_mb.saturating_mul(1024 * 1024);
+    let size_bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    if size_bytes > cap_bytes {
+        let deleted = conn
+            .execute(
+                "DELETE FROM video_frames WHERE id IN (
+                   SELECT id FROM video_frames WHERE pinned = 0 ORDER BY qpc_us ASC LIMIT 128
+                 )",
+                [],
+            )
+            .unwrap_or(0);
+        stats.video_frames_deleted += deleted;
+    }
+
+    let total = stats.traces_deleted
+        + stats.spans_deleted
+        + stats.marks_deleted
+        + stats.counters_deleted
+        + stats.telemetry_deleted
+        + stats.render_frames_deleted
+        + stats.video_frames_deleted;
+    if total > 0 || force_all_unpinned {
+        let _ = conn.execute_batch("PRAGMA incremental_vacuum(256);");
+    }
+    Ok(stats)
+}
+
+// -----------------------------------------------------------------------------
+// Portable CLI & LLM Inspection Queries (`planor db ...`)
+// -----------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DbSummary {
+    pub path: String,
+    pub size_bytes: u64,
+    pub schema_version: i64,
+    pub sessions: i64,
+    pub notes: i64,
+    pub incidents: i64,
+    pub traces: i64,
+    pub spans: i64,
+    pub marks: i64,
+    pub counters: i64,
+    pub render_frames: i64,
+    pub video_frames: i64,
+    pub video_bytes: i64,
+    pub pinned_video_frames: i64,
+    pub gesture_recordings: i64,
+    pub recent_notes: Vec<serde_json::Value>,
+    pub recent_marks: Vec<serde_json::Value>,
+    pub top_slow_spans: Vec<serde_json::Value>,
+}
+
+pub fn build_summary(path: &Path) -> Result<DbSummary> {
+    let conn = open_or_create(path)?;
+    let size_bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let count = |table: &str| -> i64 {
+        conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap_or(0)
+    };
+    let schema_version: i64 = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'schema_version'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(SCHEMA_VERSION);
+    let video_bytes: i64 = conn
+        .query_row(
+            "SELECT COALESCE(SUM(LENGTH(payload)), 0) FROM video_frames",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let pinned_video_frames: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM video_frames WHERE pinned = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+
+    let mut recent_notes = Vec::new();
+    if let Ok(mut st) = conn.prepare(
+        "SELECT id, kind, slug, COALESCE(note_text, ''), status, trace_count, mark_count, render_frame_count, video_frame_count
+         FROM v_incident_summary ORDER BY created_at_ms DESC LIMIT 8",
+    )
+        && let Ok(rows) = st.query_map([], |r| {
+            Ok(serde_json::json!({
+                "id": r.get::<_, i64>(0)?,
+                "kind": r.get::<_, String>(1)?,
+                "slug": r.get::<_, String>(2)?,
+                "note": r.get::<_, String>(3)?,
+                "status": r.get::<_, String>(4)?,
+                "traces": r.get::<_, i64>(5)?,
+                "marks": r.get::<_, i64>(6)?,
+                "render_frames": r.get::<_, i64>(7)?,
+                "video_frames": r.get::<_, i64>(8)?,
+            }))
+        }) {
+            for row in rows.flatten() {
+                recent_notes.push(row);
+            }
+        }
+
+    let mut recent_marks = Vec::new();
+    if let Ok(mut st) = conn.prepare(
+        "SELECT qpc_us, name, cat, detail FROM marks
+         WHERE name IN ('STALL', 'SLOW', 'INVARIANT', 'JANK', 'NOTE')
+         ORDER BY id DESC LIMIT 10",
+    ) && let Ok(rows) = st.query_map([], |r| {
+        Ok(serde_json::json!({
+            "qpc_us": r.get::<_, i64>(0)?,
+            "name": r.get::<_, String>(1)?,
+            "cat": r.get::<_, String>(2)?,
+            "detail": r.get::<_, String>(3)?,
+        }))
+    }) {
+        for row in rows.flatten() {
+            recent_marks.push(row);
+        }
+    }
+
+    let mut top_slow_spans = Vec::new();
+    if let Ok(mut st) = conn.prepare(
+        "SELECT name, COUNT(*) AS n, CAST(AVG(dur_us) AS INTEGER) AS avg_us, MAX(dur_us) AS max_us
+         FROM spans GROUP BY name ORDER BY max_us DESC LIMIT 8",
+    ) && let Ok(rows) = st.query_map([], |r| {
+        Ok(serde_json::json!({
+            "name": r.get::<_, String>(0)?,
+            "count": r.get::<_, i64>(1)?,
+            "avg_us": r.get::<_, i64>(2)?,
+            "max_us": r.get::<_, i64>(3)?,
+        }))
+    }) {
+        for row in rows.flatten() {
+            top_slow_spans.push(row);
+        }
+    }
+
+    Ok(DbSummary {
+        path: path.to_string_lossy().to_string(),
+        size_bytes,
+        schema_version,
+        sessions: count("sessions"),
+        notes: count("notes"),
+        incidents: count("incidents"),
+        traces: count("traces"),
+        spans: count("spans"),
+        marks: count("marks"),
+        counters: count("counters"),
+        render_frames: count("render_frames"),
+        video_frames: count("video_frames"),
+        video_bytes,
+        pinned_video_frames,
+        gesture_recordings: count("gesture_recordings"),
+        recent_notes,
+        recent_marks,
+        top_slow_spans,
+    })
+}
+
+pub fn format_summary_text(s: &DbSummary) -> String {
+    let mb = s.size_bytes as f64 / (1024.0 * 1024.0);
+    let vmb = s.video_bytes as f64 / (1024.0 * 1024.0);
+    let mut out = format!(
+        "DB: {} ({:.2} MB, schema v{})\n\
+         Counts: sessions={} notes={} incidents={} traces={} spans={} marks={} render_frames={} video_frames={} ({:.2} MB, {} pinned) gestures={}\n",
+        s.path,
+        mb,
+        s.schema_version,
+        s.sessions,
+        s.notes,
+        s.incidents,
+        s.traces,
+        s.spans,
+        s.marks,
+        s.render_frames,
+        s.video_frames,
+        vmb,
+        s.pinned_video_frames,
+        s.gesture_recordings
+    );
+    if !s.recent_notes.is_empty() {
+        out.push_str("Recent incidents/notes:\n");
+        for n in &s.recent_notes {
+            out.push_str(&format!(
+                "  #{} [{}] {} ({}) traces={} marks={} rf={} vf={} {}\n",
+                n["id"],
+                n["kind"].as_str().unwrap_or(""),
+                n["slug"].as_str().unwrap_or(""),
+                n["status"].as_str().unwrap_or(""),
+                n["traces"],
+                n["marks"],
+                n["render_frames"],
+                n["video_frames"],
+                n["note"].as_str().unwrap_or(""),
+            ));
+        }
+    }
+    if !s.recent_marks.is_empty() {
+        out.push_str("Recent marks:\n");
+        for m in &s.recent_marks {
+            out.push_str(&format!(
+                "  {} [{}] {}\n",
+                m["name"].as_str().unwrap_or(""),
+                m["cat"].as_str().unwrap_or(""),
+                m["detail"].as_str().unwrap_or("")
+            ));
+        }
+    }
+    if !s.top_slow_spans.is_empty() {
+        out.push_str("Top spans (by max_us):\n");
+        for sp in &s.top_slow_spans {
+            out.push_str(&format!(
+                "  {} n={} avg={}us max={}us\n",
+                sp["name"].as_str().unwrap_or(""),
+                sp["count"],
+                sp["avg_us"],
+                sp["max_us"]
+            ));
+        }
+    }
+    out
+}
+
+/// List incidents/notes from `v_incident_summary`.
+pub fn list_incidents(path: &Path, limit: usize) -> Result<Vec<serde_json::Value>> {
+    let conn = open_or_create(path)?;
+    let mut st = conn.prepare(
+        "SELECT id, session_id, kind, slug, COALESCE(note_text, ''), created_at_ms, status,
+                trigger_qpc_us, window_start_qpc_us, window_end_qpc_us, has_screenshot,
+                trace_count, mark_count, render_frame_count, video_frame_count
+         FROM v_incident_summary
+         ORDER BY created_at_ms DESC LIMIT ?1",
+    )?;
+    let rows = st.query_map(params![limit as i64], |r| {
+        Ok(serde_json::json!({
+            "id": r.get::<_, i64>(0)?,
+            "session_id": r.get::<_, i64>(1)?,
+            "kind": r.get::<_, String>(2)?,
+            "slug": r.get::<_, String>(3)?,
+            "note_text": r.get::<_, String>(4)?,
+            "created_at_ms": r.get::<_, i64>(5)?,
+            "status": r.get::<_, String>(6)?,
+            "trigger_qpc_us": r.get::<_, i64>(7)?,
+            "window_start_qpc_us": r.get::<_, i64>(8)?,
+            "window_end_qpc_us": r.get::<_, i64>(9)?,
+            "has_screenshot": r.get::<_, i64>(10)? != 0,
+            "trace_count": r.get::<_, i64>(11)?,
+            "mark_count": r.get::<_, i64>(12)?,
+            "render_frame_count": r.get::<_, i64>(13)?,
+            "video_frame_count": r.get::<_, i64>(14)?,
+        }))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+/// Extract an incident's note, screenshot PNG, state/perf JSON, traces, marks, and decoded video frames.
+pub fn dump_incident(
+    path: &Path,
+    incident_id: i64,
+    out_dir: &Path,
+    decode_frames: bool,
+) -> Result<String> {
+    let conn = open_or_create(path)?;
+    let row = conn
+        .query_row(
+            "SELECT i.session_id, i.kind, i.slug, COALESCE(n.text, ''), i.created_at_ms, i.status,
+                    i.trigger_qpc_us, i.window_start_qpc_us, i.window_end_qpc_us,
+                    i.state_json, i.perf_json, i.screenshot_png
+             FROM incidents i
+             LEFT JOIN notes n ON n.incident_id = i.id
+             WHERE i.id = ?1",
+            params![incident_id],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, i64>(7)?,
+                    r.get::<_, i64>(8)?,
+                    r.get::<_, Option<String>>(9)?,
+                    r.get::<_, Option<String>>(10)?,
+                    r.get::<_, Option<Vec<u8>>>(11)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or_else(|| format!("incident #{incident_id} not found"))?;
+    let (
+        sid,
+        kind,
+        slug,
+        note_text,
+        created_ms,
+        status,
+        trig,
+        w_start,
+        w_end,
+        state_j,
+        perf_j,
+        shot,
+    ) = row;
+    fs::create_dir_all(out_dir)?;
+    fs::write(
+        out_dir.join("incident.txt"),
+        format!(
+            "id={incident_id}\nsession_id={sid}\nkind={kind}\nslug={slug}\nstatus={status}\ncreated_at_ms={created_ms}\ntrigger_qpc_us={trig}\nwindow=[{w_start}, {w_end}]\nnote={note_text}\n"
+        ),
+    )?;
+    if let Some(s) = state_j {
+        fs::write(out_dir.join("state.json"), s)?;
+    }
+    if let Some(p) = perf_j {
+        fs::write(out_dir.join("perf.json"), p)?;
+    }
+    if let Some(png) = shot {
+        fs::write(out_dir.join("screenshot.png"), png)?;
+    }
+
+    // Export traces in window.
+    let mut trace_lines = String::new();
+    let mut st = conn.prepare(
+        "SELECT qpc_us, tid, level, category, message FROM traces
+         WHERE session_id = ?1 AND qpc_us BETWEEN ?2 AND ?3 ORDER BY qpc_us ASC, id ASC",
+    )?;
+    let mut t_count = 0usize;
+    for r in st
+        .query_map(params![sid, w_start, w_end], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })?
+        .flatten()
+    {
+        let rel_ms = (r.0 - trig) as f64 / 1000.0;
+        trace_lines.push_str(&format!(
+            "{:+.1}ms [t={} tid={} {}/{}] {}\n",
+            rel_ms, r.0, r.1, r.2, r.3, r.4
+        ));
+        t_count += 1;
+    }
+    fs::write(out_dir.join("traces.log"), trace_lines)?;
+
+    // Export marks in window.
+    let mut mark_lines = String::new();
+    let mut st = conn.prepare(
+        "SELECT qpc_us, name, cat, tid, detail FROM marks
+         WHERE session_id = ?1 AND qpc_us BETWEEN ?2 AND ?3 ORDER BY qpc_us ASC, id ASC",
+    )?;
+    let mut m_count = 0usize;
+    for r in st
+        .query_map(params![sid, w_start, w_end], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })?
+        .flatten()
+    {
+        let rel_ms = (r.0 - trig) as f64 / 1000.0;
+        mark_lines.push_str(&format!(
+            "{:+.1}ms {} [{}] tid={} {}\n",
+            rel_ms, r.1, r.2, r.3, r.4
+        ));
+        m_count += 1;
+    }
+    fs::write(out_dir.join("marks.log"), mark_lines)?;
+
+    // Export video frame index (+ optional decoded PNGs).
+    let mut v_count = 0usize;
+    let mut vf_csv =
+        String::from("id,monitor,seq,rel_ms,qpc_us,present_qpc_us,w,h,codec,is_keyframe,bytes\n");
+    let mut st = conn.prepare(
+        "SELECT id, monitor_index, seq, qpc_us, present_qpc_us, width, height, codec, is_keyframe, keyframe_id, raw_size, payload
+         FROM video_frames
+         WHERE session_id = ?1 AND qpc_us BETWEEN ?2 AND ?3
+         ORDER BY monitor_index ASC, seq ASC",
+    )?;
+    let frames_dir = out_dir.join("frames");
+    if decode_frames {
+        fs::create_dir_all(&frames_dir)?;
+    }
+    let mut decoded_keyframes: std::collections::HashMap<i64, Vec<u8>> =
+        std::collections::HashMap::new();
+    for r in st
+        .query_map(params![sid, w_start, w_end], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, u32>(5)?,
+                r.get::<_, u32>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, i64>(8)? != 0,
+                r.get::<_, Option<i64>>(9)?,
+                r.get::<_, usize>(10)?,
+                r.get::<_, Vec<u8>>(11)?,
+            ))
+        })?
+        .flatten()
+    {
+        let (id, mon, seq, qpc, pres, w, h, codec, is_kf, kf_id, raw_sz, payload) = r;
+        let rel_ms = (qpc - trig) as f64 / 1000.0;
+        vf_csv.push_str(&format!(
+            "{id},{mon},{seq},{rel_ms:+.1},{qpc},{pres},{w},{h},{codec},{},{}\n",
+            if is_kf { 1 } else { 0 },
+            payload.len()
+        ));
+        v_count += 1;
+        if decode_frames {
+            let out_png = frames_dir.join(format!("m{mon}_seq{seq:06}_{rel_ms:+.0}ms.png"));
+            if codec == "png" {
+                let _ = fs::write(&out_png, &payload);
+            } else if let Some(bgra) = decode_video_frame(
+                &conn,
+                id,
+                &codec,
+                kf_id,
+                raw_sz,
+                &payload,
+                &mut decoded_keyframes,
+            ) {
+                let mut rgba = bgra;
+                for px in rgba.as_chunks_mut::<4>().0 {
+                    px.swap(0, 2);
+                    px[3] = 255;
+                }
+                let _ = write_png_rgba(&out_png, w, h, &rgba);
+            }
+        }
+    }
+    fs::write(out_dir.join("video_frames.csv"), vf_csv)?;
+
+    Ok(format!(
+        "Dumped incident #{incident_id} ({slug}) to {} (traces={t_count}, marks={m_count}, video_frames={v_count})",
+        out_dir.display()
+    ))
+}
+
+fn decode_video_frame(
+    conn: &Connection,
+    id: i64,
+    codec: &str,
+    kf_id: Option<i64>,
+    raw_size: usize,
+    payload: &[u8],
+    kf_cache: &mut std::collections::HashMap<i64, Vec<u8>>,
+) -> Option<Vec<u8>> {
+    match codec {
+        "raw_bgra" => {
+            let v = payload.to_vec();
+            kf_cache.insert(id, v.clone());
+            Some(v)
+        }
+        "lz4_bgra" => {
+            let v = lz4_flex::block::decompress(payload, raw_size).ok()?;
+            kf_cache.insert(id, v.clone());
+            Some(v)
+        }
+        "lz4_delta" => {
+            let delta = lz4_flex::block::decompress(payload, raw_size).ok()?;
+            let kid = kf_id?;
+            let base = if let Some(b) = kf_cache.get(&kid) {
+                b.clone()
+            } else {
+                let (k_codec, k_raw, k_payload): (String, usize, Vec<u8>) = conn
+                    .query_row(
+                        "SELECT codec, raw_size, payload FROM video_frames WHERE id = ?1",
+                        params![kid],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .ok()?;
+                decode_video_frame(conn, kid, &k_codec, None, k_raw, &k_payload, kf_cache)?
+            };
+            if base.len() != delta.len() {
+                return None;
+            }
+            let out: Vec<u8> = base.iter().zip(&delta).map(|(a, b)| a ^ b).collect();
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+fn write_png_rgba(path: &Path, w: u32, h: u32, rgba: &[u8]) -> std::io::Result<()> {
+    let file = fs::File::create(path)?;
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    let mut writer = enc.write_header().map_err(std::io::Error::other)?;
+    writer
+        .write_image_data(rgba)
+        .map_err(std::io::Error::other)?;
+    Ok(())
+}
+
+/// Run a read-only SQL query against `planor.db` and return compact JSON rows (capped at `max_rows`).
+pub fn query_readonly_json(path: &Path, sql: &str, max_rows: usize) -> Result<String> {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.execute_batch("PRAGMA query_only = ON; PRAGMA busy_timeout = 5000;")?;
+    let mut stmt = conn.prepare(sql)?;
+    let col_names: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
+    let mut rows = stmt.query([])?;
+    let mut out = Vec::new();
+    let mut truncated = false;
+    while let Some(row) = rows.next()? {
+        if out.len() >= max_rows {
+            truncated = true;
+            break;
+        }
+        let mut obj = serde_json::Map::new();
+        for (i, name) in col_names.iter().enumerate() {
+            let val = match row.get_ref(i)? {
+                rusqlite::types::ValueRef::Null => serde_json::Value::Null,
+                rusqlite::types::ValueRef::Integer(n) => serde_json::Value::from(n),
+                rusqlite::types::ValueRef::Real(f) => serde_json::Value::from(f),
+                rusqlite::types::ValueRef::Text(b) => {
+                    serde_json::Value::String(String::from_utf8_lossy(b).into_owned())
+                }
+                rusqlite::types::ValueRef::Blob(b) => {
+                    serde_json::Value::String(format!("<blob {} bytes>", b.len()))
+                }
+            };
+            obj.insert(name.clone(), val);
+        }
+        out.push(serde_json::Value::Object(obj));
+    }
+    let payload = serde_json::json!({
+        "rows": out,
+        "count": out.len(),
+        "truncated": truncated,
+    });
+    Ok(serde_json::to_string_pretty(&payload)?)
+}
+
+/// Build an `obs.jsonl`-formatted snapshot from the active session's recent SQLite traces/marks/spans
+/// so existing tools/commands expecting `obs.jsonl` keep working cleanly.
+pub fn export_recent_obs_jsonl(path: &Path, seconds: u64) -> String {
+    let Ok(conn) = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
+        return String::new();
+    };
+    let Some(sid) = current_session_id().or_else(|| {
+        conn.query_row("SELECT MAX(id) FROM sessions", [], |r| {
+            r.get::<_, Option<i64>>(0)
+        })
+        .ok()
+        .flatten()
+    }) else {
+        return String::new();
+    };
+    let now = crate::perf::qpc_us();
+    let cutoff = now.saturating_sub((seconds as i64) * 1_000_000);
+    let mut out = String::new();
+    out.push_str(&format!(
+        "{{\"k\":\"obs.start\",\"t\":{now},\"qpc_frequency\":{},\"pid\":{},\"source\":\"sqlite\"}}\n",
+        crate::perf::qpc_frequency(),
+        std::process::id()
+    ));
+    if let Ok(mut st) = conn.prepare(
+        "SELECT qpc_us, tid, message FROM traces WHERE session_id = ?1 AND qpc_us >= ?2 ORDER BY qpc_us ASC",
+    ) && let Ok(rows) = st.query_map(params![sid, cutoff], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))
+    }) {
+        for (t, tid, line) in rows.flatten() {
+            if let Ok(s) = serde_json::to_string(&serde_json::json!({"k":"trace","t":t,"tid":tid,"line":line})) {
+                out.push_str(&s);
+                out.push('\n');
+            }
+        }
+    }
+    if let Ok(mut st) = conn.prepare(
+        "SELECT qpc_us, name, cat, tid, detail FROM marks WHERE session_id = ?1 AND qpc_us >= ?2 ORDER BY qpc_us ASC",
+    ) && let Ok(rows) = st.query_map(params![sid, cutoff], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, i64>(3)?,
+            r.get::<_, String>(4)?,
+        ))
+    }) {
+        for (t, name, cat, tid, detail) in rows.flatten() {
+            if let Ok(s) = serde_json::to_string(&serde_json::json!({"k":"mark","t":t,"name":name,"cat":cat,"tid":tid,"detail":detail})) {
+                out.push_str(&s);
+                out.push('\n');
+            }
+        }
+    }
+    out.push_str(&format!(
+        "{{\"k\":\"obs.end\",\"t\":{}}}\n",
+        crate::perf::qpc_us()
+    ));
+    out
+}
+
+/// Catalog of built-in agent diagnostic queries (`planor db q <preset>`).
+pub const PREMADE_QUERIES: &[(&str, &str)] = &[
+    ("list", "List all built-in diagnostic query presets"),
+    (
+        "health",
+        "One-shot health digest: latest session, screens, crashes, stalls, worst spans, counter peaks",
+    ),
+    (
+        "screens",
+        "Display topology: resolution, work area, DPI/scale%, refresh Hz, orientation, primary, taskbar, park edge",
+    ),
+    (
+        "apps",
+        "Observed windows: hwnd, pid, process, full exe_path, is_elevated (admin), DPI, min/max bounds, rule",
+    ),
+    (
+        "elevated",
+        "Elevated/Administrator windows only (instant UIPI triage)",
+    ),
+    (
+        "crashes",
+        "Panics, Win32/D3D/DXGI errors, and UIPI denials from `exceptions`",
+    ),
+    (
+        "stalls",
+        "Watchdog STALL, SLOW, JANK, and INVARIANT marks plus stall incidents",
+    ),
+    (
+        "spans",
+        "Min / avg / max timings per profiler span (`v_span_stats`)",
+    ),
+    (
+        "counters",
+        "Min / avg / max CPU %, RAM, GDI/USER/handles, VRAM, and DWM compose FPS (`v_counter_stats`)",
+    ),
+    (
+        "notes",
+        "Win+W notes and incidents with 2-minute evidence counts (`v_incident_summary`)",
+    ),
+    (
+        "incident",
+        "Relative-ms trace & mark timeline around `--incident <id>`",
+    ),
+    (
+        "latency",
+        "Worst render-flush to screen-present latencies (`v_frame_latency`)",
+    ),
+    (
+        "settings",
+        "Non-default settings (value vs default/min/max) and active window rules",
+    ),
+    (
+        "timeline",
+        "Unified chronological timeline of exceptions, marks, and notes",
+    ),
+    (
+        "flags",
+        "Auto-flagger rule violations (border clipping, bad placement, overlaps, rule mismatches)",
+    ),
+    (
+        "sessions",
+        "Recent daemon sessions (pid, version, installed, elevated, OS build, monitors, exit reason, dropped)",
+    ),
+];
+
+/// Execute a premade read-only agent diagnostic query against `path` and return structured JSON.
+pub fn run_premade_query(
+    path: &Path,
+    preset: &str,
+    incident_id: Option<i64>,
+    limit: usize,
+) -> Result<String> {
+    let lim = limit.clamp(1, 500);
+    if preset == "list" {
+        let items: Vec<_> = PREMADE_QUERIES
+            .iter()
+            .map(|(name, desc)| serde_json::json!({ "preset": name, "description": desc }))
+            .collect();
+        return Ok(serde_json::to_string_pretty(&items)?);
+    }
+    if preset == "health" {
+        return run_doctor(path);
+    }
+    if preset == "settings" {
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let non_default = query_conn_rows(
+            &conn,
+            "SELECT section, key, value, default_value, min_value, max_value FROM settings WHERE value != default_value ORDER BY section, key",
+            lim,
+        )?;
+        let rules = query_conn_rows(
+            &conn,
+            "SELECT id, priority, process_pattern, class_pattern, action, enabled FROM window_rules ORDER BY priority, id",
+            lim,
+        )?;
+        return Ok(serde_json::to_string_pretty(&serde_json::json!({
+            "non_default_settings": non_default,
+            "window_rules": rules,
+        }))?);
+    }
+    if preset == "incident" {
+        let id = incident_id.ok_or("preset 'incident' requires --incident <id>")?;
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let header = query_conn_rows(
+            &conn,
+            &format!("SELECT * FROM v_incident_summary WHERE id = {id}"),
+            1,
+        )?;
+        let traces = query_conn_rows(
+            &conn,
+            &format!(
+                "SELECT ROUND((t.qpc_us - i.trigger_qpc_us)/1000.0, 1) AS rel_ms, t.tid, t.level, t.category, t.message
+                 FROM traces t
+                 JOIN incidents i ON i.id = {id} AND t.session_id = i.session_id
+                  AND t.qpc_us BETWEEN i.window_start_qpc_us AND i.window_end_qpc_us
+                 ORDER BY t.qpc_us ASC LIMIT {lim}"
+            ),
+            lim,
+        )?;
+        let marks = query_conn_rows(
+            &conn,
+            &format!(
+                "SELECT ROUND((m.qpc_us - i.trigger_qpc_us)/1000.0, 1) AS rel_ms, m.name, m.cat, m.detail
+                 FROM marks m
+                 JOIN incidents i ON i.id = {id} AND m.session_id = i.session_id
+                  AND m.qpc_us BETWEEN i.window_start_qpc_us AND i.window_end_qpc_us
+                 ORDER BY m.qpc_us ASC LIMIT {lim}"
+            ),
+            lim,
+        )?;
+        return Ok(serde_json::to_string_pretty(&serde_json::json!({
+            "incident": header.into_iter().next(),
+            "marks": marks,
+            "traces": traces,
+        }))?);
+    }
+
+    let sql = match preset {
+        "screens" => format!(
+            "SELECT session_id, monitor_index, device_name, x, y, w, h, work_x, work_y, work_w, work_h,
+                    dpi, scale_pct, refresh_hz, orientation, is_primary, taskbar_edge, taskbar_px, park_edge
+             FROM screens
+             WHERE session_id = (SELECT MAX(session_id) FROM screens)
+             ORDER BY monitor_index ASC LIMIT {lim}"
+        ),
+        "apps" => format!(
+            "SELECT hwnd, pid, process_name, exe_path, is_elevated, dpi, style, ex_style, min_w, min_h, max_w, max_h, rule_action
+             FROM windows_seen
+             ORDER BY last_seen_qpc DESC LIMIT {lim}"
+        ),
+        "elevated" => format!(
+            "SELECT hwnd, pid, process_name, exe_path, dpi, min_w, min_h, rule_action
+             FROM windows_seen WHERE is_elevated = 1
+             ORDER BY last_seen_qpc DESC LIMIT {lim}"
+        ),
+        "crashes" => format!(
+            "SELECT id, session_id, created_at_ms, kind, thread_name, location, error_code, hwnd, exe_path, message,
+                    SUBSTR(backtrace, 1, 600) AS backtrace_head
+             FROM exceptions ORDER BY id DESC LIMIT {lim}"
+        ),
+        "stalls" => format!(
+            "SELECT id, session_id, qpc_us, name, cat, tid, detail
+             FROM marks WHERE name IN ('STALL', 'SLOW', 'JANK', 'INVARIANT')
+             ORDER BY id DESC LIMIT {lim}"
+        ),
+        "spans" => format!(
+            "SELECT session_id, name, cat, sample_count, min_us, avg_us, max_us
+             FROM v_span_stats
+             WHERE session_id = (SELECT MAX(id) FROM sessions)
+             ORDER BY max_us DESC LIMIT {lim}"
+        ),
+        "counters" => format!(
+            "SELECT * FROM v_counter_stats ORDER BY session_id DESC LIMIT {lim}"
+        ),
+        "notes" => format!(
+            "SELECT * FROM v_incident_summary ORDER BY created_at_ms DESC LIMIT {lim}"
+        ),
+        "latency" => format!(
+            "SELECT video_frame_id, session_id, monitor_index, seq, render_frame_id, flush_to_present_us
+             FROM v_frame_latency
+             WHERE flush_to_present_us IS NOT NULL
+             ORDER BY flush_to_present_us DESC LIMIT {lim}"
+        ),
+        "timeline" => format!(
+            "SELECT 'exception' AS kind, session_id, qpc_us, kind AS tag, message AS detail FROM exceptions
+             UNION ALL
+             SELECT 'mark' AS kind, session_id, qpc_us, name AS tag, detail FROM marks
+             UNION ALL
+             SELECT 'note' AS kind, session_id, trigger_qpc_us AS qpc_us, slug AS tag, text AS detail FROM notes
+             ORDER BY qpc_us DESC LIMIT {lim}"
+        ),
+        "flags" => format!(
+            "SELECT id, session_id, rule_code, severity, layer, effort_level, process_name, window_hwnd,
+                    occurrences, expected_rect_json, actual_rect_json, incident_id, status, detail
+             FROM verification_findings
+             ORDER BY id DESC LIMIT {lim}"
+        ),
+        "sessions" => format!(
+            "SELECT id, pid, app_version, is_installed, is_elevated, os_build, cpu_cores, monitor_count,
+                    dark_mode, reduced_motion, exit_reason, obs_written, obs_dropped
+             FROM sessions ORDER BY id DESC LIMIT {lim}"
+        ),
+        other => {
+            return Err(format!(
+                "unknown query preset {other:?}; run `planor db q list` to see available presets"
+            )
+            .into());
+        }
+    };
+    query_readonly_json(path, &sql, lim)
+}
+
+fn query_conn_rows(
+    conn: &Connection,
+    sql: &str,
+    max_rows: usize,
+) -> Result<Vec<serde_json::Value>> {
+    let mut stmt = conn.prepare(sql)?;
+    let col_names: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
+    let mut rows = stmt.query([])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        if out.len() >= max_rows {
+            break;
+        }
+        let mut obj = serde_json::Map::new();
+        for (i, name) in col_names.iter().enumerate() {
+            let val = match row.get_ref(i)? {
+                rusqlite::types::ValueRef::Null => serde_json::Value::Null,
+                rusqlite::types::ValueRef::Integer(n) => serde_json::Value::from(n),
+                rusqlite::types::ValueRef::Real(f) => serde_json::Value::from(f),
+                rusqlite::types::ValueRef::Text(b) => {
+                    serde_json::Value::String(String::from_utf8_lossy(b).into_owned())
+                }
+                rusqlite::types::ValueRef::Blob(b) => {
+                    serde_json::Value::String(format!("<blob {} bytes>", b.len()))
+                }
+            };
+            obj.insert(name.clone(), val);
+        }
+        out.push(serde_json::Value::Object(obj));
+    }
+    Ok(out)
+}
+
+/// One-shot diagnostic doctor: DB integrity, size, latest session, screens, elevated apps,
+/// recent exceptions, stalls, counter peaks, and worst spans.
+pub fn run_doctor(path: &Path) -> Result<String> {
+    let conn = open_or_create(path)?;
+    let integrity: String = conn
+        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+        .unwrap_or_else(|e| format!("error: {e}"));
+    let size_bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let session = query_conn_rows(
+        &conn,
+        "SELECT id, pid, app_version, is_installed, is_elevated, os_build, cpu_cores, monitor_count,
+                dark_mode, reduced_motion, exit_reason, obs_written, obs_dropped
+         FROM sessions ORDER BY id DESC LIMIT 1",
+        1,
+    )?
+    .into_iter()
+    .next();
+    let screens = query_conn_rows(
+        &conn,
+        "SELECT monitor_index, device_name, w, h, dpi, scale_pct, refresh_hz, orientation, is_primary, taskbar_edge, taskbar_px
+         FROM screens WHERE session_id = (SELECT MAX(session_id) FROM screens) ORDER BY monitor_index",
+        16,
+    )?;
+    let elevated_apps = query_conn_rows(
+        &conn,
+        "SELECT process_name, exe_path, hwnd FROM windows_seen WHERE is_elevated = 1 LIMIT 10",
+        10,
+    )?;
+    let recent_exceptions = query_conn_rows(
+        &conn,
+        "SELECT id, kind, thread_name, location, message FROM exceptions ORDER BY id DESC LIMIT 5",
+        5,
+    )?;
+    let recent_stalls = query_conn_rows(
+        &conn,
+        "SELECT name, cat, detail FROM marks WHERE name IN ('STALL', 'JANK', 'INVARIANT') ORDER BY id DESC LIMIT 5",
+        5,
+    )?;
+    let recent_flags = query_conn_rows(
+        &conn,
+        "SELECT id, rule_code, severity, layer, process_name, window_hwnd, occurrences, incident_id, detail
+         FROM verification_findings ORDER BY id DESC LIMIT 8",
+        8,
+    )?;
+    let findings_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM verification_findings", [], |r| {
+            r.get(0)
+        })
+        .unwrap_or(0);
+    let worst_spans = query_conn_rows(
+        &conn,
+        "SELECT name, sample_count, min_us, avg_us, max_us FROM v_span_stats
+         WHERE session_id = (SELECT MAX(id) FROM sessions) ORDER BY max_us DESC LIMIT 6",
+        6,
+    )?;
+    let counter_peaks = query_conn_rows(
+        &conn,
+        "SELECT * FROM v_counter_stats ORDER BY session_id DESC LIMIT 1",
+        1,
+    )?
+    .into_iter()
+    .next();
+    let summary = build_summary(path)?;
+    let report = serde_json::json!({
+        "db_path": path.to_string_lossy(),
+        "size_mb": ((size_bytes as f64 / (1024.0 * 1024.0)) * 100.0).round() / 100.0,
+        "integrity": integrity,
+        "counts": {
+            "sessions": summary.sessions,
+            "notes": summary.notes,
+            "incidents": summary.incidents,
+            "traces": summary.traces,
+            "spans": summary.spans,
+            "marks": summary.marks,
+            "render_frames": summary.render_frames,
+            "video_frames": summary.video_frames,
+            "pinned_video_frames": summary.pinned_video_frames,
+            "findings": findings_count,
+        },
+        "latest_session": session,
+        "screens": screens,
+        "elevated_apps": elevated_apps,
+        "recent_exceptions": recent_exceptions,
+        "recent_stalls": recent_stalls,
+        "recent_flags": recent_flags,
+        "worst_spans": worst_spans,
+        "counter_peaks": counter_peaks,
+    });
+    Ok(serde_json::to_string_pretty(&report)?)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_db(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("planor-db-test-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir.join("planor.db")
+    }
+
+    #[test]
+    fn creates_and_seeds_defaults_with_rules() {
+        let p = temp_db("seed");
+        let conn = open_or_create(&p).unwrap();
+        let cfg = load_config_toml(&conn).unwrap();
+        assert_eq!(cfg["layout"]["gap_px"].as_integer(), Some(6));
+        assert_eq!(cfg["diagnostics"]["enabled"].as_bool(), Some(true));
+        assert_eq!(
+            cfg["diagnostics"]["continuous_traces"].as_bool(),
+            Some(false)
+        );
+        assert_eq!(cfg["diagnostics"]["pre_window_sec"].as_integer(), Some(60));
+        assert_eq!(cfg["diagnostics"]["post_window_sec"].as_integer(), Some(60));
+        let rules = load_rules(&conn).unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].process_pattern.as_deref(), Some("Taskmgr.exe"));
+        assert_eq!(rules[0].action, "ignore");
+        drop(conn);
+        let _ = fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn continuous_incident_pins_pre_and_post_and_survives_prune() {
+        let p = temp_db("incident_pin");
+        let mut conn = open_or_create(&p).unwrap();
+        let sid = insert_session(&conn).unwrap();
+        let diag = DiagnosticsConfig {
+            continuous_traces: true,
+            pre_window_sec: 60,
+            post_window_sec: 60,
+            ..DiagnosticsConfig::default()
+        };
+
+        // Insert traces at T-120s (outside), T-30s (inside pre), T (trigger)
+        let trig = 200_000_000_i64;
+        let mut kf_map = std::collections::HashMap::new();
+        let mut batch = vec![
+            DbEvent::Trace {
+                qpc_us: trig - 120_000_000,
+                tid: 1,
+                level: "info",
+                category: "diag",
+                message: "too old".into(),
+            },
+            DbEvent::Trace {
+                qpc_us: trig - 30_000_000,
+                tid: 1,
+                level: "info",
+                category: "diag",
+                message: "inside pre window".into(),
+            },
+        ];
+        flush_batch(&mut conn, sid, &[], &mut kf_map, &mut batch).unwrap();
+
+        let (inc_id, win) = insert_incident_and_pin(
+            &mut conn,
+            sid,
+            &diag,
+            &IncidentRequest {
+                kind: "note".into(),
+                slug: "test-note".into(),
+                note_text: Some("saw hitch".into()),
+                trigger_qpc_us: trig,
+                state_json: Some("{}".into()),
+                perf_json: Some("{}".into()),
+                screenshot_png: Some(vec![0x89, b'P', b'N', b'G']),
+                screenshot_w: Some(4),
+                screenshot_h: Some(4),
+                thread_name: None,
+                stall_ms: None,
+                stall_span: None,
+            },
+        )
+        .unwrap();
+        assert!(inc_id > 0);
+        let active = vec![win.expect("post window active")];
+
+        // Post-window trace at T+30s gets pinned on insert; T+90s stays unpinned.
+        batch.push(DbEvent::Trace {
+            qpc_us: trig + 30_000_000,
+            tid: 1,
+            level: "info",
+            category: "diag",
+            message: "inside post window".into(),
+        });
+        batch.push(DbEvent::Trace {
+            qpc_us: trig + 90_000_000,
+            tid: 1,
+            level: "info",
+            category: "diag",
+            message: "after post window".into(),
+        });
+        flush_batch(&mut conn, sid, &active, &mut kf_map, &mut batch).unwrap();
+
+        // Force prune all unpinned rows; pinned 2-minute window must survive intact!
+        let stats = prune_unpinned(&mut conn, &p, trig + 200_000_000, &diag, true).unwrap();
+        assert_eq!(stats.traces_deleted, 2);
+        let remaining: Vec<String> = conn
+            .prepare("SELECT message FROM traces ORDER BY qpc_us ASC")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(remaining, vec!["inside pre window", "inside post window"]);
+
+        let summary = build_summary(&p).unwrap();
+        assert_eq!(summary.notes, 1);
+        assert_eq!(summary.incidents, 1);
+        drop(conn);
+        let _ = fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn export_and_import_roundtrip_replaces_db() {
+        let p = temp_db("exp_imp");
+        let export_path = p.parent().unwrap().join("exported.db");
+        let _ = open_or_create(&p).unwrap();
+        set_setting(&p, "layout", "gap_px", &toml::Value::Integer(14)).unwrap();
+        export_db_file(&p, &export_path).unwrap();
+
+        // Change active DB, then import the exported backup and verify restoration.
+        set_setting(&p, "layout", "gap_px", &toml::Value::Integer(2)).unwrap();
+        assert_eq!(
+            load_config_toml(&open_or_create(&p).unwrap()).unwrap()["layout"]["gap_px"]
+                .as_integer(),
+            Some(2)
+        );
+        import_db_file_offline(&p, &export_path).unwrap();
+        assert_eq!(
+            load_config_toml(&open_or_create(&p).unwrap()).unwrap()["layout"]["gap_px"]
+                .as_integer(),
+            Some(14)
+        );
+        let _ = fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn query_screen_metrics_resolves_hz_for_pnp_device_path() {
+        let (dpi, hz) = query_screen_metrics(r"\\?\DISPLAY#FAKE#0", 0, 0, 1920, 1080);
+        assert!(dpi >= 96, "expected DPI >= 96, got {dpi}");
+        if let Some(rate) = hz {
+            assert!(rate > 1.0, "expected refresh_hz > 1.0, got {rate}");
+        }
+    }
+
+    #[test]
+    fn finding_coalescing_and_v1_migration() {
+        let p = temp_db("findings");
+        {
+            let conn = Connection::open(&p).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE incidents (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                    kind TEXT NOT NULL CHECK (kind IN ('note', 'stall', 'manual', 'crash')),
+                    slug TEXT NOT NULL, created_at_ms INTEGER NOT NULL, trigger_qpc_us INTEGER NOT NULL,
+                    window_start_qpc_us INTEGER NOT NULL, window_end_qpc_us INTEGER NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'complete', state_json TEXT, perf_json TEXT,
+                    screenshot_png BLOB, screenshot_w INTEGER, screenshot_h INTEGER,
+                    thread_name TEXT, stall_ms INTEGER, stall_span TEXT);
+                 CREATE TABLE verification_findings (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                    monitor_index INTEGER NOT NULL, seq INTEGER NOT NULL, present_qpc_us INTEGER NOT NULL,
+                    kind TEXT NOT NULL, window_hwnd INTEGER, detail TEXT NOT NULL);",
+            )
+            .unwrap();
+        }
+        let mut conn = open_or_create(&p).unwrap();
+        let sid = insert_session(&conn).unwrap();
+        let mut kf = std::collections::HashMap::new();
+        let mut batch = vec![
+            DbEvent::Finding(FindingRow {
+                monitor_index: 0,
+                seq: 1,
+                qpc_us: 10_000_000,
+                rule_code: "border_clip_unmanaged".into(),
+                severity: "error".into(),
+                layer: "os_state".into(),
+                effort_level: "standard".into(),
+                window_hwnd: Some(1234),
+                process_name: Some("notepad.exe".into()),
+                expected_rect_json: Some("[0,0,500,500]".into()),
+                actual_rect_json: Some("[10,10,400,400]".into()),
+                detail: "first hit".into(),
+                incident_id: None,
+            }),
+            DbEvent::Finding(FindingRow {
+                monitor_index: 0,
+                seq: 2,
+                qpc_us: 12_000_000,
+                rule_code: "border_clip_unmanaged".into(),
+                severity: "error".into(),
+                layer: "os_state".into(),
+                effort_level: "standard".into(),
+                window_hwnd: Some(1234),
+                process_name: Some("notepad.exe".into()),
+                expected_rect_json: Some("[0,0,500,500]".into()),
+                actual_rect_json: Some("[10,10,400,400]".into()),
+                detail: "second hit".into(),
+                incident_id: None,
+            }),
+        ];
+        flush_batch(&mut conn, sid, &[], &mut kf, &mut batch).unwrap();
+        let (count, occ, detail): (i64, i64, String) = conn
+            .query_row(
+                "SELECT COUNT(*), MAX(occurrences), MAX(detail) FROM verification_findings",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(count, 1, "hits within 5s should coalesce into one episode");
+        assert_eq!(occ, 2);
+        assert_eq!(detail, "second hit");
+        drop(conn);
+        let _ = fs::remove_dir_all(p.parent().unwrap());
+    }
+}
