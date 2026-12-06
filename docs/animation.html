@@ -1,0 +1,524 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Planor window animations: how they should look</title>
+<style>
+  :root { --bg:#0e1118; --panel:#161b26; --line:#262d3d; --text:#e6e9f2; --dim:#8b93a7; --accent:#3b82f6; --good:#34d399; --warn:#fbbf24; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:14px/1.45 system-ui,Segoe UI,Roboto,sans-serif; }
+  header { padding:10px 20px 0; }
+  h1 { margin:0 0 2px; font-size:18px; }
+  header p { margin:0 0 6px; color:var(--dim); max-width:1000px; }
+  header p b { color:var(--text); }
+  main { display:grid; grid-template-columns:auto minmax(0,340px) minmax(0,340px); gap:16px; padding:10px 20px 28px; align-items:start; justify-content:start; }
+  @media (max-width:1500px) { main { grid-template-columns:1fr 1fr; } main > .stage { grid-column:1 / -1; } .panel { width:auto; } }
+  main > .rules-panel { grid-column:1 / -1; width:auto; }
+  .stage { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:14px; }
+  canvas#scr { display:block; border-radius:6px; background:#000; cursor:crosshair; }
+  .hud { margin-top:10px; font:12px/1.5 ui-monospace,Consolas,monospace; color:var(--dim); min-height:78px; max-width:1000px; }
+  .hud b { color:var(--text); font-weight:600; }
+  .panel { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:14px; width:auto; }
+  .panel h2 { margin:0 0 8px; font-size:13px; letter-spacing:.06em; text-transform:uppercase; color:var(--dim); }
+  .grid { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+  button { background:#1f2638; color:var(--text); border:1px solid var(--line); border-radius:8px; padding:8px 10px; font:inherit; cursor:pointer; text-align:left; }
+  button:hover:not(:disabled) { border-color:var(--accent); background:#232c44; }
+  button:disabled { opacity:.35; cursor:default; }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  button small { display:block; color:var(--dim); font-size:11px; }
+  button.primary small { color:#dbe7ff; }
+  label { display:flex; align-items:center; gap:8px; margin:7px 0; color:var(--text); }
+  label span.k { width:104px; color:var(--dim); flex:none; }
+  label > b { flex:none; width:38px; text-align:right; }
+  .panel { min-width:0; }
+  input[type=range] { flex:1; }
+  select { background:#1f2638; color:var(--text); border:1px solid var(--line); border-radius:6px; padding:4px 6px; font:inherit; min-width:0; max-width:100%; flex:1; }
+  .row { display:flex; gap:8px; align-items:center; }
+  .note { color:var(--dim); font-size:12px; margin:8px 0 0; }
+  .rules { margin:0; padding-left:18px; color:var(--dim); font-size:12.5px; }
+  .rules li { margin:4px 0; }
+  .rules b { color:var(--text); }
+  .tag { display:inline-block; padding:0 6px; border-radius:4px; font-size:11px; margin-left:4px; }
+  .tag.asked { background:#12332a; color:var(--good); }
+  .tag.mine { background:#3a2e12; color:var(--warn); }
+  #selftest { position:fixed; right:8px; bottom:8px; font:11px ui-monospace,monospace; color:#6b7280; }
+  canvas#gr { display:block; width:100%; height:120px; background:#0f131c; border-radius:6px; margin-top:6px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Planor: how the window animations should look</h1>
+  <p>The animations <b>as you described them</b>, playing on a loop below (click any button to take over; <b>Play the whole tour</b> restarts it). Faint ghosts outside the screen only show where windows come from. <b>The code does not do this yet</b>: what is built today scales and fades a snapshot; this page is the new target.</p>
+</header>
+<main>
+  <div class="stage">
+    <canvas id="scr"></canvas>
+    <div class="hud" id="hud"></div>
+  </div>
+
+  <div class="panel">
+    <h2>Effects</h2>
+    <div class="grid">
+      <button id="b-open" class="primary">Open a window<small>slides in from outside</small></button>
+      <button id="b-close">Close the focused one<small>reverse of open</small></button>
+      <button id="b-min">Minimize<small>slides down past the taskbar</small></button>
+      <button id="b-restore">Unminimize<small>slides up from the bottom</small></button>
+      <button id="b-fs"><span id="b-fs-t">Maximize</span><small>resizes to fill the screen</small></button>
+      <button id="b-ph">Slow-starting app<small>placeholder + spinner</small></button>
+      <button id="b-popup">Pop-up / PiP<small>keeps Windows' own fade</small></button>
+      <button id="b-tour">Play the whole tour<small>from an empty desktop</small></button>
+      <button id="b-reset">Reset<small>back to the start setting</small></button>
+    </div>
+    <h2 style="margin-top:14px">Setup</h2>
+    <label><span class="k">Start with</span><select id="start"><option value="0" selected>0 windows (the only-app case)</option><option value="1">1 window</option><option value="2">2 windows</option><option value="4">4 windows</option></select></label>
+    <label><span class="k">Screen</span><select id="orient"><option value="land">Landscape</option><option value="port">Portrait</option></select></label>
+    <label><span class="k">Other monitors</span><select id="nb"><option value="right" selected>on the right</option><option value="left">on the left</option><option value="none">none</option></select></label>
+    <label><span class="k">Maximize fills</span><select id="maxfill"><option value="work" selected>above the taskbar</option><option value="screen">the whole screen</option></select></label>
+    <label><input id="outside" type="checkbox" checked> Show ghosts outside the screen</label>
+    <label><input id="reduced" type="checkbox"> Windows "Animation effects" off (no animation)</label>
+    <p class="note">While a window is maximized only <b>Unmaximize</b> and <b>Pop-up</b> are available.</p>
+  </div>
+
+  <div class="panel">
+    <h2>Playback</h2>
+    <div class="row"><button id="b-pause">Pause</button>
+      <label style="margin:0"><span class="k" style="width:auto">Speed</span>
+        <select id="speed"><option value="1">1x</option><option value="0.5">0.5x</option><option value="0.25" selected>0.25x (slow)</option><option value="0.1">0.1x</option></select></label></div>
+    <label><span class="k">Scrub</span><input id="scrub" type="range" min="0" max="1000" value="0"></label>
+    <h2 style="margin-top:12px">Settings (as in planor.toml)</h2>
+    <label><span class="k">duration_ms</span><input id="dur" type="range" min="60" max="1200" value="300"><b id="durv">300</b></label>
+    <label><span class="k">curve</span><select id="curve"><option value="ease_out_cubic">ease_out_cubic</option><option value="spring">spring</option></select></label>
+    <h2 style="margin-top:12px">Motion curve</h2>
+    <canvas id="gr" width="660" height="240"></canvas>
+    <p class="note">One curve drives every slide, push and resize. White line: now.</p>
+  </div>
+
+  <div class="panel rules-panel">
+    <h2>What is shown</h2>
+    <ol class="rules">
+      <li><b>Open, only app.</b> <span class="tag asked">asked</span> The window appears outside the screen and slides in at full size. Landscape: from above, sliding down. Portrait: from the side that has <b>no other monitor</b>, sliding across to the other side (never top to bottom).</li>
+      <li><b>Open, other apps.</b> <span class="tag asked">asked</span> The windows on either side are pushed apart by exactly the room the new window takes (its length plus the gap), while it slides in the same way as in 1.</li>
+      <li><b>Maximize.</b> <span class="tag asked">asked</span> The window is resized, smoothly, until the screen is filled. The contents reflow as it grows. The neighbours are pushed off the edges.</li>
+      <li><b>Unmaximize.</b> <span class="tag asked">asked</span> It shrinks back to its previous size and the neighbours return.</li>
+      <li><b>Minimize.</b> <span class="tag asked">asked</span> The reverse idea of 1: the window slides towards and past the taskbar, <b>not resized</b>. Same in landscape and portrait. The others close the gap.</li>
+      <li><b>Unminimize.</b> <span class="tag asked">asked</span> Like 1 but from the bottom, sliding up. Same in landscape and portrait.</li>
+    </ol>
+    <h2 style="margin-top:12px">My assumptions, please check</h2>
+    <ul class="rules">
+      <li><span class="tag mine">mine</span> "Sidebar" in 5 means the <b>taskbar at the bottom</b> (6 says the restore comes from the bottom).</li>
+      <li><span class="tag mine">mine</span> <b>Close</b> was not in your list: I made it the reverse of open (it slides back out the way it came in, the others close the gap).</li>
+      <li><span class="tag mine">mine</span> Maximize fills the area above the taskbar (like Windows). The setup box can make it cover the whole screen.</li>
+      <li><span class="tag mine">mine</span> A lone window fills the screen; opening a second one splits them in half, so the first one resizes (as <code>first_pair_split</code> does today).</li>
+      <li><span class="tag mine">mine</span> With no other monitor on either side, portrait enters from the left.</li>
+      <li><span class="tag mine">mine</span> A slow-starting app slides in as a dark card with a spinner, then the real window cross-fades in. Pop-ups and PiP keep Windows' fade.</li>
+      <li>Nothing is faded or scaled, except that cross-fade and the pop-up. Dragging stays live and native.</li>
+    </ul>
+  </div>
+</main>
+<div id="selftest"></div>
+
+<script>
+'use strict';
+// ---- model ---------------------------------------------------------------------------------------------------------
+const GAP = 6, TASKBAR = 48, M = 360, ORIGIN_MOUSE_WINDOW_MS = 2000;
+const clamp01 = v => Math.min(1, Math.max(0, v));
+const motion = (t, spring) => { t = clamp01(t); if (t === 1) return 1; return spring ? 1 - (1 + 8 * t) * Math.exp(-8 * t) : 1 - Math.pow(1 - t, 3); };
+const lerp = (a, b, t) => ({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, w: a.w + (b.w - a.w) * t, h: a.h + (b.h - a.h) * t });
+const same = (a, b) => a.x === b.x && a.y === b.y && a.w === b.w && a.h === b.h;
+const COLORS = ['#ff5c8a', '#4cc9f0', '#ffd166', '#06d6a0', '#b388ff', '#ff9f43', '#54a0ff', '#ee5253', '#9be15d'];
+const $ = id => document.getElementById(id);
+const C = $('scr'), ctx = C.getContext('2d'), G = $('gr'), gctx = G.getContext('2d');
+let S = null, anim = null, clock = 0, paused = false, speed = 0.25, tour = null, last = performance.now();
+const mouse = { x: null, y: null, t: -1e9 };
+
+const portrait = () => $('orient').value === 'port';
+const screenRect = () => portrait() ? { x: 0, y: 0, w: 1080, h: 1920 } : { x: 0, y: 0, w: 1920, h: 1080 };
+const work = () => { const s = screenRect(); return { x: 0, y: 0, w: s.w, h: s.h - TASKBAR }; };
+const horiz = () => !portrait();
+const sc = () => { const s = screenRect(), wide = window.innerWidth > 1500, w = wide ? window.innerWidth - 2 * 330 - 110 : window.innerWidth - 90, h = window.innerHeight - 190;
+  return Math.max(0.12, Math.min(w / (s.w + 2 * M), h / (s.h + 2 * M), 0.6)); };
+const L = () => horiz() ? work().w : work().h;                // length of the strip's axis
+// The side a window enters from in portrait: the one with no other monitor ('none': left).
+const freeSide = () => ($('nb').value === 'left' ? 'right' : 'left');
+// Same-size rectangle just outside the screen, on the entry side (landscape: above; portrait: the free side).
+function offRect(r) {
+  const s = screenRect();
+  if (horiz()) return { x: r.x, y: -r.h, w: r.w, h: r.h };
+  return freeSide() === 'left' ? { x: -r.w, y: r.y, w: r.w, h: r.h } : { x: s.w, y: r.y, w: r.w, h: r.h };
+}
+// Same-size rectangle just below the screen: where minimize ends and unminimize starts.
+const belowRect = r => ({ x: r.x, y: screenRect().h, w: r.w, h: r.h });
+const lengthOf = (t, n, maxId) => (maxId === t.id || n === 1) ? L() : Math.round((L() - GAP) / 2);
+// Where every tile is: a strip along the axis, scrolled so tile `first` (or the maximized one) sits at 0.
+function layout(tiles, first, maxId) {
+  const n = tiles.length, m = new Map(); if (!n) return m;
+  const cross = horiz() ? work().h : work().w, start = {}; let a = 0;
+  tiles.forEach(t => { start[t.id] = a; a += lengthOf(t, n, maxId) + GAP; });
+  const mi = maxId ? tiles.findIndex(t => t.id === maxId) : first;
+  const base = start[tiles[Math.max(0, Math.min(mi, n - 1))].id];
+  tiles.forEach(t => { const p = start[t.id] - base, len = lengthOf(t, n, maxId); m.set(t.id, horiz() ? { x: p, y: 0, w: len, h: cross } : { x: 0, y: p, w: cross, h: len }); });
+  if (maxId && $('maxfill').value === 'screen') m.set(maxId, { ...screenRect() });
+  return m;
+}
+const firstFor = (n, idx, first) => { if (n <= 2) return 0; if (idx < first) first = idx; if (idx > first + 1) first = idx - 1; return Math.max(0, Math.min(first, n - 2)); };
+const newTile = () => { const id = S.nextId++; return { id, color: COLORS[(id - 1) % COLORS.length], title: 'Window ' + id }; };
+
+function reset() {
+  S = { tiles: [], first: 0, focus: null, nextId: 1, minimized: [], maxId: null, prevFirst: 0 };
+  const n = +$('start').value; for (let i = 0; i < n; i++) S.tiles.push(newTile());
+  S.focus = S.tiles.length ? S.tiles[0].id : null; anim = null; tour = null; setup();
+}
+function setup() {
+  const s = screenRect(), k = sc(), dpr = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
+  const W = (s.w + 2 * M) * k, H = (s.h + 2 * M) * k;
+  C.style.width = W + 'px'; C.style.height = H + 'px'; C.width = Math.round(W * dpr); C.height = Math.round(H * dpr); C._dpr = dpr;
+  buttons();
+}
+
+// ---- planning each effect --------------------------------------------------------------------------------------------
+function hoverTileId() {
+  if (mouse.x == null || S.maxId) return null;
+  for (const [id, r] of layout(S.tiles, S.first, null)) if (mouse.x >= r.x && mouse.x < r.x + r.w && mouse.y >= r.y && mouse.y < r.y + r.h) return id;
+  return null;
+}
+function originInfo() {
+  if (!S.tiles.length) return { id: null, why: 'nothing is open yet' };
+  const hov = hoverTileId(), ago = performance.now() - mouse.t;
+  if (hov != null && ago <= ORIGIN_MOUSE_WINDOW_MS) return { id: hov, why: 'under the mouse, moved ' + (ago / 1000).toFixed(1) + ' s ago' };
+  return { id: S.focus, why: 'the focused tile' + (hov != null ? '; the mouse has been idle for over 2 s' : '') };
+}
+const durMs = () => $('reduced').checked ? 0 : +$('dur').value;
+const entryText = () => horiz() ? 'from above the screen, sliding down'
+  : 'from the ' + freeSide() + ' edge (' + ($('nb').value === 'none' ? 'no other monitor, so the left' : 'the side with no other monitor') + '), sliding across';
+function begin(a) {
+  a.dur = durMs(); a.total = a.kind === 'popup' ? 2 * a.dur + 800 : a.kind === 'placeholder' ? Math.max(1750, a.dur) : a.dur;
+  a.t0 = clock; a.spring = $('curve').value === 'spring'; anim = a; buttons();
+  if (a.dur === 0 && a.kind !== 'placeholder' && a.kind !== 'popup') finish();
+}
+function finish() { const a = anim; anim = null; if (a && a.after) a.after(); buttons(); }
+const busy = () => !!anim || !!S.maxId;
+
+function insertPlan(t) {
+  const o = originInfo(), before = layout(S.tiles, S.first, null);
+  let idx = o.id == null ? S.tiles.length : S.tiles.findIndex(x => x.id === o.id) + 1;
+  S.tiles.splice(idx, 0, t);
+  const n = S.tiles.length, first = firstFor(n, idx, S.first), after = layout(S.tiles, first, null), slot = after.get(t.id);
+  const moves = S.tiles.filter(x => x.id !== t.id).map(x => ({ t: x, from: before.get(x.id), to: after.get(x.id) }));
+  S.first = first;
+  return { o, slot, moves, n, idx };
+}
+function openInfo(p, verb) {
+  if (p.n === 1) return verb + ' as the only app: ' + entryText();
+  if (p.n === 2) return verb + ' as the second window: the first one resizes to half, the new one slides in ' + entryText();
+  const room = (horiz() ? p.slot.w : p.slot.h) + GAP;
+  return verb + ' right of ' + ((p.o && S.tiles.find(x => x.id === p.o.id) || {}).title || '?') + ' (' + p.o.why + '): the others are pushed apart by ' + room + ' px, the new one slides in ' + entryText();
+}
+function doOpen() {
+  if (busy() || S.tiles.length >= 9) return;
+  const t = newTile(), p = insertPlan(t);
+  begin({ name: 'Open', moves: p.moves, sprite: { tile: t, from: offRect(p.slot), to: p.slot }, focusId: t.id, info: openInfo(p, 'Opens'), after() { S.focus = t.id; } });
+}
+function doPlaceholder() {
+  if (busy() || S.tiles.length >= 9) return;
+  const t = newTile(), p = insertPlan(t);
+  begin({ kind: 'placeholder', name: 'Slow-starting app', moves: p.moves, sprite: { tile: t, from: offRect(p.slot), to: p.slot }, focusId: t.id,
+          info: 'a dark card slides in as the window would; spinner after 120 ms; the real window cross-fades in when the app paints (1.4 s)', after() { S.focus = t.id; } });
+}
+function removePlan() {
+  if (busy() || !S.tiles.length) return null;
+  const before = layout(S.tiles, S.first, null); let idx = S.tiles.findIndex(t => t.id === S.focus); if (idx < 0) idx = 0;
+  const victim = S.tiles[idx]; S.tiles.splice(idx, 1);
+  const n = S.tiles.length, first = n <= 2 ? 0 : Math.max(0, Math.min(S.first, n - 2)), after = layout(S.tiles, first, null);
+  S.first = first;
+  return { victim, from: before.get(victim.id), moves: S.tiles.map(t => ({ t, from: before.get(t.id), to: after.get(t.id) })), next: S.tiles[Math.min(idx, n - 1)] || null, left: n };
+}
+function doClose() {
+  const r = removePlan(); if (!r) return;
+  begin({ name: 'Close', moves: r.moves, sprite: { tile: r.victim, from: r.from, to: offRect(r.from) }, focusId: r.victim.id,
+          info: 'reverse of open: slides back out ' + (horiz() ? 'upwards, off the top' : 'to the ' + freeSide() + ' edge') + '; the others close the gap' + (r.left === 1 ? ' and the last one fills the screen' : ''),
+          after() { S.focus = r.next ? r.next.id : null; } });
+}
+function doMinimize() {
+  const r = removePlan(); if (!r) return;
+  S.minimized.push(r.victim);
+  begin({ name: 'Minimize', moves: r.moves, sprite: { tile: r.victim, from: r.from, to: belowRect(r.from) }, focusId: r.victim.id,
+          info: 'slides down towards and past the taskbar, not resized; the others close the gap', after() { S.focus = r.next ? r.next.id : null; } });
+}
+function doRestore() {
+  if (busy() || !S.minimized.length || S.tiles.length >= 9) return;
+  const t = S.minimized.pop(), p = insertPlan(t);
+  begin({ name: 'Unminimize', moves: p.moves, sprite: { tile: t, from: belowRect(p.slot), to: p.slot }, focusId: t.id,
+          info: 'like open, but slides up from below the screen; the others are pushed apart to make room', after() { S.focus = t.id; } });
+}
+function doMaximize() {
+  if (anim || !S.tiles.length) return;
+  if (!S.maxId) {
+    const id = S.focus, before = layout(S.tiles, S.first, null); S.prevFirst = S.first; S.maxId = id;
+    const after = layout(S.tiles, S.first, id), t = S.tiles.find(x => x.id === id);
+    begin({ name: 'Maximize', moves: S.tiles.map(x => ({ t: x, from: before.get(x.id), to: after.get(x.id) })), topId: id, focusId: id,
+            info: 'the window is resized until the ' + ($('maxfill').value === 'screen' ? 'whole screen' : 'area above the taskbar') + ' is filled; the neighbours are pushed off the edges', after() {} });
+  } else {
+    const id = S.maxId, before = layout(S.tiles, S.first, id); S.maxId = null; S.first = S.prevFirst;
+    const after = layout(S.tiles, S.first, null);
+    begin({ name: 'Unmaximize', moves: S.tiles.map(x => ({ t: x, from: before.get(x.id), to: after.get(x.id) })), topId: id, focusId: id,
+            info: 'shrinks back to its previous size; the neighbours return', after() {} });
+  }
+}
+function doPopup() {
+  if (anim) return;
+  begin({ kind: 'popup', name: 'Pop-up / PiP', moves: [], focusId: S.focus, info: "Windows' own fade: Planor does not touch it, and PiP is never tiled", after() {} });
+}
+let loopAt = 0;
+function runTour(loop) {
+  $('start').value = '0'; reset(); loopAt = 0;
+  tour = { loop: !!loop, steps: [doOpen, doOpen, doOpen, doClose, doMinimize, doRestore, doMaximize, doMaximize, doPlaceholder, doPopup], i: 0, nextAt: clock + 400 };
+}
+document.querySelector('.grid').addEventListener('click', e => { const b = e.target.closest('button'); if (b && b.id !== 'b-tour') { tour = null; loopAt = 0; } });
+
+// ---- time ------------------------------------------------------------------------------------------------------------
+function step(dtMs) {
+  if (!paused) clock += dtMs * speed;
+  if (anim && clock - anim.t0 >= anim.total) finish();
+  if (loopAt && !anim && !tour && clock >= loopAt) runTour(true);
+  if (tour && !anim && clock >= tour.nextAt) {
+    if (tour.i >= tour.steps.length) { if (tour.loop) loopAt = clock + 2500; tour = null; }
+    else { tour.steps[tour.i++](); if (tour) tour.nextAt = clock + 900; }
+  }
+}
+const progress = () => anim ? (anim.dur ? clamp01((clock - anim.t0) / anim.dur) : 1) : 0;
+function settle() { if (anim) { clock = anim.t0 + anim.total + 1; step(0); } }
+
+// ---- the frame: a list of things to draw ----------------------------------------------------------------------------
+function items() {
+  const out = [];
+  if (!anim) {
+    const m = layout(S.tiles, S.first, S.maxId);
+    S.tiles.forEach(t => out.push({ r: m.get(t.id), t, f: S.focus === t.id, top: S.maxId === t.id }));
+    out.sort((a, b) => (a.top ? 1 : 0) - (b.top ? 1 : 0)); return out;
+  }
+  const e = motion(progress(), anim.spring);
+  anim.moves.forEach(mv => out.push({ r: lerp(mv.from, mv.to, e), t: mv.t, f: anim.focusId === mv.t.id, top: anim.topId === mv.t.id, hud: anim.topId === mv.t.id }));
+  if (anim.sprite) out.push({ r: lerp(anim.sprite.from, anim.sprite.to, e), t: anim.sprite.tile, f: true, sprite: true, hud: true, card: anim.kind === 'placeholder' });
+  out.sort((a, b) => (a.top || a.sprite ? 1 : 0) - (b.top || b.sprite ? 1 : 0)); return out;
+}
+
+// ---- drawing ---------------------------------------------------------------------------------------------------------
+function rr(g, r, rad) {
+  g.beginPath(); g.moveTo(r.x + rad, r.y); g.arcTo(r.x + r.w, r.y, r.x + r.w, r.y + r.h, rad); g.arcTo(r.x + r.w, r.y + r.h, r.x, r.y + r.h, rad);
+  g.arcTo(r.x, r.y + r.h, r.x, r.y, rad); g.arcTo(r.x, r.y, r.x + r.w, r.y, rad); g.closePath();
+}
+// A fake app window drawn at whatever size it has right now, so a resize reflows its contents like the real thing.
+function drawApp(r, tile, focused, alpha) {
+  if (r.w < 4 || r.h < 4 || alpha <= 0) return;
+  const w = r.w, h = r.h, tb = 56, seed = tile.id * 7919 % 97;
+  ctx.save(); ctx.globalAlpha = clamp01(alpha); rr(ctx, r, 10); ctx.clip(); ctx.translate(r.x, r.y);
+  ctx.fillStyle = '#1a1e2b'; ctx.fillRect(0, 0, w, h);
+  ctx.fillStyle = tile.color; ctx.fillRect(0, 0, w, tb);
+  ctx.fillStyle = 'rgba(0,0,0,.35)'; for (let i = 0; i < 3; i++) { ctx.beginPath(); ctx.arc(w - 34 - i * 30, tb / 2, 9, 0, 6.3); ctx.fill(); }
+  ctx.fillStyle = '#10131c'; ctx.font = '700 28px system-ui,sans-serif'; ctx.textBaseline = 'middle'; ctx.textAlign = 'left'; ctx.fillText(tile.title, 22, tb / 2 + 1);
+  const sw = w > 760 ? Math.round(w * 0.2) : 0;
+  if (sw) { ctx.fillStyle = '#141824'; ctx.fillRect(0, tb, sw, h - tb); for (let i = 0; i < Math.floor((h - tb - 40) / 46); i++) { ctx.fillStyle = i === 2 ? tile.color : '#2b3247'; ctx.fillRect(18, tb + 34 + i * 46, sw - 36, 22); } }
+  const cx = sw + 30, cw = w - cx - 30;
+  if (cw > 40) {
+    const lines = Math.max(1, Math.floor((h - tb - 220) / 34));
+    for (let i = 0; i < lines; i++) { ctx.fillStyle = '#2b3247'; ctx.fillRect(cx, tb + 34 + i * 34, Math.min((0.35 + ((seed * (i + 3)) % 50) / 100) * cw, cw), 14); }
+    ctx.globalAlpha = clamp01(alpha) * 0.85; ctx.fillStyle = tile.color;
+    for (let i = 0; i < Math.floor(cw / 56); i++) { const bh = Math.min(60 + ((seed * (i + 5)) % 160), h - tb - 60); ctx.fillRect(cx + i * 56, h - 40 - bh, 36, bh); }
+  }
+  ctx.globalAlpha = clamp01(alpha) * 0.07; ctx.fillStyle = '#fff'; ctx.font = '800 ' + Math.round(Math.min(w, h) * 0.5) + 'px system-ui,sans-serif'; ctx.textAlign = 'center'; ctx.fillText(String(tile.id), w * 0.62, h * 0.55);
+  ctx.restore();
+  if (focused) { ctx.save(); ctx.globalAlpha = clamp01(alpha); ctx.strokeStyle = '#3b82f6'; ctx.lineWidth = 5; rr(ctx, { x: r.x + 2, y: r.y + 2, w: r.w - 4, h: r.h - 4 }, 10); ctx.stroke(); ctx.restore(); }
+}
+function drawCard(r, alpha) { ctx.save(); ctx.globalAlpha = clamp01(alpha); ctx.fillStyle = '#12141c'; rr(ctx, r, 10); ctx.fill(); ctx.strokeStyle = '#2a3045'; ctx.lineWidth = 3; ctx.stroke(); ctx.restore(); }
+function spinner(r, alpha) {
+  const cx = r.x + r.w / 2, cy = r.y + r.h / 2, rad = Math.min(r.w, r.h) * 0.07;
+  ctx.save(); ctx.globalAlpha = clamp01(alpha); ctx.strokeStyle = '#8ab4ff'; ctx.lineWidth = rad * 0.28; ctx.lineCap = 'round';
+  const a0 = (clock / 1000) * 5.5; ctx.beginPath(); ctx.arc(cx, cy, rad, a0, a0 + Math.PI * 1.5); ctx.stroke(); ctx.restore();
+}
+function drawItem(it, mul, ghost) {
+  if (it.card) {
+    const el = clock - anim.t0, fade = clamp01((el - 1400) / 150);
+    drawCard(it.r, (1 - fade) * mul); if (!ghost) spinner(it.r, (1 - fade) * clamp01((el - 120) / 120));
+    drawApp(it.r, it.t, true, fade * mul); return;
+  }
+  drawApp(it.r, it.t, it.f, mul);
+}
+function drawTaskbar() {
+  const s = screenRect(), y = s.h - TASKBAR;
+  ctx.fillStyle = 'rgba(20,24,34,.98)'; ctx.fillRect(0, y, s.w, TASKBAR);
+  ctx.fillStyle = '#3b82f6'; ctx.fillRect(s.w / 2 - 150, y + 12, 24, 24);
+  S.tiles.concat(S.minimized).forEach((t, i) => {
+    const x = s.w / 2 - 110 + i * 38, min = S.minimized.includes(t);
+    ctx.globalAlpha = min ? 0.35 : 1; ctx.fillStyle = t.color; rr(ctx, { x, y: y + 12, w: 28, h: 24 }, 5); ctx.fill();
+    if (!min) { ctx.fillStyle = '#fff'; ctx.fillRect(x + 6, y + 41, 16, 3); }
+    ctx.globalAlpha = 1;
+  });
+}
+function drawNeighbours() {
+  const nb = $('nb').value, s = screenRect(); if (nb === 'none') return;
+  const r = nb === 'right' ? { x: s.w, y: 0, w: s.w, h: s.h } : { x: -s.w, y: 0, w: s.w, h: s.h };
+  ctx.fillStyle = '#141a2a'; ctx.fillRect(r.x, r.y, r.w, r.h); ctx.strokeStyle = '#2a3350'; ctx.lineWidth = 4; ctx.strokeRect(r.x, r.y, r.w, r.h);
+  ctx.fillStyle = '#4b5675'; ctx.font = '600 34px system-ui,sans-serif'; ctx.textAlign = nb === 'right' ? 'left' : 'right'; ctx.textBaseline = 'top';
+  ctx.fillText('another monitor', nb === 'right' ? s.w + 24 : -24, 24);
+}
+function render() {
+  const s = screenRect(), k = sc(), d = C._dpr || 1;
+  ctx.setTransform(d * k, 0, 0, d * k, 0, 0);
+  ctx.fillStyle = '#07090e'; ctx.fillRect(0, 0, s.w + 2 * M, s.h + 2 * M);
+  ctx.translate(M, M);
+  drawNeighbours();
+  const its = items();
+  if ($('outside').checked) {          // ghosts of whatever is off screen: not visible in reality
+    ctx.save(); ctx.beginPath(); ctx.rect(-M, -M, s.w + 2 * M, s.h + 2 * M); ctx.rect(0, 0, s.w, s.h); ctx.clip('evenodd');
+    its.forEach(it => drawItem(it, 0.3, true)); ctx.restore();
+  }
+  ctx.save(); ctx.beginPath(); ctx.rect(0, 0, s.w, s.h); ctx.clip();
+  const g = ctx.createLinearGradient(0, 0, s.w, s.h); g.addColorStop(0, '#10163a'); g.addColorStop(1, '#0a0a24'); ctx.fillStyle = g; ctx.fillRect(0, 0, s.w, s.h);
+  its.forEach(it => drawItem(it, 1, false));
+  if (!anim && !S.maxId) { const o = originInfo(), r = o.id != null ? layout(S.tiles, S.first, null).get(o.id) : null;
+    if (r) { ctx.save(); ctx.setLineDash([18, 12]); ctx.strokeStyle = 'rgba(255,255,255,.55)'; ctx.lineWidth = 3; rr(ctx, { x: r.x + 10, y: r.y + 10, w: r.w - 20, h: r.h - 20 }, 8); ctx.stroke(); ctx.restore(); } }
+  drawTaskbar();
+  if (anim && anim.kind === 'popup') {
+    const el = clock - anim.t0, d1 = Math.max(1, anim.dur), a = clamp01(el / d1) * (el > d1 + 800 ? clamp01(1 - (el - d1 - 800) / d1) : 1);
+    const w = work(), r = { x: w.x + w.w * 0.2, y: w.y + w.h * 0.3, w: w.w * 0.6, h: w.h * 0.34 };
+    ctx.save(); ctx.globalAlpha = a; ctx.fillStyle = '#f3f4f6'; rr(ctx, r, 14); ctx.fill(); ctx.fillStyle = '#111827'; ctx.font = '600 ' + Math.round(r.h * 0.12) + 'px system-ui,sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText('A pop-up (Windows fades it, not Planor)', r.x + r.w / 2, r.y + r.h * 0.5); ctx.restore();
+  }
+  if (mouse.x != null && mouse.x >= 0 && mouse.y >= 0 && mouse.x < s.w && mouse.y < s.h && !anim) { ctx.fillStyle = '#fff'; ctx.strokeStyle = '#000'; ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(mouse.x, mouse.y); ctx.lineTo(mouse.x + 18, mouse.y + 40); ctx.lineTo(mouse.x + 28, mouse.y + 26); ctx.lineTo(mouse.x + 48, mouse.y + 24); ctx.closePath(); ctx.fill(); ctx.stroke(); }
+  ctx.restore();
+  ctx.strokeStyle = '#5a6896'; ctx.lineWidth = 4; ctx.strokeRect(0, 0, s.w, s.h);
+  hud(its); graph(progress()); $('scrub').value = anim ? Math.round(progress() * 1000) : 0;
+}
+function setHud(segs) {
+  const el = $('hud'); el.textContent = '';
+  for (const [text, bold] of segs) {
+    if (text === '\n') { el.appendChild(document.createElement('br')); continue; }
+    if (bold) { const b = document.createElement('b'); b.textContent = text; el.appendChild(b); } else el.appendChild(document.createTextNode(text));
+  }
+}
+function hud(its) {
+  if (!anim) {
+    if (S.maxId) { setHud([['Maximized.', 1], [' Press '], ['Unmaximize', 1], [' to shrink it back.']]); return; }
+    const o = originInfo(), who = (S.tiles.find(t => t.id === o.id) || {}).title;
+    setHud(S.tiles.length
+      ? [['Idle.', 1], [' The next window opens right of '], [who, 1], [' (' + o.why + '), entering ' + entryText() + '.'], ['\n'], ['Hover a tile, then press '], ['Open', 1], [': for 2 s after the mouse stops, that tile is the origin.']]
+      : [['Empty desktop.', 1], [' The first window opens as the only app, entering ' + entryText() + '.']]);
+    return;
+  }
+  const p = progress(), e = motion(p, anim.spring), segs = [[anim.name, 1], ['   ' + anim.info], ['\n'],
+    ['time ' + Math.round(clamp01((clock - anim.t0) / anim.total) * anim.total) + ' / ' + anim.total + ' ms   eased progress '], [e.toFixed(2), 1]];
+  const h = its.find(i => i.hud);
+  if (h) segs.push(['\n'], [h.t.title + ': ' + Math.round(h.r.w) + ' x ' + Math.round(h.r.h) + ' at (' + Math.round(h.r.x) + ', ' + Math.round(h.r.y) + ')   screen ' + screenRect().w + ' x ' + screenRect().h]);
+  setHud(segs);
+}
+function graph(p) {
+  const W = G.width, H = G.height, g = gctx; g.setTransform(1, 0, 0, 1, 0, 0); g.clearRect(0, 0, W, H);
+  g.strokeStyle = '#262d3d'; g.lineWidth = 1; for (let i = 0; i <= 4; i++) { g.beginPath(); g.moveTo(0, 10 + (H - 20) * i / 4); g.lineTo(W, 10 + (H - 20) * i / 4); g.stroke(); }
+  const spring = $('curve').value === 'spring', X = x => 8 + x * (W - 16), Y = y => H - 10 - clamp01(y) * (H - 20);
+  g.strokeStyle = '#60a5fa'; g.lineWidth = 3; g.beginPath(); for (let i = 0; i <= 120; i++) { const x = i / 120, y = motion(x, spring); i ? g.lineTo(X(x), Y(y)) : g.moveTo(X(x), Y(y)); } g.stroke();
+  if (anim) { g.strokeStyle = '#fff'; g.lineWidth = 2; g.beginPath(); g.moveTo(X(p), 4); g.lineTo(X(p), H - 4); g.stroke(); }
+}
+
+// ---- controls --------------------------------------------------------------------------------------------------------
+function buttons() {
+  const b = busy(), n = S.tiles.length;
+  $('b-open').disabled = b || n >= 9;
+  $('b-close').disabled = b || n < 1;
+  $('b-min').disabled = b || n < 1;
+  $('b-restore').disabled = b || !S.minimized.length || n >= 9;
+  $('b-fs').disabled = !!anim || n < 1;
+  $('b-fs-t').textContent = S.maxId ? 'Unmaximize' : 'Maximize';
+  $('b-ph').disabled = b || n >= 9;
+  $('b-popup').disabled = !!anim;
+}
+$('b-open').onclick = doOpen; $('b-close').onclick = doClose; $('b-min').onclick = doMinimize; $('b-restore').onclick = doRestore;
+$('b-fs').onclick = doMaximize; $('b-ph').onclick = doPlaceholder; $('b-popup').onclick = doPopup; $('b-tour').onclick = () => runTour(false); $('b-reset').onclick = reset;
+$('b-pause').onclick = () => { paused = !paused; $('b-pause').textContent = paused ? 'Play' : 'Pause'; };
+$('speed').onchange = e => speed = +e.target.value;
+$('dur').oninput = e => { $('durv').textContent = e.target.value; };
+window.addEventListener('resize', () => setup());
+$('orient').onchange = reset; $('start').onchange = reset; $('nb').onchange = () => { anim = null; buttons(); };
+$('maxfill').onchange = () => { anim = null; buttons(); };
+$('scrub').oninput = e => { if (!anim) return; paused = true; $('b-pause').textContent = 'Play'; clock = anim.t0 + (+e.target.value / 1000) * anim.dur; };
+C.addEventListener('mousemove', e => { const r = C.getBoundingClientRect(); mouse.x = (e.clientX - r.left) / sc() - M; mouse.y = (e.clientY - r.top) / sc() - M; mouse.t = performance.now(); });
+C.addEventListener('mouseleave', () => { mouse.x = null; });
+
+// ---- main loop, self test, screenshots ---------------------------------------------------------------------------------
+function frame(now) { const dt = Math.min(64, now - last); last = now; step(dt); render(); requestAnimationFrame(frame); }
+const params = new URLSearchParams(location.search);
+if (params.has('start')) $('start').value = params.get('start');
+if (params.has('orient')) $('orient').value = params.get('orient');
+if (params.has('nb')) $('nb').value = params.get('nb');
+if (params.has('maxfill')) $('maxfill').value = params.get('maxfill');
+reset(); speed = +$('speed').value;
+
+if (params.has('selftest')) {
+  const out = []; const bad = m => out.push('FAIL ' + m); paused = false; speed = 1;
+  const fin = v => Object.values(v).every(Number.isFinite);
+  const runOut = (tag) => { let n = 0; const seen = [];
+    while (anim && n++ < 900) { items().forEach(i => { if (!fin(i.r)) bad(tag + ': non-finite rect'); }); seen.push(items().map(i => ({ ...i.r, top: !!i.top }))); step(16); render(); }
+    if (anim) bad(tag + ': never finished'); return seen; };
+  const overlap = (a, b) => Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x)) * Math.max(0, Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y));
+  for (const orient of ['land', 'port']) for (const nb of ['right', 'left', 'none']) for (const start of [0, 1, 2, 4]) for (const maxfill of ['work', 'screen']) {
+    $('orient').value = orient; $('nb').value = nb; $('start').value = String(start); $('maxfill').value = maxfill; reset();
+    const tag0 = orient + '/' + nb + '/start' + start + '/' + maxfill, scr = screenRect(), axisLen = r => horiz() ? r.w : r.h;
+    // OPEN
+    const preCount = S.tiles.length, pre = layout(S.tiles, S.first, null);
+    doOpen(); if (!anim) { bad(tag0 + ' open: did not start'); continue; }
+    const sp = anim.sprite, mv = anim.moves.slice();
+    if (!same({ x: 0, y: 0, w: sp.from.w, h: sp.from.h }, { x: 0, y: 0, w: sp.to.w, h: sp.to.h })) bad(tag0 + ' open: the slide resized the window');
+    if (horiz()) { if (!(sp.from.y + sp.from.h <= 0 && sp.from.x === sp.to.x)) bad(tag0 + ' open: landscape must start above the screen ' + JSON.stringify(sp.from)); }
+    else { const free = nb === 'left' ? 'right' : 'left';
+      if (free === 'left' && !(sp.from.x + sp.from.w <= 0)) bad(tag0 + ' open: portrait must start left of the screen ' + JSON.stringify(sp.from));
+      if (free === 'right' && !(sp.from.x >= scr.w)) bad(tag0 + ' open: portrait must start right of the screen ' + JSON.stringify(sp.from));
+      if (sp.from.y !== sp.to.y) bad(tag0 + ' open: portrait slide must be sideways, not top to bottom'); }
+    if (preCount === 0 && !same(sp.to, { x: 0, y: 0, w: work().w, h: work().h })) bad(tag0 + ' open: the only app must fill the work area ' + JSON.stringify(sp.to));
+    if (preCount >= 2) { const room = axisLen(sp.to) + GAP, idx = S.tiles.findIndex(t => t.id === sp.tile.id);
+      mv.forEach(m => { const i = S.tiles.findIndex(t => t.id === m.t.id), d = horiz() ? m.to.x - m.from.x : m.to.y - m.from.y;
+        if (i > idx && Math.abs(d - room) > 1) bad(tag0 + ' open: ' + m.t.title + ' pushed by ' + d + ', expected ' + room); }); }
+    runOut(tag0 + ' open');
+    { const m = layout(S.tiles, S.first, null), vis = [...m.values()].filter(r => r.x < scr.w && r.y < scr.h && r.x + r.w > 0 && r.y + r.h > 0);
+      for (let i = 0; i < vis.length; i++) for (let j = i + 1; j < vis.length; j++) if (overlap(vis[i], vis[j]) > 0) bad(tag0 + ' open: tiles overlap'); }
+    doOpen(); runOut(tag0 + ' open2');
+    // CLOSE
+    doClose(); if (!anim) { bad(tag0 + ' close: did not start'); continue; }
+    { const s2 = anim.sprite; if (s2.from.w !== s2.to.w || s2.from.h !== s2.to.h) bad(tag0 + ' close: resized'); if (horiz() ? !(s2.to.y + s2.to.h <= 0) : false) bad(tag0 + ' close: must leave off the top'); }
+    runOut(tag0 + ' close');
+    // MINIMIZE / RESTORE
+    doMinimize(); if (!anim) { bad(tag0 + ' minimize: did not start'); continue; }
+    { const s2 = anim.sprite; if (s2.to.y !== scr.h || s2.from.w !== s2.to.w || s2.from.h !== s2.to.h || s2.from.x !== s2.to.x) bad(tag0 + ' minimize: must slide straight down past the taskbar without resizing ' + JSON.stringify(s2.to)); }
+    runOut(tag0 + ' minimize');
+    doRestore(); if (!anim) { bad(tag0 + ' restore: did not start'); continue; }
+    { const s2 = anim.sprite; if (s2.from.y !== scr.h || s2.from.w !== s2.to.w || s2.from.h !== s2.to.h || s2.from.x !== s2.to.x) bad(tag0 + ' restore: must slide up from below the screen without resizing ' + JSON.stringify(s2.from)); }
+    runOut(tag0 + ' restore');
+    // MAXIMIZE / UNMAXIMIZE
+    const beforeMax = JSON.stringify([...layout(S.tiles, S.first, null)]);
+    doMaximize(); if (!anim) { bad(tag0 + ' maximize: did not start'); continue; }
+    const mm = anim.moves.find(m => m.t.id === anim.topId), target = maxfill === 'screen' ? scr : { x: 0, y: 0, w: work().w, h: work().h };
+    if (!same(mm.to, target)) bad(tag0 + ' maximize: must end filling the ' + maxfill + ' ' + JSON.stringify(mm.to));
+    if (anim.sprite) bad(tag0 + ' maximize: must be a resize, not a slide');
+    const seen = runOut(tag0 + ' maximize');
+    if (seen.length > 2) { const ws = seen.map(f => (f.find(x => x.top) || f[0]).w); if (!ws.some(w => w > mm.from.w + 1 && w < mm.to.w - 1) && mm.from.w !== mm.to.w) bad(tag0 + ' maximize: not smooth ' + ws.slice(0, 5)); }
+    doMaximize(); if (!anim) { bad(tag0 + ' unmaximize: did not start'); continue; }
+    runOut(tag0 + ' unmaximize');
+    if (JSON.stringify([...layout(S.tiles, S.first, null)]) !== beforeMax) bad(tag0 + ' unmaximize: did not return to the previous layout');
+    // SLOW APP, POPUP
+    doPlaceholder(); if (!anim) bad(tag0 + ' placeholder: did not start'); else runOut(tag0 + ' placeholder');
+    doPopup(); if (!anim) bad(tag0 + ' popup: did not start'); else runOut(tag0 + ' popup');
+  }
+  // reduced motion: everything snaps
+  $('orient').value = 'land'; $('start').value = '2'; reset(); $('reduced').checked = true; doOpen(); if (anim) bad('reduced motion: an animation ran'); $('reduced').checked = false;
+  const n = (document.title = out.length ? 'SELFTEST FAIL' : 'SELFTEST PASS'); $('selftest').textContent = out.length ? out.slice(0, 6).join(' | ') : 'self test passed';
+} else if (params.has('shot')) {
+  // ?shot=open:0.4&start=2&orient=port&nb=right freezes one frame of an effect, for screenshots.
+  const [name, p] = params.get('shot').split(':');
+  if (name === 'restore') { doMinimize(); settle(); }
+  if (name === 'unmax') { doMaximize(); settle(); }
+  ({ open: doOpen, close: doClose, minimize: doMinimize, restore: doRestore, max: doMaximize, unmax: doMaximize, placeholder: doPlaceholder, popup: doPopup })[name]();
+  if (anim) { paused = true; clock = anim.t0 + (+p) * anim.dur; }
+  render(); document.title = 'SHOT ' + name;
+} else { speed = 0.5; $('speed').value = '0.5'; if (!params.has('still')) runTour(true); requestAnimationFrame(frame); }
+</script>
+</body>
+</html>

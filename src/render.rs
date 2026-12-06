@@ -69,6 +69,9 @@ pub struct Scene {
     /// When true, `apply_placements` must run OS placement even if `action == "idle"` (e.g. newborn
     /// snap-back, cancelled drag, or reload).
     pub force_place: bool,
+    /// Window animations Planor draws itself (open, close, minimize, restore, full screen): each is a snapshot of
+    /// the window scaled, moved and faded on the GPU over the scene's duration. Empty when none play.
+    pub sprites: Vec<planor::anim::Sprite>,
 }
 pub enum Message {
     Scene(Scene),
@@ -393,6 +396,7 @@ pub(crate) fn idle_scene_from_settled(mut settled: Scene) -> Scene {
     settled.live = false;
     settled.force_place = false;
     settled.cue = None;
+    settled.sprites.clear();
     settled
 }
 /// A redraw of the last live or cue-bearing scene (no new layout arrived): same epoch and layout,
@@ -401,6 +405,7 @@ pub(crate) fn live_redraw_scene(mut settled: Scene) -> Scene {
     settled.action = "idle";
     settled.duration = 0;
     settled.force_place = false;
+    settled.sprites.clear();
     settled
 }
 /// The frame an `OverlayUpdate` (holes, border colours, or gesture cue) re-arms from the settled
@@ -409,6 +414,7 @@ pub(crate) fn overlay_patched_settled_scene(mut settled: Scene) -> Scene {
     settled.action = "idle";
     settled.duration = 0;
     settled.force_place = false;
+    settled.sprites.clear();
     settled
 }
 /// #67: whether a recovered surface needs the settled scene re-armed to rebuild its WGC pictures. A still-dead
@@ -564,6 +570,9 @@ pub(crate) struct BorderLine {
     pub rect: Rect,
     pub color: u32,
     pub clip: Rect,
+    /// Borders for regular strip tiles paint behind opening/closing/minimizing sprites so a focused neighbour's
+    /// border never slices through an overlapping sprite; sprite, card and drag borders paint above sprites.
+    pub above_sprites: bool,
 }
 /// #36: host-local border for `drawn` (screen) clipped to `bound` (screen): the rectangle is kept whole so the
 /// rounded corners stay where they are, and only the part inside `bound` is painted.
@@ -575,6 +584,18 @@ pub(crate) fn drag_border_belongs_here(frame: Rect, monitor: Rect) -> bool {
     cx >= monitor.x && cx < monitor.x + monitor.w && cy >= monitor.y && cy < monitor.y + monitor.h
 }
 pub(crate) fn border_line(drawn: Rect, color: u32, bound: Rect, host: Rect) -> BorderLine {
+    border_line_layered(drawn, color, bound, host, false)
+}
+pub(crate) fn border_line_above(drawn: Rect, color: u32, bound: Rect, host: Rect) -> BorderLine {
+    border_line_layered(drawn, color, bound, host, true)
+}
+fn border_line_layered(
+    drawn: Rect,
+    color: u32,
+    bound: Rect,
+    host: Rect,
+    above_sprites: bool,
+) -> BorderLine {
     let local = |r: Rect| Rect {
         x: r.x - host.x,
         y: r.y - host.y,
@@ -584,6 +605,7 @@ pub(crate) fn border_line(drawn: Rect, color: u32, bound: Rect, host: Rect) -> B
         rect: local(drawn),
         color,
         clip: local(bound),
+        above_sprites,
     }
 }
 #[derive(Clone, Debug)]
@@ -699,8 +721,23 @@ impl DrawSig {
         self.cue.is_none() && self.cards.is_empty() && self.lines.is_empty()
     }
 }
+/// Set by the daemon while Planor draws window animations itself: visible tiles then keep a snapshot ready (the
+/// capture's GPU texture), so an open, close, minimize or full-screen switch never finds the picture missing and
+/// falls back to appearing at once.
+pub(crate) static WARM_SNAPSHOTS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+/// One animated window snapshot, drawn by Direct2D from the GPU texture the capture left (no readback): `dst` is
+/// the fractional host-local rectangle for this frame, `src` the part of the snapshot to show, `opacity` 0..1.
+#[derive(Clone)]
+struct SpriteDraw {
+    dst: planor::anim::RectF,
+    src: Rect,
+    opacity: f32,
+    bitmap: ID2D1Bitmap1,
+}
 struct DrawFrame<'a> {
     pictures: &'a [(Rect, Rect, ID2D1Bitmap1)],
+    sprites: &'a [SpriteDraw],
     cue: Option<&'a CueDraw>,
     cards: &'a [CardDraw],
     lines: &'a [BorderLine],
@@ -783,6 +820,7 @@ impl Surface {
     fn draw(&mut self, frame: &DrawFrame<'_>) -> Result<()> {
         let DrawFrame {
             pictures,
+            sprites,
             cue,
             cards,
             lines,
@@ -832,6 +870,70 @@ impl Surface {
                             top: src.y as f32,
                             right: (src.x + src.w) as f32,
                             bottom: (src.y + src.h) as f32,
+                        }),
+                    )
+                }
+                // Strip-tile borders paint below sprites so a closing, minimizing or opening sprite cleanly
+                // occludes a moving/focused neighbour's border instead of having the border slice through it.
+                for &BorderLine {
+                    rect: r,
+                    color: c,
+                    clip,
+                    above_sprites,
+                } in *lines
+                {
+                    if above_sprites {
+                        continue;
+                    }
+                    rt.PushAxisAlignedClip(
+                        &D2D_RECT_F {
+                            left: (clip.x + off.x) as f32,
+                            top: (clip.y + off.y) as f32,
+                            right: (clip.x + clip.w + off.x) as f32,
+                            bottom: (clip.y + clip.h + off.y) as f32,
+                        },
+                        D2D1_ANTIALIAS_MODE_ALIASED,
+                    );
+                    let brush = Self::brush_for(&mut self.brushes, rt, c)?;
+                    let x = (r.x + off.x) as f32;
+                    let y = (r.y + off.y) as f32;
+                    brush.SetOpacity(1.0);
+                    let d = width / 2.;
+                    rt.DrawRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: x + d,
+                                top: y + d,
+                                right: x + r.w as f32 - d,
+                                bottom: y + r.h as f32 - d,
+                            },
+                            radiusX: radius,
+                            radiusY: radius,
+                        },
+                        brush,
+                        width,
+                        None,
+                    );
+                    rt.PopAxisAlignedClip();
+                }
+                // Animated window snapshots: scaled, moved and faded by Direct2D on the GPU (one DrawBitmap each).
+                for sp in *sprites {
+                    let (x, y) = (sp.dst.x + off.x as f32, sp.dst.y + off.y as f32);
+                    rt.DrawBitmap(
+                        &sp.bitmap,
+                        Some(&D2D_RECT_F {
+                            left: x,
+                            top: y,
+                            right: x + sp.dst.w,
+                            bottom: y + sp.dst.h,
+                        }),
+                        sp.opacity.clamp(0., 1.),
+                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                        Some(&D2D_RECT_F {
+                            left: sp.src.x as f32,
+                            top: sp.src.y as f32,
+                            right: (sp.src.x + sp.src.w) as f32,
+                            bottom: (sp.src.y + sp.src.h) as f32,
                         }),
                     )
                 }
@@ -911,8 +1013,12 @@ impl Surface {
                     rect: r,
                     color: c,
                     clip,
+                    above_sprites,
                 } in *lines
                 {
+                    if !above_sprites {
+                        continue;
+                    }
                     // #36: never paint a border outside its strip's work area (over the taskbar).
                     rt.PushAxisAlignedClip(
                         &D2D_RECT_F {
@@ -1784,6 +1890,126 @@ pub(crate) fn parked_target_rect_for_monitor(
         ..tile_rect
     }
 }
+/// Hidden-behind-overlay staging state for a brand-new `Effect::Open` window.
+///
+/// Windows 11 DWM clips `BeginPaint`'s `rcPaint` to empty for off-screen windows (at `park_x` or
+/// tucked below the taskbar), leaving a resized newborn window unpainted until it actually occupies
+/// on-screen pixels. While the `HWND_TOPMOST` overlay holds `t = 0` opaque stand-ins over the
+/// existing tiles, we stage the opening window behind those stand-ins at full target size long
+/// enough for `WM_PAINT` + WGC to capture a crisp full-size frame, then park it and start the slide.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OpenStage {
+    /// Frame 0: overlay commits `t = 0` stand-ins while the opening window parks off-screen.
+    ParkingFirst { rect: Rect },
+    /// Frame 1+: overlay is opaque on screen; opening window moves behind it to `rect`.
+    StagingOnScreen { rect: Rect },
+    /// Opening window arrived at `rect`; `RedrawWindow` sent, waiting for WGC full-size frame.
+    Capturing { rect: Rect, since_frame: u32 },
+    /// Full-size painted capture acquired (or staging unavailable/timed out); slide may proceed.
+    Ready,
+}
+
+/// Find an on-screen staging rectangle of size `(tile_rect.w, tile_rect.h)` that is 100% occluded
+/// by the `t = 0` opaque stand-ins of moving neighbour tiles on `tile_monitor` and touches no
+/// overlay hole. Prefers `tile_rect` itself, falling back to aligning inside any covering stand-in
+/// so layouts with inter-tile gaps still hide the staged window completely.
+pub(crate) fn open_staging_rect(
+    tile_id: isize,
+    tile_rect: Rect,
+    tile_monitor: &str,
+    bound: Rect,
+    tiles: &[Tile],
+    origins: &HashMap<isize, Rect>,
+    sprites: &[planor::anim::Sprite],
+    holes: &[Rect],
+) -> Option<Rect> {
+    if tile_rect.w <= 0 || tile_rect.h <= 0 {
+        return None;
+    }
+    let mut covers: Vec<Rect> = Vec::new();
+    for other in tiles {
+        if other.id == tile_id || other.pinned || other.hidden || other.monitor != tile_monitor {
+            continue;
+        }
+        if sprites
+            .iter()
+            .any(|sp| sp.id == other.id && sp.effect.appears())
+        {
+            continue;
+        }
+        let o = origins.get(&other.id).copied().unwrap_or(other.rect);
+        // Only moving tiles are guaranteed to have an opaque overlay stand-in rendered on frame 0.
+        if o == other.rect {
+            continue;
+        }
+        if let Some(c) = intersect(o, bound) {
+            covers.push(c);
+        }
+    }
+    if covers.is_empty() {
+        return None;
+    }
+    let is_covered = |cand: Rect| -> bool {
+        if intersect(cand, bound) != Some(cand) {
+            return false;
+        }
+        if holes.iter().any(|&h| intersect(cand, h).is_some()) {
+            return false;
+        }
+        let cand_l = cand.x;
+        let cand_r = cand.x + cand.w;
+        let cand_t = cand.y;
+        let cand_b = cand.y + cand.h;
+        let mut spans: Vec<(i32, i32)> = covers
+            .iter()
+            .filter(|c| c.y <= cand_t && c.y + c.h >= cand_b)
+            .filter_map(|c| {
+                let l = c.x.max(cand_l);
+                let r = (c.x + c.w).min(cand_r);
+                (r > l).then_some((l, r))
+            })
+            .collect();
+        if spans.is_empty() {
+            return false;
+        }
+        spans.sort_unstable();
+        let mut covered_to = cand_l;
+        for (l, r) in spans {
+            if l > covered_to {
+                return false;
+            }
+            covered_to = covered_to.max(r);
+            if covered_to >= cand_r {
+                return true;
+            }
+        }
+        covered_to >= cand_r
+    };
+    if is_covered(tile_rect) {
+        return Some(tile_rect);
+    }
+    for c in &covers {
+        let left_aligned = Rect {
+            x: c.x,
+            y: c.y,
+            w: tile_rect.w,
+            h: tile_rect.h,
+        };
+        if is_covered(left_aligned) {
+            return Some(left_aligned);
+        }
+        let right_aligned = Rect {
+            x: c.x + c.w - tile_rect.w,
+            y: c.y,
+            w: tile_rect.w,
+            h: tile_rect.h,
+        };
+        if is_covered(right_aligned) {
+            return Some(right_aligned);
+        }
+    }
+    None
+}
 
 /// Preserve a fullscreen window's OS dimensions when they are within 2 px of `tile_rect`
 /// (e.g. Chromium borderless fullscreen at `h - 1`) so parking/unparking does not force a
@@ -2222,6 +2448,8 @@ struct FrameScratch {
     verify_items: Vec<Placement>,
     lines: Vec<BorderLine>,
     backing: Vec<(Rect, Rect, ID2D1Bitmap1)>,
+    /// Animated window snapshots drawn this frame (GPU `DrawBitmap` with opacity), host-local.
+    sprites: Vec<SpriteDraw>,
     cards: Vec<CardDraw>,
     keep: HashSet<isize>,
     host_hits: Vec<(Rect, isize)>,
@@ -2245,6 +2473,8 @@ struct RenderState {
     current: HashMap<isize, Rect>,
     origins: HashMap<isize, Rect>,
     live_ids: HashSet<isize>,
+    /// Minimized windows whose capture picture is kept for their unminimize slide (see `anim::KeptSnapshots`).
+    kept_snaps: planor::anim::KeptSnapshots,
     last_live_present: Option<Instant>,
     open_landing: Option<OpenLanding>,
     open_landed: Option<u64>,
@@ -2254,6 +2484,10 @@ struct RenderState {
     cover_landed: HashMap<(isize, Instant), Instant>,
     cover_done: HashMap<isize, Instant>,
     cover_sent: HashSet<(u64, isize)>,
+    /// Hidden-behind-overlay staging state for newborn `Effect::Open` sprites in the current scene.
+    open_stage: HashMap<isize, OpenStage>,
+    /// Opening windows confirmed to have painted at full size on screen (never trust an off-screen park capture).
+    open_painted: HashSet<isize>,
     cover_timed_out_ids: HashSet<isize>,
     live_refresh_us: f64,
     /// QPC µs when the current render frame started (obs frame records).
@@ -2270,6 +2504,7 @@ struct RenderState {
     frame_of_scene: u32,
     /// When the current scene started, and whether its parked windows have been confirmed off-screen (#123).
     scene_started: Instant,
+    park_wait_started: Instant,
     park_clear: bool,
     settled: i64,
     gesture_recorded: bool,
@@ -2300,6 +2535,7 @@ impl RenderState {
             current: HashMap::new(),
             origins: HashMap::new(),
             live_ids: HashSet::new(),
+            kept_snaps: Default::default(),
             last_live_present: None,
             open_landing: None,
             open_landed: None,
@@ -2309,6 +2545,8 @@ impl RenderState {
             cover_landed: HashMap::new(),
             cover_done: HashMap::new(),
             cover_sent: HashSet::new(),
+            open_stage: HashMap::new(),
+            open_painted: HashSet::new(),
             cover_timed_out_ids: HashSet::new(),
             live_refresh_us: planor::pacing::live_refresh_us(
                 win32::dwm_refresh_period_us(),
@@ -2326,6 +2564,7 @@ impl RenderState {
             last: begin,
             frame_of_scene: 0,
             scene_started: begin,
+            park_wait_started: begin,
             park_clear: false,
             settled: 0,
             gesture_recorded: false,
@@ -2385,6 +2624,43 @@ impl RenderState {
             return false;
         }
         changed
+    }
+
+    /// While the replacement is on, pull the first captured frame into every capture source that has none yet, so a
+    /// snapshot is ready before an animation needs it. Scene draws alone are not enough: a window that does not
+    /// change triggers no scene, and its source (created on a worker thread) would never get a frame, so a
+    /// full-screen switch found nothing to animate. Within the snapshot memory budget; a window that is not
+    /// repainting gets one nudge per call from `Source::update`.
+    fn warm_snapshots(&mut self) {
+        if !WARM_SNAPSHOTS.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        for host in self.hosts.values_mut() {
+            let Some(surface) = host.surface.as_ref() else {
+                continue;
+            };
+            let mut warm_bytes: u64 = host
+                .pictures
+                .values()
+                .filter_map(|src| src.bitmap.as_ref())
+                .map(|b| {
+                    let p = unsafe { b.GetPixelSize() };
+                    planor::anim::snapshot_bytes(p.width as i32, p.height as i32)
+                })
+                .sum();
+            for source in host.pictures.values_mut() {
+                if warm_bytes >= planor::anim::SNAPSHOT_CAP_BYTES {
+                    break;
+                }
+                if source.bitmap.is_none()
+                    && source.update(surface, 0).is_ok()
+                    && let Some(b) = source.bitmap.as_ref()
+                {
+                    let p = unsafe { b.GetPixelSize() };
+                    warm_bytes += planor::anim::snapshot_bytes(p.width as i32, p.height as i32);
+                }
+            }
+        }
     }
 
     fn needs_surface_recovery(&self) -> bool {
@@ -2457,6 +2733,7 @@ impl RenderState {
                             .collect();
                         let frame = DrawFrame {
                             pictures: &[],
+                            sprites: &[],
                             cue: None,
                             cards: &cards,
                             lines: &host.last_draw.lines,
@@ -2668,10 +2945,11 @@ impl RenderState {
                     }
                 }
             }
+            self.warm_snapshots();
         }
     }
 
-    fn prepare_scene(&mut self, s: Scene) {
+    fn prepare_scene(&mut self, mut s: Scene) {
         let _scene_span =
             crate::perf::SpanGuard::with_arg(crate::perf::SpanKind::RenderScene, s.epoch);
         self.gesture_recorded = false;
@@ -2682,6 +2960,40 @@ impl RenderState {
         );
         let handle_start = Instant::now();
         self.verify = None;
+        // Carry still-in-flight close/minimize sprites across back-to-back scenes so a rapid second move
+        // does not pop a closing/minimizing window out of existence mid-slide.
+        if s.duration > 0
+            && !s.live
+            && let Some(prev) = self.scene.as_ref()
+            && prev.duration > 0
+        {
+            let t_prev = planor::motion(
+                self.begin.elapsed().as_secs_f64() * 1000. / prev.duration as f64,
+                prev.spring,
+            );
+            if t_prev < 0.95 {
+                for sp in prev.sprites.iter().filter(|sp| sp.effect.vanishes()) {
+                    if !s.sprites.iter().any(|n| n.id == sp.id)
+                        && !s.tiles.iter().any(|t| t.id == sp.id)
+                    {
+                        let f = planor::anim::snap(
+                            sp.from,
+                            sp.to,
+                            planor::anim::sample(sp.effect, sp.from, sp.to, t_prev).rect,
+                        );
+                        s.sprites.push(planor::anim::Sprite {
+                            from: Rect {
+                                x: f.x as i32,
+                                y: f.y as i32,
+                                w: f.w as i32,
+                                h: f.h as i32,
+                            },
+                            ..*sp
+                        });
+                    }
+                }
+            }
+        }
         self.origins.clear();
         for (&k, &v) in &self.current {
             self.origins.insert(k, v);
@@ -2701,17 +3013,30 @@ impl RenderState {
                 self.origins.insert(t.id, t.rect);
             }
         }
+        // For appearing sprites (open / restore), seed the origin with `sp.from` (full target size at the
+        // off-screen entry edge) rather than the newborn/minimized OS frame: at `t >= 1.` the async
+        // `open_handoff` stand-in then keeps the full slot size instead of shrinking back to the initial size.
+        for sp in &s.sprites {
+            if sp.effect.appears() {
+                self.origins.insert(sp.id, sp.from);
+            }
+        }
         {
             let _hspan = crate::perf::SpanGuard::new(crate::perf::SpanKind::RenderHosts);
             // Capture sources belong to the host/D3D device for a given monitor geometry; dropping a
             // removed/resized Host automatically releases its frame pools, textures, and cooldowns.
             self.hosts
                 .retain(|k, h| s.monitors.iter().any(|(n, _, b)| n == k && b == &h.b));
+            let tile_ids: Vec<isize> = s.tiles.iter().map(|t| t.id).collect();
+            self.kept_snaps.observe(&s.sprites, &tile_ids);
+            let kept = &self.kept_snaps;
             for (name, host) in &mut self.hosts {
                 host.pictures.retain(|&(id, c), _| {
-                    s.tiles
-                        .iter()
-                        .any(|t| t.id == id && t.cookie == c && &t.monitor == name)
+                    s.sprites.iter().any(|sp| sp.id == id)
+                        || kept.contains(id)
+                        || s.tiles
+                            .iter()
+                            .any(|t| t.id == id && t.cookie == c && &t.monitor == name)
                 });
                 host.failed_sources.retain(|&(id, c), _| {
                     s.tiles
@@ -2810,6 +3135,9 @@ impl RenderState {
         self.open_timed_out = false;
         self.anim_done = false;
         self.cover_sent.clear();
+        self.open_stage.clear();
+        self.open_painted
+            .retain(|id| s.tiles.iter().any(|t| t.id == *id));
         self.cover_timed_out_ids.clear();
         self.cover_landed
             .retain(|(id, _), _| s.tiles.iter().any(|t| t.id == *id));
@@ -2824,6 +3152,7 @@ impl RenderState {
         self.last = self.begin;
         self.frame_of_scene = 0;
         self.scene_started = self.begin;
+        self.park_wait_started = self.begin;
         self.park_clear = false;
         self.scene = Some(s);
     }
@@ -2842,6 +3171,11 @@ impl RenderState {
                 continue;
             };
             for (&(id, _), source) in &mut host.pictures {
+                // Minimized windows keep their pre-minimize snapshot in `kept_snaps` for the unminimize slide:
+                // their iconic OS frame (-32000, 160x28) would look stale and wipe the kept picture.
+                if self.kept_snaps.contains(id) || unsafe { IsIconic(id as _) != 0 } {
+                    continue;
+                }
                 if let Some(r) = win32::frame(id) {
                     let stale = source.bitmap.as_ref().is_some_and(|bm| {
                         let px = unsafe { bm.GetPixelSize() };
@@ -2882,6 +3216,118 @@ impl RenderState {
         }
     }
 
+    /// One sprite frame: the pure model (`anim::sample`) gives the rectangle and opacity at eased progress `t`; the
+    /// picture is the window's capture texture, refreshed in place while the window lives (one GPU copy). `None`
+    /// until a capture exists. `visible` is where the window is (or was) at full size, to find the picture's insets.
+    unsafe fn sprite_draw(
+        host: &mut Host,
+        sp: &planor::anim::Sprite,
+        key: (isize, usize),
+        visible: Rect,
+        t: f64,
+    ) -> Option<SpriteDraw> {
+        unsafe {
+            let origin = (host.b.x, host.b.y);
+            let surface = host.surface.as_ref()?;
+            let source = host.pictures.get_mut(&key)?;
+            let fullscreen = matches!(
+                sp.effect,
+                planor::anim::Effect::FullscreenEnter | planor::anim::Effect::FullscreenExit
+            );
+            // A window that appears keeps feeding its picture while it waits parked (its content arrives then). A
+            // full-screen switch freezes the picture taken before the switch: the window resizes itself at that
+            // moment, and the frames captured mid-resize are blank (the sprite flashed empty on about a third of
+            // live runs).
+            if matches!(sp.effect, planor::anim::Effect::Open) {
+                // Drop a pre-resize newborn capture (e.g. 340x200) before updating so `update` allocates
+                // the full-size texture rather than `update_live` freezing on the small frame and stretching
+                // the title bar across the whole slot.
+                let stale = source.bitmap.as_ref().is_some_and(|bm| {
+                    let px = bm.GetPixelSize();
+                    is_capture_stale(
+                        (px.width as i32, px.height as i32),
+                        (visible.w, visible.h),
+                        None,
+                        true,
+                    )
+                });
+                if stale {
+                    source.bitmap = None;
+                }
+                let live = if source.bitmap.is_some() {
+                    source.update_live(surface).map(|_| ())
+                } else {
+                    source.update(surface, 0)
+                };
+                if let Err(e) = live {
+                    eprintln!("sprite frame: {e}");
+                }
+            } else if matches!(sp.effect, planor::anim::Effect::Restore) {
+                // Keep a crisp pre-minimize snapshot intact for the restore slide; only capture if missing/stale.
+                let need = source.bitmap.as_ref().is_none_or(|bm| {
+                    let px = bm.GetPixelSize();
+                    is_capture_stale(
+                        (px.width as i32, px.height as i32),
+                        (visible.w, visible.h),
+                        None,
+                        true,
+                    )
+                });
+                if need {
+                    source.bitmap = None;
+                    if let Err(e) = source.update(surface, 0) {
+                        eprintln!("sprite frame: {e}");
+                    }
+                }
+            }
+            let bitmap = source.bitmap.clone()?;
+            let px = bitmap.GetPixelSize();
+            let size = (px.width as i32, px.height as i32);
+            // Never stretch a wrong-size (pre-resize or iconic) capture onto a full-size slide.
+            if !fullscreen
+                && sp.effect.appears()
+                && is_capture_stale(size, (visible.w, visible.h), None, true)
+            {
+                return None;
+            }
+            let mut wr = RECT::default();
+            let window_rect = (GetWindowRect(sp.id as _, &mut wr) != 0).then(|| win32::rect(wr));
+            let insets = wgc_capture_insets(
+                size,
+                visible,
+                window_rect,
+                win32::insets(sp.id).unwrap_or((0, 0)),
+            );
+            // A full-screen switch scales the whole picture (its size is the old state, not `visible`).
+            let src = if fullscreen {
+                Rect {
+                    x: insets.0,
+                    y: insets.1,
+                    w: (size.0 - 2 * insets.0).max(1),
+                    h: (size.1 - insets.1).max(1),
+                }
+            } else {
+                proxy_blit_rects(visible, visible, size, insets, origin)?.0
+            };
+            let frame = planor::anim::sample(sp.effect, sp.from, sp.to, t);
+            // Whole pixels only: a fractional offset made Direct2D resample the picture and smear the title bar.
+            let frame = planor::anim::Frame {
+                rect: planor::anim::snap(sp.from, sp.to, frame.rect),
+                ..frame
+            };
+            Some(SpriteDraw {
+                dst: planor::anim::RectF {
+                    x: frame.rect.x - origin.0 as f32,
+                    y: frame.rect.y - origin.1 as f32,
+                    w: frame.rect.w,
+                    h: frame.rect.h,
+                },
+                src,
+                opacity: frame.opacity,
+                bitmap,
+            })
+        }
+    }
     unsafe fn build_all_hosts(&mut self, s: &Scene, t: f64, park: i32, open_handoff: bool) -> bool {
         unsafe {
             let scratch = &mut self.scratch;
@@ -2906,6 +3352,7 @@ impl RenderState {
                 }
                 scratch.lines.clear();
                 scratch.backing.clear();
+                scratch.sprites.clear();
                 scratch.cards.clear();
                 scratch.keep.clear();
                 scratch.host_hits.clear();
@@ -2949,11 +3396,14 @@ impl RenderState {
                         continue;
                     }
                     let bound = intersect(tile.bound, host.b).unwrap_or(host.b);
+                    let has_active_sprite =
+                        t < 1. && !tile.pinned && s.sprites.iter().any(|sp| sp.id == tile.id);
                     let can_cover = !tile.pinned
                         && !tile.hidden
                         && !tile.preview
                         && !tile.fullscreen
                         && !s.live
+                        && !has_active_sprite
                         && intersect(tile.rect, bound) == Some(tile.rect);
                     let mut covered_visual = false;
                     let mut skip_cover_motion = false;
@@ -2994,11 +3444,33 @@ impl RenderState {
                                 covered_visual = true;
                                 any_cover_active = true;
                                 scratch.next.insert(tile.id, tile.rect);
+                                // While the window's own slide plays, the card slides with it (and so does its border): at the
+                                // final slot it hid the neighbour that was still moving out from under it (the flash seen right
+                                // after an open starts) and drew the focus border ahead of the window.
+                                let shown = s
+                                    .sprites
+                                    .iter()
+                                    .find(|sp| sp.id == tile.id)
+                                    .filter(|_| t < 1.)
+                                    .map(|sp| {
+                                        let f = planor::anim::snap(
+                                            sp.from,
+                                            sp.to,
+                                            planor::anim::sample(sp.effect, sp.from, sp.to, t).rect,
+                                        );
+                                        Rect {
+                                            x: f.x as i32,
+                                            y: f.y as i32,
+                                            w: f.w as i32,
+                                            h: f.h as i32,
+                                        }
+                                    })
+                                    .unwrap_or(tile.rect);
                                 scratch.cards.push(CardDraw {
                                     rect: Rect {
-                                        x: tile.rect.x - host.b.x,
-                                        y: tile.rect.y - host.b.y,
-                                        ..tile.rect
+                                        x: shown.x - host.b.x,
+                                        y: shown.y - host.b.y,
+                                        ..shown
                                     },
                                     spinner_alpha: vis.spinner_alpha,
                                     spinner_angle_rad: vis.spinner_angle_rad,
@@ -3006,7 +3478,7 @@ impl RenderState {
                                 if let Some(color) = tile.color {
                                     scratch
                                         .lines
-                                        .push(border_line(tile.rect, color, bound, host.b));
+                                        .push(border_line_above(shown, color, bound, host.b));
                                 }
                                 scratch.cover_placements.push((tile.id, tile.rect));
                                 if t >= 1. && !s.live {
@@ -3030,6 +3502,228 @@ impl RenderState {
                     }
                     if covered_visual {
                         continue;
+                    }
+                    // Keep a snapshot ready for every visible tile while the replacement is on (a static window never
+                    // gets a capture frame otherwise), within the snapshot memory budget.
+                    if WARM_SNAPSHOTS.load(std::sync::atomic::Ordering::Relaxed)
+                        && !tile.pinned
+                        && !tile.hidden
+                        && host
+                            .pictures
+                            .get(&(tile.id, tile.cookie))
+                            .is_some_and(|src| src.bitmap.is_none())
+                    {
+                        let warm_bytes: u64 = host
+                            .pictures
+                            .values()
+                            .filter_map(|src| src.bitmap.as_ref())
+                            .map(|b| {
+                                let p = b.GetPixelSize();
+                                planor::anim::snapshot_bytes(p.width as i32, p.height as i32)
+                            })
+                            .sum();
+                        if warm_bytes < planor::anim::SNAPSHOT_CAP_BYTES
+                            && let (Some(src), Some(surface)) = (
+                                host.pictures.get_mut(&(tile.id, tile.cookie)),
+                                host.surface.as_ref(),
+                            )
+                        {
+                            let _ = src.update(surface, 0);
+                        }
+                    }
+                    // A window Planor animates itself (open, restore, full screen): while the sprite plays, the real
+                    // window waits parked and its snapshot (the capture's GPU texture) is scaled, moved and faded
+                    // by Direct2D. Without a snapshot yet the window still waits parked and nothing is drawn for it: the
+                    // normal path would show the real window at full size for a frame before the sprite starts (the
+                    // flicker the live smoothness check caught). The sprite joins as soon as its snapshot exists.
+                    if t < 1.
+                        && !tile.pinned
+                        && let Some(sp) = s.sprites.iter().find(|sp| sp.id == tile.id)
+                    {
+                        let key = if host
+                            .pictures
+                            .get(&(tile.id, tile.cookie))
+                            .is_some_and(|src| src.bitmap.is_some())
+                        {
+                            (tile.id, tile.cookie)
+                        } else if matches!(sp.effect, planor::anim::Effect::Restore) {
+                            host.pictures
+                                .iter()
+                                .find(|((id, _), src)| *id == tile.id && src.bitmap.is_some())
+                                .map(|(&k, _)| k)
+                                .unwrap_or((tile.id, tile.cookie))
+                        } else {
+                            (tile.id, tile.cookie)
+                        };
+                        let open_stage = if matches!(sp.effect, planor::anim::Effect::Open) {
+                            let has_ready_bitmap = |h: &Host| {
+                                h.pictures
+                                    .get(&key)
+                                    .and_then(|s| s.bitmap.as_ref())
+                                    .is_some_and(|bm| {
+                                        let px = bm.GetPixelSize();
+                                        !is_capture_stale(
+                                            (px.width as i32, px.height as i32),
+                                            (tile.rect.w, tile.rect.h),
+                                            None,
+                                            true,
+                                        )
+                                    })
+                            };
+                            let mut stage = match self.open_stage.get(&tile.id).copied() {
+                                Some(st) => st,
+                                None => {
+                                    if self.open_painted.contains(&tile.id)
+                                        && has_ready_bitmap(host)
+                                    {
+                                        OpenStage::Ready
+                                    } else if let Some(rect) = open_staging_rect(
+                                        tile.id,
+                                        tile.rect,
+                                        &tile.monitor,
+                                        bound,
+                                        &s.tiles,
+                                        &self.origins,
+                                        &s.sprites,
+                                        &scratch.mine,
+                                    ) {
+                                        if self.frame_of_scene == 0 {
+                                            OpenStage::ParkingFirst { rect }
+                                        } else {
+                                            OpenStage::StagingOnScreen { rect }
+                                        }
+                                    } else {
+                                        OpenStage::Ready
+                                    }
+                                }
+                            };
+                            match stage {
+                                OpenStage::ParkingFirst { rect } => {
+                                    if self.frame_of_scene > 0 {
+                                        stage = OpenStage::StagingOnScreen { rect };
+                                    }
+                                }
+                                OpenStage::StagingOnScreen { rect } => {
+                                    if win32::frame(tile.id).is_some_and(|got| {
+                                        (got.x - rect.x).abs() <= 24
+                                            && (got.y - rect.y).abs() <= 24
+                                            && (got.w - rect.w).abs() <= 24
+                                            && (got.h - rect.h).abs() <= 24
+                                    }) {
+                                        if let Some(src) = host.pictures.get_mut(&key) {
+                                            if let Some(surface) = host.surface.as_ref() {
+                                                let _ = src.update(surface, 0);
+                                            }
+                                            src.bitmap = None;
+                                        }
+                                        windows_sys::Win32::Graphics::Gdi::RedrawWindow(
+                                            tile.id as _,
+                                            std::ptr::null(),
+                                            std::ptr::null_mut(),
+                                            windows_sys::Win32::Graphics::Gdi::RDW_INVALIDATE
+                                                | windows_sys::Win32::Graphics::Gdi::RDW_ERASE
+                                                | windows_sys::Win32::Graphics::Gdi::RDW_FRAME
+                                                | windows_sys::Win32::Graphics::Gdi::RDW_ALLCHILDREN,
+                                        );
+                                        stage = OpenStage::Capturing {
+                                            rect,
+                                            since_frame: self.frame_of_scene,
+                                        };
+                                    }
+                                }
+                                OpenStage::Capturing { since_frame, .. } => {
+                                    if self.frame_of_scene > since_frame
+                                        && let (Some(src), Some(surface)) =
+                                            (host.pictures.get_mut(&key), host.surface.as_ref())
+                                    {
+                                        if src.bitmap.as_ref().is_some_and(|bm| {
+                                            let px = bm.GetPixelSize();
+                                            is_capture_stale(
+                                                (px.width as i32, px.height as i32),
+                                                (tile.rect.w, tile.rect.h),
+                                                None,
+                                                true,
+                                            )
+                                        }) {
+                                            src.bitmap = None;
+                                        }
+                                        let _ = src.update(surface, 0);
+                                        if has_ready_bitmap(host) {
+                                            self.open_painted.insert(tile.id);
+                                            stage = OpenStage::Ready;
+                                        }
+                                    }
+                                }
+                                OpenStage::Ready => {}
+                            }
+                            if !matches!(stage, OpenStage::Ready)
+                                && self.scene_started.elapsed() >= Duration::from_millis(250)
+                            {
+                                stage = OpenStage::Ready;
+                            }
+                            self.open_stage.insert(tile.id, stage);
+                            Some(stage)
+                        } else {
+                            None
+                        };
+                        let draw = if matches!(
+                            open_stage,
+                            Some(
+                                OpenStage::ParkingFirst { .. }
+                                    | OpenStage::StagingOnScreen { .. }
+                                    | OpenStage::Capturing { .. }
+                            )
+                        ) {
+                            None
+                        } else {
+                            Self::sprite_draw(host, sp, key, tile.rect, t)
+                        };
+                        // A window that appears has nothing to show before its content exists, so it may wait. A
+                        // full-screen switch without a snapshot must not hide the window (it vanished for the whole
+                        // animation on some runs): it takes the normal path and simply switches.
+                        if draw.is_some() || sp.effect.appears() {
+                            let waiting = match open_stage {
+                                Some(
+                                    OpenStage::StagingOnScreen { rect }
+                                    | OpenStage::Capturing { rect, .. },
+                                ) => rect,
+                                _ => parked_target_rect_for_monitor(
+                                    park,
+                                    tile.rect,
+                                    host.b,
+                                    bound,
+                                    &all_monitors,
+                                ),
+                            };
+                            let f = planor::anim::snap(
+                                sp.from,
+                                sp.to,
+                                planor::anim::sample(sp.effect, sp.from, sp.to, t).rect,
+                            );
+                            let at = Rect {
+                                x: f.x as i32,
+                                y: f.y as i32,
+                                w: f.w as i32,
+                                h: f.h as i32,
+                            };
+                            let has_draw = draw.is_some();
+                            if let Some(draw) = draw {
+                                scratch.sprites.push(draw);
+                            }
+                            // Record the sprite's visual rect (not `waiting` at park_x) so an interrupting
+                            // move continues smoothly from here instead of flying in from off-screen right.
+                            scratch.next.insert(tile.id, at);
+                            scratch.keep.insert(tile.id);
+                            scratch.placements.push((tile.id, waiting));
+                            // Draw the border only when the sprite itself is drawn (no empty hollow border
+                            // floating while waiting for a fresh capture) and above sprites.
+                            if has_draw && let Some(color) = tile.color {
+                                scratch
+                                    .lines
+                                    .push(border_line_above(at, color, bound, host.b));
+                            }
+                            continue;
+                        }
                     }
                     let (o, r) = if skip_cover_motion {
                         (tile.rect, tile.rect)
@@ -3244,6 +3938,24 @@ impl RenderState {
                         }
                     }
                 }
+                if t < 1. {
+                    for sp in s.sprites.iter().filter(|sp| sp.effect.vanishes()) {
+                        let (cx, cy) = (sp.from.x + sp.from.w / 2, sp.from.y + sp.from.h / 2);
+                        if cx < host.b.x
+                            || cx >= host.b.x + host.b.w
+                            || cy < host.b.y
+                            || cy >= host.b.y + host.b.h
+                        {
+                            continue;
+                        }
+                        let key = host.pictures.keys().find(|k| k.0 == sp.id).copied();
+                        if let Some(key) = key
+                            && let Some(draw) = Self::sprite_draw(host, sp, key, sp.from, t)
+                        {
+                            scratch.sprites.push(draw);
+                        }
+                    }
+                }
                 if let Some((r, c)) = s
                     .drag_border
                     .filter(|(r, _)| drag_border_belongs_here(*r, host.b))
@@ -3263,7 +3975,7 @@ impl RenderState {
                         .map(|m| m.1)
                         .unwrap_or(host.b);
                     if out.intersect(work).is_some() {
-                        scratch.lines.push(border_line(out, c, work, host.b));
+                        scratch.lines.push(border_line_above(out, c, work, host.b));
                     }
                 }
                 host.thumbs.retain(|id, t| {
@@ -3303,6 +4015,7 @@ impl RenderState {
                     invalidated_device_gen = Some(dead_gen);
                     host.invalidate_gpu(&mut self.next_host_gen);
                     scratch.backing.clear();
+                    scratch.sprites.clear();
                 }
                 let dpi = GetDpiForWindow(host.h) as f32 / 96.;
                 let width = s.width * dpi;
@@ -3310,6 +4023,7 @@ impl RenderState {
                 let has_d2d = !scratch.lines.is_empty()
                     || scratch.cue.is_some()
                     || !scratch.cards.is_empty()
+                    || !scratch.sprites.is_empty()
                     || !scratch.backing.is_empty();
                 let want_visible = !full && (!scratch.keep.is_empty() || has_d2d);
                 if !want_visible {
@@ -3382,13 +4096,14 @@ impl RenderState {
                             width,
                             radius,
                             dpi,
-                            !scratch.backing.is_empty(),
+                            !scratch.backing.is_empty() || !scratch.sprites.is_empty(),
                             false,
                         );
                     }
                     // 1. Draw and commit BEFORE updating region or showing the overlay window.
                     if let Some(surface) = host.surface.as_mut() {
                         let sig_matches = scratch.backing.is_empty()
+                            && scratch.sprites.is_empty()
                             && host.last_draw_valid
                             && host.last_draw.matches(
                                 scratch.cue.as_ref(),
@@ -3404,6 +4119,7 @@ impl RenderState {
                         if !sig_matches || removed_before_skip {
                             let frame = DrawFrame {
                                 pictures: &scratch.backing,
+                                sprites: &scratch.sprites,
                                 cue: scratch.cue.as_ref(),
                                 cards: &scratch.cards,
                                 lines: &scratch.lines,
@@ -3431,7 +4147,8 @@ impl RenderState {
                                 let device_lost =
                                     is_device_lost_error(e.as_ref()) || removed_reason.is_err();
                                 let dead_gen = surface.device_gen;
-                                let picture_only = !device_lost && !scratch.backing.is_empty();
+                                let picture_only = !device_lost
+                                    && (!scratch.backing.is_empty() || !scratch.sprites.is_empty());
                                 if device_lost {
                                     diag::trace(format!(
                                         "DEVICE draw failed gen={dead_gen} err={e} removed={removed_reason:?}"
@@ -3460,6 +4177,7 @@ impl RenderState {
                                 }
                                 let retry_frame = DrawFrame {
                                     pictures: &[],
+                                    sprites: &[],
                                     cue: scratch.cue.as_ref(),
                                     cards: &scratch.cards,
                                     lines: &scratch.lines,
@@ -3507,7 +4225,7 @@ impl RenderState {
                                     width,
                                     radius,
                                     dpi,
-                                    !scratch.backing.is_empty(),
+                                    !scratch.backing.is_empty() || !scratch.sprites.is_empty(),
                                     immediate_ok,
                                 );
                                 if immediate_ok && scratch.backing.is_empty() {
@@ -3547,7 +4265,7 @@ impl RenderState {
                                     width,
                                     radius,
                                     dpi,
-                                    !scratch.backing.is_empty(),
+                                    !scratch.backing.is_empty() || !scratch.sprites.is_empty(),
                                     true,
                                 );
                             }
@@ -3630,6 +4348,35 @@ impl RenderState {
                 &mut scratch.landing,
                 &mut scratch.async_landing,
             );
+            // An edge-parked opening sprite waits with `want.x != park` (top 1 px under the taskbar);
+            // route it into `scratch.parking` so it moves asynchronously on frame 0 without blocking.
+            if t < 1. && !s.sprites.is_empty() {
+                let mut i = 0;
+                while i < scratch.landing.len() {
+                    let id = scratch.landing[i].0;
+                    if s.sprites.iter().any(|sp| sp.id == id) {
+                        let item = scratch.landing.remove(i);
+                        scratch.parking.push(item);
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            // A window Planor animated with a sprite lands the moment the sprite ends, with a synchronous move: it
+            // has no stand-in to hold over an asynchronous landing, and a window just restored from the taskbar did
+            // not honour the asynchronous move in time (the landing timed out and it stayed parked).
+            if t >= 1. && !s.sprites.is_empty() {
+                let to_land: Vec<Placement> = scratch
+                    .landing
+                    .iter()
+                    .chain(scratch.async_landing.iter())
+                    .copied()
+                    .filter(|p| s.sprites.iter().any(|sp| sp.id == p.0))
+                    .collect();
+                if !to_land.is_empty() {
+                    let _ = win32::place(&to_land);
+                }
+            }
             let start = Instant::now();
             // Hole-only and focus-only refreshes carry `action == "idle"` and `!force_place`:
             // skip OS window placement only when every target (including parked windows at `park`)
@@ -3713,13 +4460,25 @@ impl RenderState {
                 // windows are parked from the next frame on, after this frame's DwmFlush: parking in the same frame
                 // let DWM compose the moving windows a composition before the overlay commit, with nothing covering
                 // them (#129).
-                let defer_park = s.action == "scroll"
-                    && !s.live
+                let defer_park = !s.live
                     && s.duration > 0
                     && t < 1.
                     && self.frame_of_scene == 0
                     && !crate::fault::is(crate::fault::Fault::NoParkWait);
                 if retries == 0 && defer_park {
+                    // Sprite-owned windows (open, restore, fullscreen) park immediately on frame 0 so
+                    // the real window never flashes on screen; already-settled moving neighbours defer
+                    // parking until after frame 0's DwmFlush so DWM never composes them away before
+                    // the overlay covers them (#129).
+                    let immediate: Vec<Placement> = scratch
+                        .parking
+                        .iter()
+                        .copied()
+                        .filter(|&(id, _)| s.sprites.iter().any(|sp| sp.id == id))
+                        .collect();
+                    if !immediate.is_empty() {
+                        win32::place_async(&immediate);
+                    }
                     if !placed_async_landing && !scratch.async_landing.is_empty() {
                         win32::place_async(&scratch.async_landing);
                     }
@@ -4218,19 +4977,22 @@ pub fn start() -> crossbeam_channel::Sender<Message> {
             // A keyboard scroll opens gaps between its stand-ins from the second frame on. A window parked in the
             // first frame (asynchronously) may still be on screen then and show through the gap for a composition
             // (#123). Hold the animation at t = 0 (no gaps yet) until every parked window has left, at most 100 ms.
-            if s.action == "scroll"
-                && !s.live
+            let open_staging = !s.live
                 && s.duration > 0
-                && state.frame_of_scene > 0
-                && !state.park_clear
-            {
+                && state.scene_started.elapsed() < Duration::from_millis(280)
+                && s.sprites.iter().any(|sp| {
+                    matches!(sp.effect, planor::anim::Effect::Open)
+                        && !matches!(state.open_stage.get(&sp.id), Some(OpenStage::Ready))
+                });
+            if open_staging {
+                state.begin = Instant::now();
+                state.park_wait_started = state.begin;
+            } else if !s.live && s.duration > 0 && state.frame_of_scene > 0 && !state.park_clear {
                 let waiting = !crate::fault::is(crate::fault::Fault::NoParkWait)
-                    && state
-                        .scratch
-                        .parking
-                        .iter()
-                        .any(|&(id, _)| win32::frame(id).is_some_and(|r| r.x < park - 2));
-                if waiting && state.scene_started.elapsed() < Duration::from_millis(100) {
+                    && state.scratch.parking.iter().any(|&(id, want)| {
+                        want.x == park && win32::frame(id).is_some_and(|r| r.x < park - 2)
+                    });
+                if waiting && state.park_wait_started.elapsed() < Duration::from_millis(100) {
                     state.begin = Instant::now();
                 } else {
                     if waiting {
@@ -5998,6 +6760,7 @@ mod tests {
             action: "open_close",
             live: false,
             force_place: false,
+            sprites: Vec::new(),
         };
         let new_holes = std::sync::Arc::from([Rect {
             x: 200,
@@ -6102,6 +6865,7 @@ mod tests {
             action: "open_close",
             live: true,
             force_place: true,
+            sprites: Vec::new(),
         };
         let idle = idle_scene_from_settled(settled);
         assert_eq!(idle.action, "idle");
@@ -6151,6 +6915,7 @@ mod tests {
             action: "scroll",
             live,
             force_place: true,
+            sprites: Vec::new(),
         };
         let mut live = scene(true);
         let holes: std::sync::Arc<[Rect]> = std::sync::Arc::from([Rect {
@@ -6548,5 +7313,253 @@ mod drag_border_monitor_tests {
         };
         assert!(drag_border_belongs_here(normal, above));
         assert!(!drag_border_belongs_here(normal, laptop));
+    }
+}
+
+#[cfg(test)]
+mod sprite_layer_and_staging_tests {
+    use super::*;
+
+    fn test_tile(id: isize, rect: Rect, bound: Rect) -> Tile {
+        Tile {
+            pinned: false,
+            hidden: false,
+            bound,
+            fullscreen: false,
+            os_frame: None,
+            preview: false,
+            id,
+            rect,
+            monitor: "M0".into(),
+            color: None,
+            cookie: 1,
+            cover: None,
+        }
+    }
+
+    #[test]
+    fn strip_borders_render_below_sprites_and_sprite_borders_above() {
+        let host = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1200,
+        };
+        let bound = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1152,
+        };
+        let drawn = Rect {
+            x: 8,
+            y: 8,
+            w: 948,
+            h: 1136,
+        };
+        assert!(!border_line(drawn, 0x3b82f6, bound, host).above_sprites);
+        assert!(border_line_above(drawn, 0x3b82f6, bound, host).above_sprites);
+    }
+
+    #[test]
+    fn open_staging_prefers_target_rect_when_covered_by_moving_stand_ins() {
+        let bound = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1152,
+        };
+        let left = Rect {
+            x: 8,
+            y: 8,
+            w: 948,
+            h: 1136,
+        };
+        let right = Rect {
+            x: 964,
+            y: 8,
+            w: 948,
+            h: 1136,
+        };
+        let off_left = Rect {
+            x: -956,
+            y: 8,
+            w: 948,
+            h: 1136,
+        };
+        let tiles = vec![
+            test_tile(1, off_left, bound),
+            test_tile(2, left, bound),
+            test_tile(3, right, bound),
+        ];
+        let mut origins = HashMap::new();
+        origins.insert(1, left);
+        origins.insert(2, right);
+        origins.insert(
+            3,
+            Rect {
+                x: 964,
+                y: -1136,
+                w: 948,
+                h: 1136,
+            },
+        );
+        let sprites = vec![planor::anim::Sprite {
+            id: 3,
+            effect: planor::anim::Effect::Open,
+            from: origins[&3],
+            to: right,
+        }];
+        assert_eq!(
+            open_staging_rect(3, right, "M0", bound, &tiles, &origins, &sprites, &[]),
+            Some(right)
+        );
+    }
+
+    #[test]
+    fn open_staging_aligns_inside_covering_tile_across_inter_tile_gap() {
+        let bound = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1152,
+        };
+        let left = Rect {
+            x: 12,
+            y: 12,
+            w: 942,
+            h: 1128,
+        };
+        let right = Rect {
+            x: 966,
+            y: 12,
+            w: 942,
+            h: 1128,
+        };
+        // A 3-column opening tile straddles the 12 px gap [954..966] between `left` and `right`.
+        let middle = Rect {
+            x: 644,
+            y: 12,
+            w: 632,
+            h: 1128,
+        };
+        let tiles = vec![
+            test_tile(
+                1,
+                Rect {
+                    x: 12,
+                    y: 12,
+                    w: 620,
+                    h: 1128,
+                },
+                bound,
+            ),
+            test_tile(
+                2,
+                Rect {
+                    x: 1288,
+                    y: 12,
+                    w: 620,
+                    h: 1128,
+                },
+                bound,
+            ),
+            test_tile(3, middle, bound),
+        ];
+        let mut origins = HashMap::new();
+        origins.insert(1, left);
+        origins.insert(2, right);
+        let sprites = vec![planor::anim::Sprite {
+            id: 3,
+            effect: planor::anim::Effect::Open,
+            from: middle,
+            to: middle,
+        }];
+        let staged = open_staging_rect(3, middle, "M0", bound, &tiles, &origins, &sprites, &[])
+            .expect("should align inside an existing moving cover");
+        assert_eq!((staged.w, staged.h), (middle.w, middle.h));
+        assert!(
+            staged.x >= left.x && staged.x + staged.w <= left.x + left.w,
+            "staged rect {staged:?} should fit cleanly inside left cover {left:?}"
+        );
+    }
+
+    #[test]
+    fn open_staging_skips_when_hole_overlaps_or_no_moving_cover_exists() {
+        let bound = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1152,
+        };
+        let right = Rect {
+            x: 964,
+            y: 8,
+            w: 948,
+            h: 1136,
+        };
+        let sprites = vec![planor::anim::Sprite {
+            id: 3,
+            effect: planor::anim::Effect::Open,
+            from: right,
+            to: right,
+        }];
+        // Empty monitor: no covering stand-ins.
+        assert_eq!(
+            open_staging_rect(
+                3,
+                right,
+                "M0",
+                bound,
+                &[test_tile(3, right, bound)],
+                &HashMap::new(),
+                &sprites,
+                &[],
+            ),
+            None
+        );
+        // Existing tile is stationary (o == tile.rect), so overlay does not cover it.
+        let left = Rect {
+            x: 8,
+            y: 8,
+            w: 948,
+            h: 1136,
+        };
+        let mut origins = HashMap::new();
+        origins.insert(1, left);
+        assert_eq!(
+            open_staging_rect(
+                3,
+                right,
+                "M0",
+                bound,
+                &[test_tile(1, left, bound), test_tile(3, right, bound)],
+                &origins,
+                &sprites,
+                &[],
+            ),
+            None
+        );
+        // Floating hole overlaps the only moving cover.
+        origins.insert(2, right);
+        let hole = Rect {
+            x: 1100,
+            y: 200,
+            w: 300,
+            h: 200,
+        };
+        assert_eq!(
+            open_staging_rect(
+                3,
+                right,
+                "M0",
+                bound,
+                &[test_tile(2, left, bound), test_tile(3, right, bound)],
+                &origins,
+                &sprites,
+                &[hole],
+            ),
+            None
+        );
     }
 }

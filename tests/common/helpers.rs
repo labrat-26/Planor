@@ -28,7 +28,7 @@ struct Sentinel {
     join: Option<thread::JoinHandle<()>>,
 }
 unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
-    if m == WM_PAINT || m == WM_PRINTCLIENT {
+    if m == WM_ERASEBKGND || m == WM_PAINT || m == WM_PRINTCLIENT {
         unsafe {
             let mut ps = PAINTSTRUCT::default();
             let dc = if m == WM_PAINT {
@@ -49,7 +49,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
             if m == WM_PAINT {
                 EndPaint(h, &ps);
             }
-            return 0;
+            return if m == WM_ERASEBKGND { 1 } else { 0 };
         }
     }
     if m == WM_WINDOWPOSCHANGING
@@ -94,7 +94,7 @@ impl Sentinel {
                 0,
                 name.as_ptr(),
                 name.as_ptr(),
-                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                WS_OVERLAPPEDWINDOW,
                 x,
                 y,
                 360,
@@ -104,7 +104,10 @@ impl Sentinel {
                 inst,
                 null(),
             );
+            // Attach this sentinel's colour brush before showing so the very first paint (and WGC's
+            // first capture) uses this window's colour rather than sentinel 0's class background.
             SetPropW(h, wide("Planor.Test.Brush").as_ptr(), brush as HANDLE);
+            ShowWindow(h, SW_SHOW);
             UpdateWindow(h);
             tx.send(h as isize).unwrap();
             let mut m = MSG::default();
@@ -549,7 +552,299 @@ struct Pixels {
     border: Option<i32>,
     sentinel: bool,
 }
+/// The primary monitor as Windows reports it: its desktop rectangle (physical pixels, so call `aware()` first) and
+/// its current refresh rate in Hz (0 when unknown). Tests use this instead of assuming which output is which.
+fn primary_monitor() -> (RECT, u32) {
+    unsafe {
+        let h = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut mi: MONITORINFOEXW = std::mem::zeroed();
+        mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        GetMonitorInfoW(h, &mut mi as *mut MONITORINFOEXW as *mut MONITORINFO);
+        let mut dm: DEVMODEW = std::mem::zeroed();
+        dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+        let hz = if EnumDisplaySettingsW(mi.szDevice.as_ptr(), ENUM_CURRENT_SETTINGS, &mut dm) != 0
+        {
+            dm.dmDisplayFrequency
+        } else {
+            0
+        };
+        (mi.monitorInfo.rcMonitor, hz)
+    }
+}
+/// The primary monitor's work area (above the taskbar), in desktop pixels.
+fn primary_work() -> RECT {
+    unsafe {
+        let h = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        GetMonitorInfoW(h, &mut mi);
+        mi.rcWork
+    }
+}
+/// Put the cursor in the middle of the primary monitor: a new window opens on the monitor under the cursor.
+fn cursor_to_primary() {
+    let (r, _) = primary_monitor();
+    unsafe { SetCursorPos((r.left + r.right) / 2, (r.top + r.bottom) / 2) };
+}
 impl Capture {
+    /// Bounding box (output pixels) of the pixels close to `rgb` (0xRRGGBB, each channel within `tol`) in rows
+    /// `y0..y1`, looking at every `step`-th pixel. Used to find the focus border, which is a solid colour.
+    fn colour_box(
+        &self,
+        rgb: u32,
+        tol: i32,
+        y0: i32,
+        y1: i32,
+        step: usize,
+    ) -> windows::core::Result<BBox> {
+        unsafe {
+            let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+            let mut res = None;
+            self.dupl.AcquireNextFrame(250, &mut info, &mut res)?;
+            let result = (|| {
+                let tex: ID3D11Texture2D = res.unwrap().cast()?;
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                tex.GetDesc(&mut desc);
+                desc.Usage = D3D11_USAGE_STAGING;
+                desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as _;
+                desc.BindFlags = 0;
+                desc.MiscFlags = 0;
+                let mut copy = None;
+                self.dev.CreateTexture2D(&desc, None, Some(&mut copy))?;
+                let copy = copy.unwrap();
+                self.ctx.CopyResource(&copy, &tex);
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                self.ctx
+                    .Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+                let mut out: BBox = None;
+                let step = step.max(1);
+                for y in (y0.max(0)..(desc.Height as i32).min(y1)).step_by(step) {
+                    let row = std::slice::from_raw_parts(
+                        (mapped.pData as *const u8)
+                            .add(y as usize * mapped.RowPitch as usize)
+                            .cast::<u32>(),
+                        desc.Width as usize,
+                    );
+                    for (x, px) in row.iter().enumerate().step_by(step) {
+                        let c = px & 0xffffff;
+                        let near = (0..3).all(|i| {
+                            (((c >> (8 * i)) & 0xff) as i32 - ((rgb >> (8 * i)) & 0xff) as i32)
+                                .abs()
+                                <= tol
+                        });
+                        if near {
+                            let x = x as i32;
+                            out = Some(match out {
+                                None => (x, y, x + 1, y + 1),
+                                Some((l, t, r, b)) => {
+                                    (l.min(x), t.min(y), r.max(x + 1), b.max(y + 1))
+                                }
+                            });
+                        }
+                    }
+                }
+                self.ctx.Unmap(&copy, 0);
+                Ok(out)
+            })();
+            let _ = self.dupl.ReleaseFrame();
+            result
+        }
+    }
+    /// One captured frame, two answers: the sentinel colour boxes (as `boxes_sampled`) and the box of the pixels near `rgb`
+    /// (the focus border). Both come from the SAME frame, so a window sliding at several px per frame and its border
+    /// can be compared without one of them being a frame older.
+    fn boxes_and_colour(
+        &self,
+        max_y: i32,
+        step: usize,
+        rgb: u32,
+        tol: i32,
+        border_x: (i32, i32),
+    ) -> windows::core::Result<([BBox; 3], BBox)> {
+        unsafe {
+            let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+            let mut res = None;
+            self.dupl.AcquireNextFrame(250, &mut info, &mut res)?;
+            let result = (|| {
+                let tex: ID3D11Texture2D = res.unwrap().cast()?;
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                tex.GetDesc(&mut desc);
+                desc.Usage = D3D11_USAGE_STAGING;
+                desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as _;
+                desc.BindFlags = 0;
+                desc.MiscFlags = 0;
+                let mut copy = None;
+                self.dev.CreateTexture2D(&desc, None, Some(&mut copy))?;
+                let copy = copy.unwrap();
+                self.ctx.CopyResource(&copy, &tex);
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                self.ctx
+                    .Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+                let mut sent: [BBox; 3] = [None; 3];
+                let mut border: BBox = None;
+                let step = step.max(1);
+                let grow = |b: BBox, x: i32, y: i32| -> BBox {
+                    Some(match b {
+                        None => (x, y, x + 1, y + 1),
+                        Some((l, t, r, bt)) => (l.min(x), t.min(y), r.max(x + 1), bt.max(y + 1)),
+                    })
+                };
+                for y in (0..(desc.Height as i32).min(max_y)).step_by(step) {
+                    let row = std::slice::from_raw_parts(
+                        (mapped.pData as *const u8)
+                            .add(y as usize * mapped.RowPitch as usize)
+                            .cast::<u32>(),
+                        desc.Width as usize,
+                    );
+                    // A border row is a HORIZONTAL edge: at least 40% of the pixels in the column are the border colour.
+                    // (A lone blue pixel or a short run is another app's UI, which would otherwise count as the border.)
+                    let (mut hits, mut total) = (0usize, 0usize);
+                    for (x, px) in row.iter().enumerate().step_by(step) {
+                        let c = px & 0xffffff;
+                        if (x as i32) >= border_x.0 && (x as i32) < border_x.1 {
+                            total += 1;
+                            if (0..3).all(|i| {
+                                (((c >> (8 * i)) & 0xff) as i32 - ((rgb >> (8 * i)) & 0xff) as i32)
+                                    .abs()
+                                    <= tol
+                            }) {
+                                hits += 1;
+                            }
+                        }
+                        let near = |s: u32| {
+                            (0..3).all(|i| {
+                                let (p, t) = (
+                                    ((c >> (8 * i)) & 0xff) as i32,
+                                    ((s >> (8 * i)) & 0xff) as i32,
+                                );
+                                if t == 0 {
+                                    p <= 14
+                                } else {
+                                    p <= t && p * 100 >= t * 78
+                                }
+                            })
+                        };
+                        if let Some(k) = SENTINEL_RGB.iter().position(|&s| near(s)) {
+                            sent[k] = grow(sent[k], x as i32, y);
+                        }
+                    }
+                    if total > 0 && hits * 100 >= total * 40 {
+                        border = grow(grow(border, border_x.0, y), border_x.1 - 1, y);
+                    }
+                }
+                self.ctx.Unmap(&copy, 0);
+                Ok((sent, border))
+            })();
+            let _ = self.dupl.ReleaseFrame();
+            result
+        }
+    }
+    /// Write the next desktop frame to `path` as a 24-bit BMP, keeping every `step`-th pixel (evidence for the eye, not
+    /// for assertions). Rows `y0..y1` only.
+    fn save_bmp(&self, path: &Path, step: usize, y0: i32, y1: i32) -> windows::core::Result<()> {
+        unsafe {
+            let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+            let mut res = None;
+            self.dupl.AcquireNextFrame(250, &mut info, &mut res)?;
+            let result = (|| {
+                let tex: ID3D11Texture2D = res.unwrap().cast()?;
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                tex.GetDesc(&mut desc);
+                desc.Usage = D3D11_USAGE_STAGING;
+                desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as _;
+                desc.BindFlags = 0;
+                desc.MiscFlags = 0;
+                let mut copy = None;
+                self.dev.CreateTexture2D(&desc, None, Some(&mut copy))?;
+                let copy = copy.unwrap();
+                self.ctx.CopyResource(&copy, &tex);
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                self.ctx
+                    .Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+                let step = step.max(1);
+                let (y0, y1) = (y0.max(0), (desc.Height as i32).min(y1));
+                let w = (desc.Width as usize).div_ceil(step);
+                let h = ((y1 - y0).max(0) as usize).div_ceil(step);
+                let pad = (4 - (w * 3) % 4) % 4;
+                let mut out = Vec::with_capacity(54 + (w * 3 + pad) * h);
+                let size = (54 + (w * 3 + pad) * h) as u32;
+                out.extend_from_slice(b"BM");
+                out.extend_from_slice(&size.to_le_bytes());
+                out.extend_from_slice(&[0, 0, 0, 0, 54, 0, 0, 0, 40, 0, 0, 0]);
+                out.extend_from_slice(&(w as i32).to_le_bytes());
+                out.extend_from_slice(&(h as i32).to_le_bytes());
+                out.extend_from_slice(&[1, 0, 24, 0, 0, 0, 0, 0]);
+                out.extend_from_slice(&(((w * 3 + pad) * h) as u32).to_le_bytes());
+                out.extend_from_slice(&[0; 16]);
+                for row in (0..h).rev() {
+                    let y = y0 + (row * step) as i32;
+                    let line = std::slice::from_raw_parts(
+                        (mapped.pData as *const u8)
+                            .add(y as usize * mapped.RowPitch as usize)
+                            .cast::<u32>(),
+                        desc.Width as usize,
+                    );
+                    for x in (0..desc.Width as usize).step_by(step) {
+                        let c = line[x];
+                        out.extend_from_slice(&[
+                            (c & 0xff) as u8,
+                            ((c >> 8) & 0xff) as u8,
+                            ((c >> 16) & 0xff) as u8,
+                        ]);
+                    }
+                    out.extend(std::iter::repeat_n(0u8, pad));
+                }
+                self.ctx.Unmap(&copy, 0);
+                fs::write(path, out).ok();
+                Ok(())
+            })();
+            let _ = self.dupl.ReleaseFrame();
+            result
+        }
+    }
+    /// Duplicate whichever DXGI output is the primary monitor, found by matching its desktop rectangle. Fails with a
+    /// clear message when the primary monitor is not attached to the default adapter.
+    fn open_primary_auto() -> windows::core::Result<Self> {
+        let (mon, _) = primary_monitor();
+        let found = unsafe {
+            let mut dev = None;
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                F::HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut dev),
+                None,
+                None,
+            )?;
+            let dx: IDXGIDevice = dev.unwrap().cast()?;
+            let adapter = dx.GetAdapter()?;
+            let mut hit = None;
+            let mut i = 0;
+            while let Ok(out) = adapter.EnumOutputs(i) {
+                let r = out.GetDesc()?.DesktopCoordinates;
+                if (r.left, r.top, r.right, r.bottom) == (mon.left, mon.top, mon.right, mon.bottom)
+                {
+                    hit = Some(i);
+                    break;
+                }
+                i += 1;
+            }
+            hit
+        };
+        let Some(index) = found else {
+            return Err(windows::core::Error::new(
+                F::E_FAIL,
+                "the primary monitor is not an output of the default DXGI adapter",
+            ));
+        };
+        let mut cap = Self::open(index)?;
+        // `open` treats every output but 0 as secondary (it then scans the whole frame); the primary one is not.
+        cap.secondary = false;
+        Ok(cap)
+    }
     fn open(index: u32) -> windows::core::Result<Self> {
         unsafe {
             let mut dev = None;
@@ -894,6 +1189,33 @@ impl Capture {
     /// Grab one desktop-duplication frame and return (LastPresentTime, output width, output height,
     /// bounding box of each sentinel colour). Pure pixel math; no images are produced.
     fn boxes(&self) -> windows::core::Result<(i64, i32, i32, [BBox; 3])> {
+        self.boxes_sampled(i32::MAX, 1)
+    }
+    fn boxes_above(&self, max_y: i32) -> windows::core::Result<(i64, i32, i32, [BBox; 3])> {
+        self.boxes_sampled(max_y, 1)
+    }
+    /// Like `boxes`, but ignores every pixel row at or below `max_y` (output pixels): the taskbar shows each window's
+    /// icon in the same colour family, which widens a window's box.
+    /// `step` > 1 looks at every step-th pixel in both directions (boxes are then accurate to `step` px): the scan is
+    /// the slow part of a capture loop, and a debug-profile test binary otherwise sees only a few frames of a 180 ms
+    /// animation.
+    fn boxes_sampled(
+        &self,
+        max_y: i32,
+        step: usize,
+    ) -> windows::core::Result<(i64, i32, i32, [BBox; 3])> {
+        self.boxes_rows(0, max_y, step)
+    }
+    /// Like `boxes_sampled`, but only the pixel rows in `y0..y1`: a single row gives a window's width along that
+    /// line, immune to stray same-coloured pixels elsewhere (a fading window blends into its neighbours).
+    fn boxes_rows(
+        &self,
+        y0: i32,
+        y1: i32,
+        step: usize,
+    ) -> windows::core::Result<(i64, i32, i32, [BBox; 3])> {
+        let max_y = y1;
+        let step = step.max(1);
         unsafe {
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut res = None;
@@ -914,14 +1236,14 @@ impl Capture {
                 self.ctx
                     .Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
                 let mut out: [BBox; 3] = [None; 3];
-                for y in 0..desc.Height as i32 {
+                for y in (y0.max(0)..(desc.Height as i32).min(max_y)).step_by(step) {
                     let row = std::slice::from_raw_parts(
                         (mapped.pData as *const u8)
                             .add(y as usize * mapped.RowPitch as usize)
                             .cast::<u32>(),
                         desc.Width as usize,
                     );
-                    for (x, px) in row.iter().enumerate() {
+                    for (x, px) in row.iter().enumerate().step_by(step) {
                         let c = px & 0xffffff;
                         // Match the sentinel colour or a darkened shade of it (the focused neighbour's shadow); never
                         // brighter or hue-shifted, so taskbar/app pixels cannot widen the box.

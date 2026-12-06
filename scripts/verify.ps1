@@ -301,6 +301,7 @@ $smokeLiveList = @(
   "scn_exit::stop_with_many_windows",
   "scn_taskbar::tiles_stay_inside_work_area",
   "scn_overlay::border_never_paints_over_an_unmanaged_window",
+  "scn_animation::open_grows_a_snapshot_into_the_slot",
   "scn_display::short_blip_3s"
 )
 $exclusiveLiveSet = @{
@@ -482,7 +483,7 @@ try {
   if ($Tier -ne "unit") {
     Write-Host ("== live tests ({0}{1})" -f $Tier, $(if ($Parallel) { ", parallel-safe max=$liveParallelJobs" } else { "" })) -ForegroundColor Cyan
     $env:PLANOR_KEEP_ARTIFACTS = $out
-    $liveFiles = @("live", "scn_focus", "scn_scroll", "scn_drag", "scn_exit", "scn_taskbar", "scn_overlay", "scn_video", "scn_display")
+    $liveFiles = @("live", "scn_focus", "scn_scroll", "scn_drag", "scn_exit", "scn_taskbar", "scn_overlay", "scn_video", "scn_animation", "scn_display")
     if ($NoDisplaySwitch) {
       $liveFiles = @($liveFiles | Where-Object { $_ -ne "scn_display" })
     }

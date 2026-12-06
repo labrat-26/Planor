@@ -1,0 +1,653 @@
+//! Pure animation model tests (`src/anim.rs`): no desktop, no GPU.
+use planor::Rect;
+use planor::anim::*;
+
+fn r(x: i32, y: i32, w: i32, h: i32) -> Rect {
+    Rect { x, y, w, h }
+}
+
+const ALL: [Effect; 6] = [
+    Effect::Open,
+    Effect::Close,
+    Effect::Minimize,
+    Effect::Restore,
+    Effect::FullscreenEnter,
+    Effect::FullscreenExit,
+];
+
+#[test]
+fn sample_starts_and_ends_on_the_given_rects() {
+    let (from, to) = (r(0, 0, 100, 100), r(200, 40, 400, 300));
+    for e in ALL {
+        assert_eq!(sample(e, from, to, 0.).rect, RectF::from(from), "{e:?}");
+        assert_eq!(sample(e, from, to, 1.).rect, RectF::from(to), "{e:?}");
+    }
+}
+
+#[test]
+fn out_of_range_progress_is_clamped() {
+    let (a, b) = (r(0, 0, 10, 10), r(100, 0, 20, 20));
+    assert_eq!(
+        sample(Effect::Open, a, b, -3.),
+        sample(Effect::Open, a, b, 0.)
+    );
+    assert_eq!(
+        sample(Effect::Open, a, b, 7.),
+        sample(Effect::Open, a, b, 1.)
+    );
+}
+
+#[test]
+fn progress_is_eased_and_zero_duration_is_instant() {
+    assert_eq!(progress(0, 180, false), 0.);
+    assert_eq!(progress(180, 180, false), 1.);
+    assert_eq!(progress(500, 180, false), 1.);
+    assert_eq!(progress(0, 0, false), 1., "no duration means at once");
+    let half = progress(90, 180, false);
+    assert!(
+        half > 0.5 && half < 1.,
+        "ease-out is ahead of linear: {half}"
+    );
+    assert_eq!(progress(90, 180, false), planor::motion(0.5, false));
+}
+
+#[test]
+fn origin_is_the_tile_under_a_recent_mouse_else_the_focused_one() {
+    assert_eq!(pick_origin(Some(500), Some(7), Some(1)), Some(7));
+    assert_eq!(
+        pick_origin(Some(ORIGIN_MOUSE_WINDOW_MS), Some(7), Some(1)),
+        Some(7)
+    );
+    assert_eq!(
+        pick_origin(Some(ORIGIN_MOUSE_WINDOW_MS + 1), Some(7), Some(1)),
+        Some(1)
+    );
+    assert_eq!(
+        pick_origin(None, Some(7), Some(1)),
+        Some(1),
+        "mouse never moved"
+    );
+    assert_eq!(
+        pick_origin(Some(100), None, Some(1)),
+        Some(1),
+        "nothing under the mouse"
+    );
+    assert_eq!(pick_origin::<i32>(None, None, None), None);
+}
+
+#[test]
+fn plan_keeps_one_request_per_window_and_a_bounded_number() {
+    let spec = |id, effect| Spec {
+        id,
+        effect,
+        from: r(0, 0, 1, 1),
+        to: r(0, 0, 2, 2),
+    };
+    let p = plan(
+        vec![
+            spec(1, Effect::Open),
+            spec(2, Effect::Open),
+            spec(1, Effect::Close),
+        ],
+        MAX_CONCURRENT,
+    );
+    assert_eq!(p.len(), 2);
+    assert_eq!(
+        p.iter().find(|s| s.id == 1).unwrap().effect,
+        Effect::Close,
+        "the later request wins"
+    );
+    let many: Vec<Spec> = (0..10).map(|i| spec(i, Effect::Open)).collect();
+    assert_eq!(plan(many, MAX_CONCURRENT).len(), MAX_CONCURRENT);
+    assert!(plan(vec![], 3).is_empty());
+    assert!(plan(vec![spec(1, Effect::Open)], 0).is_empty());
+}
+
+#[test]
+fn an_effect_needs_every_gate_open() {
+    assert!(effect_enabled(true, true, true, true, false));
+    assert!(
+        !effect_enabled(false, true, true, true, false),
+        "master off"
+    );
+    assert!(
+        !effect_enabled(true, false, true, true, false),
+        "effect off"
+    );
+    assert!(
+        !effect_enabled(true, true, false, true, false),
+        "OS reduced motion is followed"
+    );
+    assert!(
+        effect_enabled(true, true, false, false, false),
+        "reduced motion not followed"
+    );
+    assert!(
+        !effect_enabled(true, true, true, true, true),
+        "app opted out"
+    );
+}
+
+#[test]
+fn effects_map_to_the_documented_config_keys() {
+    assert_eq!(Effect::Open.config_key(), "open_close");
+    assert_eq!(Effect::Close.config_key(), "open_close");
+    assert_eq!(Effect::Minimize.config_key(), "minimize");
+    assert_eq!(Effect::Restore.config_key(), "minimize");
+    assert_eq!(Effect::FullscreenEnter.config_key(), "fullscreen");
+    assert_eq!(Effect::FullscreenExit.config_key(), "fullscreen");
+}
+
+#[test]
+fn opt_out_matches_executable_names_ignoring_case_and_path() {
+    assert!(opted_out(
+        r"C:\Program Files\Slack\Slack.exe",
+        "code.exe, slack.exe"
+    ));
+    assert!(opted_out("SLACK.EXE", "slack.exe"));
+    assert!(opted_out("/usr/bin/code.exe", "a.exe;code.exe"));
+    assert!(
+        !opted_out("slack.exe", "slackbot.exe"),
+        "no substring matches"
+    );
+    assert!(!opted_out("slack.exe", ""));
+    assert!(!opted_out("", "slack.exe, ,"));
+}
+
+#[test]
+fn snapshot_memory_is_bounded_oldest_first() {
+    assert_eq!(snapshot_bytes(1920, 1080), 1920 * 1080 * 4);
+    assert_eq!(snapshot_bytes(-5, 100), 0);
+    let e = [(1, 100, 50), (2, 100, 900), (3, 100, 10)];
+    assert!(
+        evict_over_cap(&e, 300).is_empty(),
+        "exactly at the cap fits"
+    );
+    assert_eq!(evict_over_cap(&e, 250), vec![2], "the oldest goes first");
+    assert_eq!(evict_over_cap(&e, 150), vec![2, 1]);
+    assert_eq!(evict_over_cap(&e, 0), vec![2, 1, 3]);
+}
+
+#[test]
+fn stalls_snap_the_animation_to_its_end_state() {
+    assert_eq!(missed_frames(16_667., 16_667.), 0);
+    assert_eq!(missed_frames(33_333., 16_667.), 1);
+    assert_eq!(missed_frames(50_000., 16_667.), 2);
+    assert_eq!(
+        missed_frames(4_000., 8_333.),
+        0,
+        "an early frame is not a miss"
+    );
+    assert_eq!(missed_frames(10., 0.), 0, "unknown refresh never snaps");
+    assert!(!should_snap(1));
+    assert!(should_snap(STALL_LIMIT_FRAMES));
+    // The same stall costs more frames on a high-refresh screen.
+    assert!(should_snap(missed_frames(25_000., 8_333.)));
+    assert!(!should_snap(missed_frames(25_000., 16_667.)));
+}
+
+// ---- planner bookkeeping and sprite resolution ----
+
+fn mon() -> (Rect, Entry) {
+    (r(0, 0, 1920, 1080), Entry::Top)
+}
+
+#[test]
+fn the_mouse_tracker_reports_how_long_ago_it_moved() {
+    let mut p = Planner::default();
+    assert_eq!(p.mouse_moved_ago(5_000), None, "never seen");
+    p.observe_mouse((10, 10), 1_000);
+    // Stale assertion, changed on purpose: the first sample used to count as a movement (Some(500)), so a daemon that
+    // had just started treated a mouse that never moved as "moved 0.5 s ago". It is only a position.
+    assert_eq!(
+        p.mouse_moved_ago(1_500),
+        None,
+        "the first sample is a position, not a movement"
+    );
+    p.observe_mouse((12, 10), 2_000);
+    assert_eq!(p.mouse_moved_ago(2_500), Some(500));
+    p.observe_mouse((12, 10), 4_000);
+    assert_eq!(
+        p.mouse_moved_ago(4_000),
+        Some(2_000),
+        "standing still keeps the old time"
+    );
+    p.observe_mouse((11, 10), 4_100);
+    assert_eq!(p.mouse_moved_ago(4_100), Some(0));
+    assert_eq!(p.mouse_pos(), Some((11, 10)));
+}
+
+#[test]
+fn a_later_request_for_the_same_window_replaces_the_earlier_one() {
+    let mut p = Planner::default();
+    p.request(Request {
+        id: 1,
+        effect: Effect::Open,
+        origin: None,
+    });
+    p.request(Request {
+        id: 2,
+        effect: Effect::Open,
+        origin: None,
+    });
+    p.request(Request {
+        id: 1,
+        effect: Effect::Close,
+        origin: None,
+    });
+    assert_eq!(p.pending().len(), 2);
+    assert_eq!(
+        p.take_pending().iter().find(|q| q.id == 1).unwrap().effect,
+        Effect::Close
+    );
+    assert!(!p.has_pending());
+}
+
+#[test]
+fn remembered_rects_follow_the_layout_and_forget_departed_windows() {
+    let mut p = Planner::default();
+    p.remember(&[(1, r(0, 0, 10, 10)), (2, r(20, 0, 10, 10))]);
+    assert_eq!(p.last_rect(2), Some(r(20, 0, 10, 10)));
+    p.remember(&[(1, r(5, 0, 10, 10))]);
+    assert_eq!(p.last_rect(1), Some(r(5, 0, 10, 10)));
+    assert_eq!(p.last_rect(2), None, "gone from the layout");
+    p.keep(2, r(20, 0, 10, 10));
+    assert_eq!(
+        p.last_rect(2),
+        Some(r(20, 0, 10, 10)),
+        "kept for a closing window"
+    );
+    p.forget(2);
+    assert_eq!(p.last_rect(2), None);
+}
+
+#[test]
+fn fullscreen_runs_between_the_last_rect_and_the_new_slot() {
+    let (tile, full) = (r(0, 0, 900, 1000), r(0, 0, 1920, 1080));
+    let s = resolve(
+        &[Request {
+            id: 1,
+            effect: Effect::FullscreenEnter,
+            origin: None,
+        }],
+        |_| Some(tile),
+        |_| Some(full),
+        |_| Some(mon()),
+        3,
+    );
+    assert_eq!((s[0].from, s[0].to), (tile, full));
+    let none = resolve(
+        &[Request {
+            id: 1,
+            effect: Effect::FullscreenEnter,
+            origin: None,
+        }],
+        |_| Some(full),
+        |_| Some(full),
+        |_| Some(mon()),
+        3,
+    );
+    assert!(none.is_empty(), "nothing moves, nothing to animate");
+}
+
+#[test]
+fn a_request_without_geometry_is_dropped_and_the_window_just_snaps() {
+    let reqs = [
+        Request {
+            id: 1,
+            effect: Effect::Open,
+            origin: None,
+        },
+        Request {
+            id: 2,
+            effect: Effect::Close,
+            origin: None,
+        },
+        Request {
+            id: 3,
+            effect: Effect::Open,
+            origin: None,
+        },
+    ];
+    let s = resolve(
+        &reqs,
+        |_| None,
+        |id| (id == 3).then(|| r(0, 0, 500, 500)),
+        |_| Some(mon()),
+        3,
+    );
+    assert_eq!(s.len(), 1);
+    assert_eq!(s[0].id, 3);
+    let off_screen = resolve(&reqs, |_| None, |_| Some(r(0, 0, 5, 5)), |_| None, 3);
+    assert!(off_screen.is_empty(), "no monitor, no sprite");
+}
+
+#[test]
+fn a_bulk_open_animates_only_the_first_few_windows() {
+    let reqs: Vec<Request> = (0..10)
+        .map(|i| Request {
+            id: i,
+            effect: Effect::Open,
+            origin: None,
+        })
+        .collect();
+    let s = resolve(
+        &reqs,
+        |_| None,
+        |id| Some(r(id as i32 * 100, 0, 90, 90)),
+        |_| Some(mon()),
+        MAX_CONCURRENT,
+    );
+    assert_eq!(s.len(), MAX_CONCURRENT);
+}
+
+#[test]
+fn a_fullscreen_switch_never_fades_the_window_out() {
+    // The window is the same content getting bigger or smaller: fading it would blank the screen mid-switch.
+    let (tile, full) = (r(0, 0, 900, 1000), r(0, 0, 1920, 1080));
+    for e in [Effect::FullscreenEnter, Effect::FullscreenExit] {
+        for i in 0..=10 {
+            let p = i as f64 / 10.;
+            assert_eq!(sample(e, tile, full, p).opacity, 1., "{e:?} at {p}");
+        }
+    }
+}
+
+// ---- the animations as the owner specified them (docs/animation.html) -------------------------------------------------
+
+const MON: Rect = Rect {
+    x: 0,
+    y: 0,
+    w: 1920,
+    h: 1080,
+};
+
+#[test]
+fn nothing_is_ever_faded() {
+    let (a, b) = (r(0, -600, 900, 600), r(0, 0, 900, 600));
+    for e in ALL {
+        for i in 0..=20 {
+            assert_eq!(
+                sample(e, a, b, i as f64 / 20.).opacity,
+                1.,
+                "{e:?}: windows slide and resize, they do not fade"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_landscape_window_slides_in_from_above_the_monitor_at_full_size() {
+    let slot = r(960, 0, 957, 1032);
+    let f = open_from(slot, MON, Entry::Top);
+    assert_eq!(
+        (f.x, f.w, f.h),
+        (slot.x, slot.w, slot.h),
+        "same size, same column"
+    );
+    assert!(f.y + f.h <= MON.y, "entirely above the monitor: {f:?}");
+    assert_eq!(
+        f.y + f.h,
+        MON.y,
+        "just outside, so the slide starts at once"
+    );
+}
+
+#[test]
+fn a_portrait_window_slides_across_from_the_side_without_another_monitor() {
+    let slot = r(0, 600, 1080, 900);
+    let left = open_from(slot, r(0, 0, 1080, 1920), Entry::Left);
+    assert_eq!(
+        (left.y, left.w, left.h),
+        (slot.y, slot.w, slot.h),
+        "never top to bottom"
+    );
+    assert_eq!(left.x + left.w, 0, "just left of the monitor");
+    let right = open_from(slot, r(0, 0, 1080, 1920), Entry::Right);
+    assert_eq!(
+        (right.x, right.y, right.w, right.h),
+        (1080, slot.y, slot.w, slot.h)
+    );
+}
+
+#[test]
+fn the_entry_side_is_top_on_landscape_and_the_free_side_on_portrait() {
+    let mon = r(0, 0, 1080, 1920);
+    let (left_mon, right_mon) = (r(-1920, 0, 1920, 1080), r(1080, 0, 1920, 1080));
+    assert_eq!(
+        entry_for(r(0, 0, 1920, 1080), &[right_mon], true),
+        Entry::Top
+    );
+    assert_eq!(
+        entry_for(mon, &[right_mon], false),
+        Entry::Left,
+        "monitor on the right: enter from the left"
+    );
+    assert_eq!(
+        entry_for(mon, &[left_mon], false),
+        Entry::Right,
+        "monitor on the left: enter from the right"
+    );
+    assert_eq!(
+        entry_for(mon, &[], false),
+        Entry::Left,
+        "no other monitor: the left"
+    );
+    assert_eq!(
+        entry_for(mon, &[left_mon, right_mon], false),
+        Entry::Left,
+        "both sides taken: the default"
+    );
+}
+
+#[test]
+fn minimize_slides_straight_down_past_the_monitor_without_resizing() {
+    let win = r(960, 0, 957, 1032);
+    let t = minimize_target(win, MON);
+    assert_eq!(
+        (t.x, t.w, t.h),
+        (win.x, win.w, win.h),
+        "not resized, not moved sideways"
+    );
+    assert_eq!(
+        t.y,
+        MON.y + MON.h,
+        "starts where the monitor ends, past the taskbar"
+    );
+}
+
+#[test]
+fn an_opening_window_slides_in_and_ends_in_its_slot() {
+    let slot = r(960, 0, 957, 1032);
+    let s = resolve(
+        &[Request {
+            id: 7,
+            effect: Effect::Open,
+            origin: Some(1),
+        }],
+        |_| None,
+        |id| (id == 7).then_some(slot),
+        |_| Some(mon()),
+        MAX_CONCURRENT,
+    );
+    assert_eq!(
+        (s[0].from, s[0].to),
+        (open_from(slot, MON, Entry::Top), slot)
+    );
+}
+
+#[test]
+fn a_closing_window_slides_back_out_the_way_it_came_in() {
+    let last = r(960, 0, 957, 1032);
+    let s = resolve(
+        &[Request {
+            id: 7,
+            effect: Effect::Close,
+            origin: None,
+        }],
+        |id| (id == 7).then_some(last),
+        |_| None,
+        |_| Some(mon()),
+        3,
+    );
+    assert_eq!(s[0].from, last);
+    assert_eq!(
+        s[0].to,
+        open_from(last, MON, Entry::Top),
+        "the reverse of open"
+    );
+}
+
+#[test]
+fn minimize_goes_down_and_restore_comes_back_up_from_below() {
+    let win = r(200, 0, 957, 1032);
+    let target = minimize_target(win, MON);
+    let min = resolve(
+        &[Request {
+            id: 1,
+            effect: Effect::Minimize,
+            origin: None,
+        }],
+        |_| Some(win),
+        |_| None,
+        |_| Some(mon()),
+        3,
+    );
+    assert_eq!((min[0].from, min[0].to), (win, target));
+    let res = resolve(
+        &[Request {
+            id: 1,
+            effect: Effect::Restore,
+            origin: None,
+        }],
+        |_| None,
+        |_| Some(win),
+        |_| Some(mon()),
+        3,
+    );
+    assert_eq!(
+        (res[0].from, res[0].to),
+        (target, win),
+        "like open, but from the bottom, in both orientations"
+    );
+    // The same on a portrait monitor with another monitor beside it.
+    let pm = (r(0, 0, 1080, 1920), Entry::Left);
+    let pwin = r(0, 100, 1080, 900);
+    let down = resolve(
+        &[Request {
+            id: 1,
+            effect: Effect::Minimize,
+            origin: None,
+        }],
+        |_| Some(pwin),
+        |_| None,
+        |_| Some(pm),
+        3,
+    );
+    assert_eq!(down[0].to, r(0, 1920, 1080, 900));
+}
+
+#[test]
+fn a_mouse_that_was_never_seen_moving_is_not_recent() {
+    let mut p = Planner::default();
+    p.observe_mouse((100, 100), 5_000);
+    assert!(
+        p.mouse_moved_ago(5_100)
+            .is_none_or(|ago| ago > ORIGIN_MOUSE_WINDOW_MS),
+        "the first sample is a position, not a movement"
+    );
+    p.observe_mouse((100, 100), 6_000);
+    assert!(
+        p.mouse_moved_ago(6_000)
+            .is_none_or(|ago| ago > ORIGIN_MOUSE_WINDOW_MS),
+        "still not moving"
+    );
+    p.observe_mouse((140, 100), 7_000);
+    assert_eq!(p.mouse_moved_ago(7_500), Some(500), "a real move is recent");
+}
+
+// ---- a minimized window keeps its snapshot so the unminimize slide has a picture to show ----
+
+fn sprite(id: isize, effect: Effect) -> Sprite {
+    Sprite {
+        id,
+        effect,
+        from: r(0, 0, 10, 10),
+        to: r(0, 10, 10, 10),
+    }
+}
+
+#[test]
+fn a_minimized_windows_snapshot_is_kept_until_it_is_restored() {
+    let mut k = KeptSnapshots::default();
+    k.observe(&[sprite(5, Effect::Minimize)], &[1, 2]);
+    assert!(k.contains(5), "kept after the minimize sprite ends");
+    k.observe(&[], &[1, 2]);
+    assert!(k.contains(5), "still kept while it stays minimized");
+    k.observe(&[sprite(5, Effect::Restore)], &[1, 2]);
+    assert!(
+        !k.contains(5),
+        "the restore takes it over; the live tile keeps it from then on"
+    );
+}
+
+#[test]
+fn a_kept_snapshot_is_dropped_when_the_window_is_back_among_the_tiles_or_gone() {
+    let mut k = KeptSnapshots::default();
+    k.observe(&[sprite(5, Effect::Minimize)], &[]);
+    k.observe(&[], &[5]);
+    assert!(!k.contains(5), "visible again (restored without a sprite)");
+    k.observe(&[sprite(6, Effect::Minimize)], &[]);
+    k.observe(&[sprite(6, Effect::Close)], &[]);
+    assert!(!k.contains(6), "closed while minimized: nothing to restore");
+}
+
+#[test]
+fn only_a_few_snapshots_are_kept_oldest_dropped_first() {
+    let mut k = KeptSnapshots::default();
+    for id in 0..(MAX_KEPT_SNAPSHOTS as isize + 3) {
+        k.observe(&[sprite(id, Effect::Minimize)], &[]);
+    }
+    assert!(
+        !k.contains(0) && !k.contains(1) && !k.contains(2),
+        "the oldest are gone"
+    );
+    assert!(
+        k.contains(MAX_KEPT_SNAPSHOTS as isize + 2),
+        "the newest is kept"
+    );
+    assert_eq!(k.len(), MAX_KEPT_SNAPSHOTS);
+}
+
+// ---- whole pixels: a fractional offset smears a window's title bar and text ----
+
+#[test]
+fn a_slide_lands_on_whole_pixels_and_keeps_its_exact_size() {
+    let (from, to) = (r(960, -1032, 957, 1032), r(960, 0, 957, 1032));
+    for i in 0..=40 {
+        let f = sample(Effect::Open, from, to, i as f64 / 40.);
+        let s = snap(from, to, f.rect);
+        assert_eq!(
+            (s.w, s.h),
+            (957., 1032.),
+            "a slide never resizes the picture"
+        );
+        assert_eq!(
+            (s.x.fract(), s.y.fract()),
+            (0., 0.),
+            "whole pixels at step {i}: {s:?}"
+        );
+    }
+}
+
+#[test]
+fn a_resize_snaps_every_edge_to_a_whole_pixel() {
+    let (from, to) = (r(0, 0, 957, 1032), r(0, 0, 1920, 1032));
+    for i in 0..=40 {
+        let f = sample(Effect::FullscreenEnter, from, to, i as f64 / 40.);
+        let s = snap(from, to, f.rect);
+        for v in [s.x, s.y, s.w, s.h, s.x + s.w, s.y + s.h] {
+            assert_eq!(v.fract(), 0., "step {i}: {s:?}");
+        }
+    }
+}

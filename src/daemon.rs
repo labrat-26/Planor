@@ -168,6 +168,12 @@ pub(crate) struct HotCfg {
     pub anim_resize: bool,
     pub anim_drag_reflow: bool,
     pub anim_stack_switch: bool,
+    /// `[animation] native_replacement`: Planor draws open, close, minimize and full-screen animations itself
+    /// and switches the native Windows ones off. Needs `anim_enabled` as well.
+    pub anim_native_replacement: bool,
+    pub anim_minimize: bool,
+    pub anim_fullscreen: bool,
+    pub anim_follow_reduced_motion: bool,
     pub three_finger_enabled: bool,
     pub axis_lock_deadzone: f64,
     pub swipe_step_px: f64,
@@ -248,6 +254,10 @@ impl HotCfg {
             anim_resize: animation["resize"].as_bool() == Some(true),
             anim_drag_reflow: animation["drag_reflow"].as_bool() == Some(true),
             anim_stack_switch: animation["stack_switch"].as_bool() == Some(true),
+            anim_native_replacement: animation["native_replacement"].as_bool() != Some(false),
+            anim_minimize: animation["minimize"].as_bool() != Some(false),
+            anim_fullscreen: animation["fullscreen"].as_bool() != Some(false),
+            anim_follow_reduced_motion: animation["follow_reduced_motion"].as_bool() != Some(false),
             three_finger_enabled: touchpad["three_finger_enabled"].as_bool() == Some(true),
             axis_lock_deadzone: touchpad["axis_lock_deadzone"].as_integer().unwrap_or(12) as f64,
             swipe_step_px: touchpad["swipe_step_px"].as_integer().unwrap_or(60) as f64,
@@ -285,12 +295,16 @@ impl HotCfg {
             "resize" => self.anim_resize,
             "drag_reflow" => self.anim_drag_reflow,
             "stack_switch" => self.anim_stack_switch,
+            "minimize" => self.anim_minimize,
+            "fullscreen" => self.anim_fullscreen,
             _ => false,
         }
     }
 }
 use win32::Event;
 type Key = (u128, String);
+/// The daemon's animation bookkeeping: the pure planner from `anim.rs`.
+pub(crate) type AnimState = planor::anim::Planner;
 pub(crate) struct GestureRec {
     pub until: Instant,
     pub out: PathBuf,
@@ -466,6 +480,15 @@ pub(crate) struct Engine<B: WindowBackend> {
     pub last_foreground: isize,
     pub null_fg_ticks: u8,
     pub last_cursor: Option<(i32, i32)>,
+    /// Window animations being planned for the next scene (see `anim.rs`): the mouse tracker for the origin rule,
+    /// the last known rectangle of every tile (a closing window is already gone), and the requests queued by
+    /// window events.
+    pub anim: AnimState,
+    /// The global (per-user) native-animation fallback was applied this session.
+    pub anim_global_applied: bool,
+    /// Whether Windows' animation effects were on before the fallback above switched them off (the fallback turns
+    /// the very setting that reads as the user's reduced motion off, so it has to be remembered, not re-read).
+    pub anim_user_motion: bool,
     pub self_activated: Option<(isize, Instant)>,
     pub holes_checked: Instant,
     /// #67: an unmanaged occluder (Task Manager, a rule-ignored app) moved or resized: re-read holes on the next
@@ -494,6 +517,9 @@ pub(crate) struct Engine<B: WindowBackend> {
     pub started: Instant,
     pub config_version: u64,
     pub zoomed: HashSet<isize>,
+    /// The strip's scroll offset when a window was maximized with its title-bar button: put back on unmaximize, so the
+    /// window returns to where it was (not to the left edge of the strip).
+    pub zoom_offset: HashMap<isize, i32>,
     /// Fullscreen windows whose column this daemon maximized first (undone when they leave fullscreen).
     pub fs_maximized: HashSet<isize>,
     /// Wheel-click mode: 0 off, 3 or 4 = the wheel acts like that many fingers on the trackpad. Entered by 2 / 3
@@ -578,6 +604,9 @@ impl<B: WindowBackend> Engine<B> {
             last_foreground: 0,
             null_fg_ticks: 0,
             last_cursor: None,
+            anim: AnimState::default(),
+            anim_global_applied: false,
+            anim_user_motion: true,
             self_activated: None,
             holes_checked: Instant::now(),
             holes_stale: false,
@@ -600,6 +629,7 @@ impl<B: WindowBackend> Engine<B> {
             started: Instant::now(),
             config_version: 1,
             zoomed: Default::default(),
+            zoom_offset: Default::default(),
             fs_maximized: Default::default(),
             wheel_fingers: 0,
             group_mode: false,
@@ -774,10 +804,26 @@ impl<B: WindowBackend> Engine<B> {
         }
         self.active = name.clone();
         self.action = "open_close";
+        self.suppress_native_animation(planor::anim::Effect::Open, id);
+        let mut origin = None;
+        let open_animated = self.anim_wanted(planor::anim::Effect::Open, id);
+        if open_animated {
+            origin = self.anim_origin(&name);
+            self.anim.request(planor::anim::Request {
+                id,
+                effect: planor::anim::Effect::Open,
+                origin,
+            });
+        }
         let s = self
             .strips
             .entry((self.desktop.unwrap(), name))
             .or_insert_with(|| Strip::new(area));
+        // The new window opens right of its origin: the tile under the mouse if the mouse moved within 2 s, else the
+        // focused one (which is where the strip inserts anyway).
+        if let Some(o) = origin {
+            s.select(o);
+        }
         s.gap = self.hot.gap_px;
         s.split = self.hot.first_pair_split;
         s.share = self.hot.default_tile_share;
@@ -786,9 +832,77 @@ impl<B: WindowBackend> Engine<B> {
             self.born
                 .retain(|_, (t, _)| t.elapsed() < Duration::from_secs(3));
             self.born.insert(id, (Instant::now(), 0));
-            self.mark_cover(id);
+            // When the open sprite owns the window, it parks and slides the window in itself: arming
+            // the legacy placeholder cover as well flashed a dark card and unparked the real window on screen.
+            if !open_animated {
+                self.mark_cover(id);
+            }
         }
         self.reveal()
+    }
+    /// Whether Planor draws `effect` for `id`: the replacement switch, the effect's own switch, Windows' reduced-motion
+    /// setting and the per-app opt-out all allow it (`anim::effect_enabled`).
+    fn anim_wanted(&self, effect: planor::anim::Effect, id: isize) -> bool {
+        let hot = self.hot;
+        if !hot.anim_native_replacement {
+            return false;
+        }
+        let per = hot.anim_action_enabled(match effect.config_key() {
+            "minimize" => "minimize",
+            "fullscreen" => "fullscreen",
+            _ => "open_close",
+        });
+        let exclude = self.cfg["animation"]["exclude_apps"].as_str().unwrap_or("");
+        planor::anim::effect_enabled(
+            hot.anim_enabled,
+            per,
+            if self.anim_global_applied {
+                self.anim_user_motion
+            } else {
+                self.backend.os_animations_enabled()
+            },
+            hot.anim_follow_reduced_motion,
+            planor::anim::opted_out(&self.backend.process_name(id), exclude),
+        )
+    }
+    /// Switch the native Windows animation off for a window Planor now animates itself. Per window first (close,
+    /// minimize and restore of this window); a window that refuses (elevated, another user) and every new window's
+    /// open (the native open has already started when the show event arrives, so no per-window switch can stop it)
+    /// use the global per-user setting, backed up and restored with the other system settings. Once per session.
+    fn suppress_native_animation(&mut self, effect: planor::anim::Effect, id: isize) {
+        // The same switches as the sprite: a program on the opt-out list, Windows' reduced-motion setting and the
+        // per-effect switch all leave the native animation alone (otherwise the window would have none at all).
+        if !self.anim_wanted(effect, id) {
+            return;
+        }
+        let per_window = self.backend.set_transitions_disabled(id, true);
+        if !self.anim_global_applied && (!per_window || self.hot.anim_open_close) {
+            self.anim_user_motion = self.backend.os_animations_enabled();
+            self.anim_global_applied = true;
+            self.backend.disable_native_animations_globally();
+        }
+    }
+    /// Give the user's native animation settings back (stop, pause). The next open applies the fallback again.
+    fn restore_native_animations(&mut self) {
+        if self.anim_global_applied {
+            self.backend.restore_native_animations_globally();
+            self.anim_global_applied = false;
+        }
+    }
+    /// The tile a new window grows out of on monitor `name`: under the mouse if it moved within 2 s, else focused.
+    fn anim_origin(&mut self, name: &str) -> Option<isize> {
+        let now = self.started.elapsed().as_millis() as u64;
+        let pos = self.backend.cursor_pos();
+        self.anim.observe_mouse(pos, now);
+        let under = self.last_tile_geometry.iter().find_map(|g| {
+            let r = g.1;
+            (pos.0 >= r.x && pos.0 < r.x + r.w && pos.1 >= r.y && pos.1 < r.y + r.h).then_some(g.0)
+        });
+        let focused = self
+            .desktop
+            .and_then(|d| self.strips.get(&(d, name.to_string())))
+            .and_then(|s| s.active());
+        planor::anim::pick_origin(self.anim.mouse_moved_ago(now), under, focused)
     }
     /// A window that just appeared and then moved itself (apps restore their saved position after showing,
     /// "new window struggling to keep the position"): put it back in its slot at once. Only for the first
@@ -948,6 +1062,9 @@ impl<B: WindowBackend> Engine<B> {
                 self.paused = true;
                 // A failed renderer clear must not keep the daemon alive either (#133): restore regardless.
                 let _ = self.clear();
+                // The OS minimize/restore animations switched off for Planor's own animations go back first, so a
+                // stop that leaves a window in the journal still restores the user's settings.
+                self.restore_native_animations();
                 // A window that cannot be restored (hung app, refused placement) stays in the recovery journal for
                 // the next `planor stop` / start. Stop still succeeds: the pipe server only exits on a successful
                 // stop, so failing here left the daemon running (#133).
@@ -974,7 +1091,8 @@ impl<B: WindowBackend> Engine<B> {
             Command::Pause => {
                 self.clear_scroll_state();
                 self.paused = true;
-                self.clear()?
+                self.clear()?;
+                self.restore_native_animations();
             }
             Command::Resume => {
                 self.paused = false;
@@ -1441,6 +1559,11 @@ impl<B: WindowBackend> Engine<B> {
             std::sync::atomic::Ordering::Release,
         );
         self.follow_group_badge();
+        // The origin rule needs to know when the mouse last moved, not just where it is when a window opens.
+        if self.hot.anim_native_replacement && self.hot.anim_enabled {
+            let now = self.started.elapsed().as_millis() as u64;
+            self.anim.observe_mouse(self.backend.cursor_pos(), now);
+        }
         if self.drag.is_none() {
             self.drop_lift();
         }
@@ -2616,6 +2739,41 @@ impl<B: WindowBackend> Engine<B> {
                 ));
             }
         }
+        crate::render::WARM_SNAPSHOTS.store(
+            self.hot.anim_native_replacement && self.hot.anim_enabled,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        // Window animations Planor draws itself: resolve this scene's queued requests into sprites (the pure
+        // model decides the rectangles; the renderer only samples them on the GPU), then remember where every
+        // tile is so a window that leaves next has a start.
+        let sprites = if duration > 0 && self.anim.has_pending() {
+            let requests = self.anim.take_pending();
+            let slots: HashMap<isize, Rect> = tiles.iter().map(|t| (t.id, t.rect)).collect();
+            // The full monitor rectangles (taskbar included), not the work areas: a minimizing window has to slide
+            // past the taskbar, and a window enters from just outside the monitor.
+            let areas: Vec<Rect> = self.displays.iter().map(|d| d.2).collect();
+            planor::anim::resolve(
+                &requests,
+                |id| self.anim.last_rect(id),
+                |id| slots.get(&id).copied(),
+                |r| {
+                    let (cx, cy) = (r.x + r.w / 2, r.y + r.h / 2);
+                    let mon = areas
+                        .iter()
+                        .find(|a| cx >= a.x && cx < a.x + a.w && cy >= a.y && cy < a.y + a.h)
+                        .or(areas.first())
+                        .copied()?;
+                    let others: Vec<Rect> = areas.iter().copied().filter(|o| *o != mon).collect();
+                    Some((mon, planor::anim::entry_for(mon, &others, mon.horizontal())))
+                },
+                planor::anim::MAX_CONCURRENT,
+            )
+        } else {
+            self.anim.clear_pending();
+            Vec::new()
+        };
+        let rects: Vec<(isize, Rect)> = tiles.iter().map(|t| (t.id, t.rect)).collect();
+        self.anim.remember(&rects);
         self.keep_unmanaged_in_front();
         crate::win32::set_edge_zones(self.edge_zones().into_iter().map(|z| z.0).collect());
         let tiles_len = tiles.len();
@@ -2648,6 +2806,7 @@ impl<B: WindowBackend> Engine<B> {
             action,
             live,
             force_place,
+            sprites,
         }))?;
         self.last_scene_live = live;
         if self.diag.enabled || crate::obs::active() {
@@ -4946,9 +5105,31 @@ impl<B: WindowBackend> Engine<B> {
         if self.backend.is_zoomed(id) {
             self.backend.restore_window(id);
             s.select(id);
+            let offset_before = s.offset;
             s.maximize();
-            if !self.zoomed.remove(&id) {
+            let entering = !self.zoomed.remove(&id);
+            if entering {
                 self.zoomed.insert(id);
+                self.zoom_offset.insert(id, offset_before);
+            } else if let Some(o) = self.zoom_offset.remove(&id) {
+                s.offset = o;
+                s.scroll(0);
+            }
+            // The title-bar button resizes the window until the strip is filled (and back): animate the column
+            // growing, with the neighbours pushed off the edges, instead of snapping.
+            let effect = if entering {
+                planor::anim::Effect::FullscreenEnter
+            } else {
+                planor::anim::Effect::FullscreenExit
+            };
+            if self.anim_wanted(effect, id) {
+                self.suppress_native_animation(effect, id);
+                self.anim.request(planor::anim::Request {
+                    id,
+                    effect,
+                    origin: None,
+                });
+                self.action = "fullscreen";
             }
             self.reveal();
             return;
@@ -4982,8 +5163,24 @@ impl<B: WindowBackend> Engine<B> {
                 }
             }
             // The app resizes itself to full screen at the same moment; animating the strip as well
-            // made the two fight and the transition lag.
-            self.instant = true;
+            // made the two fight and the transition lag. With the replacement on, Planor animates a snapshot of
+            // the window instead and the real window waits until it ends (nothing to fight over).
+            let effect = if full {
+                planor::anim::Effect::FullscreenEnter
+            } else {
+                planor::anim::Effect::FullscreenExit
+            };
+            if self.anim_wanted(effect, id) {
+                self.suppress_native_animation(effect, id);
+                self.anim.request(planor::anim::Request {
+                    id,
+                    effect,
+                    origin: None,
+                });
+                self.action = "fullscreen";
+            } else {
+                self.instant = true;
+            }
             self.reveal();
             return;
         }
@@ -5088,7 +5285,25 @@ impl<B: WindowBackend> Engine<B> {
                         self.orphans.remove(&id);
                     }
                     self.add(id);
-                    self.spawn_hint = None
+                    self.spawn_hint = None;
+                    if e == EVENT_SYSTEM_MINIMIZEEND {
+                        // A restore is not an open: it grows from the taskbar side, not out of a neighbour.
+                        let mut restore_animated = false;
+                        for mut r in self.anim.take_pending() {
+                            if r.id == id && r.effect == planor::anim::Effect::Open {
+                                r.effect = planor::anim::Effect::Restore;
+                                r.origin = None;
+                                if !self.anim_wanted(r.effect, id) {
+                                    continue;
+                                }
+                                restore_animated = true;
+                            }
+                            self.anim.request(r);
+                        }
+                        if restore_animated {
+                            self.covering.remove(&id);
+                        }
+                    }
                 }
                 // While a touchpad scroll or drag is in progress it owns the focus; the normal
                 // "reveal the focused window" reaction would fight it (and snap the view back).
@@ -5194,6 +5409,18 @@ impl<B: WindowBackend> Engine<B> {
                     }
                     if !self.orphans.contains(&id) {
                         if let Some(k) = self.owning(id) {
+                            let effect = if e == EVENT_SYSTEM_MINIMIZESTART {
+                                planor::anim::Effect::Minimize
+                            } else {
+                                planor::anim::Effect::Close
+                            };
+                            if self.anim_wanted(effect, id) {
+                                self.anim.request(planor::anim::Request {
+                                    id,
+                                    effect,
+                                    origin: None,
+                                });
+                            }
                             let focused = (self.strips[&k].active() == Some(id)
                                 && k.1 == self.active)
                                 || self.managed_foreground_id(self.backend.foreground())
@@ -5634,6 +5861,9 @@ pub fn run() -> Result<()> {
         last_foreground: 0,
         null_fg_ticks: 0,
         last_cursor: None,
+        anim: AnimState::default(),
+        anim_global_applied: false,
+        anim_user_motion: true,
         self_activated: None,
         holes_checked: Instant::now(),
         holes_stale: false,
@@ -5656,6 +5886,7 @@ pub fn run() -> Result<()> {
         started: Instant::now(),
         config_version: 1,
         zoomed: Default::default(),
+        zoom_offset: Default::default(),
         fs_maximized: Default::default(),
         wheel_fingers: 0,
         group_mode: false,

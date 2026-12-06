@@ -11,11 +11,15 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Control {
     Check,
-    Number { float: bool },
+    Number {
+        float: bool,
+    },
     Choice(&'static [&'static str]),
     Color,
     Hotkey,
     Text,
+    /// A comma-separated list (`exclude_apps`): edited as text.
+    List,
 }
 pub fn control_for(entry: &Entry) -> Control {
     match &entry.default {
@@ -26,6 +30,7 @@ pub fn control_for(entry: &Entry) -> Control {
             Some(c) => Control::Choice(c),
             None if entry.key.ends_with("_color") => Control::Color,
             None if entry.section == "hotkeys" => Control::Hotkey,
+            None if entry.key.ends_with("_apps") => Control::List,
             None => Control::Text,
         },
     }
@@ -1584,7 +1589,11 @@ fn row_command(st: &mut State, id: usize, code: u32) {
             change(st, i, toml::Value::Boolean(!on));
         }
         Control::Choice(choices) if code == BN_CLICKED => choose(st, i, choices),
-        Control::Number { .. } | Control::Color | Control::Hotkey | Control::Text => {
+        Control::Number { .. }
+        | Control::Color
+        | Control::Hotkey
+        | Control::Text
+        | Control::List => {
             let Some(ctl) = row_of(st, i).map(|r| r.ctl) else {
                 return;
             };

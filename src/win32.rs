@@ -617,6 +617,28 @@ pub fn class_of(id: isize) -> String {
     let n = unsafe { GetClassNameW(id as HWND, class.as_mut_ptr(), 128) }.max(0) as usize;
     String::from_utf16_lossy(&class[..n])
 }
+/// Lowercase executable file name of the window's process (`code.exe`); empty when it cannot be opened.
+pub fn process_name(id: isize) -> String {
+    unsafe {
+        let mut pid = 0;
+        GetWindowThreadProcessId(id as HWND, &mut pid);
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return String::new();
+        }
+        let _process = File::from_raw_handle(handle);
+        let mut path = [0u16; 1024];
+        let mut len = 1024;
+        if QueryFullProcessImageNameW(handle, 0, path.as_mut_ptr(), &mut len) == 0 {
+            return String::new();
+        }
+        String::from_utf16_lossy(&path[..len as usize])
+            .rsplit('\\')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+    }
+}
 pub fn is_cloaked(id: isize) -> bool {
     unsafe {
         let mut cloaked = 0u32;
@@ -991,6 +1013,112 @@ fn set_snap(on: bool) {
     // SPI_SETWINDOWARRANGEMENTACTIVE, persisted to the profile and broadcast.
     unsafe { SystemParametersInfoW(0x0083, on as u32, on as usize as *mut _, 3) };
 }
+// ---- Native window animations -------------------------------------------------------------------
+// Planor draws open, close, minimize and full-screen animations itself (`[animation] native_replacement`).
+// The native ones are switched off per window first (`DWMWA_TRANSITIONS_FORCEDISABLED`, no admin needed for
+// a window of the same integrity level). A window that refuses (elevated, or another user's) makes the daemon
+// fall back to the global per-user setting below, which is backed up and put back like the snap settings.
+/// Whether Windows has "Animation effects" on (Settings > Accessibility > Visual effects). Reduced motion
+/// means off. Unknown reads as on.
+pub fn os_animations_enabled() -> bool {
+    user_motion(raw_os_animations_enabled(), read_animation_backup())
+}
+fn raw_os_animations_enabled() -> bool {
+    let mut on = 1i32;
+    // SPI_GETCLIENTAREAANIMATION
+    let ok = unsafe { SystemParametersInfoW(0x1042, 0, (&mut on as *mut i32).cast(), 0) };
+    ok == 0 || on != 0
+}
+/// Whether the USER has Windows' animation effects on. While a Planor daemon runs with the fallback applied, the
+/// system setting itself is off (Planor switched it off), so the value Windows reports is not the user's: the one
+/// saved in the backup is. Without a backup what Windows reports is the user's own choice. This also keeps a second
+/// daemon (a test daemon next to the real one) from reading the first one's fallback as reduced motion.
+pub(crate) fn user_motion(current: bool, backup: Option<AnimationBackup>) -> bool {
+    match backup {
+        Some(b) => b.client_area,
+        None => current,
+    }
+}
+/// The animation backup of the signed-in user's real %LOCALAPPDATA% (not the per-test override of that variable).
+fn read_animation_backup() -> Option<AnimationBackup> {
+    let home = std::env::var_os("USERPROFILE")?;
+    let path = std::path::Path::new(&home)
+        .join("AppData")
+        .join("Local")
+        .join("animation-settings.json");
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+/// Switch the native show/hide/minimize/restore transition of one window off (or back on). Returns false when
+/// DWM refuses (the window belongs to a higher integrity level or is gone).
+pub fn set_window_transitions_disabled(id: isize, disabled: bool) -> bool {
+    let v: i32 = disabled.into();
+    unsafe {
+        DwmSetWindowAttribute(
+            id as _,
+            DWMWA_TRANSITIONS_FORCEDISABLED as _,
+            (&v as *const i32).cast(),
+            4,
+        ) >= 0
+    }
+}
+#[derive(Serialize, Deserialize)]
+pub(crate) struct AnimationBackup {
+    /// `SPI_GETANIMATION` minimize/restore flag and `SPI_GETCLIENTAREAANIMATION` before Planor changed them.
+    min_animate: bool,
+    client_area: bool,
+}
+fn animation_backup_path(system_backup: &std::path::Path) -> std::path::PathBuf {
+    system_backup.with_file_name("animation-settings.json")
+}
+fn min_animate() -> bool {
+    // ANIMATIONINFO { cbSize: 8, iMinAnimate }
+    let mut info = [8u32, 1u32];
+    let ok = unsafe { SystemParametersInfoW(0x0048, 8, info.as_mut_ptr().cast(), 0) };
+    ok == 0 || info[1] != 0
+}
+fn set_min_animate(on: bool) {
+    let mut info = [8u32, on as u32];
+    // SPI_SETANIMATION, persisted and broadcast
+    unsafe { SystemParametersInfoW(0x0049, 8, info.as_mut_ptr().cast(), 3) };
+}
+fn set_client_area_animation(on: bool) {
+    // SPI_SETCLIENTAREAANIMATION, persisted and broadcast
+    unsafe { SystemParametersInfoW(0x1043, 0, on as usize as *mut _, 3) };
+}
+/// Global fallback for windows that refuse the per-window switch: turn the system-wide minimize/restore and
+/// client-area animations off. The values found are saved to `animation-settings.json` next to `system_backup`
+/// the first time (a crashed session keeps its backup) and put back by `restore_system`.
+pub fn disable_native_animations_globally(system_backup: &std::path::Path) {
+    if !instance().is_empty() {
+        return; // isolated test daemons must not touch the user's settings
+    }
+    let path = animation_backup_path(system_backup);
+    if !path.exists() {
+        let saved = AnimationBackup {
+            min_animate: min_animate(),
+            client_area: raw_os_animations_enabled(),
+        };
+        if let Ok(json) = serde_json::to_vec(&saved) {
+            let _ = std::fs::write(&path, json);
+        }
+    }
+    set_min_animate(false);
+    set_client_area_animation(false);
+}
+/// Put back what `disable_native_animations_globally` changed. False when nothing was saved.
+pub fn restore_native_animations(system_backup: &std::path::Path) -> bool {
+    let path = animation_backup_path(system_backup);
+    let Some(saved) = std::fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<AnimationBackup>(&b).ok())
+    else {
+        return false;
+    };
+    set_min_animate(saved.min_animate);
+    set_client_area_animation(saved.client_area);
+    let _ = std::fs::remove_file(path);
+    true
+}
 /// The gesture values live in the registry, but Windows only re-reads them when the touchpad settings
 /// are re-applied. Read the parameter block (SPI_GETTOUCHPADPARAMETERS; its size varies by Windows
 /// build, so probe for it) and write it straight back, then announce the change.
@@ -1050,11 +1178,13 @@ pub fn tweak_system(backup: &std::path::Path) {
 }
 /// Put back what `tweak_system` changed. Returns false when there was nothing to restore.
 pub fn restore_system(backup: &std::path::Path) -> bool {
+    // The animation fallback has its own backup file; it is restored whether or not the snap backup exists.
+    let animations = restore_native_animations(backup);
     let Some(saved) = std::fs::read(backup)
         .ok()
         .and_then(|b| serde_json::from_slice::<SystemBackup>(&b).ok())
     else {
-        return false;
+        return animations;
     };
     set_snap(saved.snap);
     for (k, n, v) in &saved.values {
@@ -1846,5 +1976,81 @@ mod park_class_tests {
         assert!(p("PlanorSentinelVideo_p12"));
         assert!(!p("Notepad"));
         assert!(!p("CabinetWClass"));
+    }
+}
+
+#[cfg(test)]
+mod animation_fallback_live {
+    use super::*;
+    /// Puts the user's two animation settings back whatever happens in the test.
+    struct Restore(bool, bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            set_min_animate(self.0);
+            set_client_area_animation(self.1);
+        }
+    }
+    /// Live: really switches the system minimize/restore and client-area animations off, checks the backup file, then
+    /// restores them and checks they are exactly as before. Reads and writes the current user's settings only.
+    #[test]
+    #[ignore]
+    fn global_fallback_round_trip_restores_the_users_settings() {
+        assert!(
+            instance().is_empty(),
+            "this test must run without PLANOR_INSTANCE (the fallback refuses isolated daemons)"
+        );
+        let (min0, client0) = (min_animate(), raw_os_animations_enabled());
+        let _guard = Restore(min0, client0);
+        let dir = std::env::temp_dir().join(format!("planor-anim-fallback-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let backup = dir.join("system-settings.json");
+        disable_native_animations_globally(&backup);
+        let saved = animation_backup_path(&backup);
+        assert!(saved.exists(), "the settings found must be saved first");
+        assert!(!min_animate(), "minimize/restore animation switched off");
+        assert!(
+            !raw_os_animations_enabled(),
+            "client-area animation switched off"
+        );
+        // A second call (a crashed session) must keep the FIRST backup, not save the already-off values.
+        disable_native_animations_globally(&backup);
+        assert!(restore_native_animations(&backup), "a backup existed");
+        assert_eq!(min_animate(), min0, "minimize/restore setting restored");
+        assert_eq!(
+            raw_os_animations_enabled(),
+            client0,
+            "client-area setting restored"
+        );
+        assert!(!saved.exists(), "the backup is removed once restored");
+        assert!(
+            !restore_native_animations(&backup),
+            "nothing left to restore the second time"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod user_motion_tests {
+    use super::*;
+    #[test]
+    fn the_saved_setting_wins_over_the_one_this_program_switched_off() {
+        // No backup: what Windows reports is the user's own choice.
+        assert!(user_motion(true, None));
+        assert!(!user_motion(false, None));
+        // A backup exists, so the current value is the one a Planor daemon set: the user's is the saved one.
+        let on = AnimationBackup {
+            min_animate: true,
+            client_area: true,
+        };
+        let off = AnimationBackup {
+            min_animate: false,
+            client_area: false,
+        };
+        assert!(
+            user_motion(false, Some(on)),
+            "daemon switched it off, the user had it on"
+        );
+        assert!(!user_motion(true, Some(off)), "the user had it off already");
     }
 }

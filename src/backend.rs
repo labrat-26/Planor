@@ -73,6 +73,22 @@ pub(crate) trait WindowBackend {
     /// Raise to the top of its z band without activating it (an unmanaged window must sit above the tiles).
     fn raise_no_activate(&self, id: isize);
     fn move_window_async(&self, id: isize, x: i32, y: i32);
+    /// Executable file name of the window's process (`code.exe`), lowercase; empty when unknown.
+    fn process_name(&self, _id: isize) -> String {
+        String::new()
+    }
+    /// Whether Windows has "Animation effects" on. Reduced motion reads as false.
+    fn os_animations_enabled(&self) -> bool {
+        true
+    }
+    /// Switch the native transition of one window off. False when DWM refuses (higher integrity level).
+    fn set_transitions_disabled(&self, _id: isize, _disabled: bool) -> bool {
+        true
+    }
+    /// Global fallback for windows that refuse the per-window switch (backed up, restored on exit).
+    fn disable_native_animations_globally(&self) {}
+    /// Put back what `disable_native_animations_globally` changed (stop, pause).
+    fn restore_native_animations_globally(&self) {}
 
     fn cursor_pos(&self) -> (i32, i32);
     /// Show the "Group mode" pill on the monitor with these bounds, or hide it (`None`).
@@ -410,6 +426,34 @@ impl WindowBackend for Win32Backend {
         }
     }
 
+    fn process_name(&self, id: isize) -> String {
+        win32::process_name(id)
+    }
+
+    fn os_animations_enabled(&self) -> bool {
+        win32::os_animations_enabled()
+    }
+
+    fn set_transitions_disabled(&self, id: isize, disabled: bool) -> bool {
+        win32::set_window_transitions_disabled(id, disabled)
+    }
+
+    fn disable_native_animations_globally(&self) {
+        if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
+            win32::disable_native_animations_globally(
+                &std::path::Path::new(&dir).join("system-settings.json"),
+            );
+        }
+    }
+
+    fn restore_native_animations_globally(&self) {
+        if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
+            win32::restore_native_animations(
+                &std::path::Path::new(&dir).join("system-settings.json"),
+            );
+        }
+    }
+
     fn last_release(&self) -> (u64, (i32, i32)) {
         win32::last_release()
     }
@@ -556,6 +600,8 @@ pub(crate) mod sim {
         pub tile_colors: Vec<(isize, Option<u32>)>,
         /// `(id, os_frame)` for fullscreen tiles: the backend-sampled frame the renderer preserves (#80).
         pub os_frames: Vec<(isize, Option<Rect>)>,
+        /// The window animations Planor draws this scene (GPU sprites in the real renderer).
+        pub sprites: Vec<planor::anim::Sprite>,
     }
 
     pub(crate) struct SimDesktop {
@@ -578,6 +624,12 @@ pub(crate) mod sim {
         /// Monitor bounds the "Group mode" pill is shown on, `None` while hidden.
         pub group_badge: Option<Rect>,
         pub next_id: isize,
+        /// Windows' "Animation effects" setting (false = reduced motion).
+        pub os_animations: bool,
+        /// Windows whose native transition Planor switched off through the per-window path.
+        pub transitions_disabled: HashSet<isize>,
+        /// Planor fell back to switching the native animations off system-wide.
+        pub global_animations_disabled: bool,
     }
 
     impl SimDesktop {
@@ -600,6 +652,9 @@ pub(crate) mod sim {
                 peeks: Vec::new(),
                 group_badge: None,
                 next_id: 100,
+                os_animations: true,
+                transitions_disabled: HashSet::new(),
+                global_animations_disabled: false,
             }
         }
 
@@ -708,6 +763,7 @@ pub(crate) mod sim {
                     .filter(|t| t.fullscreen)
                     .map(|t| (t.id, t.os_frame))
                     .collect(),
+                sprites: scene.sprites.clone(),
             });
             rejected
         }
@@ -1153,6 +1209,53 @@ pub(crate) mod sim {
                 w.rect.x = x;
                 w.rect.y = y;
             }
+        }
+
+        fn process_name(&self, id: isize) -> String {
+            self.0
+                .lock()
+                .unwrap()
+                .windows
+                .get(&id)
+                .map(|w| w.process.to_ascii_lowercase())
+                .unwrap_or_default()
+        }
+
+        fn os_animations_enabled(&self) -> bool {
+            self.0.lock().unwrap().os_animations
+        }
+
+        fn set_transitions_disabled(&self, id: isize, disabled: bool) -> bool {
+            let mut g = self.0.lock().unwrap();
+            let Some(w) = g.windows.get(&id) else {
+                return false;
+            };
+            // An elevated window refuses a per-window switch from a normal-integrity process.
+            if w.elevated {
+                return false;
+            }
+            if disabled {
+                g.transitions_disabled.insert(id);
+            } else {
+                g.transitions_disabled.remove(&id);
+            }
+            true
+        }
+
+        fn restore_native_animations_globally(&self) {
+            let mut g = self.0.lock().unwrap();
+            if g.global_animations_disabled {
+                g.global_animations_disabled = false;
+                g.os_animations = true;
+            }
+        }
+
+        fn disable_native_animations_globally(&self) {
+            let mut g = self.0.lock().unwrap();
+            g.global_animations_disabled = true;
+            // The real fallback switches the client-area animation setting off, which is the very setting that
+            // reads as "Windows animations off" (reduced motion): the fake behaves the same.
+            g.os_animations = false;
         }
 
         fn last_release(&self) -> (u64, (i32, i32)) {
