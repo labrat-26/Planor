@@ -271,7 +271,7 @@
       "text": "when scrolling , the fi",
       "status": "fixed",
       "note": "frames.0 bundle 214901381-when-scrolling-the-fi",
-      "test": "tests/scn_video.rs::a_video_scrolled_out_of_view_keeps_playing_and_is_there_when_it_returns"
+      "test": "tests/scn_video.rs::fullscreen_borderless_d3d11_video_window_scroll_preserves_frame"
     },
     {
       "id": "N-035",

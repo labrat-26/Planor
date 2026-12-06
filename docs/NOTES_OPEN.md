@@ -42,7 +42,7 @@ Generated from [notes.json](notes.json) via `node scripts/planor.mts notes gener
 | N-031 | 20:46:00.006 | video stops on the scrolled window form webcam preview on google meets | `tests/scn_video.rs::edge_keeps_painting_while_parked` |
 | N-032 | 20:46:33.654 | all videos freeze and have a black screen | `tests/scn_video.rs::edge_keeps_painting_while_parked` |
 | N-033 | 20:47:54.397 | Also the video when scrolling in google meets goes gray | `tests/scn_video.rs::edge_keeps_painting_while_parked` |
-| N-034 | 21:49:01.382 | when scrolling , the fi | `tests/scn_video.rs::a_video_scrolled_out_of_view_keeps_playing_and_is_there_when_it_returns` |
+| N-034 | 21:49:01.382 | when scrolling , the fi | `tests/scn_video.rs::fullscreen_borderless_d3d11_video_window_scroll_preserves_frame` |
 | N-035 | 21:49:37.315 | when scrolling , the full screen video no longer updates and goes black when not centered | `tests/scn_video.rs::edge_keeps_painting_while_parked` |
 | N-036 | 21:51:43.595 | video is also not working correctly when tiled | `tests/scn_video.rs::edge_keeps_painting_while_parked` |
 | N-037 | 21:53:34.273 | you should be able to group with a cideo | `tests/scn_video.rs::a_video_window_groups_with_its_neighbour_and_keeps_presenting` |
