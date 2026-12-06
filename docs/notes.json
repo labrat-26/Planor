@@ -1,288 +1,289 @@
 {
-    "schema_version":  1,
-    "notes":  [
-                  {
-                      "id":  "N-001",
-                      "time_utc":  "02:04:08.869",
-                      "text":  "the window should not appear in the next screen when dragged by trackpad since the trackpad has fling.",
-                      "status":  "fixed",
-                      "note":  "pad drag clamped to its own monitor",
-                      "test":  "src/sim_tests.rs::keep_off_other_monitors_pushes_a_carried_window_back_to_its_own_screen"
-                  },
-                  {
-                      "id":  "N-002",
-                      "time_utc":  "02:05:54.973",
-                      "text":  "when in the middle, the top window should go up, middle should be the dropzone and then bottom down. baiscly the dropzone moves with the other windows animating around it without changing their geometry.",
-                      "status":  "open",
-                      "note":  "bundle 020554973-when-in-the-middle-the-top-window-s"
-                  },
-                  {
-                      "id":  "N-003",
-                      "time_utc":  "02:07:29.933",
-                      "text":  "when in group mode and as soon as a move is in a direction, display the dropzone of the next window",
-                      "status":  "open",
-                      "note":  "bundle 020729932-when-in-group-mode-and-as-soon-as-a"
-                  },
-                  {
-                      "id":  "N-004",
-                      "time_utc":  "02:08:29.619",
-                      "text":  "bug . not sure what happened but it jumped",
-                      "status":  "open",
-                      "note":  "bundle 020829619-bug-not-sure-what-happened-but-it"
-                  },
-                  {
-                      "id":  "N-005",
-                      "time_utc":  "02:09:50.775",
-                      "text":  "when scrolling in drop , do not squeze the drop zone because the next window is not fully visible. it should be the same , it makes it predictable.",
-                      "status":  "fixed",
-                      "note":  "zone keeps size",
-                      "test":  "src/sim_tests.rs::the_group_mode_zone_keeps_its_size_when_the_next_window_is_partly_off_screen"
-                  },
-                  {
-                      "id":  "N-006",
-                      "time_utc":  "02:10:08.373",
-                      "text":  "does not scroll for some reason",
-                      "status":  "open",
-                      "note":  "bundle 021008373-does-not-scroll-for-some-reason"
-                  },
-                  {
-                      "id":  "N-007",
-                      "time_utc":  "02:10:35.676",
-                      "text":  "not sure where the window went",
-                      "status":  "open",
-                      "note":  "bundle 021035675-not-sure-where-the-window-went"
-                  },
-                  {
-                      "id":  "N-008",
-                      "time_utc":  "02:11:21.315",
-                      "text":  "no drop zone",
-                      "status":  "open",
-                      "note":  "bundle 021121315-no-drop-zone"
-                  },
-                  {
-                      "id":  "N-009",
-                      "time_utc":  "02:13:14.482",
-                      "text":  "when starting to move a group , animate and folde the extra members behind the primary. do not change the size d the primary",
-                      "status":  "fixed",
-                      "note":  "live: fold without resize",
-                      "test":  "tests/scn_drag.rs::a_carried_group_folds_behind_the_dragged_window_without_resizing_it"
-                  },
-                  {
-                      "id":  "N-010",
-                      "time_utc":  "02:15:15.683",
-                      "text":  "sometimes it drops by itself . not sure why",
-                      "status":  "open",
-                      "note":  "bundle 021515682-sometimes-it-drops-by-itself-not-s"
-                  },
-                  {
-                      "id":  "N-011",
-                      "time_utc":  "02:15:41.695",
-                      "text":  "it should have the 1/4 space made for the drop preview",
-                      "status":  "open",
-                      "note":  "bundle 021541694-it-should-have-the-1-4-space-made-fo"
-                  },
-                  {
-                      "id":  "N-012",
-                      "time_utc":  "03:16:19.490",
-                      "text":  "bad animation on folding . fold behind like a deck of cards. Unflold when released. Like slide the top and bottom towards the center until they are invisible. some of portrait but right and left",
-                      "status":  "open",
-                      "note":  "bundle 031619490-bad-animation-on-folding-fold-behi"
-                  },
-                  {
-                      "id":  "N-013",
-                      "time_utc":  "03:17:43.293",
-                      "text":  "when moving , prevent the app underneeth from revicinf mouse and keyboard input",
-                      "status":  "fixed",
-                      "note":  "wheel, right button and plain typing swallowed during a move",
-                      "test":  "src/win32.rs::a_move_swallows_plain_typing_but_not_chords_or_escape"
-                  },
-                  {
-                      "id":  "N-014",
-                      "time_utc":  "03:19:04.886",
-                      "text":  "may times, for different situation, the underneeth window clip between each other. check for this across the whole app",
-                      "status":  "open",
-                      "note":  "bundle 031904886-may-times-for-different-situation"
-                  },
-                  {
-                      "id":  "N-015",
-                      "time_utc":  "03:20:55.779",
-                      "text":  "sometimes , the a windw flashes for some reason. this is not the only movment.",
-                      "status":  "open",
-                      "note":  "bundle 032055778-sometimes-the-a-windw-flashes-for"
-                  },
-                  {
-                      "id":  "N-016",
-                      "time_utc":  "03:21:50.193",
-                      "text":  "animation or clipping escpailly on quick and short animations",
-                      "status":  "open",
-                      "note":  "bundle 032150192-animation-or-clipping-escpailly-on-q"
-                  },
-                  {
-                      "id":  "N-017",
-                      "time_utc":  "03:22:22.996",
-                      "text":  "scrolling up and how on portrait window edge do not resize",
-                      "status":  "fixed",
-                      "note":  "portrait scroll keeps sizes",
-                      "test":  "src/sim_tests.rs::scrolling_a_portrait_strip_never_resizes_edge_windows"
-                  },
-                  {
-                      "id":  "N-018",
-                      "time_utc":  "03:23:09.159",
-                      "text":  "not sure why the bottom window on portrait disspeared",
-                      "status":  "open",
-                      "note":  "bundle 032309158-not-sure-why-the-bottom-window-on-po"
-                  },
-                  {
-                      "id":  "N-019",
-                      "time_utc":  "03:23:41.985",
-                      "text":  "not sure why the scroll switched to step and is not continous",
-                      "status":  "open",
-                      "note":  "bundle 032341984-not-sure-why-the-scroll-switched-to"
-                  },
-                  {
-                      "id":  "N-020",
-                      "time_utc":  "03:24:23.034",
-                      "text":  "not sure why a change in this screen causes the gap in the right side to display differently with a color",
-                      "status":  "fixed",
-                      "note":  "live: other screen untouched",
-                      "test":  "tests/scn_drag.rs::a_drag_on_one_screen_leaves_the_other_screen_alone"
-                  },
-                  {
-                      "id":  "N-021",
-                      "time_utc":  "03:25:28.973",
-                      "text":  "if a screen aleady take the entire screen , clicking on maximize should reduce it by 50 % in space if no previous position exists",
-                      "status":  "fixed",
-                      "note":  "maximize halves a full-screen column with no prior size",
-                      "test":  "tests/core.rs::maximize_on_a_full_screen_column_with_no_prior_halves_it"
-                  },
-                  {
-                      "id":  "N-022",
-                      "time_utc":  "03:27:24.881",
-                      "text":  "still wrong. when a window is in the middle of a 3 way make the space at the middle and push the others to their side",
-                      "status":  "fixed",
-                      "note":  "middle slot opens the stack symmetrically, no resize (sim only; not seen live)",
-                      "test":  "src/sim_tests.rs::a_middle_slot_opens_the_stack_symmetrically"
-                  },
-                  {
-                      "id":  "N-023",
-                      "time_utc":  "05:08:58.000",
-                      "text":  "the file transfer took space and broke the layout",
-                      "status":  "fixed",
-                      "note":  "OperationStatusWindow (copy progress) never tiled",
-                      "test":  "src/win32.rs::settings_window_floats_and_sentinels_belong_to_their_test_daemon"
-                  },
-                  {
-                      "id":  "N-024",
-                      "time_utc":  "05:02:50.220",
-                      "text":  "not sure why this tiling is broken",
-                      "status":  "fixed",
-                      "note":  "an orphan restored from the taskbar is adopted on a present monitor instead of staying a ghost tile",
-                      "test":  "src/sim_tests.rs::restoring_an_orphan_from_the_taskbar_adopts_it_on_a_present_monitor"
-                  },
-                  {
-                      "id":  "N-025",
-                      "time_utc":  "05:03:41.733",
-                      "text":  "the left click menus is under the boarder",
-                      "status":  "open",
-                      "note":  "frames.0 bundle 050341732-the-left-click-menus-is-under-the-bo"
-                  },
-                  {
-                      "id":  "N-026",
-                      "time_utc":  "05:04:06.733",
-                      "text":  "also the copy modal . check modals",
-                      "status":  "open",
-                      "note":  "frames.0 bundle 050406730-also-the-copy-modal-check-modals"
-                  },
-                  {
-                      "id":  "N-027",
-                      "time_utc":  "15:15:55.176",
-                      "text":  "no window should be behind any tiled window",
-                      "status":  "open",
-                      "note":  "frames.0 bundle 151555175-no-window-should-be-behind-any-tiled"
-                  },
-                  {
-                      "id":  "N-028",
-                      "time_utc":  "18:31:08.044",
-                      "text":  "not sure why i was scrolled at the right",
-                      "status":  "fixed",
-                      "note":  "3-finger scroll view kept when the foreground bounces through an unmanaged window and back to the held window",
-                      "test":  "src/sim_tests.rs::a_foreground_bounce_through_an_unmanaged_window_keeps_the_scrolled_view"
-                  },
-                  {
-                      "id":  "N-029",
-                      "time_utc":  "18:31:22.079",
-                      "text":  "again the scrolling at the right",
-                      "status":  "fixed",
-                      "note":  "3-finger scroll view kept when the foreground bounces through an unmanaged window and back to the held window",
-                      "test":  "src/sim_tests.rs::a_foreground_bounce_through_an_unmanaged_window_keeps_the_scrolled_view"
-                  },
-                  {
-                      "id":  "N-030",
-                      "time_utc":  "20:26:29.289",
-                      "text":  "everything just closed and crashed",
-                      "status":  "open",
-                      "note":  "frames.0 bundle 202629289-everything-just-closed-and-crashed"
-                  },
-                  {
-                      "id":  "N-031",
-                      "time_utc":  "20:46:00.006",
-                      "text":  "video stops on the scrolled window form webcam preview on google meets",
-                      "status":  "fixed",
-                      "note":  "parked browsers keep painting: park on a thin strip of the own monitor, bottom/top edge first; live tests for Chrome, Edge, Firefox. Meet webcam preview itself not tested",
-                      "test":  "tests/scn_video.rs::edge_keeps_painting_while_parked"
-                  },
-                  {
-                      "id":  "N-032",
-                      "time_utc":  "20:46:33.654",
-                      "text":  "all videos freeze and have a black screen",
-                      "status":  "fixed",
-                      "note":  "parked browsers keep painting: park on a thin strip of the own monitor, bottom/top edge first; live tests for Chrome, Edge, Firefox. Meet webcam preview itself not tested",
-                      "test":  "tests/scn_video.rs::edge_keeps_painting_while_parked"
-                  },
-                  {
-                      "id":  "N-033",
-                      "time_utc":  "20:47:54.397",
-                      "text":  "Also the video when scrolling in google meets goes gray",
-                      "status":  "fixed",
-                      "note":  "parked browsers keep painting: park on a thin strip of the own monitor, bottom/top edge first; live tests for Chrome, Edge, Firefox. Meet webcam preview itself not tested",
-                      "test":  "tests/scn_video.rs::edge_keeps_painting_while_parked"
-                  },
-                  {
-                      "id":  "N-034",
-                      "time_utc":  "21:49:01.382",
-                      "text":  "when scrolling , the fi",
-                      "status":  "open",
-                      "note":  "frames.0 bundle 214901381-when-scrolling-the-fi"
-                  },
-                  {
-                      "id":  "N-035",
-                      "time_utc":  "21:49:37.315",
-                      "text":  "when scrolling , the full screen video no longer updates and goes black when not centered",
-                      "status":  "fixed",
-                      "note":  "parked browsers keep painting: park on a thin strip of the own monitor, bottom/top edge first; live tests for Chrome, Edge, Firefox. Meet webcam preview itself not tested",
-                      "test":  "tests/scn_video.rs::edge_keeps_painting_while_parked"
-                  },
-                  {
-                      "id":  "N-036",
-                      "time_utc":  "21:51:43.595",
-                      "text":  "video is also not working correctly when tiled",
-                      "status":  "fixed",
-                      "note":  "parked browsers keep painting: park on a thin strip of the own monitor, bottom/top edge first; live tests for Chrome, Edge, Firefox. Meet webcam preview itself not tested",
-                      "test":  "tests/scn_video.rs::edge_keeps_painting_while_parked"
-                  },
-                  {
-                      "id":  "N-037",
-                      "time_utc":  "21:53:34.273",
-                      "text":  "you should be able to group with a cideo",
-                      "status":  "open",
-                      "note":  "frames.0 bundle 215334273-you-should-be-able-to-group-with-a-c"
-                  },
-                  {
-                      "id":  "N-038",
-                      "time_utc":  "21:54:06.311",
-                      "text":  "deplay in scaling when video and some windows are moved screens",
-                      "status":  "open",
-                      "note":  "frames.0 bundle 215406310-deplay-in-scaling-when-video-and-som"
-                  }
-              ]
+  "schema_version": 1,
+  "notes": [
+    {
+      "id": "N-001",
+      "time_utc": "02:04:08.869",
+      "text": "the window should not appear in the next screen when dragged by trackpad since the trackpad has fling.",
+      "status": "fixed",
+      "note": "pad drag clamped to its own monitor",
+      "test": "src/sim_tests.rs::keep_off_other_monitors_pushes_a_carried_window_back_to_its_own_screen"
+    },
+    {
+      "id": "N-002",
+      "time_utc": "02:05:54.973",
+      "text": "when in the middle, the top window should go up, middle should be the dropzone and then bottom down. baiscly the dropzone moves with the other windows animating around it without changing their geometry.",
+      "status": "open",
+      "note": "bundle 020554973-when-in-the-middle-the-top-window-s"
+    },
+    {
+      "id": "N-003",
+      "time_utc": "02:07:29.933",
+      "text": "when in group mode and as soon as a move is in a direction, display the dropzone of the next window",
+      "status": "open",
+      "note": "bundle 020729932-when-in-group-mode-and-as-soon-as-a"
+    },
+    {
+      "id": "N-004",
+      "time_utc": "02:08:29.619",
+      "text": "bug . not sure what happened but it jumped",
+      "status": "open",
+      "note": "bundle 020829619-bug-not-sure-what-happened-but-it"
+    },
+    {
+      "id": "N-005",
+      "time_utc": "02:09:50.775",
+      "text": "when scrolling in drop , do not squeze the drop zone because the next window is not fully visible. it should be the same , it makes it predictable.",
+      "status": "fixed",
+      "note": "zone keeps size",
+      "test": "src/sim_tests.rs::the_group_mode_zone_keeps_its_size_when_the_next_window_is_partly_off_screen"
+    },
+    {
+      "id": "N-006",
+      "time_utc": "02:10:08.373",
+      "text": "does not scroll for some reason",
+      "status": "open",
+      "note": "bundle 021008373-does-not-scroll-for-some-reason"
+    },
+    {
+      "id": "N-007",
+      "time_utc": "02:10:35.676",
+      "text": "not sure where the window went",
+      "status": "open",
+      "note": "bundle 021035675-not-sure-where-the-window-went"
+    },
+    {
+      "id": "N-008",
+      "time_utc": "02:11:21.315",
+      "text": "no drop zone",
+      "status": "open",
+      "note": "bundle 021121315-no-drop-zone"
+    },
+    {
+      "id": "N-009",
+      "time_utc": "02:13:14.482",
+      "text": "when starting to move a group , animate and folde the extra members behind the primary. do not change the size d the primary",
+      "status": "fixed",
+      "note": "live: fold without resize",
+      "test": "tests/scn_drag.rs::a_carried_group_folds_behind_the_dragged_window_without_resizing_it"
+    },
+    {
+      "id": "N-010",
+      "time_utc": "02:15:15.683",
+      "text": "sometimes it drops by itself . not sure why",
+      "status": "open",
+      "note": "bundle 021515682-sometimes-it-drops-by-itself-not-s"
+    },
+    {
+      "id": "N-011",
+      "time_utc": "02:15:41.695",
+      "text": "it should have the 1/4 space made for the drop preview",
+      "status": "open",
+      "note": "bundle 021541694-it-should-have-the-1-4-space-made-fo"
+    },
+    {
+      "id": "N-012",
+      "time_utc": "03:16:19.490",
+      "text": "bad animation on folding . fold behind like a deck of cards. Unflold when released. Like slide the top and bottom towards the center until they are invisible. some of portrait but right and left",
+      "status": "open",
+      "note": "bundle 031619490-bad-animation-on-folding-fold-behi"
+    },
+    {
+      "id": "N-013",
+      "time_utc": "03:17:43.293",
+      "text": "when moving , prevent the app underneeth from revicinf mouse and keyboard input",
+      "status": "fixed",
+      "note": "wheel, right button and plain typing swallowed during a move",
+      "test": "src/win32.rs::a_move_swallows_plain_typing_but_not_chords_or_escape"
+    },
+    {
+      "id": "N-014",
+      "time_utc": "03:19:04.886",
+      "text": "may times, for different situation, the underneeth window clip between each other. check for this across the whole app",
+      "status": "open",
+      "note": "bundle 031904886-may-times-for-different-situation"
+    },
+    {
+      "id": "N-015",
+      "time_utc": "03:20:55.779",
+      "text": "sometimes , the a windw flashes for some reason. this is not the only movment.",
+      "status": "open",
+      "note": "bundle 032055778-sometimes-the-a-windw-flashes-for"
+    },
+    {
+      "id": "N-016",
+      "time_utc": "03:21:50.193",
+      "text": "animation or clipping escpailly on quick and short animations",
+      "status": "open",
+      "note": "bundle 032150192-animation-or-clipping-escpailly-on-q"
+    },
+    {
+      "id": "N-017",
+      "time_utc": "03:22:22.996",
+      "text": "scrolling up and how on portrait window edge do not resize",
+      "status": "fixed",
+      "note": "portrait scroll keeps sizes",
+      "test": "src/sim_tests.rs::scrolling_a_portrait_strip_never_resizes_edge_windows"
+    },
+    {
+      "id": "N-018",
+      "time_utc": "03:23:09.159",
+      "text": "not sure why the bottom window on portrait disspeared",
+      "status": "open",
+      "note": "bundle 032309158-not-sure-why-the-bottom-window-on-po"
+    },
+    {
+      "id": "N-019",
+      "time_utc": "03:23:41.985",
+      "text": "not sure why the scroll switched to step and is not continous",
+      "status": "open",
+      "note": "bundle 032341984-not-sure-why-the-scroll-switched-to"
+    },
+    {
+      "id": "N-020",
+      "time_utc": "03:24:23.034",
+      "text": "not sure why a change in this screen causes the gap in the right side to display differently with a color",
+      "status": "fixed",
+      "note": "live: other screen untouched",
+      "test": "tests/scn_drag.rs::a_drag_on_one_screen_leaves_the_other_screen_alone"
+    },
+    {
+      "id": "N-021",
+      "time_utc": "03:25:28.973",
+      "text": "if a screen aleady take the entire screen , clicking on maximize should reduce it by 50 % in space if no previous position exists",
+      "status": "fixed",
+      "note": "maximize halves a full-screen column with no prior size",
+      "test": "tests/core.rs::maximize_on_a_full_screen_column_with_no_prior_halves_it"
+    },
+    {
+      "id": "N-022",
+      "time_utc": "03:27:24.881",
+      "text": "still wrong. when a window is in the middle of a 3 way make the space at the middle and push the others to their side",
+      "status": "fixed",
+      "note": "middle slot opens the stack symmetrically, no resize (sim only; not seen live)",
+      "test": "src/sim_tests.rs::a_middle_slot_opens_the_stack_symmetrically"
+    },
+    {
+      "id": "N-023",
+      "time_utc": "05:08:58.000",
+      "text": "the file transfer took space and broke the layout",
+      "status": "fixed",
+      "note": "OperationStatusWindow (copy progress) never tiled",
+      "test": "src/win32.rs::settings_window_floats_and_sentinels_belong_to_their_test_daemon"
+    },
+    {
+      "id": "N-024",
+      "time_utc": "05:02:50.220",
+      "text": "not sure why this tiling is broken",
+      "status": "fixed",
+      "note": "an orphan restored from the taskbar is adopted on a present monitor instead of staying a ghost tile",
+      "test": "src/sim_tests.rs::restoring_an_orphan_from_the_taskbar_adopts_it_on_a_present_monitor"
+    },
+    {
+      "id": "N-025",
+      "time_utc": "05:03:41.733",
+      "text": "the left click menus is under the boarder",
+      "status": "open",
+      "note": "frames.0 bundle 050341732-the-left-click-menus-is-under-the-bo"
+    },
+    {
+      "id": "N-026",
+      "time_utc": "05:04:06.733",
+      "text": "also the copy modal . check modals",
+      "status": "open",
+      "note": "frames.0 bundle 050406730-also-the-copy-modal-check-modals"
+    },
+    {
+      "id": "N-027",
+      "time_utc": "15:15:55.176",
+      "text": "no window should be behind any tiled window",
+      "status": "open",
+      "note": "frames.0 bundle 151555175-no-window-should-be-behind-any-tiled"
+    },
+    {
+      "id": "N-028",
+      "time_utc": "18:31:08.044",
+      "text": "not sure why i was scrolled at the right",
+      "status": "fixed",
+      "note": "3-finger scroll view kept when the foreground bounces through an unmanaged window and back to the held window",
+      "test": "src/sim_tests.rs::a_foreground_bounce_through_an_unmanaged_window_keeps_the_scrolled_view"
+    },
+    {
+      "id": "N-029",
+      "time_utc": "18:31:22.079",
+      "text": "again the scrolling at the right",
+      "status": "fixed",
+      "note": "3-finger scroll view kept when the foreground bounces through an unmanaged window and back to the held window",
+      "test": "src/sim_tests.rs::a_foreground_bounce_through_an_unmanaged_window_keeps_the_scrolled_view"
+    },
+    {
+      "id": "N-030",
+      "time_utc": "20:26:29.289",
+      "text": "everything just closed and crashed",
+      "status": "fixed",
+      "note": "frames.0 bundle 202629289-everything-just-closed-and-crashed",
+      "test": "src/main.rs::cli_output_to_a_closed_pipe_does_not_panic"
+    },
+    {
+      "id": "N-031",
+      "time_utc": "20:46:00.006",
+      "text": "video stops on the scrolled window form webcam preview on google meets",
+      "status": "fixed",
+      "note": "parked browsers keep painting: park on a thin strip of the own monitor, bottom/top edge first; live tests for Chrome, Edge, Firefox. Meet webcam preview itself not tested",
+      "test": "tests/scn_video.rs::edge_keeps_painting_while_parked"
+    },
+    {
+      "id": "N-032",
+      "time_utc": "20:46:33.654",
+      "text": "all videos freeze and have a black screen",
+      "status": "fixed",
+      "note": "parked browsers keep painting: park on a thin strip of the own monitor, bottom/top edge first; live tests for Chrome, Edge, Firefox. Meet webcam preview itself not tested",
+      "test": "tests/scn_video.rs::edge_keeps_painting_while_parked"
+    },
+    {
+      "id": "N-033",
+      "time_utc": "20:47:54.397",
+      "text": "Also the video when scrolling in google meets goes gray",
+      "status": "fixed",
+      "note": "parked browsers keep painting: park on a thin strip of the own monitor, bottom/top edge first; live tests for Chrome, Edge, Firefox. Meet webcam preview itself not tested",
+      "test": "tests/scn_video.rs::edge_keeps_painting_while_parked"
+    },
+    {
+      "id": "N-034",
+      "time_utc": "21:49:01.382",
+      "text": "when scrolling , the fi",
+      "status": "open",
+      "note": "frames.0 bundle 214901381-when-scrolling-the-fi"
+    },
+    {
+      "id": "N-035",
+      "time_utc": "21:49:37.315",
+      "text": "when scrolling , the full screen video no longer updates and goes black when not centered",
+      "status": "fixed",
+      "note": "parked browsers keep painting: park on a thin strip of the own monitor, bottom/top edge first; live tests for Chrome, Edge, Firefox. Meet webcam preview itself not tested",
+      "test": "tests/scn_video.rs::edge_keeps_painting_while_parked"
+    },
+    {
+      "id": "N-036",
+      "time_utc": "21:51:43.595",
+      "text": "video is also not working correctly when tiled",
+      "status": "fixed",
+      "note": "parked browsers keep painting: park on a thin strip of the own monitor, bottom/top edge first; live tests for Chrome, Edge, Firefox. Meet webcam preview itself not tested",
+      "test": "tests/scn_video.rs::edge_keeps_painting_while_parked"
+    },
+    {
+      "id": "N-037",
+      "time_utc": "21:53:34.273",
+      "text": "you should be able to group with a cideo",
+      "status": "open",
+      "note": "frames.0 bundle 215334273-you-should-be-able-to-group-with-a-c"
+    },
+    {
+      "id": "N-038",
+      "time_utc": "21:54:06.311",
+      "text": "deplay in scaling when video and some windows are moved screens",
+      "status": "open",
+      "note": "frames.0 bundle 215406310-deplay-in-scaling-when-video-and-som"
+    }
+  ]
 }
