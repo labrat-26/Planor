@@ -320,7 +320,11 @@ export async function runVerify(
     }
     const maxRetries = Math.max(0, opts.retries ?? 1);
     for (const target of liveList) {
-      const [filePart, fnPart] = target.includes("::") ? target.split("::", 2) : ["live", target];
+      const [filePart, fnPart] = target.includes("::")
+        ? target.split("::", 2)
+        : fs.existsSync(path.join(root, "tests", target + ".rs"))
+          ? [target, ""]
+          : ["live", target];
       const logPath = path.join(outDir, `live_${target.replace(/[^a-zA-Z0-9_-]+/g, "_")}.log`);
       let passed = false;
       let runs = 0;
@@ -329,7 +333,7 @@ export async function runVerify(
         runs++;
         const r = await runCargoAsync(
           root,
-          ["test", "--test", filePart, fnPart, "--", "--ignored", "--test-threads=1"],
+          ["test", "--test", filePart, ...(fnPart ? [fnPart] : []), "--", "--ignored", "--test-threads=1"],
           logPath,
         );
         dur += r.durationMs;

@@ -989,7 +989,13 @@ fn resize_by_edge_drag() {
     let before: Vec<[i32; 4]> = (0..2).map(|i| vis(&ws[i])).collect();
     // Calibration, before the drag while window 1 is fully visible and unfocused: the unfocused client inset is the
     // colour box's left edge minus the window's visible left edge.
-    let (_, pre_cyan) = colour_box(&cap, later);
+    // The capture can lag the settle (#160): poll for the colour box (bounded) instead of reading once.
+    let mut pre_cyan = colour_box(&cap, later).1;
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while pre_cyan.is_none() && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(100));
+        pre_cyan = colour_box(&cap, later).1;
+    }
     let pre_left = pre_cyan
         .unwrap_or_else(|| {
             panic!(

@@ -12,7 +12,7 @@ fn stop_restores_exact_rect() {
     d.stop();
     assert_eq!(w.rect(), before);
     assert_eq!(w.placement(), saved);
-    assert!(!d.dir.join("planor/recovery.json").exists())
+    assert_eq!(journal_rows(&d), 0)
 }
 #[test]
 #[ignore]
@@ -27,16 +27,8 @@ fn forced_kill_recovery() {
         unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN) };
     wait(|| w.rect()[0] >= right);
     d.kill();
-    assert!(d.dir.join("planor/recovery.json").exists());
-    let path = d.dir.join("planor/planor.toml");
-    fs::write(
-        &path,
-        fs::read_to_string(&path).unwrap().replace(
-            "tile_existing_on_startup = true",
-            "tile_existing_on_startup = false",
-        ),
-    )
-    .unwrap();
+    assert!(journal_rows(&d) > 0);
+    set_tile_on_startup(&d, false);
     d.start();
     wait(|| w.rect() == before);
     d.stop();
@@ -572,4 +564,55 @@ fn perf_spans_and_budgets() {
 
     assert!(d.call_args(&["perf", "--reset"]));
     d.stop();
+}
+
+/// #136: scrolling ten tiles must not produce frames that wait more than ~1.5 refresh periods. The old 26-35 ms frames
+/// were DwmFlush waits plus a synchronous landing placement on the render thread; with the placement async the flush
+/// p99 stays under 26 ms, the gesture-to-place path under 26 ms, and the holes pass stays far under a frame.
+#[test]
+#[ignore]
+fn scroll_frames_stay_inside_the_budget_with_ten_tiles() {
+    aware();
+    let ws: Vec<Sentinel> = (0..10).map(|i| Sentinel::new(i, 0)).collect();
+    let mut d = Daemon::new("jank-136");
+    d.start();
+    assert!(
+        wait_settled(&d, ws.len(), Duration::from_millis(4000)),
+        "jank daemon did not settle within 4 s"
+    );
+    thread::sleep(Duration::from_millis(200));
+    for _ in 0..6 {
+        for _ in 0..3 {
+            press(&[ALT], LEFT);
+        }
+        for _ in 0..3 {
+            press(&[ALT], RIGHT);
+        }
+    }
+    thread::sleep(Duration::from_millis(300));
+    let out = d.call_output(&["perf", "--json"]);
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid perf JSON");
+    let spans = v["spans"].as_array().expect("spans array");
+    let stat = |name: &str, key: &str| {
+        spans
+            .iter()
+            .find(|s| s["name"].as_str() == Some(name))
+            .and_then(|s| s[key].as_u64())
+    };
+    let p99_flush = stat("render.dwm_flush", "p99_us").expect("render.dwm_flush span recorded");
+    assert!(
+        p99_flush < 26_000,
+        "expected render.dwm_flush p99 < 26 ms while scrolling ten tiles, observed {p99_flush} us"
+    );
+    let place = stat("gesture.to_place", "max_us").expect("gesture.to_place span recorded");
+    assert!(
+        place < 26_000,
+        "expected gesture.to_place max < 26 ms, observed {place} us"
+    );
+    if let Some(holes) = stat("daemon.holes", "max_us") {
+        assert!(
+            holes < 16_000,
+            "expected daemon.holes max < one frame, observed {holes} us"
+        );
+    }
 }

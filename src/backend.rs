@@ -908,6 +908,7 @@ pub(crate) mod sim {
                 || !w.thickframe
                 || w.cloaked
                 || w.elevated
+                || win32::never_tiled_class(&w.class, false)
             {
                 return false;
             }

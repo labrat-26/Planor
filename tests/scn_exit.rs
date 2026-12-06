@@ -15,10 +15,6 @@ fn make_windows(n: usize) -> Vec<Sentinel> {
     (0..n).map(|i| Sentinel::new(i, 0)).collect()
 }
 
-fn journal_path(d: &Daemon) -> std::path::PathBuf {
-    d.dir.join("planor/recovery.json")
-}
-
 /// The user-visible part of a placement: [flags, showCmd, rcNormalPosition l, t, r, b].
 /// ptMinPosition/ptMaxPosition are rewritten by Windows whenever a window is minimized, so they are excluded.
 fn placement_key(p: &[i32; 10]) -> [i32; 6] {
@@ -188,7 +184,7 @@ struct Rescue {
 }
 impl Drop for Rescue {
     fn drop(&mut self) {
-        if self.dir.join("planor/recovery.json").exists() {
+        if journal_rows_at(&self.dir) > 0 {
             let _ = planor_cmd(&self.inst, &self.dir, "stop")
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -230,25 +226,6 @@ fn stop_checked(d: &mut Daemon) {
 }
 
 /// Rewrites `tile_existing_on_startup` in the test daemon's config.
-fn set_tile_on_startup(d: &Daemon, on: bool) {
-    let path = d.dir.join("planor/planor.toml");
-    let text = fs::read_to_string(&path).unwrap();
-    let (from, to) = if on {
-        ("false", "true")
-    } else {
-        ("true", "false")
-    };
-    let updated = text.replace(
-        &format!("tile_existing_on_startup = {from}"),
-        &format!("tile_existing_on_startup = {to}"),
-    );
-    assert!(
-        updated.contains(&format!("tile_existing_on_startup = {to}")),
-        "test bug: config has no `tile_existing_on_startup` key to set to {to}"
-    );
-    fs::write(path, updated).unwrap();
-}
-
 /// Sends a chord without the 700 ms settle that `press` adds.
 fn send_chord(mods: &[u8], vk: u8) {
     send_chord_raw(mods, vk);
@@ -282,8 +259,8 @@ fn stop_with_many_windows() {
     stop_checked(&mut d);
     restored(&ws, &before);
     assert!(
-        !journal_path(&d).exists(),
-        "expected recovery.json removed after stop, observed it still present"
+        journal_rows(&d) == 0,
+        "expected recovery journal emptied after stop, observed it still present"
     );
 }
 
@@ -308,8 +285,8 @@ fn panic_hotkey() {
     );
     restored(&ws, &before);
     assert!(
-        !journal_path(&d).exists(),
-        "expected recovery.json removed after panic hotkey, observed it still present"
+        journal_rows(&d) == 0,
+        "expected recovery journal emptied after panic hotkey, observed it still present"
     );
 }
 
@@ -330,8 +307,8 @@ fn kill_then_restart_recovers() {
     scroll_right(3);
     d.kill();
     assert!(
-        journal_path(&d).exists(),
-        "expected recovery.json present after kill, observed it missing"
+        journal_rows(&d) > 0,
+        "expected recovery journal rows present after kill, observed it missing"
     );
     let parked = count_parked(&ws);
     assert!(
@@ -424,8 +401,8 @@ fn stop_during_animation() {
     stop_checked(&mut d);
     restored(&ws, &before);
     assert!(
-        !journal_path(&d).exists(),
-        "expected recovery.json removed after stop during animation, observed it still present"
+        journal_rows(&d) == 0,
+        "expected recovery journal emptied after stop during animation, observed it still present"
     );
 }
 
@@ -469,8 +446,8 @@ fn close_some_windows_then_stop() {
     stop_checked(&mut d);
     restored_labeled(&kept, &kept_before, &labels);
     assert!(
-        !journal_path(&d).exists(),
-        "expected recovery.json removed after stop, observed it still present"
+        journal_rows(&d) == 0,
+        "expected recovery journal emptied after stop, observed it still present"
     );
 }
 
@@ -581,10 +558,7 @@ fn stale_journal_entry() {
         "rect": before.0,
         "topmost": false
     });
-    let mut map = serde_json::Map::new();
-    map.insert(dead_id.to_string(), dead);
-    map.insert(w.hwnd.to_string(), live);
-    fs::write(journal_path(&d), serde_json::to_vec(&map).unwrap()).unwrap();
+    seed_journal(&d, &[(dead_id, dead), (w.hwnd as isize, live)]);
 
     d.start();
     assert!(
@@ -594,8 +568,10 @@ fn stale_journal_entry() {
     eventually(5, || check_window(&w, 0, &before).is_ok());
     restored(std::slice::from_ref(&w), &[before]);
     assert!(
-        !journal_path(&d).exists(),
-        "expected recovery.json removed once stale and live entries were handled, observed it still present"
+        journal_rows(&d) == 0,
+        "expected recovery journal emptied once stale and live entries were handled, observed {} row(s): {}",
+        journal_rows(&d),
+        journal_dump(&d)
     );
     stop_checked(&mut d);
 }
@@ -643,8 +619,8 @@ fn stop_without_daemon_rescues_windows() {
     );
     restored(&ws, &before);
     assert!(
-        !journal_path(&d).exists(),
-        "expected recovery.json deleted by `planor stop` with no daemon, observed it still present"
+        journal_rows(&d) == 0,
+        "expected recovery journal emptied by `planor stop` with no daemon, observed it still present"
     );
 }
 
@@ -719,8 +695,8 @@ fn ctrl_break_restores_before_exit() {
     );
     restored(&ws, &before);
     assert!(
-        !journal_path(&d).exists(),
-        "expected recovery.json removed before the process exited after CTRL_BREAK, observed it still present"
+        journal_rows(&d) == 0,
+        "expected recovery journal emptied before the process exited after CTRL_BREAK, observed it still present"
     );
 }
 
@@ -780,7 +756,7 @@ fn exit_restores_windows_on_many_monitors() {
     stop_checked(&mut d);
     restored(&ws, &before);
     assert!(
-        !journal_path(&d).exists(),
-        "expected recovery.json removed after stop on multiple monitors, observed it still present"
+        journal_rows(&d) == 0,
+        "expected recovery journal emptied after stop on multiple monitors, observed it still present"
     );
 }
