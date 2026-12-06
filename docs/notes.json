@@ -203,15 +203,17 @@
                       "id":  "N-028",
                       "time_utc":  "18:31:08.044",
                       "text":  "not sure why i was scrolled at the right",
-                      "status":  "open",
-                      "note":  "frames.0 bundle 183108043-not-sure-why-i-was-scrolled-at-the-r"
+                      "status":  "fixed",
+                      "note":  "3-finger scroll view kept when the foreground bounces through an unmanaged window and back to the held window",
+                      "test":  "src/sim_tests.rs::a_foreground_bounce_through_an_unmanaged_window_keeps_the_scrolled_view"
                   },
                   {
                       "id":  "N-029",
                       "time_utc":  "18:31:22.079",
                       "text":  "again the scrolling at the right",
-                      "status":  "open",
-                      "note":  "frames.0 bundle 183122056-again-the-scrolling-at-the-right"
+                      "status":  "fixed",
+                      "note":  "3-finger scroll view kept when the foreground bounces through an unmanaged window and back to the held window",
+                      "test":  "src/sim_tests.rs::a_foreground_bounce_through_an_unmanaged_window_keeps_the_scrolled_view"
                   },
                   {
                       "id":  "N-030",

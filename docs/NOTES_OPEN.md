@@ -22,8 +22,6 @@ Generated from [notes.json](notes.json) via `scripts\notes.ps1 -Generate`. Diagn
 | N-025 | 05:03:41.733 | the left click menus is under the boarder | open: frames.0 bundle 050341732-the-left-click-menus-is-under-the-bo |
 | N-026 | 05:04:06.733 | also the copy modal . check modals | open: frames.0 bundle 050406730-also-the-copy-modal-check-modals |
 | N-027 | 15:15:55.176 | no window should be behind any tiled window | open: frames.0 bundle 151555175-no-window-should-be-behind-any-tiled |
-| N-028 | 18:31:08.044 | not sure why i was scrolled at the right | open: frames.0 bundle 183108043-not-sure-why-i-was-scrolled-at-the-r |
-| N-029 | 18:31:22.079 | again the scrolling at the right | open: frames.0 bundle 183122056-again-the-scrolling-at-the-right |
 | N-030 | 20:26:29.289 | everything just closed and crashed | open: frames.0 bundle 202629289-everything-just-closed-and-crashed |
 | N-031 | 20:46:00.006 | video stops on the scrolled window form webcam preview on google meets | open: frames.0 bundle 204600005-video-stops-on-the-scrolled-window-f |
 | N-032 | 20:46:33.654 | all videos freeze and have a black screen | open: frames.0 bundle 204633654-all-videos-freeze-and-have-a-black-s |
@@ -47,3 +45,5 @@ Generated from [notes.json](notes.json) via `scripts\notes.ps1 -Generate`. Diagn
 | N-021 | 03:25:28.973 | if a screen aleady take the entire screen , clicking on maximize should reduce it by 50 % in space if no previous position exists | `tests/core.rs::maximize_on_a_full_screen_column_with_no_prior_halves_it` |
 | N-022 | 03:27:24.881 | still wrong. when a window is in the middle of a 3 way make the space at the middle and push the others to their side | `src/sim_tests.rs::a_middle_slot_opens_the_stack_symmetrically` |
 | N-023 | 05:08:58.000 | the file transfer took space and broke the layout | `src/win32.rs::settings_window_floats_and_sentinels_belong_to_their_test_daemon` |
+| N-028 | 18:31:08.044 | not sure why i was scrolled at the right | `src/sim_tests.rs::a_foreground_bounce_through_an_unmanaged_window_keeps_the_scrolled_view` |
+| N-029 | 18:31:22.079 | again the scrolling at the right | `src/sim_tests.rs::a_foreground_bounce_through_an_unmanaged_window_keeps_the_scrolled_view` |
