@@ -28,7 +28,7 @@ struct Sentinel {
     join: Option<thread::JoinHandle<()>>,
 }
 unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
-    if m == WM_PAINT || m == WM_PRINTCLIENT {
+    if m == WM_ERASEBKGND || m == WM_PAINT || m == WM_PRINTCLIENT {
         unsafe {
             let mut ps = PAINTSTRUCT::default();
             let dc = if m == WM_PAINT {
@@ -49,7 +49,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
             if m == WM_PAINT {
                 EndPaint(h, &ps);
             }
-            return 0;
+            return if m == WM_ERASEBKGND { 1 } else { 0 };
         }
     }
     if m == WM_WINDOWPOSCHANGING
@@ -94,7 +94,7 @@ impl Sentinel {
                 0,
                 name.as_ptr(),
                 name.as_ptr(),
-                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                WS_OVERLAPPEDWINDOW,
                 x,
                 y,
                 360,
@@ -104,7 +104,10 @@ impl Sentinel {
                 inst,
                 null(),
             );
+            // Attach this sentinel's colour brush before showing so the very first paint (and WGC's
+            // first capture) uses this window's colour rather than sentinel 0's class background.
             SetPropW(h, wide("Planor.Test.Brush").as_ptr(), brush as HANDLE);
+            ShowWindow(h, SW_SHOW);
             UpdateWindow(h);
             tx.send(h as isize).unwrap();
             let mut m = MSG::default();
@@ -586,7 +589,14 @@ fn cursor_to_primary() {
 impl Capture {
     /// Bounding box (output pixels) of the pixels close to `rgb` (0xRRGGBB, each channel within `tol`) in rows
     /// `y0..y1`, looking at every `step`-th pixel. Used to find the focus border, which is a solid colour.
-    fn colour_box(&self, rgb: u32, tol: i32, y0: i32, y1: i32, step: usize) -> windows::core::Result<BBox> {
+    fn colour_box(
+        &self,
+        rgb: u32,
+        tol: i32,
+        y0: i32,
+        y1: i32,
+        step: usize,
+    ) -> windows::core::Result<BBox> {
         unsafe {
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut res = None;
@@ -604,22 +614,31 @@ impl Capture {
                 let copy = copy.unwrap();
                 self.ctx.CopyResource(&copy, &tex);
                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                self.ctx.Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+                self.ctx
+                    .Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
                 let mut out: BBox = None;
                 let step = step.max(1);
                 for y in (y0.max(0)..(desc.Height as i32).min(y1)).step_by(step) {
                     let row = std::slice::from_raw_parts(
-                        (mapped.pData as *const u8).add(y as usize * mapped.RowPitch as usize).cast::<u32>(),
+                        (mapped.pData as *const u8)
+                            .add(y as usize * mapped.RowPitch as usize)
+                            .cast::<u32>(),
                         desc.Width as usize,
                     );
                     for (x, px) in row.iter().enumerate().step_by(step) {
                         let c = px & 0xffffff;
-                        let near = (0..3).all(|i| (((c >> (8 * i)) & 0xff) as i32 - ((rgb >> (8 * i)) & 0xff) as i32).abs() <= tol);
+                        let near = (0..3).all(|i| {
+                            (((c >> (8 * i)) & 0xff) as i32 - ((rgb >> (8 * i)) & 0xff) as i32)
+                                .abs()
+                                <= tol
+                        });
                         if near {
                             let x = x as i32;
                             out = Some(match out {
                                 None => (x, y, x + 1, y + 1),
-                                Some((l, t, r, b)) => (l.min(x), t.min(y), r.max(x + 1), b.max(y + 1)),
+                                Some((l, t, r, b)) => {
+                                    (l.min(x), t.min(y), r.max(x + 1), b.max(y + 1))
+                                }
                             });
                         }
                     }
@@ -634,7 +653,14 @@ impl Capture {
     /// One captured frame, two answers: the sentinel colour boxes (as `boxes_sampled`) and the box of the pixels near `rgb`
     /// (the focus border). Both come from the SAME frame, so a window sliding at several px per frame and its border
     /// can be compared without one of them being a frame older.
-    fn boxes_and_colour(&self, max_y: i32, step: usize, rgb: u32, tol: i32, border_x: (i32, i32)) -> windows::core::Result<([BBox; 3], BBox)> {
+    fn boxes_and_colour(
+        &self,
+        max_y: i32,
+        step: usize,
+        rgb: u32,
+        tol: i32,
+        border_x: (i32, i32),
+    ) -> windows::core::Result<([BBox; 3], BBox)> {
         unsafe {
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut res = None;
@@ -652,7 +678,8 @@ impl Capture {
                 let copy = copy.unwrap();
                 self.ctx.CopyResource(&copy, &tex);
                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                self.ctx.Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+                self.ctx
+                    .Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
                 let mut sent: [BBox; 3] = [None; 3];
                 let mut border: BBox = None;
                 let step = step.max(1);
@@ -664,7 +691,9 @@ impl Capture {
                 };
                 for y in (0..(desc.Height as i32).min(max_y)).step_by(step) {
                     let row = std::slice::from_raw_parts(
-                        (mapped.pData as *const u8).add(y as usize * mapped.RowPitch as usize).cast::<u32>(),
+                        (mapped.pData as *const u8)
+                            .add(y as usize * mapped.RowPitch as usize)
+                            .cast::<u32>(),
                         desc.Width as usize,
                     );
                     // A border row is a HORIZONTAL edge: at least 40% of the pixels in the column are the border colour.
@@ -674,14 +703,25 @@ impl Capture {
                         let c = px & 0xffffff;
                         if (x as i32) >= border_x.0 && (x as i32) < border_x.1 {
                             total += 1;
-                            if (0..3).all(|i| (((c >> (8 * i)) & 0xff) as i32 - ((rgb >> (8 * i)) & 0xff) as i32).abs() <= tol) {
+                            if (0..3).all(|i| {
+                                (((c >> (8 * i)) & 0xff) as i32 - ((rgb >> (8 * i)) & 0xff) as i32)
+                                    .abs()
+                                    <= tol
+                            }) {
                                 hits += 1;
                             }
                         }
                         let near = |s: u32| {
                             (0..3).all(|i| {
-                                let (p, t) = (((c >> (8 * i)) & 0xff) as i32, ((s >> (8 * i)) & 0xff) as i32);
-                                if t == 0 { p <= 14 } else { p <= t && p * 100 >= t * 78 }
+                                let (p, t) = (
+                                    ((c >> (8 * i)) & 0xff) as i32,
+                                    ((s >> (8 * i)) & 0xff) as i32,
+                                );
+                                if t == 0 {
+                                    p <= 14
+                                } else {
+                                    p <= t && p * 100 >= t * 78
+                                }
                             })
                         };
                         if let Some(k) = SENTINEL_RGB.iter().position(|&s| near(s)) {
@@ -719,7 +759,8 @@ impl Capture {
                 let copy = copy.unwrap();
                 self.ctx.CopyResource(&copy, &tex);
                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                self.ctx.Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+                self.ctx
+                    .Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
                 let step = step.max(1);
                 let (y0, y1) = (y0.max(0), (desc.Height as i32).min(y1));
                 let w = (desc.Width as usize).div_ceil(step);
@@ -738,12 +779,18 @@ impl Capture {
                 for row in (0..h).rev() {
                     let y = y0 + (row * step) as i32;
                     let line = std::slice::from_raw_parts(
-                        (mapped.pData as *const u8).add(y as usize * mapped.RowPitch as usize).cast::<u32>(),
+                        (mapped.pData as *const u8)
+                            .add(y as usize * mapped.RowPitch as usize)
+                            .cast::<u32>(),
                         desc.Width as usize,
                     );
                     for x in (0..desc.Width as usize).step_by(step) {
                         let c = line[x];
-                        out.extend_from_slice(&[(c & 0xff) as u8, ((c >> 8) & 0xff) as u8, ((c >> 16) & 0xff) as u8]);
+                        out.extend_from_slice(&[
+                            (c & 0xff) as u8,
+                            ((c >> 8) & 0xff) as u8,
+                            ((c >> 16) & 0xff) as u8,
+                        ]);
                     }
                     out.extend(std::iter::repeat_n(0u8, pad));
                 }

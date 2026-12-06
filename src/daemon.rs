@@ -803,7 +803,8 @@ impl<B: WindowBackend> Engine<B> {
         self.action = "open_close";
         self.suppress_native_animation(planor::anim::Effect::Open, id);
         let mut origin = None;
-        if self.anim_wanted(planor::anim::Effect::Open, id) {
+        let open_animated = self.anim_wanted(planor::anim::Effect::Open, id);
+        if open_animated {
             origin = self.anim_origin(&name);
             self.anim.request(planor::anim::Request {
                 id,
@@ -828,7 +829,11 @@ impl<B: WindowBackend> Engine<B> {
             self.born
                 .retain(|_, (t, _)| t.elapsed() < Duration::from_secs(3));
             self.born.insert(id, (Instant::now(), 0));
-            self.mark_cover(id);
+            // When the open sprite owns the window, it parks and slides the window in itself: arming
+            // the legacy placeholder cover as well flashed a dark card and unparked the real window on screen.
+            if !open_animated {
+                self.mark_cover(id);
+            }
         }
         self.reveal()
     }
@@ -5258,6 +5263,7 @@ impl<B: WindowBackend> Engine<B> {
                     self.spawn_hint = None;
                     if e == EVENT_SYSTEM_MINIMIZEEND {
                         // A restore is not an open: it grows from the taskbar side, not out of a neighbour.
+                        let mut restore_animated = false;
                         for mut r in self.anim.take_pending() {
                             if r.id == id && r.effect == planor::anim::Effect::Open {
                                 r.effect = planor::anim::Effect::Restore;
@@ -5265,8 +5271,12 @@ impl<B: WindowBackend> Engine<B> {
                                 if !self.anim_wanted(r.effect, id) {
                                     continue;
                                 }
+                                restore_animated = true;
                             }
                             self.anim.request(r);
+                        }
+                        if restore_animated {
+                            self.covering.remove(&id);
                         }
                     }
                 }

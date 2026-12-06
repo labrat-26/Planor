@@ -664,6 +664,47 @@ fn a_window_that_only_moves_never_flashes_blank_when_a_neighbour_closes() {
     d.stop();
 }
 
+#[test]
+#[ignore]
+fn closing_sprite_is_never_sliced_by_neighbour_focus_border() {
+    let (mut ws, mut d, cap) = two_settled("anim-border-layer-close");
+    ws.push(Sentinel::new(2, 0));
+    thread::sleep(Duration::from_millis(1800));
+    let full_h = {
+        let f = frames_area(&cap, 150);
+        bh(f.last().unwrap()[2])
+    };
+    assert!(
+        full_h > 100,
+        "precondition: window 2 settled in view, observed {full_h}"
+    );
+    drop(ws.pop().unwrap());
+    // Sample inside window 2's right column: window 1 takes focus and slides underneath window 2.
+    // Window 1's blue focus border must render behind the closing sprite, never slicing across it.
+    let seen = border_vs_window(&cap, 2200, 2, (980, 1900));
+    let mut mid_slide = 0;
+    for (border, win) in &seen {
+        let Some(w) = win else { continue };
+        let wh = w.3 - w.1;
+        if wh < 120 || wh > full_h * 90 / 100 {
+            continue;
+        }
+        mid_slide += 1;
+        if let Some(b) = border {
+            assert!(
+                b.1 >= w.3 - 16,
+                "closing sprite ({w:?}) was sliced by neighbour focus border ({b:?})"
+            );
+        }
+    }
+    assert!(
+        mid_slide >= 2,
+        "expected at least 2 mid-slide frames during close, saw {mid_slide} of {}",
+        seen.len()
+    );
+    d.stop();
+}
+
 /// Evidence: writes the frames of an open (and a close) to PLANOR_FRAMES_DIR as BMPs.
 #[test]
 #[ignore]
