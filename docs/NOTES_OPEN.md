@@ -22,12 +22,7 @@ Generated from [notes.json](notes.json) via `scripts\notes.ps1 -Generate`. Diagn
 | N-026 | 05:04:06.733 | also the copy modal . check modals | open: frames.0 bundle 050406730-also-the-copy-modal-check-modals |
 | N-027 | 15:15:55.176 | no window should be behind any tiled window | open: frames.0 bundle 151555175-no-window-should-be-behind-any-tiled |
 | N-030 | 20:26:29.289 | everything just closed and crashed | open: frames.0 bundle 202629289-everything-just-closed-and-crashed |
-| N-031 | 20:46:00.006 | video stops on the scrolled window form webcam preview on google meets | open: frames.0 bundle 204600005-video-stops-on-the-scrolled-window-f |
-| N-032 | 20:46:33.654 | all videos freeze and have a black screen | open: frames.0 bundle 204633654-all-videos-freeze-and-have-a-black-s |
-| N-033 | 20:47:54.397 | Also the video when scrolling in google meets goes gray | open: frames.0 bundle 204754397-also-the-video-when-scrolling-in-goo |
 | N-034 | 21:49:01.382 | when scrolling , the fi | open: frames.0 bundle 214901381-when-scrolling-the-fi |
-| N-035 | 21:49:37.315 | when scrolling , the full screen video no longer updates and goes black when not centered | open: frames.0 bundle 214937314-when-scrolling-the-full-screen-vid |
-| N-036 | 21:51:43.595 | video is also not working correctly when tiled | open: frames.0 bundle 215143595-video-is-also-not-working-correctly |
 | N-037 | 21:53:34.273 | you should be able to group with a cideo | open: frames.0 bundle 215334273-you-should-be-able-to-group-with-a-c |
 | N-038 | 21:54:06.311 | deplay in scaling when video and some windows are moved screens | open: frames.0 bundle 215406310-deplay-in-scaling-when-video-and-som |
 
@@ -47,3 +42,8 @@ Generated from [notes.json](notes.json) via `scripts\notes.ps1 -Generate`. Diagn
 | N-024 | 05:02:50.220 | not sure why this tiling is broken | `src/sim_tests.rs::restoring_an_orphan_from_the_taskbar_adopts_it_on_a_present_monitor` |
 | N-028 | 18:31:08.044 | not sure why i was scrolled at the right | `src/sim_tests.rs::a_foreground_bounce_through_an_unmanaged_window_keeps_the_scrolled_view` |
 | N-029 | 18:31:22.079 | again the scrolling at the right | `src/sim_tests.rs::a_foreground_bounce_through_an_unmanaged_window_keeps_the_scrolled_view` |
+| N-031 | 20:46:00.006 | video stops on the scrolled window form webcam preview on google meets | `tests/scn_video.rs::edge_keeps_painting_while_parked` |
+| N-032 | 20:46:33.654 | all videos freeze and have a black screen | `tests/scn_video.rs::edge_keeps_painting_while_parked` |
+| N-033 | 20:47:54.397 | Also the video when scrolling in google meets goes gray | `tests/scn_video.rs::edge_keeps_painting_while_parked` |
+| N-035 | 21:49:37.315 | when scrolling , the full screen video no longer updates and goes black when not centered | `tests/scn_video.rs::edge_keeps_painting_while_parked` |
+| N-036 | 21:51:43.595 | video is also not working correctly when tiled | `tests/scn_video.rs::edge_keeps_painting_while_parked` |

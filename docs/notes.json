@@ -227,22 +227,25 @@
                       "id":  "N-031",
                       "time_utc":  "20:46:00.006",
                       "text":  "video stops on the scrolled window form webcam preview on google meets",
-                      "status":  "open",
-                      "note":  "frames.0 bundle 204600005-video-stops-on-the-scrolled-window-f"
+                      "status":  "fixed",
+                      "note":  "parked browsers keep painting: park on a thin strip of the own monitor, bottom/top edge first; live tests for Chrome, Edge, Firefox. Meet webcam preview itself not tested",
+                      "test":  "tests/scn_video.rs::edge_keeps_painting_while_parked"
                   },
                   {
                       "id":  "N-032",
                       "time_utc":  "20:46:33.654",
                       "text":  "all videos freeze and have a black screen",
-                      "status":  "open",
-                      "note":  "frames.0 bundle 204633654-all-videos-freeze-and-have-a-black-s"
+                      "status":  "fixed",
+                      "note":  "parked browsers keep painting: park on a thin strip of the own monitor, bottom/top edge first; live tests for Chrome, Edge, Firefox. Meet webcam preview itself not tested",
+                      "test":  "tests/scn_video.rs::edge_keeps_painting_while_parked"
                   },
                   {
                       "id":  "N-033",
                       "time_utc":  "20:47:54.397",
                       "text":  "Also the video when scrolling in google meets goes gray",
-                      "status":  "open",
-                      "note":  "frames.0 bundle 204754397-also-the-video-when-scrolling-in-goo"
+                      "status":  "fixed",
+                      "note":  "parked browsers keep painting: park on a thin strip of the own monitor, bottom/top edge first; live tests for Chrome, Edge, Firefox. Meet webcam preview itself not tested",
+                      "test":  "tests/scn_video.rs::edge_keeps_painting_while_parked"
                   },
                   {
                       "id":  "N-034",
@@ -255,15 +258,17 @@
                       "id":  "N-035",
                       "time_utc":  "21:49:37.315",
                       "text":  "when scrolling , the full screen video no longer updates and goes black when not centered",
-                      "status":  "open",
-                      "note":  "frames.0 bundle 214937314-when-scrolling-the-full-screen-vid"
+                      "status":  "fixed",
+                      "note":  "parked browsers keep painting: park on a thin strip of the own monitor, bottom/top edge first; live tests for Chrome, Edge, Firefox. Meet webcam preview itself not tested",
+                      "test":  "tests/scn_video.rs::edge_keeps_painting_while_parked"
                   },
                   {
                       "id":  "N-036",
                       "time_utc":  "21:51:43.595",
                       "text":  "video is also not working correctly when tiled",
-                      "status":  "open",
-                      "note":  "frames.0 bundle 215143595-video-is-also-not-working-correctly"
+                      "status":  "fixed",
+                      "note":  "parked browsers keep painting: park on a thin strip of the own monitor, bottom/top edge first; live tests for Chrome, Edge, Firefox. Meet webcam preview itself not tested",
+                      "test":  "tests/scn_video.rs::edge_keeps_painting_while_parked"
                   },
                   {
                       "id":  "N-037",
