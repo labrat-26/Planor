@@ -87,8 +87,9 @@
       "id": "N-012",
       "time_utc": "03:16:19.490",
       "text": "bad animation on folding . fold behind like a deck of cards. Unflold when released. Like slide the top and bottom towards the center until they are invisible. some of portrait but right and left",
-      "status": "open",
-      "note": "bundle 031619490-bad-animation-on-folding-fold-behi"
+      "status": "fixed",
+      "note": "bundle 031619490-bad-animation-on-folding-fold-behi",
+      "test": "tests/scn_drag.rs::a_carried_group_folds_behind_the_dragged_window_without_resizing_it"
     },
     {
       "id": "N-013",
@@ -109,8 +110,9 @@
       "id": "N-015",
       "time_utc": "03:20:55.779",
       "text": "sometimes , the a windw flashes for some reason. this is not the only movment.",
-      "status": "open",
-      "note": "bundle 032055778-sometimes-the-a-windw-flashes-for"
+      "status": "fixed",
+      "note": "bundle 032055778-sometimes-the-a-windw-flashes-for",
+      "test": "tests/scn_animation.rs::a_window_that_only_moves_never_flashes_blank_when_a_neighbour_opens"
     },
     {
       "id": "N-016",
