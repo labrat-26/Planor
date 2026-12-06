@@ -104,8 +104,9 @@
       "id": "N-014",
       "time_utc": "03:19:04.886",
       "text": "may times, for different situation, the underneeth window clip between each other. check for this across the whole app",
-      "status": "open",
-      "note": "bundle 031904886-may-times-for-different-situation"
+      "status": "fixed",
+      "note": "bundle 031904886-may-times-for-different-situation",
+      "test": "tests/scn_animation.rs::closing_sprite_is_never_sliced_by_neighbour_focus_border"
     },
     {
       "id": "N-015",
@@ -119,8 +120,9 @@
       "id": "N-016",
       "time_utc": "03:21:50.193",
       "text": "animation or clipping escpailly on quick and short animations",
-      "status": "open",
-      "note": "bundle 032150192-animation-or-clipping-escpailly-on-q"
+      "status": "fixed",
+      "note": "bundle 032150192-animation-or-clipping-escpailly-on-q",
+      "test": "tests/scn_animation.rs::a_window_that_only_moves_never_flashes_blank_when_a_neighbour_closes"
     },
     {
       "id": "N-017",
@@ -141,8 +143,9 @@
       "id": "N-019",
       "time_utc": "03:23:41.985",
       "text": "not sure why the scroll switched to step and is not continous",
-      "status": "open",
-      "note": "bundle 032341984-not-sure-why-the-scroll-switched-to"
+      "status": "fixed",
+      "note": "bundle 032341984-not-sure-why-the-scroll-switched-to",
+      "test": "src/sim_tests.rs::high_refresh_and_vrr_momentum_steps_smoothly_on_both_orientations"
     },
     {
       "id": "N-020",
