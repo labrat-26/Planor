@@ -1,4 +1,4 @@
-﻿{
+{
     "schema_version":  1,
     "notes":  [
                   {
@@ -175,8 +175,9 @@
                       "id":  "N-024",
                       "time_utc":  "05:02:50.220",
                       "text":  "not sure why this tiling is broken",
-                      "status":  "open",
-                      "note":  "frames.0 bundle 050250219-not-sure-why-this-tiling-is-broken"
+                      "status":  "fixed",
+                      "note":  "an orphan restored from the taskbar is adopted on a present monitor instead of staying a ghost tile",
+                      "test":  "src/sim_tests.rs::restoring_an_orphan_from_the_taskbar_adopts_it_on_a_present_monitor"
                   },
                   {
                       "id":  "N-025",

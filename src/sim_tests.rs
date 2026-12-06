@@ -16,8 +16,8 @@ use std::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW,
-    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND,
-    EVENT_SYSTEM_MOVESIZESTART,
+    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
+    EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART,
 };
 
 static NEXT_SIM_DIR: AtomicU64 = AtomicU64::new(1);
@@ -13466,6 +13466,47 @@ fn a_foreground_bounce_through_an_unmanaged_window_keeps_the_scrolled_view() {
         h.engine.strips[&key].active(),
         scrolled,
         "the foreground returning to the window that already had it must not undo the scroll"
+    );
+    h.stop_clean();
+}
+
+/// N-024: a window minimised because its monitor went away (an orphan) that the user restores from the taskbar must
+/// come back as a normal tile on a monitor that exists, and stop being tracked as an orphan: the live bundle showed
+/// two restored windows still listed as orphans, one tiled in a slot where nothing was drawn.
+#[test]
+fn restoring_an_orphan_from_the_taskbar_adopts_it_on_a_present_monitor() {
+    let mut h =
+        SimHarness::with_setup(three_monitor_rig(), test_cfg(), setup_multi_monitor_windows);
+    h.desktop.0.lock().unwrap().monitors = primary_only_rig();
+    h.engine.event(Event::Topology);
+    h.tick_now();
+    assert!(h.engine.orphans.contains(&201), "201 lost its monitor");
+    assert!(h.desktop.is_iconic(201));
+    // The user clicks the taskbar button: Windows restores the minimised window.
+    {
+        let mut g = h.desktop.0.lock().unwrap();
+        let w = g.windows.get_mut(&201).unwrap();
+        w.iconic = false;
+        w.visible = true;
+    }
+    h.engine.event(Event::Window(EVENT_SYSTEM_MINIMIZEEND, 201));
+    h.settle();
+    h.tick_now();
+    let k = h.engine.owning(201).expect("201 is tiled somewhere");
+    assert!(
+        h.engine.displays.iter().any(|m| m.0 == k.1),
+        "201 must be tiled on a monitor that exists, not on {:?}",
+        k.1
+    );
+    assert!(
+        !h.engine.orphans.contains(&201),
+        "a restored window is no longer an orphan"
+    );
+    let r = h.rect(201);
+    let work = h.engine.displays.iter().find(|m| m.0 == k.1).unwrap().1;
+    assert!(
+        r.x >= work.x - 1 && r.x + r.w <= work.x + work.w + 1 && !h.desktop.is_iconic(201),
+        "201 is on screen inside its monitor: {r:?} in {work:?}"
     );
     h.stop_clean();
 }

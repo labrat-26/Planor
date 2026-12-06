@@ -18,7 +18,6 @@ Generated from [notes.json](notes.json) via `scripts\notes.ps1 -Generate`. Diagn
 | N-016 | 03:21:50.193 | animation or clipping escpailly on quick and short animations | open: bundle 032150192-animation-or-clipping-escpailly-on-q |
 | N-018 | 03:23:09.159 | not sure why the bottom window on portrait disspeared | open: bundle 032309158-not-sure-why-the-bottom-window-on-po |
 | N-019 | 03:23:41.985 | not sure why the scroll switched to step and is not continous | open: bundle 032341984-not-sure-why-the-scroll-switched-to |
-| N-024 | 05:02:50.220 | not sure why this tiling is broken | open: frames.0 bundle 050250219-not-sure-why-this-tiling-is-broken |
 | N-025 | 05:03:41.733 | the left click menus is under the boarder | open: frames.0 bundle 050341732-the-left-click-menus-is-under-the-bo |
 | N-026 | 05:04:06.733 | also the copy modal . check modals | open: frames.0 bundle 050406730-also-the-copy-modal-check-modals |
 | N-027 | 15:15:55.176 | no window should be behind any tiled window | open: frames.0 bundle 151555175-no-window-should-be-behind-any-tiled |
@@ -45,5 +44,6 @@ Generated from [notes.json](notes.json) via `scripts\notes.ps1 -Generate`. Diagn
 | N-021 | 03:25:28.973 | if a screen aleady take the entire screen , clicking on maximize should reduce it by 50 % in space if no previous position exists | `tests/core.rs::maximize_on_a_full_screen_column_with_no_prior_halves_it` |
 | N-022 | 03:27:24.881 | still wrong. when a window is in the middle of a 3 way make the space at the middle and push the others to their side | `src/sim_tests.rs::a_middle_slot_opens_the_stack_symmetrically` |
 | N-023 | 05:08:58.000 | the file transfer took space and broke the layout | `src/win32.rs::settings_window_floats_and_sentinels_belong_to_their_test_daemon` |
+| N-024 | 05:02:50.220 | not sure why this tiling is broken | `src/sim_tests.rs::restoring_an_orphan_from_the_taskbar_adopts_it_on_a_present_monitor` |
 | N-028 | 18:31:08.044 | not sure why i was scrolled at the right | `src/sim_tests.rs::a_foreground_bounce_through_an_unmanaged_window_keeps_the_scrolled_view` |
 | N-029 | 18:31:22.079 | again the scrolling at the right | `src/sim_tests.rs::a_foreground_bounce_through_an_unmanaged_window_keeps_the_scrolled_view` |

@@ -647,7 +647,7 @@ impl<B: WindowBackend> Engine<B> {
     fn key(&self) -> Option<Key> {
         Some((self.desktop?, self.active.clone()))
     }
-    fn owning(&self, id: isize) -> Option<Key> {
+    pub(crate) fn owning(&self, id: isize) -> Option<Key> {
         self.strips
             .iter()
             .find(|(_, s)| s.locate(id).is_some())
@@ -5077,6 +5077,15 @@ impl<B: WindowBackend> Engine<B> {
                                 px >= r.x && px < r.x + r.w && py >= r.y && py < r.y + r.h
                             })
                             .map(|m| m.0.clone());
+                    }
+                    // An orphan (minimised because its monitor went away) restored from the taskbar is still owned by
+                    // the strip of the missing monitor, so `add` ignored it and it stayed a ghost tile (N-024). Drop
+                    // the stale ownership first; `homes` keeps it so it returns when its monitor does.
+                    if self.orphans.contains(&id) && !self.backend.is_iconic(id) {
+                        if let Some(k) = self.owning(id) {
+                            self.strips.get_mut(&k).unwrap().remove(id);
+                        }
+                        self.orphans.remove(&id);
                     }
                     self.add(id);
                     self.spawn_hint = None

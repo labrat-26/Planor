@@ -75,7 +75,7 @@ if ($Add) {
     note = $Note
   }
   $doc.notes = @($doc.notes) + $entry
-  $doc | ConvertTo-Json -Depth 5 | Set-Content $jsonPath -Encoding UTF8
+  [System.IO.File]::WriteAllText($jsonPath, ($doc | ConvertTo-Json -Depth 5), (New-Object System.Text.UTF8Encoding($false)))
   $Generate = $true
   Write-Output "Added note $newId"
 }
@@ -88,7 +88,7 @@ if ($Close) {
   $hit | Add-Member -NotePropertyName "test" -NotePropertyValue $Test -Force
   if ($Commit) { $hit | Add-Member -NotePropertyName "commit" -NotePropertyValue $Commit -Force }
   if ($Note) { $hit.note = $Note }
-  $doc | ConvertTo-Json -Depth 5 | Set-Content $jsonPath -Encoding UTF8
+  [System.IO.File]::WriteAllText($jsonPath, ($doc | ConvertTo-Json -Depth 5), (New-Object System.Text.UTF8Encoding($false)))
   $Generate = $true
   Write-Output "Closed note $Id with test $Test"
 }
