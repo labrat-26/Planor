@@ -5119,14 +5119,21 @@ impl<B: WindowBackend> Engine<B> {
                     // Focus moving to or from an unmanaged window changes the border and the overlay order.
                     self.dirty = true;
                     if !was_self {
-                        if !same_as_active {
+                        // A foreground that goes to an unmanaged window (a popup, a menu, the note box) and comes back to
+                        // the held window is not a real change: dropping the hold on the way out made the return reselect
+                        // that window and undo the 3-finger scroll (N-028/N-029). The hold survives such a bounce.
+                        let held_return = self.scroll_hold_fg.is_some()
+                            && (target.is_none() || target == self.scroll_hold_fg);
+                        if !same_as_active && !held_return {
                             // A real foreground change to another window after fingers lifted (during
                             // post-scroll settle or momentum) must win instead of letting `pad_settle`
                             // revert focus back. Ignore echoes for the self-activated or already-active
                             // window so active wheel/inertia/settle scrolls are not cancelled.
                             self.clear_scroll_state();
                         }
-                        if let Some(managed_id) = target {
+                        if let Some(managed_id) = target
+                            && !(held_return && target == self.scroll_hold_fg)
+                        {
                             if active_id != Some(managed_id) {
                                 // A window (or its owned dialog) focused by any route must be selected and
                                 // visible: otherwise focus lands on a parked window or highlights the wrong tile.

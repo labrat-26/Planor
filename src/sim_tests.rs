@@ -13402,3 +13402,70 @@ fn stop_succeeds_and_keeps_an_unrestorable_window_in_the_journal() {
     );
     assert!(!h.engine.journal.entries.contains_key(&102));
 }
+
+/// N-028 / N-029: after a 3-finger scroll without autofocus the view stays where the fingers left it while the OS
+/// foreground is still the window that was focused before. A popup, menu or the Win+W note box takes the foreground
+/// and gives it back to that same window: the "return" must not drag the view back to that window.
+#[test]
+fn a_foreground_bounce_through_an_unmanaged_window_keeps_the_scrolled_view() {
+    let mut cfg = test_cfg();
+    cfg["touchpad"]["three_finger_enabled"] = toml::Value::Boolean(true);
+    cfg["touchpad"]["swipe_natural_direction"] = toml::Value::Boolean(true);
+    cfg["touchpad"]["swipe_scroll_gain"] = toml::Value::Float(4.0);
+    cfg["touchpad"]["swipe_inertia"] = toml::Value::Boolean(false);
+    let mut h = SimHarness::with_setup(primary_only_rig(), cfg, |sim| {
+        for (id, x) in [(101, 0), (102, 400), (103, 800)] {
+            sim.add_window(SimWindow::new(
+                id,
+                Rect {
+                    x,
+                    y: 0,
+                    w: 900,
+                    h: 1000,
+                },
+            ));
+        }
+    });
+    focus(&mut h, 101);
+    let key = (h.engine.desktop.unwrap(), "MON0".to_string());
+    let mut x = 500.0;
+    let pts = |x: f64| vec![(x, 100.0), (x + 20.0, 100.0), (x + 40.0, 100.0)];
+    h.engine.event(Event::Contacts(pts(x)));
+    for _ in 0..10 {
+        x -= 25.0;
+        h.engine.event(Event::Contacts(pts(x)));
+        h.settle();
+    }
+    h.engine.event(Event::Contacts(vec![]));
+    h.engine.inertia = None;
+    if h.engine.settle.is_some() {
+        h.engine.settle = Some(Instant::now() - Duration::from_millis(1));
+    }
+    for _ in 0..4 {
+        h.engine.tick().unwrap();
+    }
+    let scrolled = h.engine.strips[&key].active();
+    assert_ne!(scrolled, Some(101), "the swipe moved the view");
+    assert_eq!(
+        h.desktop.foreground(),
+        101,
+        "no autofocus: the OS focus stays on 101"
+    );
+
+    // An unmanaged window (a popup, the note box) takes the foreground, then it goes back to 101.
+    h.desktop.0.lock().unwrap().foreground = 999;
+    h.engine.event(Event::Window(EVENT_SYSTEM_FOREGROUND, 999));
+    h.settle();
+    h.desktop.0.lock().unwrap().foreground = 101;
+    h.engine.event(Event::Window(EVENT_SYSTEM_FOREGROUND, 101));
+    h.settle();
+    for _ in 0..3 {
+        h.engine.tick().unwrap();
+    }
+    assert_eq!(
+        h.engine.strips[&key].active(),
+        scrolled,
+        "the foreground returning to the window that already had it must not undo the scroll"
+    );
+    h.stop_clean();
+}
