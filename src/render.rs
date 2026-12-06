@@ -2310,7 +2310,10 @@ impl RenderState {
             cover_done: HashMap::new(),
             cover_sent: HashSet::new(),
             cover_timed_out_ids: HashSet::new(),
-            live_refresh_us: win32::dwm_refresh_period_us().unwrap_or(16_666.7),
+            live_refresh_us: planor::pacing::live_refresh_us(
+                win32::dwm_refresh_period_us(),
+                win32::max_monitor_refresh_hz(),
+            ),
             obs_frame_start: 0,
             refresh_checked: begin,
             last_thumb_refresh: begin,
@@ -2812,8 +2815,10 @@ impl RenderState {
             .retain(|(id, _), _| s.tiles.iter().any(|t| t.id == *id));
         self.cover_done
             .retain(|id, _| s.tiles.iter().any(|t| t.id == *id));
-        self.live_refresh_us =
-            planor::pacing::effective_refresh_us(win32::dwm_refresh_period_us(), None);
+        self.live_refresh_us = planor::pacing::live_refresh_us(
+            win32::dwm_refresh_period_us(),
+            win32::max_monitor_refresh_hz(),
+        );
         self.refresh_checked = Instant::now();
         self.begin = Instant::now();
         self.last = self.begin;
@@ -4197,8 +4202,10 @@ pub fn start() -> crossbeam_channel::Sender<Message> {
             }
             if state.refresh_checked.elapsed() >= Duration::from_millis(100) {
                 state.refresh_checked = Instant::now();
-                state.live_refresh_us =
-                    planor::pacing::effective_refresh_us(win32::dwm_refresh_period_us(), None);
+                state.live_refresh_us = planor::pacing::live_refresh_us(
+                    win32::dwm_refresh_period_us(),
+                    win32::max_monitor_refresh_hz(),
+                );
             }
             // Injected fault `stall` (test mode only): every 30th animation frame is 40 ms late.
             if crate::fault::is(crate::fault::Fault::Stall) && crate::obs::frame_id() % 30 == 29 {

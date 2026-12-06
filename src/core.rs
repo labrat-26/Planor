@@ -1824,6 +1824,21 @@ pub mod pacing {
         1_000_000.0 / DEFAULT_REFRESH_HZ
     }
 
+    /// The period the live loop paces to: the faster of DWM's composition rate and the fastest monitor's current mode.
+    /// The live loop draws every monitor, so a 120 Hz screen next to a 60 Hz one needs 120 Hz polling, and a VRR monitor
+    /// idling at a low momentary rate must not slow the stand-ins of its own (higher) top mode. Missing or garbage
+    /// inputs fall back to the other one, then to 60 Hz.
+    pub fn live_refresh_us(dwm_refresh_us: Option<f64>, max_monitor_hz: f64) -> f64 {
+        let dwm = dwm_refresh_us.filter(|u| u.is_finite() && (1_000.0..=100_000.0).contains(u));
+        let monitor = clamp_hz(max_monitor_hz).map(period_us);
+        match (dwm, monitor) {
+            (Some(d), Some(m)) => d.min(m),
+            (Some(d), None) => d,
+            (None, Some(m)) => m,
+            (None, None) => period_us(DEFAULT_REFRESH_HZ),
+        }
+    }
+
     pub fn fast_tick_ms(max_hz: f64) -> u64 {
         let hz = clamp_hz(max_hz).unwrap_or(DEFAULT_REFRESH_HZ).max(120.0);
         ((650.0 / hz).round() as u64).clamp(3, 6)

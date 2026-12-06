@@ -2511,3 +2511,38 @@ fn maximize_on_a_full_screen_column_with_no_prior_halves_it() {
         "second press restores"
     );
 }
+
+#[test]
+fn live_refresh_follows_the_fastest_monitor_not_only_dwm() {
+    // Three monitors at different rates (e.g. 60 / 120 / 120 with VRR): the live loop draws every monitor, so it must
+    // run at the fastest one. DWM's composition timing alone reports one (often the primary's, or a VRR monitor's
+    // momentary low rate), which polled a 120 Hz screen's stand-ins at 60 Hz or less.
+    let us = |hz: f64| pacing::period_us(hz);
+    let close = |a: f64, b: f64| (a - b).abs() < 1.0;
+    // DWM says 60 Hz, a monitor runs 120: use 120.
+    assert!(close(
+        pacing::live_refresh_us(Some(us(60.0)), 120.0),
+        us(120.0)
+    ));
+    // VRR idling at 48 Hz while the monitor's top mode is 120: stay at 120 so stand-ins do not crawl.
+    assert!(close(
+        pacing::live_refresh_us(Some(us(48.0)), 120.0),
+        us(120.0)
+    ));
+    // DWM already faster than the monitor mode (e.g. a 144 Hz DWM with a 120 Hz mode report): keep the faster.
+    assert!(close(
+        pacing::live_refresh_us(Some(us(144.0)), 120.0),
+        us(144.0)
+    ));
+    // No DWM answer: the monitors decide.
+    assert!(close(pacing::live_refresh_us(None, 120.0), us(120.0)));
+    // No monitor answer: DWM decides.
+    assert!(close(
+        pacing::live_refresh_us(Some(us(90.0)), f64::NAN),
+        us(90.0)
+    ));
+    // Neither: the 60 Hz default.
+    assert!(close(pacing::live_refresh_us(None, 0.0), us(60.0)));
+    // Garbage DWM values are ignored.
+    assert!(close(pacing::live_refresh_us(Some(5.0), 120.0), us(120.0)));
+}
