@@ -8,7 +8,6 @@ Generated from [notes.json](notes.json) via `node scripts/planor.mts notes gener
 | N-006 | 02:10:08.373 | does not scroll for some reason | open: bundle 021008373-does-not-scroll-for-some-reason |
 | N-007 | 02:10:35.676 | not sure where the window went | open: bundle 021035675-not-sure-where-the-window-went |
 | N-010 | 02:15:15.683 | sometimes it drops by itself . not sure why | open: bundle 021515682-sometimes-it-drops-by-itself-not-s |
-| N-011 | 02:15:41.695 | it should have the 1/4 space made for the drop preview | open: bundle 021541694-it-should-have-the-1-4-space-made-fo |
 | N-034 | 21:49:01.382 | when scrolling , the fi | open: frames.0 bundle 214901381-when-scrolling-the-fi |
 | N-037 | 21:53:34.273 | you should be able to group with a cideo | open: frames.0 bundle 215334273-you-should-be-able-to-group-with-a-c |
 | N-038 | 21:54:06.311 | deplay in scaling when video and some windows are moved screens | open: frames.0 bundle 215406310-deplay-in-scaling-when-video-and-som |
@@ -23,6 +22,7 @@ Generated from [notes.json](notes.json) via `node scripts/planor.mts notes gener
 | N-005 | 02:09:50.775 | when scrolling in drop , do not squeze the drop zone because the next window is not fully visible. it should be the same , it makes it predictable. | `src/sim_tests.rs::the_group_mode_zone_keeps_its_size_when_the_next_window_is_partly_off_screen` |
 | N-008 | 02:11:21.315 | no drop zone | `tests/scn_drag.rs::drop_box_is_drawn_while_hovering_the_middle_of_a_neighbour` |
 | N-009 | 02:13:14.482 | when starting to move a group , animate and folde the extra members behind the primary. do not change the size d the primary | `tests/scn_drag.rs::a_carried_group_folds_behind_the_dragged_window_without_resizing_it` |
+| N-011 | 02:15:41.695 | it should have the 1/4 space made for the drop preview | `src/sim_tests.rs::drop_box_shows_only_in_the_middle_range_and_clears_on_drop` |
 | N-012 | 03:16:19.490 | bad animation on folding . fold behind like a deck of cards. Unflold when released. Like slide the top and bottom towards the center until they are invisible. some of portrait but right and left | `tests/scn_drag.rs::a_carried_group_folds_behind_the_dragged_window_without_resizing_it` |
 | N-013 | 03:17:43.293 | when moving , prevent the app underneeth from revicinf mouse and keyboard input | `src/win32.rs::a_move_swallows_plain_typing_but_not_chords_or_escape` |
 | N-014 | 03:19:04.886 | may times, for different situation, the underneeth window clip between each other. check for this across the whole app | `tests/scn_animation.rs::closing_sprite_is_never_sliced_by_neighbour_focus_border` |

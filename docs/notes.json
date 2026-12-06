@@ -81,8 +81,9 @@
       "id": "N-011",
       "time_utc": "02:15:41.695",
       "text": "it should have the 1/4 space made for the drop preview",
-      "status": "open",
-      "note": "bundle 021541694-it-should-have-the-1-4-space-made-fo"
+      "status": "fixed",
+      "note": "bundle 021541694-it-should-have-the-1-4-space-made-fo",
+      "test": "src/sim_tests.rs::drop_box_shows_only_in_the_middle_range_and_clears_on_drop"
     },
     {
       "id": "N-012",
