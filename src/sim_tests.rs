@@ -13614,6 +13614,139 @@ fn anim_close_sends_a_close_sprite_from_the_last_rect() {
 }
 
 #[test]
+fn anim_empty_screen_uses_edge_slide_and_non_empty_slides_underneath_neighbour() {
+    // Start with an empty monitor: opening the 1st window uses the top-edge slide (underneath: None).
+    let mut h = SimHarness::with_setup(primary_only_rig(), anim_cfg(), |sim| {
+        sim.os_animations = true;
+    });
+    let before = scene_count(&h);
+    open_window(&mut h, 201);
+    let s1 = sprites_since(&h, before);
+    assert_eq!(s1.len(), 1, "empty open emits one sprite: {s1:?}");
+    assert_eq!(s1[0].effect, planor::anim::Effect::Open);
+    assert_eq!(s1[0].underneath, None, "empty screen keeps edge slide");
+    assert!(
+        s1[0].from.y + s1[0].from.h <= 0,
+        "empty landscape open starts above monitor: {:?}",
+        s1[0]
+    );
+
+    // Opening a 2nd window on the non-empty monitor slides out horizontally from underneath window 201.
+    let before = scene_count(&h);
+    open_window(&mut h, 202);
+    let s2 = sprites_since(&h, before);
+    assert_eq!(s2.len(), 1, "non-empty open emits one sprite: {s2:?}");
+    let w1_rect = last_tile_rect(&h, 201);
+    let w2_rect = last_tile_rect(&h, 202);
+    assert_eq!(s2[0].effect, planor::anim::Effect::Open);
+    assert_eq!(s2[0].to, w2_rect);
+    assert_eq!(s2[0].from.y, w2_rect.y, "horizontal slide along strip");
+    assert_eq!(
+        s2[0].from.x + s2[0].from.w,
+        w1_rect.x + w1_rect.w,
+        "starts tucked behind window 201's right edge"
+    );
+    assert_eq!(
+        s2[0].underneath,
+        Some(planor::anim::Underneath {
+            anchor: 201,
+            anchor_rect: w1_rect,
+            clip: planor::anim::ClipSide::RightOf,
+        })
+    );
+
+    // Closing the leftmost window (201) while 202 remains slides 201 right underneath 202.
+    let before = scene_count(&h);
+    h.desktop.0.lock().unwrap().windows.remove(&201);
+    h.engine.event(Event::Window(EVENT_OBJECT_DESTROY, 201));
+    h.settle();
+    let sc1 = sprites_since(&h, before);
+    assert_eq!(sc1.len(), 1, "non-empty close emits one sprite: {sc1:?}");
+    assert_eq!(sc1[0].effect, planor::anim::Effect::Close);
+    assert_eq!(sc1[0].from, w1_rect);
+    assert_eq!(sc1[0].to.x, w2_rect.x, "tucks behind 202's left edge");
+    assert_eq!(
+        sc1[0].underneath,
+        Some(planor::anim::Underneath {
+            anchor: 202,
+            anchor_rect: w2_rect,
+            clip: planor::anim::ClipSide::LeftOf,
+        })
+    );
+
+    // Closing the last remaining window (202) leaves the monitor empty -> keeps edge slide.
+    let last_rect = last_tile_rect(&h, 202);
+    let before = scene_count(&h);
+    h.desktop.0.lock().unwrap().windows.remove(&202);
+    h.engine.event(Event::Window(EVENT_OBJECT_DESTROY, 202));
+    h.settle();
+    let sc2 = sprites_since(&h, before);
+    assert_eq!(sc2.len(), 1, "last close emits one sprite: {sc2:?}");
+    assert_eq!(sc2[0].effect, planor::anim::Effect::Close);
+    assert_eq!(sc2[0].from, last_rect);
+    assert_eq!(
+        sc2[0].underneath, None,
+        "closing last window keeps edge slide"
+    );
+    assert!(
+        sc2[0].to.y + sc2[0].to.h <= 0,
+        "closing last landscape window slides off top: {:?}",
+        sc2[0]
+    );
+}
+
+#[test]
+fn anim_hold_newborn_does_not_abort_active_open_animation_on_staging_location_change() {
+    let mut h = anim_rig(anim_cfg());
+    let before = scene_count(&h);
+    let w = anim_new_window(&mut h, 205);
+    h.engine.event(Event::Window(EVENT_OBJECT_SHOW, w));
+    h.settle();
+    let after_open = scene_count(&h);
+    let sprites = sprites_since(&h, before);
+    assert_eq!(sprites.len(), 1, "open should emit one sprite");
+    assert_eq!(sprites[0].effect, planor::anim::Effect::Open);
+    assert!(
+        h.engine.anim_until.is_some(),
+        "animated open sets anim_until grace deadline"
+    );
+
+    // Simulate a location-change event while the open animation is still running (e.g. renderer staging):
+    // hold_newborn must NOT fire an animate_ms=0 instant scene that aborts the open animation.
+    h.desktop
+        .0
+        .lock()
+        .unwrap()
+        .windows
+        .get_mut(&w)
+        .unwrap()
+        .rect = Rect {
+        x: 0,
+        y: 0,
+        w: 957,
+        h: 1152,
+    };
+    h.engine
+        .event(Event::Window(EVENT_OBJECT_LOCATIONCHANGE, w));
+    h.engine.tick().unwrap();
+    assert_eq!(
+        scene_count(&h),
+        after_open,
+        "location change during active open animation must not emit an aborting instant scene"
+    );
+
+    // Once the animation deadline passes, a self-moving newborn is still snapped back to its slot.
+    h.engine.anim_until = None;
+    h.engine
+        .event(Event::Window(EVENT_OBJECT_LOCATIONCHANGE, w));
+    h.settle();
+    assert!(
+        scene_count(&h) > after_open,
+        "after animation ends, hold_newborn still restores a self-moving newborn window"
+    );
+}
+
+#[test]
 fn anim_minimize_then_restore_send_their_own_effects() {
     let mut h = anim_rig(anim_cfg());
     open_window(&mut h, 102);
@@ -13945,11 +14078,15 @@ fn mon_bounds(h: &SimHarness, name: &str) -> Rect {
 
 #[test]
 fn anim_landscape_open_slides_in_from_above_the_monitor_at_full_size() {
-    let mut h = anim_rig(anim_cfg());
+    // Empty landscape monitor: opening the first window slides in from above the monitor at full size.
+    let mut h = SimHarness::with_setup(primary_only_rig(), anim_cfg(), |sim| {
+        sim.os_animations = true;
+    });
     let before = scene_count(&h);
     open_window(&mut h, 102);
     let sp = sprites_since(&h, before)[0];
     let b = mon_bounds(&h, "MON0");
+    assert_eq!(sp.underneath, None, "empty monitor keeps top-edge slide");
     assert_eq!(
         (sp.from.x, sp.from.w, sp.from.h),
         (sp.to.x, sp.to.w, sp.to.h),
@@ -13965,26 +14102,68 @@ fn anim_landscape_open_slides_in_from_above_the_monitor_at_full_size() {
 
 #[test]
 fn anim_portrait_open_slides_across_from_the_side_without_a_monitor() {
-    let mut h = SimHarness::with_setup(three_monitor_rig(), anim_cfg(), three_per_monitor);
-    to_start(&mut h, "MON2");
+    // Empty portrait monitor (MON2, x -1440..0, MON0 on its right): first window slides from its left edge,
+    // even when MON0 already has windows; second window on MON2 slides out vertically from underneath the first.
+    let mut h = SimHarness::with_setup(three_monitor_rig(), anim_cfg(), |sim| {
+        sim.os_animations = true;
+        sim.add_window(SimWindow::new(
+            101,
+            Rect {
+                x: 100,
+                y: 100,
+                w: 800,
+                h: 600,
+            },
+        ));
+        sim.foreground = 101;
+    });
     let before = scene_count(&h);
-    // MON2 (portrait, x -1440..0) has MON0 on its right, so windows come in from its left edge.
     h.desktop.0.lock().unwrap().cursor = (-700, 600);
-    let w = anim_new_window(&mut h, 150);
-    h.engine.event(Event::Window(EVENT_OBJECT_SHOW, w));
+    let w1 = anim_new_window(&mut h, 150);
+    h.engine.event(Event::Window(EVENT_OBJECT_SHOW, w1));
     h.settle();
     let sp = sprites_since(&h, before)
         .into_iter()
         .find(|s| s.id == 150)
-        .expect("a sprite for the new window");
+        .expect("a sprite for the new window on empty portrait monitor");
     let b = mon_bounds(&h, "MON2");
-    assert_eq!(sp.from.y, sp.to.y, "never top to bottom");
+    assert_eq!(
+        sp.underneath, None,
+        "empty portrait monitor keeps side-edge slide"
+    );
+    assert_eq!(sp.from.y, sp.to.y, "never top to bottom when empty");
     assert_eq!((sp.from.w, sp.from.h), (sp.to.w, sp.to.h));
     assert_eq!(
         sp.from.x + sp.from.w,
         b.x,
         "just left of the portrait monitor: {:?}",
         sp.from
+    );
+
+    // Now MON2 is non-empty: opening a 2nd window on MON2 slides down from underneath window 150.
+    let before = scene_count(&h);
+    h.desktop.0.lock().unwrap().cursor = (-700, 600);
+    let w2 = anim_new_window(&mut h, 151);
+    h.engine.event(Event::Window(EVENT_OBJECT_SHOW, w2));
+    h.settle();
+    let sp2 = sprites_since(&h, before)
+        .into_iter()
+        .find(|s| s.id == 151)
+        .expect("a sprite for the 2nd window on portrait monitor");
+    let r150 = last_tile_rect(&h, 150);
+    assert_eq!(sp2.from.x, sp2.to.x, "vertical slide along portrait strip");
+    assert_eq!(
+        sp2.from.y + sp2.from.h,
+        r150.y + r150.h,
+        "tucked behind window 150's bottom edge"
+    );
+    assert_eq!(
+        sp2.underneath,
+        Some(planor::anim::Underneath {
+            anchor: 150,
+            anchor_rect: r150,
+            clip: planor::anim::ClipSide::Below,
+        })
     );
 }
 

@@ -722,6 +722,9 @@ pub fn install_panic_hook() {
     }));
 }
 
+/// Serialized recovery row for `recovery_windows`:
+/// (hwnd, left, top, right, bottom, show_cmd, was_maximized, desktop_id, raw_json).
+pub type RecoveryRow = (isize, i32, i32, i32, i32, i32, bool, Option<String>, String);
 enum ControlMsg {
     UpdateDiag(DiagnosticsConfig),
     RecordIncident {
@@ -739,6 +742,14 @@ enum ControlMsg {
     Prune {
         reply: Sender<std::result::Result<PruneStats, String>>,
     },
+    DeleteNote {
+        note_id: i64,
+        reply: Sender<std::result::Result<DeleteNotesStats, String>>,
+    },
+    DeleteAllNotes {
+        reply: Sender<std::result::Result<DeleteNotesStats, String>>,
+    },
+    ReplaceRecovery(Vec<RecoveryRow>),
     Flush {
         reply: Sender<()>,
     },
@@ -757,6 +768,35 @@ pub struct PruneStats {
     pub telemetry_deleted: usize,
     pub render_frames_deleted: usize,
     pub video_frames_deleted: usize,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct DeleteNotesStats {
+    pub notes_deleted: usize,
+    pub incidents_deleted: usize,
+    pub unpinned_rows: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NoteRow {
+    pub id: i64,
+    pub session_id: i64,
+    pub incident_id: Option<i64>,
+    pub created_at_ms: i64,
+    pub created_local: String,
+    pub slug: String,
+    pub text: String,
+    pub status: String,
+    pub has_screenshot: bool,
+    pub trace_count: i64,
+    pub mark_count: i64,
+    pub video_frame_count: i64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct NotesPage {
+    pub total: usize,
+    pub notes: Vec<NoteRow>,
 }
 
 // -----------------------------------------------------------------------------
@@ -1216,11 +1256,7 @@ pub fn recovery_load_all(path: &Path) -> Result<Vec<(isize, String)>> {
     Ok(out)
 }
 
-pub fn recovery_replace_all(
-    path: &Path,
-    entries: &[(isize, i32, i32, i32, i32, i32, bool, Option<&str>, String)],
-) -> Result<()> {
-    let mut conn = open_or_create(path)?;
+fn recovery_replace_all_conn(conn: &mut Connection, entries: &[RecoveryRow]) -> Result<()> {
     let now = now_unix_ms();
     let tx = conn.transaction()?;
     tx.execute("DELETE FROM recovery_windows", [])?;
@@ -1239,7 +1275,7 @@ pub fn recovery_replace_all(
                 b,
                 show_cmd,
                 if *max { 1 } else { 0 },
-                desk,
+                desk.as_deref(),
                 raw,
                 now
             ])?;
@@ -1247,6 +1283,50 @@ pub fn recovery_replace_all(
     }
     tx.commit()?;
     Ok(())
+}
+
+pub fn recovery_replace_all(
+    path: &Path,
+    entries: &[(isize, i32, i32, i32, i32, i32, bool, Option<&str>, String)],
+) -> Result<()> {
+    let mut conn = open_or_create(path)?;
+    let owned: Vec<RecoveryRow> = entries
+        .iter()
+        .map(|(h, l, t, r, b, s, m, d, raw)| {
+            (
+                *h,
+                *l,
+                *t,
+                *r,
+                *b,
+                *s,
+                *m,
+                d.map(str::to_string),
+                raw.clone(),
+            )
+        })
+        .collect();
+    recovery_replace_all_conn(&mut conn, &owned)
+}
+
+/// Non-blocking recovery persistence: when the live async DB writer owns `path`, queue the
+/// replacement on its open SQLite connection (avoiding a 20-35 ms open/DDL/fsync stall on the
+/// daemon event loop whenever a window opens). Falls back to synchronous write when offline.
+pub fn recovery_replace_all_async(path: &Path, entries: Vec<RecoveryRow>) -> Result<()> {
+    let tx = LIVE_HANDLE.lock().ok().and_then(|g| {
+        g.as_ref()
+            .filter(|h| h.path == path)
+            .map(|h| h.ctrl_tx.clone())
+    });
+    if let Some(tx) = tx
+        && tx
+            .send(ControlMsg::ReplaceRecovery(entries.clone()))
+            .is_ok()
+    {
+        return Ok(());
+    }
+    let mut conn = open_or_create(path)?;
+    recovery_replace_all_conn(&mut conn, &entries)
 }
 
 pub fn system_backup_get(path: &Path, key: &str) -> Result<Option<String>> {
@@ -1622,6 +1702,58 @@ pub fn prune_live() -> std::result::Result<PruneStats, String> {
     prune_unpinned(&mut conn, &path, crate::perf::qpc_us(), &diag, true)
 }
 
+pub fn delete_note_offline(
+    path: &Path,
+    note_id: i64,
+) -> std::result::Result<DeleteNotesStats, String> {
+    let mut conn = open_or_create(path).map_err(|e| e.to_string())?;
+    let (stats, _) = delete_note_conn(&mut conn, note_id)?;
+    Ok(stats)
+}
+
+pub fn delete_all_notes_offline(path: &Path) -> std::result::Result<DeleteNotesStats, String> {
+    let mut conn = open_or_create(path).map_err(|e| e.to_string())?;
+    let (stats, _) = delete_all_notes_conn(&mut conn)?;
+    Ok(stats)
+}
+
+pub fn delete_note_live(note_id: i64) -> std::result::Result<DeleteNotesStats, String> {
+    let tx = LIVE_HANDLE
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|h| h.ctrl_tx.clone()));
+    if let Some(tx) = tx {
+        let (reply_tx, reply_rx) = bounded(1);
+        tx.send(ControlMsg::DeleteNote {
+            note_id,
+            reply: reply_tx,
+        })
+        .map_err(|e| format!("db-writer channel closed: {e}"))?;
+        return reply_rx
+            .recv_timeout(Duration::from_secs(15))
+            .map_err(|e| format!("db delete-note timed out: {e}"))?;
+    }
+    let path = resolve_db_path().map_err(|e| e.to_string())?;
+    delete_note_offline(&path, note_id)
+}
+
+pub fn delete_all_notes_live() -> std::result::Result<DeleteNotesStats, String> {
+    let tx = LIVE_HANDLE
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|h| h.ctrl_tx.clone()));
+    if let Some(tx) = tx {
+        let (reply_tx, reply_rx) = bounded(1);
+        tx.send(ControlMsg::DeleteAllNotes { reply: reply_tx })
+            .map_err(|e| format!("db-writer channel closed: {e}"))?;
+        return reply_rx
+            .recv_timeout(Duration::from_secs(15))
+            .map_err(|e| format!("db clear-notes timed out: {e}"))?;
+    }
+    let path = resolve_db_path().map_err(|e| e.to_string())?;
+    delete_all_notes_offline(&path)
+}
+
 pub fn flush_live() {
     let tx = LIVE_HANDLE
         .lock()
@@ -1839,6 +1971,55 @@ fn writer_loop(
                 }
                 let res = prune_unpinned(&mut conn, &path, crate::perf::qpc_us(), &diag, true);
                 let _ = reply.send(res);
+            }
+            Ok(ControlMsg::DeleteNote { note_id, reply }) => {
+                drain_batch(&mut batch);
+                if !batch.is_empty() {
+                    let _ = flush_batch(
+                        &mut conn,
+                        session_id,
+                        &active_windows,
+                        &mut keyframe_row_ids,
+                        &mut batch,
+                    );
+                }
+                let res = delete_note_conn(&mut conn, note_id).map(|(stats, del_inc)| {
+                    if let Some(inc_id) = del_inc {
+                        active_windows.retain(|w| w.incident_id != inc_id);
+                    }
+                    if stats.unpinned_rows > 0 {
+                        let _ =
+                            prune_unpinned(&mut conn, &path, crate::perf::qpc_us(), &diag, false);
+                    }
+                    stats
+                });
+                let _ = reply.send(res);
+            }
+            Ok(ControlMsg::DeleteAllNotes { reply }) => {
+                drain_batch(&mut batch);
+                if !batch.is_empty() {
+                    let _ = flush_batch(
+                        &mut conn,
+                        session_id,
+                        &active_windows,
+                        &mut keyframe_row_ids,
+                        &mut batch,
+                    );
+                }
+                let res = delete_all_notes_conn(&mut conn).map(|(stats, del_incs)| {
+                    if !del_incs.is_empty() {
+                        active_windows.retain(|w| !del_incs.contains(&w.incident_id));
+                    }
+                    if stats.unpinned_rows > 0 {
+                        let _ =
+                            prune_unpinned(&mut conn, &path, crate::perf::qpc_us(), &diag, false);
+                    }
+                    stats
+                });
+                let _ = reply.send(res);
+            }
+            Ok(ControlMsg::ReplaceRecovery(entries)) => {
+                let _ = recovery_replace_all_conn(&mut conn, &entries);
             }
             Ok(ControlMsg::Flush { reply }) => {
                 drain_batch(&mut batch);
@@ -2848,6 +3029,198 @@ pub fn list_incidents(path: &Path, limit: usize) -> Result<Vec<serde_json::Value
     Ok(out)
 }
 
+const EVIDENCE_TABLES: [&str; 7] = [
+    "traces",
+    "spans",
+    "marks",
+    "counters",
+    "frame_telemetry",
+    "render_frames",
+    "video_frames",
+];
+
+fn delete_note_conn(
+    conn: &mut Connection,
+    note_id: i64,
+) -> std::result::Result<(DeleteNotesStats, Option<i64>), String> {
+    let incident_id: Option<i64> = match conn.query_row(
+        "SELECT incident_id FROM notes WHERE id = ?1",
+        params![note_id],
+        |r| r.get::<_, Option<i64>>(0),
+    ) {
+        Ok(inc) => inc,
+        Err(rusqlite::Error::QueryReturnedNoRows) => {
+            return Ok((DeleteNotesStats::default(), None));
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+
+    let mut stats = DeleteNotesStats::default();
+    let mut deleted_incident_id = None;
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    stats.notes_deleted = tx
+        .execute("DELETE FROM notes WHERE id = ?1", params![note_id])
+        .map_err(|e| e.to_string())?;
+
+    if let Some(inc_id) = incident_id {
+        let other_notes: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM notes WHERE incident_id = ?1",
+                params![inc_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if other_notes == 0
+            && let Ok((kind, sid, start_us, end_us)) = tx.query_row(
+                "SELECT kind, session_id, window_start_qpc_us, window_end_qpc_us
+                 FROM incidents WHERE id = ?1",
+                params![inc_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                },
+            )
+            && kind == "note"
+        {
+            stats.incidents_deleted = tx
+                .execute("DELETE FROM incidents WHERE id = ?1", params![inc_id])
+                .map_err(|e| e.to_string())?;
+            deleted_incident_id = Some(inc_id);
+            for table in EVIDENCE_TABLES {
+                let sql = format!(
+                    "UPDATE {table} SET pinned = 0
+                     WHERE session_id = ?1
+                       AND pinned = 1
+                       AND qpc_us BETWEEN ?2 AND ?3
+                       AND NOT EXISTS (
+                         SELECT 1 FROM incidents i
+                         WHERE i.session_id = {table}.session_id
+                           AND {table}.qpc_us BETWEEN i.window_start_qpc_us AND i.window_end_qpc_us
+                       )"
+                );
+                stats.unpinned_rows += tx
+                    .execute(&sql, params![sid, start_us, end_us])
+                    .map_err(|e| e.to_string())?;
+            }
+            let _ = pin_referenced_keyframes(&tx);
+        }
+    }
+
+    tx.commit().map_err(|e| e.to_string())?;
+    if stats.notes_deleted > 0 || stats.incidents_deleted > 0 {
+        let _ = conn.execute_batch("PRAGMA incremental_vacuum(256);");
+    }
+    Ok((stats, deleted_incident_id))
+}
+
+fn delete_all_notes_conn(
+    conn: &mut Connection,
+) -> std::result::Result<(DeleteNotesStats, Vec<i64>), String> {
+    let mut stats = DeleteNotesStats::default();
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let deleted_incidents: Vec<i64> = {
+        let mut st = tx
+            .prepare("SELECT id FROM incidents WHERE kind = 'note'")
+            .map_err(|e| e.to_string())?;
+        let rows = st
+            .query_map([], |r| r.get::<_, i64>(0))
+            .map_err(|e| e.to_string())?;
+        rows.flatten().collect()
+    };
+    stats.notes_deleted = tx
+        .execute("DELETE FROM notes", [])
+        .map_err(|e| e.to_string())?;
+    stats.incidents_deleted = tx
+        .execute("DELETE FROM incidents WHERE kind = 'note'", [])
+        .map_err(|e| e.to_string())?;
+    if stats.incidents_deleted > 0 {
+        for table in EVIDENCE_TABLES {
+            let sql = format!(
+                "UPDATE {table} SET pinned = 0
+                 WHERE pinned = 1
+                   AND NOT EXISTS (
+                     SELECT 1 FROM incidents i
+                     WHERE i.session_id = {table}.session_id
+                       AND {table}.qpc_us BETWEEN i.window_start_qpc_us AND i.window_end_qpc_us
+                   )"
+            );
+            stats.unpinned_rows += tx.execute(&sql, []).map_err(|e| e.to_string())?;
+        }
+        let _ = pin_referenced_keyframes(&tx);
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    if stats.notes_deleted > 0 || stats.incidents_deleted > 0 {
+        let _ = conn.execute_batch("PRAGMA incremental_vacuum(512);");
+    }
+    Ok((stats, deleted_incidents))
+}
+
+/// List saved Win+W notes (newest first) along with the total note count and linked evidence counts.
+pub fn list_notes_page(path: &Path, limit: usize) -> Result<NotesPage> {
+    let conn = open_or_create(path)?;
+    let total: i64 = conn
+        .query_row("SELECT COUNT(*) FROM notes", [], |r| r.get(0))
+        .unwrap_or(0);
+    let mut st = conn.prepare(
+        "SELECT n.id,
+                n.session_id,
+                n.incident_id,
+                n.created_at_ms,
+                COALESCE(datetime(n.created_at_ms / 1000, 'unixepoch', 'localtime'), ''),
+                n.slug,
+                n.text,
+                n.status,
+                COALESCE(i.screenshot_png IS NOT NULL, 0),
+                CASE WHEN i.id IS NULL THEN 0 ELSE (
+                    SELECT COUNT(*) FROM traces t
+                    WHERE t.session_id = i.session_id
+                      AND t.qpc_us BETWEEN i.window_start_qpc_us AND i.window_end_qpc_us
+                ) END,
+                CASE WHEN i.id IS NULL THEN 0 ELSE (
+                    SELECT COUNT(*) FROM marks m
+                    WHERE m.session_id = i.session_id
+                      AND m.qpc_us BETWEEN i.window_start_qpc_us AND i.window_end_qpc_us
+                ) END,
+                CASE WHEN i.id IS NULL THEN 0 ELSE (
+                    SELECT COUNT(*) FROM video_frames vf
+                    WHERE vf.session_id = i.session_id
+                      AND vf.qpc_us BETWEEN i.window_start_qpc_us AND i.window_end_qpc_us
+                ) END
+         FROM notes n
+         LEFT JOIN incidents i ON i.id = n.incident_id
+         ORDER BY n.created_at_ms DESC, n.id DESC
+         LIMIT ?1",
+    )?;
+    let rows = st.query_map(params![limit as i64], |r| {
+        Ok(NoteRow {
+            id: r.get(0)?,
+            session_id: r.get(1)?,
+            incident_id: r.get(2)?,
+            created_at_ms: r.get(3)?,
+            created_local: r.get(4)?,
+            slug: r.get(5)?,
+            text: r.get(6)?,
+            status: r.get(7)?,
+            has_screenshot: r.get::<_, i64>(8)? != 0,
+            trace_count: r.get(9)?,
+            mark_count: r.get(10)?,
+            video_frame_count: r.get(11)?,
+        })
+    })?;
+    let mut notes = Vec::new();
+    for row in rows {
+        notes.push(row?);
+    }
+    Ok(NotesPage {
+        total: total.max(0) as usize,
+        notes,
+    })
+}
+
 /// Extract an incident's note, screenshot PNG, state/perf JSON, traces, marks, and decoded video frames.
 pub fn dump_incident(
     path: &Path,
@@ -3537,6 +3910,74 @@ pub fn run_doctor(path: &Path) -> Result<String> {
 }
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn recovery_replace_all_async_persists_offline_and_via_live_writer() {
+        let dir = std::env::temp_dir().join(format!(
+            "planor-db-recov-async-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db = dir.join("planor.db");
+        let _ = open_or_create(&db).unwrap();
+
+        // Offline fallback (no live writer active for this path) writes synchronously.
+        let rows1: Vec<RecoveryRow> = vec![(
+            101,
+            0,
+            0,
+            960,
+            1080,
+            1,
+            false,
+            None,
+            r#"{"pid":1,"cookie":1,"flags":0,"show":1,"normal":[0,0,960,1080]}"#.to_string(),
+        )];
+        recovery_replace_all_async(&db, rows1).unwrap();
+        let loaded = recovery_load_all(&db).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].0, 101);
+
+        // With live writer active on `db`, async replace queues on the writer's open connection
+        // and is visible after flush_live().
+        let _ = start_live_writer(db.clone(), DiagnosticsConfig::default()).unwrap();
+        let rows2: Vec<RecoveryRow> = vec![
+            (
+                202,
+                10,
+                20,
+                970,
+                1100,
+                1,
+                false,
+                None,
+                r#"{"pid":2,"cookie":3,"flags":0,"show":1,"normal":[10,20,970,1100]}"#.to_string(),
+            ),
+            (
+                303,
+                970,
+                20,
+                1920,
+                1100,
+                3,
+                true,
+                None,
+                r#"{"pid":3,"cookie":5,"flags":0,"show":3,"normal":[970,20,1920,1100]}"#
+                    .to_string(),
+            ),
+        ];
+        recovery_replace_all_async(&db, rows2).unwrap();
+        flush_live();
+        stop_live_writer("test");
+
+        let loaded2 = recovery_load_all(&db).unwrap();
+        assert_eq!(loaded2.len(), 2);
+        assert_eq!(loaded2[0].0, 202);
+        assert_eq!(loaded2[1].0, 303);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     use super::*;
 
     fn temp_db(name: &str) -> PathBuf {
@@ -3762,6 +4203,252 @@ mod tests {
         assert_eq!(count, 1, "hits within 5s should coalesce into one episode");
         assert_eq!(occ, 2);
         assert_eq!(detail, "second hit");
+        drop(conn);
+        let _ = fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn list_and_delete_single_note_unpins_only_non_overlapping_evidence() {
+        let p = temp_db("del_single_note");
+        let mut conn = open_or_create(&p).unwrap();
+        let sid = insert_session(&conn).unwrap();
+        let diag = DiagnosticsConfig {
+            continuous_traces: true,
+            pre_window_sec: 60,
+            post_window_sec: 60,
+            ..DiagnosticsConfig::default()
+        };
+
+        let mut kf_map = std::collections::HashMap::new();
+        let mut batch = vec![
+            DbEvent::Trace {
+                qpc_us: 150_000_000,
+                tid: 1,
+                level: "info",
+                category: "diag",
+                message: "only-note-a".into(),
+            },
+            DbEvent::Trace {
+                qpc_us: 210_000_000,
+                tid: 1,
+                level: "info",
+                category: "diag",
+                message: "overlap-a-b".into(),
+            },
+            DbEvent::Trace {
+                qpc_us: 280_000_000,
+                tid: 1,
+                level: "info",
+                category: "diag",
+                message: "only-note-b".into(),
+            },
+            DbEvent::Trace {
+                qpc_us: 500_000_000,
+                tid: 1,
+                level: "info",
+                category: "diag",
+                message: "stall-trace".into(),
+            },
+        ];
+        flush_batch(&mut conn, sid, &[], &mut kf_map, &mut batch).unwrap();
+
+        let _ = insert_incident_and_pin(
+            &mut conn,
+            sid,
+            &diag,
+            &IncidentRequest {
+                kind: "note".into(),
+                slug: "note-a".into(),
+                note_text: Some("first note".into()),
+                trigger_qpc_us: 200_000_000,
+                state_json: None,
+                perf_json: None,
+                screenshot_png: Some(vec![1, 2, 3, 4]),
+                screenshot_w: Some(2),
+                screenshot_h: Some(2),
+                thread_name: None,
+                stall_ms: None,
+                stall_span: None,
+            },
+        )
+        .unwrap();
+        let _ = insert_incident_and_pin(
+            &mut conn,
+            sid,
+            &diag,
+            &IncidentRequest {
+                kind: "note".into(),
+                slug: "note-b".into(),
+                note_text: Some("second note".into()),
+                trigger_qpc_us: 240_000_000,
+                state_json: None,
+                perf_json: None,
+                screenshot_png: None,
+                screenshot_w: None,
+                screenshot_h: None,
+                thread_name: None,
+                stall_ms: None,
+                stall_span: None,
+            },
+        )
+        .unwrap();
+        let _ = insert_incident_and_pin(
+            &mut conn,
+            sid,
+            &diag,
+            &IncidentRequest {
+                kind: "stall".into(),
+                slug: "stall-daemon".into(),
+                note_text: None,
+                trigger_qpc_us: 500_000_000,
+                state_json: None,
+                perf_json: None,
+                screenshot_png: None,
+                screenshot_w: None,
+                screenshot_h: None,
+                thread_name: Some("daemon".into()),
+                stall_ms: Some(120),
+                stall_span: Some("layout".into()),
+            },
+        )
+        .unwrap();
+        drop(conn);
+
+        let page = list_notes_page(&p, 50).unwrap();
+        assert_eq!(page.total, 2);
+        assert_eq!(page.notes.len(), 2);
+        let note_a = page.notes.iter().find(|n| n.text == "first note").unwrap();
+        assert!(note_a.has_screenshot);
+        assert_eq!(note_a.trace_count, 2);
+
+        let stats = delete_note_offline(&p, note_a.id).unwrap();
+        assert_eq!(stats.notes_deleted, 1);
+        assert_eq!(stats.incidents_deleted, 1);
+        assert_eq!(stats.unpinned_rows, 1);
+
+        // Non-existent ID is a safe no-op.
+        let noop = delete_note_offline(&p, 999_999).unwrap();
+        assert_eq!(noop.notes_deleted, 0);
+
+        let after = list_notes_page(&p, 50).unwrap();
+        assert_eq!(after.total, 1);
+        assert_eq!(after.notes[0].text, "second note");
+
+        let conn = open_or_create(&p).unwrap();
+        let pinned_msgs: Vec<String> = conn
+            .prepare("SELECT message FROM traces WHERE pinned = 1 ORDER BY qpc_us ASC")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(
+            pinned_msgs,
+            vec!["overlap-a-b", "only-note-b", "stall-trace"]
+        );
+        drop(conn);
+        let _ = fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn delete_all_notes_clears_note_incidents_and_preserves_stalls() {
+        let p = temp_db("del_all_notes");
+        let mut conn = open_or_create(&p).unwrap();
+        let sid = insert_session(&conn).unwrap();
+        let diag = DiagnosticsConfig {
+            continuous_traces: true,
+            pre_window_sec: 60,
+            post_window_sec: 60,
+            ..DiagnosticsConfig::default()
+        };
+
+        let mut kf_map = std::collections::HashMap::new();
+        let mut batch = vec![
+            DbEvent::Trace {
+                qpc_us: 100_000_000,
+                tid: 1,
+                level: "info",
+                category: "diag",
+                message: "note-trace".into(),
+            },
+            DbEvent::Trace {
+                qpc_us: 400_000_000,
+                tid: 1,
+                level: "info",
+                category: "diag",
+                message: "stall-trace".into(),
+            },
+        ];
+        flush_batch(&mut conn, sid, &[], &mut kf_map, &mut batch).unwrap();
+
+        for (i, txt) in ["one", "two"].iter().enumerate() {
+            let _ = insert_incident_and_pin(
+                &mut conn,
+                sid,
+                &diag,
+                &IncidentRequest {
+                    kind: "note".into(),
+                    slug: format!("note-{i}"),
+                    note_text: Some((*txt).into()),
+                    trigger_qpc_us: 100_000_000 + (i as i64) * 5_000_000,
+                    state_json: None,
+                    perf_json: None,
+                    screenshot_png: None,
+                    screenshot_w: None,
+                    screenshot_h: None,
+                    thread_name: None,
+                    stall_ms: None,
+                    stall_span: None,
+                },
+            )
+            .unwrap();
+        }
+        let _ = insert_incident_and_pin(
+            &mut conn,
+            sid,
+            &diag,
+            &IncidentRequest {
+                kind: "stall".into(),
+                slug: "stall-daemon".into(),
+                note_text: None,
+                trigger_qpc_us: 400_000_000,
+                state_json: None,
+                perf_json: None,
+                screenshot_png: None,
+                screenshot_w: None,
+                screenshot_h: None,
+                thread_name: Some("daemon".into()),
+                stall_ms: Some(90),
+                stall_span: None,
+            },
+        )
+        .unwrap();
+        drop(conn);
+
+        let stats = delete_all_notes_offline(&p).unwrap();
+        assert_eq!(stats.notes_deleted, 2);
+        assert_eq!(stats.incidents_deleted, 2);
+        assert_eq!(stats.unpinned_rows, 1);
+
+        let page = list_notes_page(&p, 50).unwrap();
+        assert_eq!(page.total, 0);
+        assert!(page.notes.is_empty());
+
+        let summary = build_summary(&p).unwrap();
+        assert_eq!(summary.notes, 0);
+        assert_eq!(summary.incidents, 1, "stall incident must survive");
+
+        let mut conn = open_or_create(&p).unwrap();
+        let prune = prune_unpinned(&mut conn, &p, 500_000_000, &diag, true).unwrap();
+        assert_eq!(prune.traces_deleted, 1);
+        let remaining: Vec<String> = conn
+            .prepare("SELECT message FROM traces")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(remaining, vec!["stall-trace"]);
         drop(conn);
         let _ = fs::remove_dir_all(p.parent().unwrap());
     }

@@ -561,6 +561,10 @@ struct CardDraw {
     rect: Rect,
     spinner_alpha: f32,
     spinner_angle_rad: f32,
+    /// Optional host-local clip rect when sliding out from underneath a neighbour tile.
+    clip: Option<Rect>,
+    /// True when this cover card slides out from underneath existing tiles (drawn before `pictures`).
+    underneath: bool,
 }
 /// A tile border: its rectangle, colour, and the area it may paint in (#36), all in host-local pixels. The clip is
 /// the tile's `bound` (the strip's work area): a grouped window's border is drawn around the whole window, which
@@ -573,6 +577,9 @@ pub(crate) struct BorderLine {
     /// Borders for regular strip tiles paint behind opening/closing/minimizing sprites so a focused neighbour's
     /// border never slices through an overlapping sprite; sprite, card and drag borders paint above sprites.
     pub above_sprites: bool,
+    /// True for borders belonging to an underneath opening/closing sprite or cover card: painted in the
+    /// underneath pass (before `pictures` and stationary live-window clears) so they stay behind neighbours.
+    pub underneath: bool,
 }
 /// #36: host-local border for `drawn` (screen) clipped to `bound` (screen): the rectangle is kept whole so the
 /// rounded corners stay where they are, and only the part inside `bound` is painted.
@@ -584,10 +591,18 @@ pub(crate) fn drag_border_belongs_here(frame: Rect, monitor: Rect) -> bool {
     cx >= monitor.x && cx < monitor.x + monitor.w && cy >= monitor.y && cy < monitor.y + monitor.h
 }
 pub(crate) fn border_line(drawn: Rect, color: u32, bound: Rect, host: Rect) -> BorderLine {
-    border_line_layered(drawn, color, bound, host, false)
+    border_line_layered(drawn, color, bound, host, false, false)
 }
 pub(crate) fn border_line_above(drawn: Rect, color: u32, bound: Rect, host: Rect) -> BorderLine {
-    border_line_layered(drawn, color, bound, host, true)
+    border_line_layered(drawn, color, bound, host, true, false)
+}
+pub(crate) fn border_line_underneath(
+    drawn: Rect,
+    color: u32,
+    bound: Rect,
+    host: Rect,
+) -> BorderLine {
+    border_line_layered(drawn, color, bound, host, false, true)
 }
 fn border_line_layered(
     drawn: Rect,
@@ -595,6 +610,7 @@ fn border_line_layered(
     bound: Rect,
     host: Rect,
     above_sprites: bool,
+    underneath: bool,
 ) -> BorderLine {
     let local = |r: Rect| Rect {
         x: r.x - host.x,
@@ -606,6 +622,7 @@ fn border_line_layered(
         color,
         clip: local(bound),
         above_sprites,
+        underneath,
     }
 }
 #[derive(Clone, Debug)]
@@ -628,7 +645,7 @@ struct DrawSig {
         crate::cue::CueKind,
         u64,
     )>,
-    cards: Vec<(Rect, u32, u32)>,
+    cards: Vec<(Rect, u32, u32, Option<Rect>, bool)>,
     lines: Vec<BorderLine>,
     holes: Vec<Rect>,
     width_bits: u32,
@@ -673,11 +690,17 @@ impl DrawSig {
             && self.cards.len() == cards.len()
             && self.lines.len() == lines.len()
             && self.holes.as_slice() == holes
-            && self.cards.iter().zip(cards).all(|(&(r1, a1, ang1), c2)| {
-                r1 == c2.rect
-                    && a1 == c2.spinner_alpha.to_bits()
-                    && ang1 == c2.spinner_angle_rad.to_bits()
-            })
+            && self
+                .cards
+                .iter()
+                .zip(cards)
+                .all(|(&(r1, a1, ang1, c1, u1), c2)| {
+                    r1 == c2.rect
+                        && a1 == c2.spinner_alpha.to_bits()
+                        && ang1 == c2.spinner_angle_rad.to_bits()
+                        && c1 == c2.clip
+                        && u1 == c2.underneath
+                })
             && self.lines.as_slice() == lines
     }
     #[allow(clippy::too_many_arguments)]
@@ -698,6 +721,8 @@ impl DrawSig {
                 c.rect,
                 c.spinner_alpha.to_bits(),
                 c.spinner_angle_rad.to_bits(),
+                c.clip,
+                c.underneath,
             )
         }));
         self.lines.clear();
@@ -734,10 +759,17 @@ struct SpriteDraw {
     src: Rect,
     opacity: f32,
     bitmap: ID2D1Bitmap1,
+    /// Optional host-local clip rect when sliding out from / back underneath a neighbour tile.
+    clip: Option<Rect>,
+    /// True when this sprite draws below `pictures` (non-empty open/close).
+    underneath: bool,
 }
 struct DrawFrame<'a> {
     pictures: &'a [(Rect, Rect, ID2D1Bitmap1)],
     sprites: &'a [SpriteDraw],
+    /// Host-local rects of stationary live (non-proxy) tiles cleared over the underneath pass so real
+    /// windows behind the overlay stay visually on top of underneath sprites/cards/borders.
+    live_occluders: &'a [Rect],
     cue: Option<&'a CueDraw>,
     cards: &'a [CardDraw],
     lines: &'a [BorderLine],
@@ -821,6 +853,7 @@ impl Surface {
         let DrawFrame {
             pictures,
             sprites,
+            live_occluders,
             cue,
             cards,
             lines,
@@ -852,39 +885,50 @@ impl Surface {
                 let rt: &ID2D1RenderTarget = &self.context;
                 rt.BeginDraw();
                 rt.Clear(Some(&D2D1_COLOR_F::default()));
-                for (dst, src, bitmap) in *pictures {
-                    let x = (dst.x + off.x) as f32;
-                    let y = (dst.y + off.y) as f32;
+
+                let draw_sprite = |sp: &SpriteDraw| {
+                    if let Some(clip) = sp.clip {
+                        rt.PushAxisAlignedClip(
+                            &D2D_RECT_F {
+                                left: (clip.x + off.x) as f32,
+                                top: (clip.y + off.y) as f32,
+                                right: (clip.x + clip.w + off.x) as f32,
+                                bottom: (clip.y + clip.h + off.y) as f32,
+                            },
+                            D2D1_ANTIALIAS_MODE_ALIASED,
+                        );
+                    }
+                    let (x, y) = (sp.dst.x + off.x as f32, sp.dst.y + off.y as f32);
                     rt.DrawBitmap(
-                        bitmap,
+                        &sp.bitmap,
                         Some(&D2D_RECT_F {
                             left: x,
                             top: y,
-                            right: x + dst.w as f32,
-                            bottom: y + dst.h as f32,
+                            right: x + sp.dst.w,
+                            bottom: y + sp.dst.h,
                         }),
-                        1.,
+                        sp.opacity.clamp(0., 1.),
                         D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                         Some(&D2D_RECT_F {
-                            left: src.x as f32,
-                            top: src.y as f32,
-                            right: (src.x + src.w) as f32,
-                            bottom: (src.y + src.h) as f32,
+                            left: sp.src.x as f32,
+                            top: sp.src.y as f32,
+                            right: (sp.src.x + sp.src.w) as f32,
+                            bottom: (sp.src.y + sp.src.h) as f32,
                         }),
-                    )
-                }
-                // Strip-tile borders paint below sprites so a closing, minimizing or opening sprite cleanly
-                // occludes a moving/focused neighbour's border instead of having the border slice through it.
-                for &BorderLine {
-                    rect: r,
-                    color: c,
-                    clip,
-                    above_sprites,
-                } in *lines
-                {
-                    if above_sprites {
-                        continue;
+                    );
+                    if sp.clip.is_some() {
+                        rt.PopAxisAlignedClip();
                     }
+                };
+
+                let draw_border = |brushes: &mut HashMap<u32, ID2D1SolidColorBrush>,
+                                   &BorderLine {
+                                       rect: r,
+                                       color: c,
+                                       clip,
+                                       ..
+                                   }: &BorderLine|
+                 -> Result<()> {
                     rt.PushAxisAlignedClip(
                         &D2D_RECT_F {
                             left: (clip.x + off.x) as f32,
@@ -894,7 +938,7 @@ impl Surface {
                         },
                         D2D1_ANTIALIAS_MODE_ALIASED,
                     );
-                    let brush = Self::brush_for(&mut self.brushes, rt, c)?;
+                    let brush = Self::brush_for(brushes, rt, c)?;
                     let x = (r.x + off.x) as f32;
                     let y = (r.y + off.y) as f32;
                     brush.SetOpacity(1.0);
@@ -915,34 +959,28 @@ impl Surface {
                         None,
                     );
                     rt.PopAxisAlignedClip();
-                }
-                // Animated window snapshots: scaled, moved and faded by Direct2D on the GPU (one DrawBitmap each).
-                for sp in *sprites {
-                    let (x, y) = (sp.dst.x + off.x as f32, sp.dst.y + off.y as f32);
-                    rt.DrawBitmap(
-                        &sp.bitmap,
-                        Some(&D2D_RECT_F {
-                            left: x,
-                            top: y,
-                            right: x + sp.dst.w,
-                            bottom: y + sp.dst.h,
-                        }),
-                        sp.opacity.clamp(0., 1.),
-                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                        Some(&D2D_RECT_F {
-                            left: sp.src.x as f32,
-                            top: sp.src.y as f32,
-                            right: (sp.src.x + sp.src.w) as f32,
-                            bottom: (sp.src.y + sp.src.h) as f32,
-                        }),
-                    )
-                }
-                for card in *cards {
+                    Ok(())
+                };
+
+                let draw_card = |brushes: &mut HashMap<u32, ID2D1SolidColorBrush>,
+                                 card: &CardDraw|
+                 -> Result<()> {
+                    if let Some(clip) = card.clip {
+                        rt.PushAxisAlignedClip(
+                            &D2D_RECT_F {
+                                left: (clip.x + off.x) as f32,
+                                top: (clip.y + off.y) as f32,
+                                right: (clip.x + clip.w + off.x) as f32,
+                                bottom: (clip.y + clip.h + off.y) as f32,
+                            },
+                            D2D1_ANTIALIAS_MODE_ALIASED,
+                        );
+                    }
                     let x = (card.rect.x + off.x) as f32;
                     let y = (card.rect.y + off.y) as f32;
                     let w = card.rect.w as f32;
                     let h = card.rect.h as f32;
-                    let base = Self::brush_for(&mut self.brushes, rt, 0x161B26)?;
+                    let base = Self::brush_for(brushes, rt, 0x161B26)?;
                     base.SetOpacity(1.0);
                     rt.FillRoundedRectangle(
                         &D2D1_ROUNDED_RECT {
@@ -960,7 +998,7 @@ impl Surface {
                     let rim_w = 1.0 * dpi;
                     let rim_d = rim_w * 0.5;
                     let rim_r = (radius - rim_d).max(0.0);
-                    let rim = Self::brush_for(&mut self.brushes, rt, 0x2A3347)?;
+                    let rim = Self::brush_for(brushes, rt, 0x2A3347)?;
                     rim.SetOpacity(0.85);
                     rt.DrawRoundedRectangle(
                         &D2D1_ROUNDED_RECT {
@@ -988,7 +1026,7 @@ impl Surface {
                         };
                         track.point.X = cx;
                         track.point.Y = cy;
-                        let track_brush = Self::brush_for(&mut self.brushes, rt, 0x334155)?;
+                        let track_brush = Self::brush_for(brushes, rt, 0x334155)?;
                         track_brush.SetOpacity(0.35 * card.spinner_alpha);
                         rt.DrawEllipse(&track, track_brush, 2.2 * dpi, None);
                         for i in 0..12 {
@@ -1003,53 +1041,95 @@ impl Surface {
                             };
                             dot.point.X = cx + ring_r * theta.cos();
                             dot.point.Y = cy + ring_r * theta.sin();
-                            let dot_brush = Self::brush_for(&mut self.brushes, rt, 0x60A5FA)?;
+                            let dot_brush = Self::brush_for(brushes, rt, 0x60A5FA)?;
                             dot_brush.SetOpacity((0.12 + 0.88 * frac * frac) * card.spinner_alpha);
                             rt.FillEllipse(&dot, dot_brush);
                         }
                     }
-                }
-                for &BorderLine {
-                    rect: r,
-                    color: c,
-                    clip,
-                    above_sprites,
-                } in *lines
-                {
-                    if !above_sprites {
-                        continue;
+                    if card.clip.is_some() {
+                        rt.PopAxisAlignedClip();
                     }
-                    // #36: never paint a border outside its strip's work area (over the taskbar).
-                    rt.PushAxisAlignedClip(
-                        &D2D_RECT_F {
-                            left: (clip.x + off.x) as f32,
-                            top: (clip.y + off.y) as f32,
-                            right: (clip.x + clip.w + off.x) as f32,
-                            bottom: (clip.y + clip.h + off.y) as f32,
-                        },
-                        D2D1_ANTIALIAS_MODE_ALIASED,
-                    );
-                    let brush = Self::brush_for(&mut self.brushes, rt, c)?;
-                    let x = (r.x + off.x) as f32;
-                    let y = (r.y + off.y) as f32;
-                    brush.SetOpacity(1.0);
-                    let d = width / 2.;
-                    rt.DrawRoundedRectangle(
-                        &D2D1_ROUNDED_RECT {
-                            rect: D2D_RECT_F {
-                                left: x + d,
-                                top: y + d,
-                                right: x + r.w as f32 - d,
-                                bottom: y + r.h as f32 - d,
+                    Ok(())
+                };
+
+                // Underneath pass: non-empty open/close sprites, cover cards and their borders paint
+                // below moving strip pictures and are cleared under stationary live windows so they
+                // slide cleanly out from / back underneath neighbouring tiles.
+                let mut drew_underneath = false;
+                for sp in sprites.iter().filter(|sp| sp.underneath) {
+                    draw_sprite(sp);
+                    drew_underneath = true;
+                }
+                for card in cards.iter().filter(|c| c.underneath) {
+                    draw_card(&mut self.brushes, card)?;
+                    drew_underneath = true;
+                }
+                for line in lines.iter().filter(|l| l.underneath) {
+                    draw_border(&mut self.brushes, line)?;
+                    drew_underneath = true;
+                }
+                if drew_underneath && !live_occluders.is_empty() {
+                    let clear = match self.clear_brush.as_ref() {
+                        Some(b) => b,
+                        None => {
+                            let b = rt.CreateSolidColorBrush(&D2D1_COLOR_F::default(), None)?;
+                            self.clear_brush.insert(b)
+                        }
+                    };
+                    self.context.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
+                    for occ in *live_occluders {
+                        let x = (occ.x + off.x) as f32;
+                        let y = (occ.y + off.y) as f32;
+                        rt.FillRectangle(
+                            &D2D_RECT_F {
+                                left: x,
+                                top: y,
+                                right: x + occ.w as f32,
+                                bottom: y + occ.h as f32,
                             },
-                            radiusX: radius,
-                            radiusY: radius,
-                        },
-                        brush,
-                        width,
-                        None,
-                    );
-                    rt.PopAxisAlignedClip();
+                            clear,
+                        );
+                    }
+                    self.context
+                        .SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+                }
+
+                for (dst, src, bitmap) in *pictures {
+                    let x = (dst.x + off.x) as f32;
+                    let y = (dst.y + off.y) as f32;
+                    rt.DrawBitmap(
+                        bitmap,
+                        Some(&D2D_RECT_F {
+                            left: x,
+                            top: y,
+                            right: x + dst.w as f32,
+                            bottom: y + dst.h as f32,
+                        }),
+                        1.,
+                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                        Some(&D2D_RECT_F {
+                            left: src.x as f32,
+                            top: src.y as f32,
+                            right: (src.x + src.w) as f32,
+                            bottom: (src.y + src.h) as f32,
+                        }),
+                    )
+                }
+                // Strip-tile borders paint below top sprites so a closing, minimizing or opening sprite cleanly
+                // occludes a moving/focused neighbour's border instead of having the border slice through it.
+                for line in lines.iter().filter(|l| !l.above_sprites && !l.underneath) {
+                    draw_border(&mut self.brushes, line)?;
+                }
+                // Top-layer animated window snapshots (empty-screen open/close, minimize/restore, fullscreen).
+                for sp in sprites.iter().filter(|sp| !sp.underneath) {
+                    draw_sprite(sp);
+                }
+                for card in cards.iter().filter(|c| !c.underneath) {
+                    draw_card(&mut self.brushes, card)?;
+                }
+                // #36: never paint a border outside its strip's work area (over the taskbar).
+                for line in lines.iter().filter(|l| l.above_sprites && !l.underneath) {
+                    draw_border(&mut self.brushes, line)?;
                 }
                 if !holes.is_empty() {
                     // Punch holes for unmanaged windows / system flyouts directly in Direct2D
@@ -2237,6 +2317,46 @@ pub(crate) fn tile_stand_in_and_park(
     let proxy = park_window || (!pinned && open_handoff && tile_moved);
     (rs, draw_clip, park_window, proxy)
 }
+/// When an underneath open/close sprite is playing on this monitor and a neighbouring tile is
+/// shrinking (e.g. 1 -> 2 open), clip that shrinking tile's stand-in to its interpolated rect
+/// `current` so its trailing edge pulls back smoothly and reveals the underneath sprite emerging
+/// from behind it (and stays clipped during async handoff so it does not flash back over the
+/// newly landed window).
+pub(crate) fn shrink_clip_for_underneath(
+    clip: Rect,
+    origin: Rect,
+    current: Rect,
+    final_rect: Rect,
+    has_underneath: bool,
+) -> Option<Rect> {
+    if has_underneath && (origin.w > final_rect.w || origin.h > final_rect.h) {
+        intersect(clip, current)
+    } else {
+        Some(clip)
+    }
+}
+/// While a scene is actively animating (`t < 1.`), keep a parked resizing tile at its pre-scene
+/// `origin` size instead of sending a `WM_SIZE` off-screen:
+/// - avoids mid-animation Chromium/Electron reflows that stall DWM (`dwm_flush` 40-80 ms);
+/// - keeps the window's DWM thumbnail / WGC source at its origin size so shrinking stand-ins do not
+///   collapse before the underneath sprite emerges;
+/// - avoids off-screen Chromium layout throttling so landing on-screen at `t >= 1.` reflows cleanly.
+pub(crate) fn parked_motion_rect(origin: Rect, effective: Rect, t: f64, fullscreen: bool) -> Rect {
+    if t < 1.
+        && !fullscreen
+        && (origin.w != effective.w || origin.h != effective.h)
+        && origin.w > 0
+        && origin.h > 0
+    {
+        Rect {
+            w: origin.w,
+            h: origin.h,
+            ..effective
+        }
+    } else {
+        effective
+    }
+}
 /// True if a delayed post-settle verify check should report a real minimum-size constraint via
 /// `Event::Rejected`: requires matching scene epoch, a responsive (non-hung) window, a size larger
 /// than requested, a stable size across consecutive verify checks, AND confirmation against the
@@ -2451,6 +2571,24 @@ struct FrameScratch {
     /// Animated window snapshots drawn this frame (GPU `DrawBitmap` with opacity), host-local.
     sprites: Vec<SpriteDraw>,
     cards: Vec<CardDraw>,
+    /// Host-local rects of stationary live (non-proxy) tiles cleared over underneath sprites/cards/borders.
+    live_occluders: Vec<Rect>,
+    /// Live visual rects (desktop coords) of tiles on the current monitor, used to clip underneath sprites.
+    tile_visual_rects: HashMap<isize, Rect>,
+    /// Underneath sprites awaiting anchor clip resolution once all tiles on the monitor are laid out.
+    pending_underneath_sprites: Vec<(
+        SpriteDraw,
+        planor::anim::Underneath,
+        Rect,
+        Option<(Rect, u32)>,
+    )>,
+    /// Underneath cover cards awaiting anchor clip resolution once all tiles on the monitor are laid out.
+    pending_underneath_cards: Vec<(
+        CardDraw,
+        planor::anim::Underneath,
+        Rect,
+        Option<(Rect, u32)>,
+    )>,
     keep: HashSet<isize>,
     host_hits: Vec<(Rect, isize)>,
     cue: Option<CueDraw>,
@@ -2725,15 +2863,18 @@ impl RenderState {
                             .last_draw
                             .cards
                             .iter()
-                            .map(|&(rect, a, ang)| CardDraw {
+                            .map(|&(rect, a, ang, clip, underneath)| CardDraw {
                                 rect,
                                 spinner_alpha: f32::from_bits(a),
                                 spinner_angle_rad: f32::from_bits(ang),
+                                clip,
+                                underneath,
                             })
                             .collect();
                         let frame = DrawFrame {
                             pictures: &[],
                             sprites: &[],
+                            live_occluders: &[],
                             cue: None,
                             cards: &cards,
                             lines: &host.last_draw.lines,
@@ -3325,6 +3466,8 @@ impl RenderState {
                 src,
                 opacity: frame.opacity,
                 bitmap,
+                clip: None,
+                underneath: sp.underneath.is_some(),
             })
         }
     }
@@ -3354,6 +3497,10 @@ impl RenderState {
                 scratch.backing.clear();
                 scratch.sprites.clear();
                 scratch.cards.clear();
+                scratch.live_occluders.clear();
+                scratch.tile_visual_rects.clear();
+                scratch.pending_underneath_sprites.clear();
+                scratch.pending_underneath_cards.clear();
                 scratch.keep.clear();
                 scratch.host_hits.clear();
                 scratch.thumb_rects.clear();
@@ -3389,6 +3536,21 @@ impl RenderState {
                 let mut full = false;
                 let mut source_device_lost: Option<u64> = None;
                 let cue_on_monitor = s.cue.as_ref().is_some_and(|c| &c.monitor == name);
+                let monitor_has_underneath = s.sprites.iter().any(|sp| {
+                    sp.underneath.is_some()
+                        && (s
+                            .tiles
+                            .iter()
+                            .any(|tile| tile.id == sp.id && &tile.monitor == name)
+                            || {
+                                let (cx, cy) =
+                                    (sp.from.x + sp.from.w / 2, sp.from.y + sp.from.h / 2);
+                                cx >= host.b.x
+                                    && cx < host.b.x + host.b.w
+                                    && cy >= host.b.y
+                                    && cy < host.b.y + host.b.h
+                            })
+                });
                 for tile in s.tiles.iter().filter(|tile| &tile.monitor == name) {
                     if GetPropW(tile.id as _, self.tag.as_ptr()) as usize != tile.cookie
                         || IsIconic(tile.id as _) != 0
@@ -3447,11 +3609,12 @@ impl RenderState {
                                 // While the window's own slide plays, the card slides with it (and so does its border): at the
                                 // final slot it hid the neighbour that was still moving out from under it (the flash seen right
                                 // after an open starts) and drew the focus border ahead of the window.
-                                let shown = s
+                                let cover_sp = s
                                     .sprites
                                     .iter()
                                     .find(|sp| sp.id == tile.id)
-                                    .filter(|_| t < 1.)
+                                    .filter(|_| t < 1.);
+                                let shown = cover_sp
                                     .map(|sp| {
                                         let f = planor::anim::snap(
                                             sp.from,
@@ -3466,7 +3629,7 @@ impl RenderState {
                                         }
                                     })
                                     .unwrap_or(tile.rect);
-                                scratch.cards.push(CardDraw {
+                                let card = CardDraw {
                                     rect: Rect {
                                         x: shown.x - host.b.x,
                                         y: shown.y - host.b.y,
@@ -3474,11 +3637,23 @@ impl RenderState {
                                     },
                                     spinner_alpha: vis.spinner_alpha,
                                     spinner_angle_rad: vis.spinner_angle_rad,
-                                });
-                                if let Some(color) = tile.color {
-                                    scratch
-                                        .lines
-                                        .push(border_line_above(shown, color, bound, host.b));
+                                    clip: None,
+                                    underneath: false,
+                                };
+                                if let Some(u) = cover_sp.and_then(|sp| sp.underneath) {
+                                    scratch.pending_underneath_cards.push((
+                                        card,
+                                        u,
+                                        bound,
+                                        tile.color.map(|color| (shown, color)),
+                                    ));
+                                } else {
+                                    scratch.cards.push(card);
+                                    if let Some(color) = tile.color {
+                                        scratch
+                                            .lines
+                                            .push(border_line_above(shown, color, bound, host.b));
+                                    }
                                 }
                                 scratch.cover_placements.push((tile.id, tile.rect));
                                 if t >= 1. && !s.live {
@@ -3687,13 +3862,24 @@ impl RenderState {
                                     OpenStage::StagingOnScreen { rect }
                                     | OpenStage::Capturing { rect, .. },
                                 ) => rect,
-                                _ => parked_target_rect_for_monitor(
-                                    park,
-                                    tile.rect,
-                                    host.b,
-                                    bound,
-                                    &all_monitors,
-                                ),
+                                _ => {
+                                    let wait_rect = if matches!(
+                                        sp.effect,
+                                        planor::anim::Effect::FullscreenEnter
+                                            | planor::anim::Effect::FullscreenExit
+                                    ) {
+                                        sp.from
+                                    } else {
+                                        tile.rect
+                                    };
+                                    parked_target_rect_for_monitor(
+                                        park,
+                                        wait_rect,
+                                        host.b,
+                                        bound,
+                                        &all_monitors,
+                                    )
+                                }
                             };
                             let f = planor::anim::snap(
                                 sp.from,
@@ -3706,22 +3892,31 @@ impl RenderState {
                                 w: f.w as i32,
                                 h: f.h as i32,
                             };
-                            let has_draw = draw.is_some();
                             if let Some(draw) = draw {
-                                scratch.sprites.push(draw);
+                                if let Some(u) = sp.underneath {
+                                    scratch.pending_underneath_sprites.push((
+                                        draw,
+                                        u,
+                                        bound,
+                                        tile.color.map(|color| (at, color)),
+                                    ));
+                                } else {
+                                    scratch.sprites.push(draw);
+                                    // Draw the border only when the sprite itself is drawn (no empty hollow border
+                                    // floating while waiting for a fresh capture) and above sprites.
+                                    if let Some(color) = tile.color {
+                                        scratch
+                                            .lines
+                                            .push(border_line_above(at, color, bound, host.b));
+                                    }
+                                }
                             }
                             // Record the sprite's visual rect (not `waiting` at park_x) so an interrupting
                             // move continues smoothly from here instead of flying in from off-screen right.
+                            scratch.tile_visual_rects.insert(tile.id, at);
                             scratch.next.insert(tile.id, at);
                             scratch.keep.insert(tile.id);
                             scratch.placements.push((tile.id, waiting));
-                            // Draw the border only when the sprite itself is drawn (no empty hollow border
-                            // floating while waiting for a fresh capture) and above sprites.
-                            if has_draw && let Some(color) = tile.color {
-                                scratch
-                                    .lines
-                                    .push(border_line_above(at, color, bound, host.b));
-                            }
                             continue;
                         }
                     }
@@ -3764,6 +3959,11 @@ impl RenderState {
                         tile.preview,
                         tile.hidden,
                     );
+                    let shrunk_clip =
+                        monitor_has_underneath && (o.w > tile.rect.w || o.h > tile.rect.h);
+                    let clip = clip.and_then(|c| {
+                        shrink_clip_for_underneath(c, o, r, tile.rect, monitor_has_underneath)
+                    });
                     if let Some(c) = clip {
                         // In motion the captured picture normally replaces the thumbnail, so position it hidden
                         // and show it only if no picture is drawn, after the region holes are applied (#110).
@@ -3908,16 +4108,29 @@ impl RenderState {
                             // The border follows what is drawn: during motion that is the stand-in (`rs`,
                             // the window's real size gliding), not the in-between rectangle, which grew or
                             // shrank ahead of the picture ("border grows faster than the animation").
-                            let b = if proxy { rs } else { r };
+                            let b = if proxy {
+                                if shrunk_clip { c } else { rs }
+                            } else {
+                                r
+                            };
                             scratch.lines.push(border_line(b, color, bound, host.b))
+                        }
+                        scratch.tile_visual_rects.insert(tile.id, c);
+                        if !proxy && !tile.hidden && !tile.pinned {
+                            scratch.live_occluders.push(Rect {
+                                x: c.x - host.b.x,
+                                y: c.y - host.b.y,
+                                ..c
+                            });
                         }
                     }
                     let effective_rect =
                         fullscreen_preserved_rect(tile.rect, tile.os_frame, tile.fullscreen);
                     let target = if park_window {
+                        let park_rect = parked_motion_rect(o, effective_rect, t, tile.fullscreen);
                         parked_target_rect_for_monitor(
                             park,
-                            effective_rect,
+                            park_rect,
                             host.b,
                             bound,
                             &all_monitors,
@@ -3938,6 +4151,12 @@ impl RenderState {
                         }
                     }
                 }
+                let work = s
+                    .monitors
+                    .iter()
+                    .find(|m| &m.0 == name)
+                    .map(|m| m.1)
+                    .unwrap_or(host.b);
                 if t < 1. {
                     for sp in s.sprites.iter().filter(|sp| sp.effect.vanishes()) {
                         let (cx, cy) = (sp.from.x + sp.from.w / 2, sp.from.y + sp.from.h / 2);
@@ -3952,8 +4171,67 @@ impl RenderState {
                         if let Some(key) = key
                             && let Some(draw) = Self::sprite_draw(host, sp, key, sp.from, t)
                         {
-                            scratch.sprites.push(draw);
+                            if let Some(u) = sp.underneath {
+                                scratch
+                                    .pending_underneath_sprites
+                                    .push((draw, u, work, None));
+                            } else {
+                                scratch.sprites.push(draw);
+                            }
                         }
+                    }
+                }
+                // Resolve clip rects for underneath sprites and cover cards now that all tiles on this
+                // monitor have recorded their live visual rectangles.
+                for (mut draw, u, clip_bound, border) in
+                    scratch.pending_underneath_sprites.drain(..)
+                {
+                    let anchor_vis = scratch
+                        .tile_visual_rects
+                        .get(&u.anchor)
+                        .copied()
+                        .unwrap_or(u.anchor_rect);
+                    let Some(clip_world) =
+                        planor::anim::clip_rect_for_underneath(clip_bound, anchor_vis, u.clip)
+                    else {
+                        continue;
+                    };
+                    draw.clip = Some(Rect {
+                        x: clip_world.x - host.b.x,
+                        y: clip_world.y - host.b.y,
+                        ..clip_world
+                    });
+                    draw.underneath = true;
+                    scratch.sprites.push(draw);
+                    if let Some((at, color)) = border {
+                        scratch
+                            .lines
+                            .push(border_line_underneath(at, color, clip_world, host.b));
+                    }
+                }
+                for (mut card, u, clip_bound, border) in scratch.pending_underneath_cards.drain(..)
+                {
+                    let anchor_vis = scratch
+                        .tile_visual_rects
+                        .get(&u.anchor)
+                        .copied()
+                        .unwrap_or(u.anchor_rect);
+                    let Some(clip_world) =
+                        planor::anim::clip_rect_for_underneath(clip_bound, anchor_vis, u.clip)
+                    else {
+                        continue;
+                    };
+                    card.clip = Some(Rect {
+                        x: clip_world.x - host.b.x,
+                        y: clip_world.y - host.b.y,
+                        ..clip_world
+                    });
+                    card.underneath = true;
+                    scratch.cards.push(card);
+                    if let Some((shown, color)) = border {
+                        scratch
+                            .lines
+                            .push(border_line_underneath(shown, color, clip_world, host.b));
                     }
                 }
                 if let Some((r, c)) = s
@@ -4120,6 +4398,7 @@ impl RenderState {
                             let frame = DrawFrame {
                                 pictures: &scratch.backing,
                                 sprites: &scratch.sprites,
+                                live_occluders: &scratch.live_occluders,
                                 cue: scratch.cue.as_ref(),
                                 cards: &scratch.cards,
                                 lines: &scratch.lines,
@@ -4178,6 +4457,7 @@ impl RenderState {
                                 let retry_frame = DrawFrame {
                                     pictures: &[],
                                     sprites: &[],
+                                    live_occluders: &[],
                                     cue: scratch.cue.as_ref(),
                                     cards: &scratch.cards,
                                     lines: &scratch.lines,
@@ -7409,6 +7689,7 @@ mod sprite_layer_and_staging_tests {
             effect: planor::anim::Effect::Open,
             from: origins[&3],
             to: right,
+            underneath: None,
         }];
         assert_eq!(
             open_staging_rect(3, right, "M0", bound, &tiles, &origins, &sprites, &[]),
@@ -7474,6 +7755,7 @@ mod sprite_layer_and_staging_tests {
             effect: planor::anim::Effect::Open,
             from: middle,
             to: middle,
+            underneath: None,
         }];
         let staged = open_staging_rect(3, middle, "M0", bound, &tiles, &origins, &sprites, &[])
             .expect("should align inside an existing moving cover");
@@ -7503,6 +7785,7 @@ mod sprite_layer_and_staging_tests {
             effect: planor::anim::Effect::Open,
             from: right,
             to: right,
+            underneath: None,
         }];
         // Empty monitor: no covering stand-ins.
         assert_eq!(
@@ -7561,5 +7844,117 @@ mod sprite_layer_and_staging_tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn underneath_border_flag_and_shrinking_clip_behave_as_expected() {
+        let host = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        };
+        let bound = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1032,
+        };
+        let drawn = Rect {
+            x: 963,
+            y: 0,
+            w: 957,
+            h: 1032,
+        };
+        let under = border_line_underneath(drawn, 0x3b82f6, bound, host);
+        assert!(under.underneath);
+        assert!(!under.above_sprites);
+        assert!(!border_line(drawn, 0x3b82f6, bound, host).underneath);
+        assert!(!border_line_above(drawn, 0x3b82f6, bound, host).underneath);
+
+        // 1 -> 2 open: W1 shrinks 1920 -> 957, mid-frame current is 1438.
+        let origin = bound;
+        let current = Rect { w: 1438, ..bound };
+        let final_rect = Rect { w: 957, ..bound };
+        assert_eq!(
+            shrink_clip_for_underneath(bound, origin, current, final_rect, true),
+            Some(current),
+            "shrinking tile clips to current when an underneath sprite is active"
+        );
+        assert_eq!(
+            shrink_clip_for_underneath(bound, origin, current, final_rect, false),
+            Some(bound),
+            "without an underneath sprite, existing stand-in clip is unchanged"
+        );
+        // Growing tile (2 -> 1 close) is not shrunk.
+        assert_eq!(
+            shrink_clip_for_underneath(final_rect, final_rect, current, bound, true),
+            Some(final_rect),
+            "growing tile keeps its stand-in clip"
+        );
+    }
+
+    #[test]
+    fn open_staging_keeps_slot_rect_for_underneath_open() {
+        let bound = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1032,
+        };
+        let left = Rect {
+            x: 0,
+            y: 0,
+            w: 957,
+            h: 1032,
+        };
+        let right = Rect {
+            x: 963,
+            y: 0,
+            w: 957,
+            h: 1032,
+        };
+        let tiles = vec![test_tile(1, left, bound), test_tile(2, right, bound)];
+        let mut origins = HashMap::new();
+        origins.insert(1, bound); // W1 covers full screen at t=0 while staging W2
+        origins.insert(2, left);
+        let sprites = vec![planor::anim::Sprite {
+            id: 2,
+            effect: planor::anim::Effect::Open,
+            from: left,
+            to: right,
+            underneath: Some(planor::anim::Underneath {
+                anchor: 1,
+                anchor_rect: left,
+                clip: planor::anim::ClipSide::RightOf,
+            }),
+        }];
+        assert_eq!(
+            open_staging_rect(2, right, "M0", bound, &tiles, &origins, &sprites, &[]),
+            Some(right),
+            "underneath open stages at its target slot (covered by W1 at t=0), never on the left"
+        );
+    }
+
+    #[test]
+    fn parked_motion_rect_defers_resize_while_animating_and_resizes_on_settle() {
+        let full = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1140,
+        };
+        let half = Rect {
+            x: 0,
+            y: 0,
+            w: 957,
+            h: 1140,
+        };
+        assert_eq!(parked_motion_rect(full, half, 0.0, false), full);
+        assert_eq!(parked_motion_rect(full, half, 0.5, false), full);
+        assert_eq!(parked_motion_rect(full, half, 1.0, false), half);
+        assert_eq!(parked_motion_rect(half, full, 0.4, false), half);
+        assert_eq!(parked_motion_rect(half, full, 1.0, false), full);
+        assert_eq!(parked_motion_rect(half, full, 0.5, true), full);
     }
 }

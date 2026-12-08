@@ -574,6 +574,7 @@ fn sprite(id: isize, effect: Effect) -> Sprite {
         effect,
         from: r(0, 0, 10, 10),
         to: r(0, 10, 10, 10),
+        underneath: None,
     }
 }
 
@@ -650,4 +651,249 @@ fn a_resize_snaps_every_edge_to_a_whole_pixel() {
             assert_eq!(v.fract(), 0., "step {i}: {s:?}");
         }
     }
+}
+
+// ---- non-empty monitor: slide out from / back underneath the neighbour tile ----
+
+#[test]
+fn tuck_behind_landscape_portrait_and_grouped_fallback() {
+    // Landscape: window to the right of neighbour aligns its right edge with neighbour's right edge.
+    let left = r(0, 0, 957, 1032);
+    let right = r(963, 0, 957, 1032);
+    assert_eq!(tuck_behind(right, left, true), (left, ClipSide::RightOf));
+    // Landscape: window to the left of neighbour aligns its left edge with neighbour's left edge.
+    assert_eq!(tuck_behind(left, right, true), (right, ClipSide::LeftOf));
+    // Landscape with unequal widths: right window wider than left neighbour still aligns right edge.
+    let narrow = r(0, 0, 600, 1032);
+    let wide = r(606, 0, 957, 1032);
+    assert_eq!(
+        tuck_behind(wide, narrow, true),
+        (r(600 - 957, 0, 957, 1032), ClipSide::RightOf)
+    );
+
+    // Portrait: vertical strip tucks above/below neighbour along Y.
+    let top = r(0, 0, 1080, 933);
+    let bottom = r(0, 939, 1080, 933);
+    assert_eq!(tuck_behind(bottom, top, false), (top, ClipSide::Below));
+    assert_eq!(tuck_behind(top, bottom, false), (bottom, ClipSide::Above));
+
+    // Grouped sibling in a single landscape column (same x/w, offset y): falls back to vertical tuck.
+    let upper = r(0, 0, 1920, 990);
+    let lower = r(0, 996, 1920, 990);
+    assert_eq!(tuck_behind(upper, lower, true), (lower, ClipSide::Above));
+    assert_eq!(tuck_behind(lower, upper, true), (upper, ClipSide::Below));
+}
+
+#[test]
+fn clip_rect_for_underneath_clips_to_visible_half_plane_or_none() {
+    let bound = r(0, 0, 1920, 1032);
+    let anchor = r(0, 0, 957, 1032);
+    assert_eq!(
+        clip_rect_for_underneath(bound, anchor, ClipSide::RightOf),
+        Some(r(957, 0, 1920 - 957, 1032))
+    );
+    assert_eq!(
+        clip_rect_for_underneath(bound, bound, ClipSide::RightOf),
+        None,
+        "anchor covers full monitor -> completely hidden"
+    );
+    let right_anchor = r(722, 0, 957, 1032);
+    assert_eq!(
+        clip_rect_for_underneath(bound, right_anchor, ClipSide::LeftOf),
+        Some(r(0, 0, 722, 1032))
+    );
+    // Portrait
+    let pbound = r(0, 0, 1080, 1872);
+    let panchor = r(0, 0, 1080, 933);
+    assert_eq!(
+        clip_rect_for_underneath(pbound, panchor, ClipSide::Below),
+        Some(r(0, 933, 1080, 1872 - 933))
+    );
+    let panchor_bot = r(0, 939, 1080, 933);
+    assert_eq!(
+        clip_rect_for_underneath(pbound, panchor_bot, ClipSide::Above),
+        Some(r(0, 0, 1080, 939))
+    );
+}
+
+#[test]
+fn non_empty_open_slides_out_from_underneath_origin_and_empty_open_keeps_edge_slide() {
+    let left = r(0, 0, 957, 1032);
+    let right = r(963, 0, 957, 1032);
+    // Non-empty monitor: window 2 opens right of origin window 1.
+    let s = resolve(
+        &[Request {
+            id: 2,
+            effect: Effect::Open,
+            origin: Some(1),
+        }],
+        |_| None,
+        |id| match id {
+            1 => Some(left),
+            2 => Some(right),
+            _ => None,
+        },
+        |_| Some(mon()),
+        MAX_CONCURRENT,
+    );
+    assert_eq!(s.len(), 1);
+    assert_eq!(s[0].from, left);
+    assert_eq!(s[0].to, right);
+    assert_eq!(
+        s[0].underneath,
+        Some(Underneath {
+            anchor: 1,
+            anchor_rect: left,
+            clip: ClipSide::RightOf,
+        })
+    );
+
+    // Empty monitor: origin is None -> keeps current top-edge slide with underneath: None.
+    let full = r(0, 0, 1920, 1032);
+    let empty = resolve(
+        &[Request {
+            id: 1,
+            effect: Effect::Open,
+            origin: None,
+        }],
+        |_| None,
+        |id| (id == 1).then_some(full),
+        |_| Some(mon()),
+        MAX_CONCURRENT,
+    );
+    assert_eq!(empty[0].from, open_from(full, MON, Entry::Top));
+    assert_eq!(empty[0].to, full);
+    assert_eq!(empty[0].underneath, None);
+}
+
+#[test]
+fn non_empty_close_slides_underneath_neighbour_and_last_close_keeps_edge_slide() {
+    let left = r(0, 0, 957, 1032);
+    let right = r(963, 0, 957, 1032);
+
+    // Closing right window with left neighbour remaining: slides left underneath left neighbour.
+    let close_right = resolve(
+        &[Request {
+            id: 2,
+            effect: Effect::Close,
+            origin: Some(1),
+        }],
+        |id| match id {
+            1 => Some(left),
+            2 => Some(right),
+            _ => None,
+        },
+        |id| (id == 1).then_some(r(0, 0, 1920, 1032)),
+        |_| Some(mon()),
+        MAX_CONCURRENT,
+    );
+    assert_eq!(close_right[0].from, right);
+    assert_eq!(close_right[0].to, left);
+    assert_eq!(
+        close_right[0].underneath,
+        Some(Underneath {
+            anchor: 1,
+            anchor_rect: left,
+            clip: ClipSide::RightOf,
+        })
+    );
+
+    // Closing leftmost window with right neighbour remaining: slides right underneath right neighbour.
+    let close_left = resolve(
+        &[Request {
+            id: 1,
+            effect: Effect::Close,
+            origin: Some(2),
+        }],
+        |id| match id {
+            1 => Some(left),
+            2 => Some(right),
+            _ => None,
+        },
+        |id| (id == 2).then_some(r(0, 0, 1920, 1032)),
+        |_| Some(mon()),
+        MAX_CONCURRENT,
+    );
+    assert_eq!(close_left[0].from, left);
+    assert_eq!(close_left[0].to, right);
+    assert_eq!(
+        close_left[0].underneath,
+        Some(Underneath {
+            anchor: 2,
+            anchor_rect: right,
+            clip: ClipSide::LeftOf,
+        })
+    );
+
+    // Closing the last window on the monitor (origin: None): keeps current top-edge slide.
+    let full = r(0, 0, 1920, 1032);
+    let close_last = resolve(
+        &[Request {
+            id: 1,
+            effect: Effect::Close,
+            origin: None,
+        }],
+        |id| (id == 1).then_some(full),
+        |_| None,
+        |_| Some(mon()),
+        MAX_CONCURRENT,
+    );
+    assert_eq!(close_last[0].from, full);
+    assert_eq!(close_last[0].to, open_from(full, MON, Entry::Top));
+    assert_eq!(close_last[0].underneath, None);
+}
+
+#[test]
+fn portrait_non_empty_open_and_close_slide_underneath_vertically() {
+    let pmon = (r(0, 0, 1080, 1920), Entry::Left);
+    let top = r(0, 0, 1080, 933);
+    let bottom = r(0, 939, 1080, 933);
+    let opened = resolve(
+        &[Request {
+            id: 2,
+            effect: Effect::Open,
+            origin: Some(1),
+        }],
+        |_| None,
+        |id| match id {
+            1 => Some(top),
+            2 => Some(bottom),
+            _ => None,
+        },
+        |_| Some(pmon),
+        MAX_CONCURRENT,
+    );
+    assert_eq!((opened[0].from, opened[0].to), (top, bottom));
+    assert_eq!(
+        opened[0].underneath,
+        Some(Underneath {
+            anchor: 1,
+            anchor_rect: top,
+            clip: ClipSide::Below,
+        })
+    );
+    let closed = resolve(
+        &[Request {
+            id: 2,
+            effect: Effect::Close,
+            origin: Some(1),
+        }],
+        |id| match id {
+            1 => Some(top),
+            2 => Some(bottom),
+            _ => None,
+        },
+        |id| (id == 1).then_some(r(0, 0, 1080, 1872)),
+        |_| Some(pmon),
+        MAX_CONCURRENT,
+    );
+    assert_eq!((closed[0].from, closed[0].to), (bottom, top));
+    assert_eq!(
+        closed[0].underneath,
+        Some(Underneath {
+            anchor: 1,
+            anchor_rect: top,
+            clip: ClipSide::Below,
+        })
+    );
 }

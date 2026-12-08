@@ -82,12 +82,12 @@ impl Journal {
                         s.normal[3],
                         s.show as i32,
                         was_max,
-                        None::<&str>,
+                        None::<String>,
                         raw,
                     ))
                 })
                 .collect();
-            crate::db::recovery_replace_all(&self.path, &rows)?;
+            crate::db::recovery_replace_all_async(&self.path, rows)?;
             return Ok(());
         }
         if self.entries.is_empty() {
@@ -566,6 +566,9 @@ pub(crate) struct Engine<B: WindowBackend> {
     pub anim_user_motion: bool,
     pub self_activated: Option<(isize, Instant)>,
     pub holes_checked: Instant,
+    /// Deadline of the current non-live animation (plus small staging grace): suppresses periodic
+    /// background `holes()` scans and newborn self-move aborts while the renderer owns window motion.
+    pub anim_until: Option<Instant>,
     /// #67: an unmanaged occluder (Task Manager, a rule-ignored app) moved or resized: re-read holes on the next
     /// tick instead of waiting for the 200 ms poll, so the overlay stops painting over it sooner.
     pub holes_stale: bool,
@@ -685,6 +688,7 @@ impl<B: WindowBackend> Engine<B> {
             anim_user_motion: true,
             self_activated: None,
             holes_checked: Instant::now(),
+            anim_until: None,
             holes_stale: false,
             monitors_checked: Instant::now(),
             desktop_checked: Instant::now(),
@@ -966,20 +970,42 @@ impl<B: WindowBackend> Engine<B> {
             self.anim_global_applied = false;
         }
     }
-    /// The tile a new window grows out of on monitor `name`: under the mouse if it moved within 2 s, else focused.
+    /// The tile a new window slides out from on monitor `name`: under the mouse (on this monitor) if
+    /// it moved within 2 s, else the focused tile on this monitor; `None` when the monitor is empty.
     fn anim_origin(&mut self, name: &str) -> Option<isize> {
         let now = self.started.elapsed().as_millis() as u64;
         let pos = self.backend.cursor_pos();
         self.anim.observe_mouse(pos, now);
+        let strip = self
+            .desktop
+            .and_then(|d| self.strips.get(&(d, name.to_string())));
         let under = self.last_tile_geometry.iter().find_map(|g| {
             let r = g.1;
-            (pos.0 >= r.x && pos.0 < r.x + r.w && pos.1 >= r.y && pos.1 < r.y + r.h).then_some(g.0)
+            (pos.0 >= r.x
+                && pos.0 < r.x + r.w
+                && pos.1 >= r.y
+                && pos.1 < r.y + r.h
+                && strip.is_some_and(|s| s.locate(g.0).is_some()))
+            .then_some(g.0)
         });
-        let focused = self
-            .desktop
-            .and_then(|d| self.strips.get(&(d, name.to_string())))
-            .and_then(|s| s.active());
+        let focused = strip.and_then(|s| s.active());
         planor::anim::pick_origin(self.anim.mouse_moved_ago(now), under, focused)
+    }
+    /// The neighbour tile a closing window slides back underneath on its monitor, or `None` when it is
+    /// the last window on that monitor (which keeps the empty-screen edge animation).
+    fn close_neighbour(strip: &Strip, id: isize) -> Option<isize> {
+        let (col, mem) = strip.locate(id)?;
+        if strip.columns.len() >= 2 {
+            let neighbour_col = if col > 0 { col - 1 } else { 1 };
+            let c = &strip.columns[neighbour_col];
+            return c.members.get(c.active).copied();
+        }
+        let c = &strip.columns[col];
+        if c.members.len() > 1 {
+            let sibling = if mem > 0 { mem - 1 } else { 1 };
+            return c.members.get(sibling).copied();
+        }
+        None
     }
     /// A window that just appeared and then moved itself (apps restore their saved position after showing,
     /// "new window struggling to keep the position"): put it back in its slot at once. Only for the first
@@ -992,7 +1018,11 @@ impl<B: WindowBackend> Engine<B> {
             self.born.remove(&id);
             return;
         }
-        if self.drag.is_some() || self.pad.is_some() || self.pad_scrolling {
+        if self.drag.is_some()
+            || self.pad.is_some()
+            || self.pad_scrolling
+            || self.anim_until.is_some_and(|u| Instant::now() < u)
+        {
             return;
         }
         let Some(&(_, want)) = self.placed.get(&id) else {
@@ -3253,6 +3283,11 @@ impl<B: WindowBackend> Engine<B> {
             sprites,
         }))?;
         self.last_scene_live = live;
+        self.anim_until = if !live && duration > 0 {
+            Some(Instant::now() + Duration::from_millis(duration + 120))
+        } else {
+            None
+        };
         if self.diag.enabled || crate::obs::active() {
             diag::trace(format!(
                 "SCENE seq={} tiles={} holes={}",
@@ -5858,12 +5893,16 @@ impl<B: WindowBackend> Engine<B> {
                             } else {
                                 planor::anim::Effect::Close
                             };
+                            let origin = if effect == planor::anim::Effect::Close {
+                                self.strips
+                                    .get(&k)
+                                    .and_then(|s| Self::close_neighbour(s, id))
+                            } else {
+                                None
+                            };
                             if self.anim_wanted(effect, id) {
-                                self.anim.request(planor::anim::Request {
-                                    id,
-                                    effect,
-                                    origin: None,
-                                });
+                                self.anim
+                                    .request(planor::anim::Request { id, effect, origin });
                             }
                             let focused = (self.strips[&k].active() == Some(id)
                                 && k.1 == self.active)
@@ -6309,6 +6348,7 @@ pub fn run() -> Result<()> {
         anim_user_motion: true,
         self_activated: None,
         holes_checked: Instant::now(),
+        anim_until: None,
         holes_stale: false,
         monitors_checked: Instant::now(),
         desktop_checked: Instant::now(),

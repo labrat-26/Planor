@@ -214,6 +214,120 @@ pub fn open_from(slot: Rect, monitor: Rect, entry: Entry) -> Rect {
     }
 }
 
+/// Which side of its neighbour an underneath sprite lives on (where it emerges on `Open` and tucks
+/// back from on `Close`). The renderer clips the sprite to this half-plane relative to the neighbour's
+/// live visual edge so it never pokes out the neighbour's far side or through gaps behind it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClipSide {
+    /// Visible only to the right of the anchor's right edge (`x >= anchor.x + anchor.w`).
+    RightOf,
+    /// Visible only to the left of the anchor's left edge (`x <= anchor.x`).
+    LeftOf,
+    /// Visible only below the anchor's bottom edge (`y >= anchor.y + anchor.h`).
+    Below,
+    /// Visible only above the anchor's top edge (`y <= anchor.y`).
+    Above,
+}
+
+/// Anchoring for an `Open`/`Close` sprite that slides out from / back underneath a neighbouring tile
+/// (non-empty monitor).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Underneath {
+    /// Window id of the neighbour tile this sprite slides from underneath / back under.
+    pub anchor: isize,
+    /// Fallback rectangle of the anchor if its live visual rect is unavailable in a frame.
+    pub anchor_rect: Rect,
+    /// Which side of the anchor the sprite is visible on.
+    pub clip: ClipSide,
+}
+
+/// Where `window` sits when tucked just behind `neighbour` along the strip axis at full size,
+/// together with the side of `neighbour` on which `window` is visible.
+/// When both share the same strip-axis span/centre (e.g. grouped siblings in a single column),
+/// falls back to the cross axis so the slide still tucks behind the sibling cleanly.
+pub fn tuck_behind(window: Rect, neighbour: Rect, horizontal: bool) -> (Rect, ClipSide) {
+    let same_h =
+        (window.x + window.w / 2) == (neighbour.x + neighbour.w / 2) && window.w == neighbour.w;
+    let same_v =
+        (window.y + window.h / 2) == (neighbour.y + neighbour.h / 2) && window.h == neighbour.h;
+    let use_horizontal = if horizontal {
+        !same_h || same_v
+    } else {
+        same_v && !same_h
+    };
+    if use_horizontal {
+        if window.x + window.w / 2 >= neighbour.x + neighbour.w / 2 {
+            (
+                Rect {
+                    x: neighbour.x + neighbour.w - window.w,
+                    ..window
+                },
+                ClipSide::RightOf,
+            )
+        } else {
+            (
+                Rect {
+                    x: neighbour.x,
+                    ..window
+                },
+                ClipSide::LeftOf,
+            )
+        }
+    } else if window.y + window.h / 2 >= neighbour.y + neighbour.h / 2 {
+        (
+            Rect {
+                y: neighbour.y + neighbour.h - window.h,
+                ..window
+            },
+            ClipSide::Below,
+        )
+    } else {
+        (
+            Rect {
+                y: neighbour.y,
+                ..window
+            },
+            ClipSide::Above,
+        )
+    }
+}
+
+/// Clip `bound` (monitor work area) to the half-plane on `side` of `anchor`, returning `None` when
+/// the sprite is completely hidden behind `anchor` within `bound`.
+pub fn clip_rect_for_underneath(bound: Rect, anchor: Rect, side: ClipSide) -> Option<Rect> {
+    let (x0, y0, x1, y1) = match side {
+        ClipSide::RightOf => (
+            (anchor.x + anchor.w).max(bound.x),
+            bound.y,
+            bound.x + bound.w,
+            bound.y + bound.h,
+        ),
+        ClipSide::LeftOf => (
+            bound.x,
+            bound.y,
+            anchor.x.min(bound.x + bound.w),
+            bound.y + bound.h,
+        ),
+        ClipSide::Below => (
+            bound.x,
+            (anchor.y + anchor.h).max(bound.y),
+            bound.x + bound.w,
+            bound.y + bound.h,
+        ),
+        ClipSide::Above => (
+            bound.x,
+            bound.y,
+            bound.x + bound.w,
+            anchor.y.min(bound.y + bound.h),
+        ),
+    };
+    (x1 > x0 && y1 > y0).then_some(Rect {
+        x: x0,
+        y: y0,
+        w: x1 - x0,
+        h: y1 - y0,
+    })
+}
 /// Where a minimizing window ends (and an unminimizing one starts): straight below the monitor, same size and same
 /// column, so it slides down towards and past the taskbar without being resized. Landscape and portrait alike.
 pub fn minimize_target(window: Rect, monitor: Rect) -> Rect {
@@ -369,7 +483,7 @@ pub struct Planner {
 pub struct Request {
     pub id: isize,
     pub effect: Effect,
-    /// The tile it grows out of (`Open`/`Restore`).
+    /// Neighbour tile it slides out from (`Open`) or back underneath (`Close`); `None` when the monitor is empty.
     pub origin: Option<isize>,
 }
 
@@ -439,11 +553,15 @@ pub struct Sprite {
     pub effect: Effect,
     pub from: Rect,
     pub to: Rect,
+    /// `Some` when this `Open`/`Close` slides from underneath a neighbouring tile (non-empty monitor);
+    /// `None` for empty-monitor edge slides, minimize/restore, and fullscreen transitions.
+    pub underneath: Option<Underneath>,
 }
 
-/// Resolve queued requests into sprites. `slot_of` gives a window's final rectangle (Open, Restore, Fullscreen);
-/// `origin_rect` the rectangle of an origin tile; `monitor_of` the monitor a rectangle is on; `horizontal` the
-/// strip axis of that monitor. Requests without usable geometry are dropped (the window just snaps).
+/// Resolve queued requests into sprites. `slot_of` gives a window's final rectangle (Open, Restore, Fullscreen,
+/// and Open's origin neighbour); `last_rect` gives a window's pre-scene rectangle (Close, Minimize, Fullscreen,
+/// and Close's neighbour); `monitor_of` gives the monitor and empty-screen entry side for a rectangle.
+/// Requests without usable geometry are dropped (the window just snaps).
 pub fn resolve(
     requests: &[Request],
     last_rect: impl Fn(isize) -> Option<Rect>,
@@ -454,41 +572,99 @@ pub fn resolve(
     let mut out = Vec::new();
     for r in requests {
         let sprite = match r.effect {
-            Effect::Open | Effect::Restore => {
+            Effect::Open => {
                 let Some(slot) = slot_of(r.id) else { continue };
                 let Some((mon, entry)) = monitor_of(slot) else {
                     continue;
                 };
-                let from = if r.effect == Effect::Restore {
-                    minimize_target(slot, mon)
+                let (from, underneath) = if let Some(anchor) = r.origin.filter(|&a| a != r.id)
+                    && let Some(anchor_rect) = slot_of(anchor)
+                {
+                    let (tucked, clip) = tuck_behind(slot, anchor_rect, mon.horizontal());
+                    if tucked != slot {
+                        (
+                            tucked,
+                            Some(Underneath {
+                                anchor,
+                                anchor_rect,
+                                clip,
+                            }),
+                        )
+                    } else {
+                        (open_from(slot, mon, entry), None)
+                    }
                 } else {
-                    open_from(slot, mon, entry)
+                    (open_from(slot, mon, entry), None)
                 };
                 Sprite {
                     id: r.id,
-                    effect: r.effect,
+                    effect: Effect::Open,
                     from,
                     to: slot,
+                    underneath,
                 }
             }
-            Effect::Close | Effect::Minimize => {
+            Effect::Restore => {
+                let Some(slot) = slot_of(r.id) else { continue };
+                let Some((mon, _)) = monitor_of(slot) else {
+                    continue;
+                };
+                Sprite {
+                    id: r.id,
+                    effect: Effect::Restore,
+                    from: minimize_target(slot, mon),
+                    to: slot,
+                    underneath: None,
+                }
+            }
+            Effect::Close => {
                 let Some(from) = last_rect(r.id) else {
                     continue;
                 };
                 let Some((mon, entry)) = monitor_of(from) else {
                     continue;
                 };
-                let to = if r.effect == Effect::Minimize {
-                    minimize_target(from, mon)
+                let (to, underneath) = if let Some(anchor) = r.origin.filter(|&a| a != r.id)
+                    && let Some(anchor_rect) = last_rect(anchor).or_else(|| slot_of(anchor))
+                {
+                    let (tucked, clip) = tuck_behind(from, anchor_rect, mon.horizontal());
+                    if tucked != from {
+                        (
+                            tucked,
+                            Some(Underneath {
+                                anchor,
+                                anchor_rect,
+                                clip,
+                            }),
+                        )
+                    } else {
+                        (open_from(from, mon, entry), None)
+                    }
                 } else {
-                    // Close mirrors Open: the window leaves the way it would have come in.
-                    open_from(from, mon, entry)
+                    // Closing the last window on the monitor mirrors empty-monitor Open.
+                    (open_from(from, mon, entry), None)
                 };
                 Sprite {
                     id: r.id,
-                    effect: r.effect,
+                    effect: Effect::Close,
                     from,
                     to,
+                    underneath,
+                }
+            }
+            Effect::Minimize => {
+                let Some(from) = last_rect(r.id) else {
+                    continue;
+                };
+                let Some((mon, _)) = monitor_of(from) else {
+                    continue;
+                };
+                Sprite {
+                    id: r.id,
+                    effect: Effect::Minimize,
+                    from,
+                    to: minimize_target(from, mon),
+                    underneath: None,
                 }
             }
             Effect::FullscreenEnter | Effect::FullscreenExit => {
@@ -503,6 +679,7 @@ pub fn resolve(
                     effect: r.effect,
                     from,
                     to,
+                    underneath: None,
                 }
             }
         };

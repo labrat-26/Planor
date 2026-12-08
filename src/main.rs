@@ -364,6 +364,10 @@ enum DbAction {
     },
     /// Prune expired unpinned rolling rows and run incremental vacuum.
     Prune,
+    /// Delete a saved Win+W note (and unpin its linked note incident evidence).
+    DeleteNote { id: i64 },
+    /// Delete all saved Win+W notes (and unpin their linked note incident evidence).
+    ClearNotes,
     /// Set a [diagnostics] setting in planor.db and reload the running daemon.
     SetDiag { key: String, value: String },
     /// Run a premade agent diagnostic query preset (`list`, `health`, `screens`, `apps`, `elevated`, `crashes`, `stalls`, `spans`, `counters`, `notes`, `incident`, `latency`, `settings`, `timeline`, `sessions`).
@@ -634,6 +638,36 @@ impl PipeServer {
                                     });
                                     let _ = tx.send(res);
                                 });
+                        self.pending = Some((rx, false));
+                        return Ok(false);
+                    }
+                    Ok(Command::Db {
+                        action: DbAction::DeleteNote { id },
+                    }) => {
+                        let (tx, rx) = crossbeam_channel::bounded(1);
+                        let _ = std::thread::Builder::new()
+                            .name("db-delete-note".into())
+                            .spawn(move || {
+                                let res = crate::db::delete_note_live(id).and_then(|stats| {
+                                    serde_json::to_string_pretty(&stats).map_err(|e| e.to_string())
+                                });
+                                let _ = tx.send(res);
+                            });
+                        self.pending = Some((rx, false));
+                        return Ok(false);
+                    }
+                    Ok(Command::Db {
+                        action: DbAction::ClearNotes,
+                    }) => {
+                        let (tx, rx) = crossbeam_channel::bounded(1);
+                        let _ = std::thread::Builder::new()
+                            .name("db-clear-notes".into())
+                            .spawn(move || {
+                                let res = crate::db::delete_all_notes_live().and_then(|stats| {
+                                    serde_json::to_string_pretty(&stats).map_err(|e| e.to_string())
+                                });
+                                let _ = tx.send(res);
+                            });
                         self.pending = Some((rx, false));
                         return Ok(false);
                     }
@@ -1104,6 +1138,34 @@ fn handle_db_cli(action: DbAction) -> Result<()> {
                 Ok(msg) => println!("{msg}"),
                 Err(_) => {
                     let stats = db::prune_live().map_err(io::Error::other)?;
+                    println!("{}", serde_json::to_string_pretty(&stats)?);
+                }
+            }
+            Ok(())
+        }
+        DbAction::DeleteNote { id } => {
+            let cmd = Command::Db {
+                action: DbAction::DeleteNote { id },
+            };
+            match client(&pipe_name(), &cmd) {
+                Ok(msg) => println!("{msg}"),
+                Err(_) => {
+                    let path = db::resolve_db_path()?;
+                    let stats = db::delete_note_offline(&path, id).map_err(io::Error::other)?;
+                    println!("{}", serde_json::to_string_pretty(&stats)?);
+                }
+            }
+            Ok(())
+        }
+        DbAction::ClearNotes => {
+            let cmd = Command::Db {
+                action: DbAction::ClearNotes,
+            };
+            match client(&pipe_name(), &cmd) {
+                Ok(msg) => println!("{msg}"),
+                Err(_) => {
+                    let path = db::resolve_db_path()?;
+                    let stats = db::delete_all_notes_offline(&path).map_err(io::Error::other)?;
                     println!("{}", serde_json::to_string_pretty(&stats)?);
                 }
             }

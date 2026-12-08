@@ -229,6 +229,10 @@ const ADD_BASE: usize = 6000;
 const ADD_ERR: usize = 100_000;
 const INSTALL_BASE: usize = 7000;
 const DB_BASE: usize = 8000;
+const NOTES_PAGE: &str = "Notes";
+const NOTE_CLEAR_ID: usize = 9000;
+const NOTE_BASE: usize = 9001;
+const NOTES_PAGE_LIMIT: usize = 200;
 const WM_INSTALL_DONE: u32 = WM_APP + 2;
 const WM_UNINSTALL_DONE: u32 = WM_APP + 3;
 
@@ -286,6 +290,9 @@ struct State {
     install: InstallView,
     install_note: String,
     db_note: String,
+    notes: Vec<crate::db::NoteRow>,
+    notes_total: usize,
+    notes_note: String,
     install_busy: bool,
     delete_config: bool,
     save_error: bool,
@@ -343,6 +350,7 @@ fn icon_for(page: &str) -> &'static str {
         "mouse" => "\u{E962}",
         "diagnostics" => "\u{E9D9}",
         "hotkeys" => "\u{E765}",
+        NOTES_PAGE => "\u{E70B}",
         INSTALL_PAGE => "\u{E896}",
         _ => "\u{E713}",
     }
@@ -672,6 +680,8 @@ fn build_page(st: &mut State) {
         y = build_install(st, y);
     } else if page == RULES_PAGE {
         y = build_rules(st, y);
+    } else if page == NOTES_PAGE {
+        y = build_notes(st, y);
     } else {
         for i in st.model.in_section(&page) {
             let entry = st.model.entries[i].clone();
@@ -1699,8 +1709,257 @@ fn paint_db(st: &State, c: &Canvas, rc: RECT, id: usize, hot: bool) {
     }
 }
 
+/// Single-line title for a saved note card.
+pub fn format_note_title(text: &str) -> String {
+    let cleaned = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.is_empty() {
+        "(empty note)".into()
+    } else {
+        cleaned
+    }
+}
+
+/// Concise metadata line shown under a saved note's text.
+pub fn format_note_meta(n: &crate::db::NoteRow) -> String {
+    let mut parts = vec![format!("#{}", n.id)];
+    let ts = n.created_local.trim();
+    if !ts.is_empty() {
+        let short = ts.get(..16).unwrap_or(ts);
+        parts.push(short.to_string());
+    }
+    if n.has_screenshot {
+        parts.push("screenshot".into());
+    }
+    if n.trace_count > 0 {
+        parts.push(format!(
+            "{} {}",
+            n.trace_count,
+            if n.trace_count == 1 {
+                "trace"
+            } else {
+                "traces"
+            }
+        ));
+    }
+    if n.mark_count > 0 {
+        parts.push(format!(
+            "{} {}",
+            n.mark_count,
+            if n.mark_count == 1 { "mark" } else { "marks" }
+        ));
+    }
+    if n.video_frame_count > 0 {
+        parts.push(format!(
+            "{} {}",
+            n.video_frame_count,
+            if n.video_frame_count == 1 {
+                "video frame"
+            } else {
+                "video frames"
+            }
+        ));
+    }
+    parts.join(" \u{00B7} ")
+}
+
+/// Summary text for the Notes page header card.
+pub fn format_notes_summary(total: usize, shown: usize) -> String {
+    if total == 0 {
+        "No saved notes. Press Win+W while Planor is running to save a diagnostic note with a screenshot and trace window.".into()
+    } else if total > shown {
+        format!(
+            "Showing newest {shown} of {total} saved notes. Removing a note deletes it and unpins its linked diagnostic evidence."
+        )
+    } else {
+        format!(
+            "{total} saved {}. Removing a note deletes it and unpins its linked diagnostic evidence.",
+            if total == 1 { "note" } else { "notes" }
+        )
+    }
+}
+
+/// The Notes page: summary card with "Remove all" plus one card per saved Win+W note with "Remove".
+fn build_notes(st: &mut State, mut y: i32) -> i32 {
+    let dpi = st.dpi;
+    let s = |px: i32| mul(px, dpi);
+    let gap = s(6);
+    let body = st.fonts.body;
+    let hover_button = |h: HWND| unsafe { SetWindowSubclass(h, Some(hover_proc), 2, 0) };
+
+    let load_err = match crate::db::list_notes_page(&st.model.path, NOTES_PAGE_LIMIT) {
+        Ok(page) => {
+            st.notes_total = page.total;
+            st.notes = page.notes;
+            None
+        }
+        Err(e) => {
+            st.notes_total = 0;
+            st.notes.clear();
+            Some(e.to_string())
+        }
+    };
+
+    let header_title = if st.notes_total == 0 {
+        "Saved notes".to_string()
+    } else {
+        format!("Saved notes ({})", st.notes_total)
+    };
+    let mut header_desc = match load_err {
+        Some(e) => format!("Could not load notes from {}: {e}", st.model.path.display()),
+        None => format_notes_summary(st.notes_total, st.notes.len()),
+    };
+    if !st.notes_note.is_empty() {
+        header_desc.push('\n');
+        header_desc.push_str(&st.notes_note);
+    }
+
+    let clear_w = if st.notes_total > 0 { s(110) } else { 0 };
+    let gh = geo(st, y, &header_desc, clear_w, 0);
+    let clear_btn = if st.notes_total > 0 {
+        let b = child(
+            st,
+            "BUTTON",
+            "Remove all",
+            BS_OWNERDRAW as u32 | WS_TABSTOP,
+            0,
+            gh.ctl,
+            NOTE_CLEAR_ID,
+            body,
+        );
+        hover_button(b);
+        b
+    } else {
+        std::ptr::null_mut()
+    };
+    st.rows.push(Row {
+        entry: None,
+        err_key: None,
+        card: gh.card,
+        title: header_title,
+        title_rc: gh.title_rc,
+        desc: header_desc,
+        desc_rc: gh.desc_rc,
+        field: None,
+        swatch: false,
+        ctl: clear_btn,
+        reset: std::ptr::null_mut(),
+    });
+    y += gh.h + gap;
+
+    let notes = st.notes.clone();
+    for (idx, note) in notes.iter().enumerate() {
+        let title = format_note_title(&note.text);
+        let desc = format_note_meta(note);
+        let g = geo(st, y, &desc, s(84), 0);
+        let remove = child(
+            st,
+            "BUTTON",
+            "Remove",
+            BS_OWNERDRAW as u32 | WS_TABSTOP,
+            0,
+            g.ctl,
+            NOTE_BASE + idx,
+            body,
+        );
+        hover_button(remove);
+        st.rows.push(Row {
+            entry: None,
+            err_key: None,
+            card: g.card,
+            title,
+            title_rc: g.title_rc,
+            desc,
+            desc_rc: g.desc_rc,
+            field: None,
+            swatch: false,
+            ctl: remove,
+            reset: std::ptr::null_mut(),
+        });
+        y += g.h + gap;
+    }
+    y
+}
+
+fn notes_command(st: &mut State, id: usize, code: u32) {
+    if code != BN_CLICKED {
+        return;
+    }
+    if id == NOTE_CLEAR_ID {
+        let total = st.notes_total;
+        if total == 0 {
+            return;
+        }
+        let owner = st.hwnd;
+        let prompt = format!(
+            "Remove all {total} saved {} and their linked diagnostic snapshots? This cannot be undone.",
+            if total == 1 { "note" } else { "notes" }
+        );
+        let asked = unsafe {
+            MessageBoxW(
+                owner,
+                wide(&prompt).as_ptr(),
+                wide("Remove All Notes").as_ptr(),
+                MB_OKCANCEL | MB_ICONWARNING,
+            )
+        };
+        let st = state();
+        if asked != IDOK {
+            return;
+        }
+        let cmd = crate::Command::Db {
+            action: crate::DbAction::ClearNotes,
+        };
+        let res: std::result::Result<String, String> = crate::client(&crate::pipe_name(), &cmd)
+            .map_err(|e| e.to_string())
+            .or_else(|_| {
+                crate::db::delete_all_notes_offline(&st.model.path)
+                    .map(|stats| format!("removed {}", stats.notes_deleted))
+            });
+        st.notes_note = match res {
+            Ok(_) => format!(
+                "Removed all {total} saved {}.",
+                if total == 1 { "note" } else { "notes" }
+            ),
+            Err(e) => format!("Remove failed: {e}"),
+        };
+        build_page(st);
+        return;
+    }
+
+    let idx = id - NOTE_BASE;
+    let Some(note) = st.notes.get(idx).cloned() else {
+        return;
+    };
+    let cmd = crate::Command::Db {
+        action: crate::DbAction::DeleteNote { id: note.id },
+    };
+    let res: std::result::Result<String, String> = crate::client(&crate::pipe_name(), &cmd)
+        .map_err(|e| e.to_string())
+        .or_else(|_| {
+            crate::db::delete_note_offline(&st.model.path, note.id)
+                .map(|stats| format!("removed {}", stats.notes_deleted))
+        });
+    st.notes_note = match res {
+        Ok(_) => format!("Removed note #{}.", note.id),
+        Err(e) => format!("Remove failed: {e}"),
+    };
+    build_page(st);
+}
+
+fn paint_notes(st: &State, c: &Canvas, rc: RECT, id: usize, hot: bool) {
+    if id == NOTE_CLEAR_ID {
+        paint_text_button(st, c, rc, "Remove all", hot, false);
+    } else {
+        paint_text_button(st, c, rc, "Remove", hot, false);
+    }
+}
+
 fn row_command(st: &mut State, id: usize, code: u32) {
     if st.quiet || id < ROW_BASE {
+        return;
+    }
+    if id >= NOTE_CLEAR_ID {
+        notes_command(st, id, code);
         return;
     }
     if id >= DB_BASE {
@@ -2061,7 +2320,9 @@ fn draw_item(st: &State, d: &DRAWITEMSTRUCT) {
     let focus = d.itemState & ODS_FOCUS != 0 && d.itemState & ODS_NOFOCUSRECT == 0;
     buffered(d.hDC, rc, |c| {
         c.fill(rc, pal.card);
-        if id >= DB_BASE {
+        if id >= NOTE_CLEAR_ID {
+            paint_notes(st, c, rc, id, hot);
+        } else if id >= DB_BASE {
             paint_db(st, c, rc, id, hot);
         } else if id >= INSTALL_BASE {
             paint_install(st, c, rc, id, hot, hover, d.itemState & ODS_DISABLED != 0);
@@ -2552,8 +2813,12 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 0
             }
             WM_ACTIVATE => {
-                if lo(wp) != 0 && !s.scheduler.pending() && stamp_of(&s.model.path) != s.stamp {
-                    refresh_from_disk(s);
+                if lo(wp) != 0 && !s.scheduler.pending() {
+                    if stamp_of(&s.model.path) != s.stamp {
+                        refresh_from_disk(s);
+                    } else if s.pages.get(s.selected).map(|p| p.as_str()) == Some(NOTES_PAGE) {
+                        build_page(s);
+                    }
                 }
                 0
             }
@@ -2615,6 +2880,7 @@ pub fn run(path: &Path) -> Result<()> {
     let pal = theme::palette(dark);
     let mut pages: Vec<String> = model.sections.clone();
     pages.push(RULES_PAGE.into());
+    pages.push(NOTES_PAGE.into());
     pages.push(INSTALL_PAGE.into());
     register("PlanorSettings", Some(main_proc), CS_HREDRAW | CS_VREDRAW);
     register("PlanorViewport", Some(viewport_proc), 0);
@@ -2709,6 +2975,9 @@ pub fn run(path: &Path) -> Result<()> {
             install: install_view(),
             install_note: String::new(),
             db_note: String::new(),
+            notes: vec![],
+            notes_total: 0,
+            notes_note: String::new(),
             install_busy: false,
             delete_config: false,
             save_error: false,
@@ -3067,5 +3336,38 @@ mod tests {
         let gap = idx(&m, "layout", "gap_px");
         assert!(apply_change(&mut m, gap, toml::Value::Integer(-1)).is_err());
         assert!(!m.dirty);
+    }
+
+    #[test]
+    fn note_formatting_helpers_handle_whitespace_empty_and_counts() {
+        assert_eq!(
+            format_note_title("  line one\n\tline two  "),
+            "line one line two"
+        );
+        assert_eq!(format_note_title("   \n  "), "(empty note)");
+
+        let row = crate::db::NoteRow {
+            id: 42,
+            session_id: 1,
+            incident_id: Some(7),
+            created_at_ms: 0,
+            created_local: "2026-12-08 13:04:55".into(),
+            slug: "glitch".into(),
+            text: "glitch".into(),
+            status: "open".into(),
+            has_screenshot: true,
+            trace_count: 1,
+            mark_count: 3,
+            video_frame_count: 12,
+        };
+        assert_eq!(
+            format_note_meta(&row),
+            "#42 \u{00B7} 2026-12-08 13:04 \u{00B7} screenshot \u{00B7} 1 trace \u{00B7} 3 marks \u{00B7} 12 video frames"
+        );
+
+        assert!(format_notes_summary(0, 0).contains("No saved notes"));
+        assert!(format_notes_summary(1, 1).starts_with("1 saved note."));
+        assert!(format_notes_summary(5, 5).starts_with("5 saved notes."));
+        assert!(format_notes_summary(250, 200).contains("Showing newest 200 of 250"));
     }
 }
