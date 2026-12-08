@@ -14329,3 +14329,52 @@ fn anim_the_mouse_rule_only_applies_while_the_replacement_is_on() {
         "today's behaviour is untouched when it is off"
     );
 }
+
+#[test]
+fn anim_maximize_after_close_and_reopen_expands_on_first_click() {
+    let mut h = anim_rig(anim_cfg());
+    open_window(&mut h, 102);
+    // Maximize 101 to full width.
+    h.desktop
+        .0
+        .lock()
+        .unwrap()
+        .windows
+        .get_mut(&101)
+        .unwrap()
+        .zoomed = true;
+    h.engine
+        .event(Event::Window(EVENT_OBJECT_LOCATIONCHANGE, 101));
+    h.settle();
+    assert_eq!(last_tile_rect(&h, 101).w, 1920);
+
+    // Close 102, then open 103 (splits 101 back down to half width).
+    h.desktop.0.lock().unwrap().windows.remove(&102);
+    h.engine.event(Event::Window(EVENT_OBJECT_DESTROY, 102));
+    h.settle();
+    open_window(&mut h, 103);
+    let half_w = last_tile_rect(&h, 101).w;
+    assert!(half_w < 1920, "101 should be split to half width: {half_w}");
+
+    // First maximize click on 101 must immediately expand to 1920 with a FullscreenEnter sprite.
+    let before = scene_count(&h);
+    h.desktop
+        .0
+        .lock()
+        .unwrap()
+        .windows
+        .get_mut(&101)
+        .unwrap()
+        .zoomed = true;
+    h.engine
+        .event(Event::Window(EVENT_OBJECT_LOCATIONCHANGE, 101));
+    h.settle();
+    assert_eq!(
+        last_tile_rect(&h, 101).w,
+        1920,
+        "first maximize click must expand 101 to full width"
+    );
+    let sprites = sprites_since(&h, before);
+    assert_eq!(sprites.len(), 1, "one maximize sprite: {sprites:?}");
+    assert_eq!(sprites[0].effect, planor::anim::Effect::FullscreenEnter);
+}

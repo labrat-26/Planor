@@ -156,6 +156,7 @@ impl Strip {
             [] => span,
             [c] if self.split && c.length == span => {
                 c.length = (usable / 2).min(usable - minimum).max(c.minimum);
+                c.prior = None;
                 usable - c.length
             }
             _ => (usable as f64 * self.share).round() as i32,
@@ -211,7 +212,8 @@ impl Strip {
     pub fn fill(&mut self) {
         let span = self.area.length();
         if let [c] = self.columns.as_mut_slice() {
-            c.length = span.max(c.minimum)
+            c.length = span.max(c.minimum);
+            c.prior = None;
         }
     }
     /// The work area changed (a taskbar appeared or went, a display came back). The columns keep their
@@ -415,7 +417,7 @@ impl Strip {
     pub fn maximize(&mut self) {
         let full = self.area.length();
         if let Some(c) = self.columns.get_mut(self.focus) {
-            c.length = match c.prior.take() {
+            c.length = match c.prior.take().filter(|&p| p != c.length) {
                 Some(p) => p,
                 None => {
                     let was = c.length;

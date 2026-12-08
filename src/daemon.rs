@@ -5584,15 +5584,20 @@ impl<B: WindowBackend> Engine<B> {
         if self.backend.is_zoomed(id) {
             self.backend.restore_window(id);
             s.select(id);
+            let len_before = s.locate(id).map(|(c, _)| s.columns[c].length).unwrap_or(0);
             let offset_before = s.offset;
             s.maximize();
-            let entering = !self.zoomed.remove(&id);
+            let len_after = s.locate(id).map(|(c, _)| s.columns[c].length).unwrap_or(0);
+            let entering = len_after > len_before;
             if entering {
                 self.zoomed.insert(id);
                 self.zoom_offset.insert(id, offset_before);
-            } else if let Some(o) = self.zoom_offset.remove(&id) {
-                s.offset = o;
-                s.scroll(0);
+            } else {
+                self.zoomed.remove(&id);
+                if let Some(o) = self.zoom_offset.remove(&id) {
+                    s.offset = o;
+                    s.scroll(0);
+                }
             }
             // The title-bar button resizes the window until the strip is filled (and back): animate the column
             // growing, with the neighbours pushed off the edges, instead of snapping.

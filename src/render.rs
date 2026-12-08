@@ -2357,6 +2357,66 @@ pub(crate) fn parked_motion_rect(origin: Rect, effective: Rect, t: f64, fullscre
         effective
     }
 }
+/// Compute GPU-scaled `(src, dst)` for a resizing tile's frozen pre-resize bitmap drawn at its
+/// interpolated desktop rectangle `r`, clipped to `clip` (inside the monitor work area).
+/// Keeps resizing tiles moving continuously from `origin` to `final_rect` in lockstep with
+/// opening/closing sprites instead of jumping at `t = 1.`.
+pub(crate) fn resizing_blit_rects(
+    r: Rect,
+    clip: Rect,
+    src_full: Rect,
+    host_origin: (i32, i32),
+) -> Option<(Rect, Rect)> {
+    if r.w <= 0 || r.h <= 0 || clip.w <= 0 || clip.h <= 0 || src_full.w <= 0 || src_full.h <= 0 {
+        return None;
+    }
+    let dst = Rect {
+        x: clip.x - host_origin.0,
+        y: clip.y - host_origin.1,
+        w: clip.w,
+        h: clip.h,
+    };
+    if clip == r {
+        return Some((src_full, dst));
+    }
+    let sx0 = src_full.x + ((clip.x - r.x) as i64 * src_full.w as i64 / r.w as i64) as i32;
+    let sy0 = src_full.y + ((clip.y - r.y) as i64 * src_full.h as i64 / r.h as i64) as i32;
+    let sx1 = src_full.x + ((clip.x + clip.w - r.x) as i64 * src_full.w as i64 / r.w as i64) as i32;
+    let sy1 = src_full.y + ((clip.y + clip.h - r.y) as i64 * src_full.h as i64 / r.h as i64) as i32;
+    let x0 = sx0.clamp(src_full.x, src_full.x + src_full.w - 1);
+    let y0 = sy0.clamp(src_full.y, src_full.y + src_full.h - 1);
+    let x1 = sx1.clamp(x0 + 1, src_full.x + src_full.w);
+    let y1 = sy1.clamp(y0 + 1, src_full.y + src_full.h);
+    Some((
+        Rect {
+            x: x0,
+            y: y0,
+            w: x1 - x0,
+            h: y1 - y0,
+        },
+        dst,
+    ))
+}
+
+/// True when a shrinking tile's real OS window can be resized directly at `final_rect` on-screen
+/// behind its own opaque frozen overlay bitmap while the animation plays:
+/// `final_rect ⊆ origin` guarantees `interpolate(origin, final_rect, t)` covers `final_rect`
+/// for every `t ∈ [0, 1]`, so the app reflows unthrottled in parallel with the 180 ms slide and is
+/// already ready at `t = 1.` (no post-animation secondary resize).
+pub(crate) fn can_preresize_on_screen(
+    origin: Rect,
+    final_rect: Rect,
+    bound: Rect,
+    has_frozen_bitmap: bool,
+    holes_overlap: bool,
+) -> bool {
+    has_frozen_bitmap
+        && !holes_overlap
+        && origin != final_rect
+        && (origin.w != final_rect.w || origin.h != final_rect.h)
+        && intersect(final_rect, bound) == Some(final_rect)
+        && intersect(final_rect, origin) == Some(final_rect)
+}
 /// True if a delayed post-settle verify check should report a real minimum-size constraint via
 /// `Event::Rejected`: requires matching scene epoch, a responsive (non-hung) window, a size larger
 /// than requested, a stable size across consecutive verify checks, AND confirmation against the
@@ -2590,6 +2650,8 @@ struct FrameScratch {
         Option<(Rect, u32)>,
     )>,
     keep: HashSet<isize>,
+    /// Resizing tiles moved directly to `final_rect` behind their frozen overlay bitmap during `t < 1.`.
+    async_pre_resize: HashSet<isize>,
     host_hits: Vec<(Rect, isize)>,
     cue: Option<CueDraw>,
     mine: Vec<Rect>,
@@ -3481,6 +3543,7 @@ impl RenderState {
             scratch.settled_tiles.clear();
             scratch.hits.clear();
             scratch.next.clear();
+            scratch.async_pre_resize.clear();
             let mut any_cover_active = false;
             let mut invalidated_device_gen: Option<u64> = None;
             let all_monitors: Vec<Rect> = self.hosts.values().map(|h| h.b).collect();
@@ -3863,22 +3926,29 @@ impl RenderState {
                                     | OpenStage::Capturing { rect, .. },
                                 ) => rect,
                                 _ => {
-                                    let wait_rect = if matches!(
-                                        sp.effect,
-                                        planor::anim::Effect::FullscreenEnter
-                                            | planor::anim::Effect::FullscreenExit
-                                    ) {
-                                        sp.from
-                                    } else {
+                                    let holes_overlap = scratch
+                                        .mine
+                                        .iter()
+                                        .any(|&h| intersect(tile.rect, h).is_some());
+                                    if matches!(sp.effect, planor::anim::Effect::FullscreenExit)
+                                        && can_preresize_on_screen(
+                                            sp.from,
+                                            tile.rect,
+                                            bound,
+                                            draw.is_some(),
+                                            holes_overlap,
+                                        )
+                                    {
                                         tile.rect
-                                    };
-                                    parked_target_rect_for_monitor(
-                                        park,
-                                        wait_rect,
-                                        host.b,
-                                        bound,
-                                        &all_monitors,
-                                    )
+                                    } else {
+                                        parked_target_rect_for_monitor(
+                                            park,
+                                            tile.rect,
+                                            host.b,
+                                            bound,
+                                            &all_monitors,
+                                        )
+                                    }
                                 }
                             };
                             let f = planor::anim::snap(
@@ -3959,12 +4029,89 @@ impl RenderState {
                         tile.preview,
                         tile.hidden,
                     );
+                    let resizing_motion = !s.live
+                        && !tile.pinned
+                        && !tile.hidden
+                        && !tile.fullscreen
+                        && (moving || open_handoff)
+                        && (o.w != tile.rect.w || o.h != tile.rect.h)
+                        && o.w > 0
+                        && o.h > 0;
                     let shrunk_clip =
                         monitor_has_underneath && (o.w > tile.rect.w || o.h > tile.rect.h);
                     let clip = clip.and_then(|c| {
                         shrink_clip_for_underneath(c, o, r, tile.rect, monitor_has_underneath)
                     });
-                    if let Some(c) = clip {
+                    let mut drew_resizing_backing = false;
+                    if resizing_motion
+                        && let Some(r_clip) = intersect(r, bound)
+                        && let (Some(source), Some(surface)) = (
+                            host.pictures.get_mut(&(tile.id, tile.cookie)),
+                            host.surface.as_ref(),
+                        )
+                    {
+                        // Grab the pre-resize frame once on frame 0 if not yet warmed; freeze it
+                        // for the rest of the transition so background reflow never blanks or
+                        // collapses the continuously scaling stand-in.
+                        if source.bitmap.is_none()
+                            && self.frame_of_scene == 0
+                            && let Err(e) = source.update(surface, 0)
+                        {
+                            if is_device_lost_hr(e.code().0)
+                                || surface.gpu.GetDeviceRemovedReason().is_err()
+                            {
+                                source_device_lost = Some(surface.device_gen);
+                            } else {
+                                eprintln!("source frame: {e}");
+                            }
+                        }
+                        if source_device_lost.is_none()
+                            && let Some(bitmap) = &source.bitmap
+                        {
+                            let px = bitmap.GetPixelSize();
+                            let src_size = (px.width as i32, px.height as i32);
+                            let insets = if src_size.0 > o.w + 2 || src_size.1 > o.h + 2 {
+                                win32::insets(tile.id).unwrap_or((0, 0))
+                            } else {
+                                (0, 0)
+                            };
+                            let src_full = Rect {
+                                x: insets.0,
+                                y: insets.1,
+                                w: (src_size.0 - 2 * insets.0).max(1),
+                                h: (src_size.1 - insets.1).max(1),
+                            };
+                            if let Some((src_r, dst_r)) =
+                                resizing_blit_rects(r, r_clip, src_full, (host.b.x, host.b.y))
+                            {
+                                let drawn = if crate::fault::is(crate::fault::Fault::ProxyOffset) {
+                                    Rect {
+                                        x: dst_r.x + 3,
+                                        ..dst_r
+                                    }
+                                } else {
+                                    dst_r
+                                };
+                                scratch.backing.push((drawn, src_r, bitmap.clone()));
+                                if crate::obs::frames_active() {
+                                    let d = Rect {
+                                        x: dst_r.x + host.b.x,
+                                        y: dst_r.y + host.b.y,
+                                        ..dst_r
+                                    };
+                                    scratch.proxies.push((tile.id, d, src_r, 1));
+                                }
+                                host.hide_thumbnail(tile.id);
+                                scratch.keep.insert(tile.id);
+                                if let Some(color) = tile.color {
+                                    scratch.lines.push(border_line(r, color, bound, host.b));
+                                }
+                                scratch.tile_visual_rects.insert(tile.id, r_clip);
+                                drew_resizing_backing = true;
+                            }
+                        }
+                    }
+                    if !drew_resizing_backing && let Some(c) = clip {
                         // In motion the captured picture normally replaces the thumbnail, so position it hidden
                         // and show it only if no picture is drawn, after the region holes are applied (#110).
                         let defer_show = defer_thumbnail_show(moving, live_proxy, open_handoff);
@@ -4126,15 +4273,39 @@ impl RenderState {
                     }
                     let effective_rect =
                         fullscreen_preserved_rect(tile.rect, tile.os_frame, tile.fullscreen);
+                    let holes_overlap = scratch
+                        .mine
+                        .iter()
+                        .any(|&h| intersect(effective_rect, h).is_some());
                     let target = if park_window {
-                        let park_rect = parked_motion_rect(o, effective_rect, t, tile.fullscreen);
-                        parked_target_rect_for_monitor(
-                            park,
-                            park_rect,
-                            host.b,
-                            bound,
-                            &all_monitors,
-                        )
+                        if t < 1.
+                            && can_preresize_on_screen(
+                                o,
+                                effective_rect,
+                                bound,
+                                drew_resizing_backing,
+                                holes_overlap,
+                            )
+                        {
+                            scratch.async_pre_resize.insert(tile.id);
+                            effective_rect
+                        } else {
+                            // When a frozen resizing bitmap owns the visual, pre-resize the parked
+                            // window to `effective_rect` in parallel so it is ready at `t = 1.`;
+                            // otherwise keep `origin` size so the DWM thumbnail does not collapse.
+                            let park_rect = if drew_resizing_backing {
+                                effective_rect
+                            } else {
+                                parked_motion_rect(o, effective_rect, t, tile.fullscreen)
+                            };
+                            parked_target_rect_for_monitor(
+                                park,
+                                park_rect,
+                                host.b,
+                                bound,
+                                &all_monitors,
+                            )
+                        }
                     } else {
                         effective_rect
                     };
@@ -4630,11 +4801,13 @@ impl RenderState {
             );
             // An edge-parked opening sprite waits with `want.x != park` (top 1 px under the taskbar);
             // route it into `scratch.parking` so it moves asynchronously on frame 0 without blocking.
-            if t < 1. && !s.sprites.is_empty() {
+            if t < 1. && (!s.sprites.is_empty() || !scratch.async_pre_resize.is_empty()) {
                 let mut i = 0;
                 while i < scratch.landing.len() {
                     let id = scratch.landing[i].0;
-                    if s.sprites.iter().any(|sp| sp.id == id) {
+                    if s.sprites.iter().any(|sp| sp.id == id)
+                        || scratch.async_pre_resize.contains(&id)
+                    {
                         let item = scratch.landing.remove(i);
                         scratch.parking.push(item);
                     } else {
@@ -7951,10 +8124,86 @@ mod sprite_layer_and_staging_tests {
             h: 1140,
         };
         assert_eq!(parked_motion_rect(full, half, 0.0, false), full);
+
         assert_eq!(parked_motion_rect(full, half, 0.5, false), full);
         assert_eq!(parked_motion_rect(full, half, 1.0, false), half);
         assert_eq!(parked_motion_rect(half, full, 0.4, false), half);
         assert_eq!(parked_motion_rect(half, full, 1.0, false), full);
         assert_eq!(parked_motion_rect(half, full, 0.5, true), full);
+    }
+
+    #[test]
+    fn resizing_blit_rects_scales_unclipped_and_crops_clipped_proportionally() {
+        let src_full = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1140,
+        };
+        let r = Rect {
+            x: 0,
+            y: 0,
+            w: 1438,
+            h: 1140,
+        };
+        assert_eq!(
+            resizing_blit_rects(r, r, src_full, (0, 0)),
+            Some((src_full, r))
+        );
+
+        let shifted = Rect {
+            x: -500,
+            y: 0,
+            w: 1000,
+            h: 1000,
+        };
+        let clip = Rect {
+            x: 0,
+            y: 0,
+            w: 500,
+            h: 1000,
+        };
+        let (src, dst) = resizing_blit_rects(
+            shifted,
+            clip,
+            Rect {
+                x: 0,
+                y: 0,
+                w: 800,
+                h: 1000,
+            },
+            (0, 0),
+        )
+        .expect("clipped blit");
+        assert_eq!(dst, clip);
+        assert_eq!(
+            src,
+            Rect {
+                x: 400,
+                y: 0,
+                w: 400,
+                h: 1000
+            }
+        );
+    }
+
+    #[test]
+    fn can_preresize_on_screen_only_when_final_rect_stays_covered_by_origin() {
+        let bound = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1140,
+        };
+        let half = Rect {
+            x: 0,
+            y: 0,
+            w: 957,
+            h: 1140,
+        };
+        assert!(can_preresize_on_screen(bound, half, bound, true, false));
+        assert!(!can_preresize_on_screen(bound, half, bound, false, false));
+        assert!(!can_preresize_on_screen(bound, half, bound, true, true));
+        assert!(!can_preresize_on_screen(half, bound, bound, true, false));
     }
 }

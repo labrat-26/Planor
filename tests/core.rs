@@ -1658,6 +1658,36 @@ fn classifier_names_the_owners_guided_recording() {
 }
 
 #[test]
+fn maximize_works_on_first_click_after_close_and_reopen_split() {
+    let area = Rect {
+        x: 0,
+        y: 0,
+        w: 1920,
+        h: 1140,
+    };
+    let mut s = Strip::new(area);
+    s.insert(1, 100);
+    s.insert(2, 100);
+    s.select(1);
+    let half = s.columns[0].length;
+    // Maximize window 1 -> full width (prior = Some(half)).
+    s.maximize();
+    assert_eq!(s.columns[0].length, 1920);
+    // Window 2 closes -> window 1 is now the sole column (fill clears stale prior).
+    s.remove(2);
+    s.fill();
+    // Window 3 opens -> splits window 1 back to half width (must clear stale prior).
+    s.insert(3, 100);
+    s.select(1);
+    assert_eq!(s.columns[0].length, half);
+    // First maximize click on window 1 must immediately expand to 1920 (never a no-op requiring two clicks).
+    s.maximize();
+    assert_eq!(
+        s.columns[0].length, 1920,
+        "first maximize after split must expand immediately"
+    );
+}
+#[test]
 fn fingers_landing_one_by_one_still_make_a_four_finger_drag() {
     // Owner recording, gesture #107: finger counts 1,2,2,3,3,3,3,3,3 then 4 for the rest of a drag. The
     // brief three-finger start used to lock a scroll, so the window was never picked up.
