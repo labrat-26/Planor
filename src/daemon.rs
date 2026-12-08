@@ -1011,6 +1011,13 @@ impl<B: WindowBackend> Engine<B> {
     /// "new window struggling to keep the position"): put it back in its slot at once. Only for the first
     /// 2.5 s and at most 6 times, so an app that insists cannot start a tug of war.
     fn hold_newborn(&mut self, id: isize, r: Rect) {
+        if self.backend.is_iconic(id)
+            || !self.backend.is_visible(id)
+            || (r.x <= -30000 && r.y <= -30000)
+        {
+            self.born.remove(&id);
+            return;
+        }
         let Some((t, n)) = self.born.get_mut(&id) else {
             return;
         };
@@ -5888,6 +5895,7 @@ impl<B: WindowBackend> Engine<B> {
                         self.dirty = true;
                     }
                     self.covering.remove(&id);
+                    self.born.remove(&id);
                     if self.scroll_hold_fg == Some(id) {
                         self.scroll_hold_fg = None;
                     }

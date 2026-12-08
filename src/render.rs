@@ -1106,7 +1106,11 @@ impl Surface {
                             bottom: y + dst.h as f32,
                         }),
                         1.,
-                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                        if src.w == 1 || src.h == 1 {
+                            D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+                        } else {
+                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR
+                        },
                         Some(&D2D_RECT_F {
                             left: src.x as f32,
                             top: src.y as f32,
@@ -2184,7 +2188,31 @@ pub(crate) fn open_landing_items(
     Some(items)
 }
 
-/// Recompute 1:1 thumbnail `(src, dst)` when a parked window's DWM thumbnail source size changes
+/// True if a tile in `open_landing_items` still needs asynchronous landing handoff at `t >= 1.`.
+/// Tiles whose live OS frame already matches `want` (for example, a sprite landed synchronously
+/// at `t = 1.` or a shrinking tile that finished pre-resizing on-screen behind the overlay) do
+/// not need a redundant `OpenLanding` round-trip or DWM thumbnail stand-in.
+fn rect_matches(got: Rect, want: Rect) -> bool {
+    (got.x - want.x).abs() <= 2
+        && (got.y - want.y).abs() <= 2
+        && (got.w - want.w).abs() <= 2
+        && (got.h - want.h).abs() <= 2
+}
+
+pub(crate) fn needs_open_landing(
+    id: isize,
+    origin: Rect,
+    want: Rect,
+    async_landing: &[Placement],
+    current_frame: Option<Rect>,
+) -> bool {
+    if current_frame.is_some_and(|got| rect_matches(got, want)) {
+        return false;
+    }
+    origin != want || async_landing.contains(&(id, want))
+}
+
+/// Recompute 1:1 thumbnail
 /// asynchronously after settling. Returns `None` when unchanged.
 pub(crate) fn refresh_thumb_props_if_resized(
     tile: Rect,
@@ -2357,45 +2385,121 @@ pub(crate) fn parked_motion_rect(origin: Rect, effective: Rect, t: f64, fullscre
         effective
     }
 }
-/// Compute GPU-scaled `(src, dst)` for a resizing tile's frozen pre-resize bitmap drawn at its
-/// interpolated desktop rectangle `r`, clipped to `clip` (inside the monitor work area).
-/// Keeps resizing tiles moving continuously from `origin` to `final_rect` in lockstep with
-/// opening/closing sprites instead of jumping at `t = 1.`.
-pub(crate) fn resizing_blit_rects(
+/// Compute non-deforming 1:1 GPU `(src, dst)` blit slices for a resizing tile's frozen pre-resize
+/// bitmap drawn at its interpolated desktop rectangle `r`, clipped to `clip` (inside the monitor
+/// work area).
+///
+/// - When shrinking (`r.w <= src_full.w` / `r.h <= src_full.h`), crops 1:1 from `r`'s top-left so
+///   text, icons, and title bars are never squashed or distorted.
+/// - When growing (`r.w > src_full.w` / `r.h > src_full.h`), draws the captured pixels 1:1 at `r`'s
+///   top-left and fills any newly revealed right/bottom strip by extending a 1 px column/row sampled
+///   4 px inside the bitmap edge (avoiding DWM's 1 px outer window border) so the title bar and body
+///   background extend seamlessly at exact 1:1 vertical/horizontal scale with zero deformation.
+pub(crate) fn resizing_blit_slices(
     r: Rect,
     clip: Rect,
     src_full: Rect,
     host_origin: (i32, i32),
-) -> Option<(Rect, Rect)> {
+) -> Vec<(Rect, Rect)> {
+    let mut out = Vec::new();
     if r.w <= 0 || r.h <= 0 || clip.w <= 0 || clip.h <= 0 || src_full.w <= 0 || src_full.h <= 0 {
-        return None;
+        return out;
     }
-    let dst = Rect {
-        x: clip.x - host_origin.0,
-        y: clip.y - host_origin.1,
-        w: clip.w,
-        h: clip.h,
+    let vis_w = r.w.min(src_full.w);
+    let vis_h = r.h.min(src_full.h);
+    let to_host = |d: Rect| Rect {
+        x: d.x - host_origin.0,
+        y: d.y - host_origin.1,
+        w: d.w,
+        h: d.h,
     };
-    if clip == r {
-        return Some((src_full, dst));
+
+    // 1. Primary 1:1 unstretched window content anchored at `r`'s top-left.
+    let body = Rect {
+        x: r.x,
+        y: r.y,
+        w: vis_w,
+        h: vis_h,
+    };
+    if let Some(bc) = intersect(body, clip) {
+        out.push((
+            Rect {
+                x: src_full.x + (bc.x - r.x),
+                y: src_full.y + (bc.y - r.y),
+                w: bc.w,
+                h: bc.h,
+            },
+            to_host(bc),
+        ));
     }
-    let sx0 = src_full.x + ((clip.x - r.x) as i64 * src_full.w as i64 / r.w as i64) as i32;
-    let sy0 = src_full.y + ((clip.y - r.y) as i64 * src_full.h as i64 / r.h as i64) as i32;
-    let sx1 = src_full.x + ((clip.x + clip.w - r.x) as i64 * src_full.w as i64 / r.w as i64) as i32;
-    let sy1 = src_full.y + ((clip.y + clip.h - r.y) as i64 * src_full.h as i64 / r.h as i64) as i32;
-    let x0 = sx0.clamp(src_full.x, src_full.x + src_full.w - 1);
-    let y0 = sy0.clamp(src_full.y, src_full.y + src_full.h - 1);
-    let x1 = sx1.clamp(x0 + 1, src_full.x + src_full.w);
-    let y1 = sy1.clamp(y0 + 1, src_full.y + src_full.h);
-    Some((
-        Rect {
-            x: x0,
-            y: y0,
-            w: x1 - x0,
-            h: y1 - y0,
-        },
-        dst,
-    ))
+
+    let edge_x = src_full.x + (src_full.w - 4).max(0);
+    let edge_y = src_full.y + (src_full.h - 4).max(0);
+
+    // 2. Trailing right extension when growing horizontally (1:1 vertical scale).
+    if r.w > src_full.w {
+        let right = Rect {
+            x: r.x + src_full.w,
+            y: r.y,
+            w: r.w - src_full.w,
+            h: vis_h,
+        };
+        if let Some(rc) = intersect(right, clip) {
+            out.push((
+                Rect {
+                    x: edge_x,
+                    y: src_full.y + (rc.y - r.y),
+                    w: 1,
+                    h: rc.h,
+                },
+                to_host(rc),
+            ));
+        }
+    }
+
+    // 3. Trailing bottom extension when growing vertically (1:1 horizontal scale).
+    if r.h > src_full.h {
+        let bottom = Rect {
+            x: r.x,
+            y: r.y + src_full.h,
+            w: vis_w,
+            h: r.h - src_full.h,
+        };
+        if let Some(bc) = intersect(bottom, clip) {
+            out.push((
+                Rect {
+                    x: src_full.x + (bc.x - r.x),
+                    y: edge_y,
+                    w: bc.w,
+                    h: 1,
+                },
+                to_host(bc),
+            ));
+        }
+    }
+
+    // 4. Bottom-right corner when growing in both axes simultaneously.
+    if r.w > src_full.w && r.h > src_full.h {
+        let corner = Rect {
+            x: r.x + src_full.w,
+            y: r.y + src_full.h,
+            w: r.w - src_full.w,
+            h: r.h - src_full.h,
+        };
+        if let Some(cc) = intersect(corner, clip) {
+            out.push((
+                Rect {
+                    x: edge_x,
+                    y: edge_y,
+                    w: 1,
+                    h: 1,
+                },
+                to_host(cc),
+            ));
+        }
+    }
+
+    out
 }
 
 /// True when a shrinking tile's real OS window can be resized directly at `final_rect` on-screen
@@ -2605,6 +2709,7 @@ struct PresentInfo {
     t: f64,
     park: i32,
     any_cover_active: bool,
+    open_handoff: bool,
     time: Instant,
     render_start: Instant,
     retries: u32,
@@ -3774,7 +3879,7 @@ impl RenderState {
                     // by Direct2D. Without a snapshot yet the window still waits parked and nothing is drawn for it: the
                     // normal path would show the real window at full size for a frame before the sprite starts (the
                     // flicker the live smoothness check caught). The sprite joins as soon as its snapshot exists.
-                    if t < 1.
+                    if (t < 1. || open_handoff)
                         && !tile.pinned
                         && let Some(sp) = s.sprites.iter().find(|sp| sp.id == tile.id)
                     {
@@ -3784,7 +3889,7 @@ impl RenderState {
                             .is_some_and(|src| src.bitmap.is_some())
                         {
                             (tile.id, tile.cookie)
-                        } else if matches!(sp.effect, planor::anim::Effect::Restore) {
+                        } else if sp.effect.appears() {
                             host.pictures
                                 .iter()
                                 .find(|((id, _), src)| *id == tile.id && src.bitmap.is_some())
@@ -3793,7 +3898,9 @@ impl RenderState {
                         } else {
                             (tile.id, tile.cookie)
                         };
-                        let open_stage = if matches!(sp.effect, planor::anim::Effect::Open) {
+                        let open_stage = if t < 1.
+                            && matches!(sp.effect, planor::anim::Effect::Open)
+                        {
                             let has_ready_bitmap = |h: &Host| {
                                 h.pictures
                                     .get(&key)
@@ -3811,9 +3918,11 @@ impl RenderState {
                             let mut stage = match self.open_stage.get(&tile.id).copied() {
                                 Some(st) => st,
                                 None => {
-                                    if self.open_painted.contains(&tile.id)
+                                    if (self.open_painted.contains(&tile.id)
+                                        || key.1 != tile.cookie)
                                         && has_ready_bitmap(host)
                                     {
+                                        self.open_painted.insert(tile.id);
                                         OpenStage::Ready
                                     } else if let Some(rect) = open_staging_rect(
                                         tile.id,
@@ -3914,47 +4023,51 @@ impl RenderState {
                         ) {
                             None
                         } else {
-                            Self::sprite_draw(host, sp, key, tile.rect, t)
+                            Self::sprite_draw(host, sp, key, tile.rect, t.min(1.))
                         };
                         // A window that appears has nothing to show before its content exists, so it may wait. A
                         // full-screen switch without a snapshot must not hide the window (it vanished for the whole
                         // animation on some runs): it takes the normal path and simply switches.
-                        if draw.is_some() || sp.effect.appears() {
-                            let waiting = match open_stage {
-                                Some(
-                                    OpenStage::StagingOnScreen { rect }
-                                    | OpenStage::Capturing { rect, .. },
-                                ) => rect,
-                                _ => {
-                                    let holes_overlap = scratch
-                                        .mine
-                                        .iter()
-                                        .any(|&h| intersect(tile.rect, h).is_some());
-                                    if matches!(sp.effect, planor::anim::Effect::FullscreenExit)
-                                        && can_preresize_on_screen(
-                                            sp.from,
-                                            tile.rect,
-                                            bound,
-                                            draw.is_some(),
-                                            holes_overlap,
-                                        )
-                                    {
-                                        tile.rect
-                                    } else {
-                                        parked_target_rect_for_monitor(
-                                            park,
-                                            tile.rect,
-                                            host.b,
-                                            bound,
-                                            &all_monitors,
-                                        )
+                        if draw.is_some() || (t < 1. && sp.effect.appears()) {
+                            let waiting = if t >= 1. {
+                                fullscreen_preserved_rect(tile.rect, tile.os_frame, tile.fullscreen)
+                            } else {
+                                match open_stage {
+                                    Some(
+                                        OpenStage::StagingOnScreen { rect }
+                                        | OpenStage::Capturing { rect, .. },
+                                    ) => rect,
+                                    _ => {
+                                        let holes_overlap = scratch
+                                            .mine
+                                            .iter()
+                                            .any(|&h| intersect(tile.rect, h).is_some());
+                                        if matches!(sp.effect, planor::anim::Effect::FullscreenExit)
+                                            && can_preresize_on_screen(
+                                                sp.from,
+                                                tile.rect,
+                                                bound,
+                                                draw.is_some(),
+                                                holes_overlap,
+                                            )
+                                        {
+                                            tile.rect
+                                        } else {
+                                            parked_target_rect_for_monitor(
+                                                park,
+                                                tile.rect,
+                                                host.b,
+                                                bound,
+                                                &all_monitors,
+                                            )
+                                        }
                                     }
                                 }
                             };
                             let f = planor::anim::snap(
                                 sp.from,
                                 sp.to,
-                                planor::anim::sample(sp.effect, sp.from, sp.to, t).rect,
+                                planor::anim::sample(sp.effect, sp.from, sp.to, t.min(1.)).rect,
                             );
                             let at = Rect {
                                 x: f.x as i32,
@@ -4081,25 +4194,24 @@ impl RenderState {
                                 w: (src_size.0 - 2 * insets.0).max(1),
                                 h: (src_size.1 - insets.1).max(1),
                             };
-                            if let Some((src_r, dst_r)) =
-                                resizing_blit_rects(r, r_clip, src_full, (host.b.x, host.b.y))
-                            {
-                                let drawn = if crate::fault::is(crate::fault::Fault::ProxyOffset) {
-                                    Rect {
-                                        x: dst_r.x + 3,
-                                        ..dst_r
-                                    }
+                            let slices =
+                                resizing_blit_slices(r, r_clip, src_full, (host.b.x, host.b.y));
+                            if !slices.is_empty() {
+                                let offset_x = if crate::fault::is(crate::fault::Fault::ProxyOffset)
+                                {
+                                    3
                                 } else {
-                                    dst_r
+                                    0
                                 };
-                                scratch.backing.push((drawn, src_r, bitmap.clone()));
                                 if crate::obs::frames_active() {
-                                    let d = Rect {
-                                        x: dst_r.x + host.b.x,
-                                        y: dst_r.y + host.b.y,
+                                    scratch.proxies.push((tile.id, r_clip, slices[0].0, 1));
+                                }
+                                for (src_r, dst_r) in slices {
+                                    let drawn = Rect {
+                                        x: dst_r.x + offset_x,
                                         ..dst_r
                                     };
-                                    scratch.proxies.push((tile.id, d, src_r, 1));
+                                    scratch.backing.push((drawn, src_r, bitmap.clone()));
                                 }
                                 host.hide_thumbnail(tile.id);
                                 scratch.keep.insert(tile.id);
@@ -4824,7 +4936,10 @@ impl RenderState {
                     .iter()
                     .chain(scratch.async_landing.iter())
                     .copied()
-                    .filter(|p| s.sprites.iter().any(|sp| sp.id == p.0))
+                    .filter(|p| {
+                        s.sprites.iter().any(|sp| sp.id == p.0)
+                            && !win32::frame(p.0).is_some_and(|got| rect_matches(got, p.1))
+                    })
                     .collect();
                 if !to_land.is_empty() {
                     let _ = win32::place(&to_land);
@@ -4841,6 +4956,9 @@ impl RenderState {
                 &scratch.placements,
                 win32::frame,
             ) {
+                if open_handoff && t >= 1. {
+                    self.open_landed = Some(s.epoch);
+                }
                 let scene_moved = update_scene_moved(&mut self.scene_moved, s.epoch, false);
                 return (0, 0, scene_moved);
             }
@@ -4880,8 +4998,14 @@ impl RenderState {
                         .flatten()
                         .filter_map(|(id, rect)| {
                             let origin = self.origins.get(&id).copied().unwrap_or(rect);
-                            (origin != rect || scratch.async_landing.contains(&(id, rect)))
-                                .then_some((id, origin, rect))
+                            needs_open_landing(
+                                id,
+                                origin,
+                                rect,
+                                &scratch.async_landing,
+                                win32::frame(id),
+                            )
+                            .then_some((id, origin, rect))
                         })
                         .collect()
                 } else {
@@ -4908,6 +5032,15 @@ impl RenderState {
                         arrived_frame: None,
                     });
                     placed_async_landing = true;
+                } else if open_handoff
+                    && t >= 1.
+                    && !animated_open_landing
+                    && self
+                        .open_landing
+                        .as_ref()
+                        .is_none_or(|ol| ol.epoch != s.epoch)
+                {
+                    self.open_landed = Some(s.epoch);
                 }
                 // A keyboard scroll's first frame only draws the stand-ins (over the windows, still in place). The
                 // windows are parked from the next frame on, after this frame's DwmFlush: parking in the same frame
@@ -5060,6 +5193,7 @@ impl RenderState {
             t,
             park,
             any_cover_active,
+            open_handoff,
             time,
             render_start,
             retries,
@@ -5150,7 +5284,7 @@ impl RenderState {
                 .open_landing
                 .as_ref()
                 .is_some_and(|ol| ol.epoch == s.epoch);
-            if t >= 1. && !waiting_open_landing && !any_cover_active {
+            if t >= 1. && !waiting_open_landing && !open_handoff && !any_cover_active {
                 self.settled = self.timestamp()
                     + planor::pacing::settled_capture_delay_100ns(self.live_refresh_us);
                 let current_epoch = s.epoch == EPOCH.load(std::sync::atomic::Ordering::Acquire);
@@ -5476,6 +5610,7 @@ pub fn start() -> crossbeam_channel::Sender<Message> {
                     t,
                     park,
                     any_cover_active,
+                    open_handoff,
                     time,
                     render_start: place_start,
                     retries,
@@ -8133,37 +8268,73 @@ mod sprite_layer_and_staging_tests {
     }
 
     #[test]
-    fn resizing_blit_rects_scales_unclipped_and_crops_clipped_proportionally() {
-        let src_full = Rect {
+    fn resizing_blit_slices_keeps_one_to_one_aspect_when_shrinking_or_growing() {
+        let full_src = Rect {
             x: 0,
             y: 0,
             w: 1920,
             h: 1140,
         };
-        let r = Rect {
+        // Shrinking 1920 -> 1438: single 1:1 cropped slice (src.w == dst.w, src.h == dst.h, zero deformation).
+        let shrunk = Rect {
             x: 0,
             y: 0,
             w: 1438,
             h: 1140,
         };
         assert_eq!(
-            resizing_blit_rects(r, r, src_full, (0, 0)),
-            Some((src_full, r))
+            resizing_blit_slices(shrunk, shrunk, full_src, (0, 0)),
+            vec![(shrunk, shrunk)],
+            "shrinking crops 1:1 without squashing the window or title bar"
         );
 
+        // Growing horizontally 957 -> 1438: 1:1 body slice + 1 px right-edge extension slice.
+        let half_src = Rect {
+            x: 0,
+            y: 0,
+            w: 957,
+            h: 1140,
+        };
+        let slices = resizing_blit_slices(shrunk, shrunk, half_src, (0, 0));
+        assert_eq!(slices.len(), 2);
+        assert_eq!(
+            slices[0],
+            (half_src, half_src),
+            "captured window stays 1:1 unstretched"
+        );
+        assert_eq!(
+            slices[1],
+            (
+                Rect {
+                    x: 953,
+                    y: 0,
+                    w: 1,
+                    h: 1140,
+                },
+                Rect {
+                    x: 957,
+                    y: 0,
+                    w: 481,
+                    h: 1140,
+                }
+            ),
+            "newly revealed strip extends 1 px column at 1:1 vertical height"
+        );
+
+        // Growing vertically + clipped on left: body stays 1:1 and right/bottom/corner fill cleanly.
         let shifted = Rect {
             x: -500,
             y: 0,
             w: 1000,
-            h: 1000,
+            h: 1200,
         };
         let clip = Rect {
             x: 0,
             y: 0,
             w: 500,
-            h: 1000,
+            h: 1200,
         };
-        let (src, dst) = resizing_blit_rects(
+        let clipped_slices = resizing_blit_slices(
             shifted,
             clip,
             Rect {
@@ -8173,18 +8344,109 @@ mod sprite_layer_and_staging_tests {
                 h: 1000,
             },
             (0, 0),
-        )
-        .expect("clipped blit");
-        assert_eq!(dst, clip);
-        assert_eq!(
-            src,
-            Rect {
-                x: 400,
-                y: 0,
-                w: 400,
-                h: 1000
-            }
         );
+        assert_eq!(
+            clipped_slices,
+            vec![
+                (
+                    Rect {
+                        x: 500,
+                        y: 0,
+                        w: 300,
+                        h: 1000,
+                    },
+                    Rect {
+                        x: 0,
+                        y: 0,
+                        w: 300,
+                        h: 1000,
+                    },
+                ),
+                (
+                    Rect {
+                        x: 796,
+                        y: 0,
+                        w: 1,
+                        h: 1000,
+                    },
+                    Rect {
+                        x: 300,
+                        y: 0,
+                        w: 200,
+                        h: 1000,
+                    },
+                ),
+                (
+                    Rect {
+                        x: 500,
+                        y: 996,
+                        w: 300,
+                        h: 1,
+                    },
+                    Rect {
+                        x: 0,
+                        y: 1000,
+                        w: 300,
+                        h: 200,
+                    },
+                ),
+                (
+                    Rect {
+                        x: 796,
+                        y: 996,
+                        w: 1,
+                        h: 1,
+                    },
+                    Rect {
+                        x: 300,
+                        y: 1000,
+                        w: 200,
+                        h: 200,
+                    },
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn needs_open_landing_skips_already_arrived_windows_and_tracks_parked_ones() {
+        let origin = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1140,
+        };
+        let want = Rect {
+            x: 0,
+            y: 0,
+            w: 957,
+            h: 1140,
+        };
+        let parked = Rect {
+            x: 2944,
+            y: 0,
+            w: 957,
+            h: 1140,
+        };
+        // Already at want (e.g. synchronously landed sprite or on-screen pre-resized tile): skip handoff.
+        assert!(!needs_open_landing(1, origin, want, &[], Some(want)));
+        assert!(!needs_open_landing(
+            1,
+            origin,
+            want,
+            &[(1, want)],
+            Some(Rect {
+                x: want.x + 1,
+                w: want.w - 1,
+                ..want
+            })
+        ));
+        // Still at old size (not yet shrunk) or parked off-screen: still needs handoff.
+        assert!(needs_open_landing(1, origin, want, &[], Some(origin)));
+        assert!(needs_open_landing(1, origin, want, &[], Some(parked)));
+        assert!(needs_open_landing(1, origin, want, &[], None));
+        // Stationary window that did not move: skip handoff.
+        assert!(!needs_open_landing(1, want, want, &[], Some(origin)));
     }
 
     #[test]

@@ -13747,6 +13747,58 @@ fn anim_hold_newborn_does_not_abort_active_open_animation_on_staging_location_ch
 }
 
 #[test]
+fn anim_hold_newborn_ignores_minimized_window_parking_rect() {
+    let mut h = anim_rig(anim_cfg());
+    let w = anim_new_window(&mut h, 206);
+    h.engine.event(Event::Window(EVENT_OBJECT_SHOW, w));
+    h.settle();
+    // Simulate open animation having finished while window is still inside the 2.5 s born grace window.
+    h.engine.anim_until = None;
+    let before_min = scene_count(&h);
+
+    // Windows moves a minimizing window to (-31992, -32000) before EVENT_SYSTEM_MINIMIZESTART arrives.
+    // hold_newborn must NOT emit an animate_ms=0 instant scene trying to snap it back on-screen.
+    h.desktop
+        .0
+        .lock()
+        .unwrap()
+        .windows
+        .get_mut(&w)
+        .unwrap()
+        .rect = Rect {
+        x: -31992,
+        y: -32000,
+        w: 183,
+        h: 34,
+    };
+    h.engine
+        .event(Event::Window(EVENT_OBJECT_LOCATIONCHANGE, w));
+    h.engine.tick().unwrap();
+    assert_eq!(
+        scene_count(&h),
+        before_min,
+        "Windows iconic (-31992, -32000) location change must not trigger hold_newborn instant scene"
+    );
+
+    // Follow-up EVENT_SYSTEM_MINIMIZESTART should cleanly animate Minimize with no intervening instant scene.
+    h.desktop
+        .0
+        .lock()
+        .unwrap()
+        .windows
+        .get_mut(&w)
+        .unwrap()
+        .iconic = true;
+    h.engine.event(Event::Window(EVENT_SYSTEM_MINIMIZESTART, w));
+    h.settle();
+    let sprites = sprites_since(&h, before_min);
+    assert_eq!(
+        sprites.iter().map(|s| s.effect).collect::<Vec<_>>(),
+        vec![planor::anim::Effect::Minimize]
+    );
+}
+
+#[test]
 fn anim_minimize_then_restore_send_their_own_effects() {
     let mut h = anim_rig(anim_cfg());
     open_window(&mut h, 102);
