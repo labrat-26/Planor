@@ -174,7 +174,7 @@ fn ipc(action: GestureAction) -> Result<String> {
 
 /// Advance the session; returns false once the window should close.
 fn tick() -> bool {
-    let mut g = STATE.lock().unwrap();
+    let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(s) = g.as_mut() else { return false };
     let now = Instant::now();
     match s.phase.clone() {
@@ -210,7 +210,7 @@ fn tick() -> bool {
 
 /// (headline, detail, countdown line, background colour as BGR)
 fn screen() -> (String, String, String, u32) {
-    let g = STATE.lock().unwrap();
+    let g = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(s) = g.as_ref() else {
         return Default::default();
     };
@@ -361,7 +361,7 @@ pub fn run(name: String, step_seconds: u64, live: bool, set: String) -> Result<(
         steps.len() as u64 * (step.as_secs() + 2),
         if live { "live" } else { "recording only" }
     );
-    *STATE.lock().unwrap() = Some(State {
+    *STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(State {
         phase: Phase::Ready(0, Instant::now()),
         step,
         out: out.clone(),
@@ -429,7 +429,11 @@ pub fn run(name: String, step_seconds: u64, live: bool, set: String) -> Result<(
     }
     // Closed early with the X: finish the recording with what was done so far.
     let done = matches!(
-        STATE.lock().unwrap().as_ref().map(|s| &s.phase),
+        STATE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|s| &s.phase),
         Some(Phase::Done(_))
     );
     if !done {

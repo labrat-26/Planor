@@ -4523,10 +4523,9 @@ impl RenderState {
                                 && &other.monitor == name
                                 && !other.hidden
                                 && !other.pinned
-                                && !s
-                                    .sprites
-                                    .iter()
-                                    .any(|sp| sp.id == other.id && sp.underneath.is_some())
+                                // A tile with its own sprite (open, close, minimize, fullscreen) paints that sprite
+                                // itself: its tile stand-in must not carve a hole in a neighbour that is only moving.
+                                && !s.sprites.iter().any(|sp| sp.id == other.id)
                         }) {
                             let ob = intersect(other.bound, host.b).unwrap_or(host.b);
                             let other_prio =

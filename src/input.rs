@@ -5,7 +5,11 @@ use windows_sys::Win32::{
 };
 pub fn bindings(hwnd: HWND, cfg: &toml::Value) -> Vec<String> {
     let mut out = vec![];
-    for (name, value) in cfg["hotkeys"].as_table().unwrap() {
+    // A missing or malformed [hotkeys] section must never take the daemon down.
+    let Some(table) = cfg.get("hotkeys").and_then(|v| v.as_table()) else {
+        return out;
+    };
+    for (name, value) in table {
         let mut mods = MOD_NOREPEAT;
         let mut vk = 0;
         for token in value.as_str().unwrap_or("").split('+') {
@@ -211,4 +215,23 @@ pub fn contacts(l: isize) -> Vec<Vec<(f64, f64)>> {
         }
     }
     frames
+}
+
+#[cfg(test)]
+mod bindings_tests {
+    use super::*;
+
+    #[test]
+    fn missing_or_malformed_hotkeys_section_registers_nothing() {
+        for src in [
+            "",
+            "hotkeys = 3",
+            "hotkeys = \"x\"",
+            "[other]\na = 1",
+            "hotkeys = [1, 2]",
+        ] {
+            let cfg: toml::Value = toml::from_str(src).unwrap();
+            assert!(bindings(std::ptr::null_mut(), &cfg).is_empty(), "{src}");
+        }
+    }
 }

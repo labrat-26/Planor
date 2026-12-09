@@ -17,12 +17,12 @@ use windows_sys::Win32::{
         INVALID_HANDLE_VALUE,
     },
     Storage::FileSystem::{
-        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, FlushFileBuffers, OPEN_EXISTING,
-        PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
+        CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FlushFileBuffers, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
     },
     System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
-        PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+        PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
     },
 };
 
@@ -44,17 +44,27 @@ fn wide(s: &str) -> Vec<u16> {
 /// Send one command to a running recorder. Returns its reply ("ok").
 pub fn client(command: &str, pipe: Option<&str>) -> io::Result<String> {
     unsafe {
-        let handle: HANDLE = CreateFileW(
-            wide(&pipe_path(pipe)).as_ptr(),
-            GENERIC_READ | GENERIC_WRITE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            std::ptr::null(),
-            OPEN_EXISTING,
-            0,
-            std::ptr::null_mut(),
-        );
-        if handle == INVALID_HANDLE_VALUE {
-            return Err(io::Error::last_os_error());
+        // The server re-creates its pipe instance between clients, so a short NotFound/busy window is normal.
+        let name = wide(&pipe_path(pipe));
+        let mut handle: HANDLE = INVALID_HANDLE_VALUE;
+        for attempt in 0..20 {
+            handle = CreateFileW(
+                name.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            );
+            if handle != INVALID_HANDLE_VALUE {
+                break;
+            }
+            let code = GetLastError();
+            if attempt == 19 || !(code == 2 || code == 231) {
+                return Err(io::Error::from_raw_os_error(code as i32));
+            }
+            thread::sleep(Duration::from_millis(10));
         }
         let mut line = command.trim().to_string();
         line.push('\n');
@@ -161,12 +171,20 @@ pub fn spawn_server_with(
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let name = wide(&pipe_path(pipe.as_deref()));
+        let mut first = true;
         while !stop.load(Ordering::Relaxed) {
             let handle = unsafe {
                 CreateNamedPipeW(
                     name.as_ptr(),
-                    PIPE_ACCESS_DUPLEX,
-                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                    // First-instance flag: refuse a pipe name another process already owns (squatting).
+                    PIPE_ACCESS_DUPLEX
+                        | if first {
+                            FILE_FLAG_FIRST_PIPE_INSTANCE
+                        } else {
+                            0
+                        },
+                    // Local clients only: never accept commands over SMB.
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                     PIPE_UNLIMITED_INSTANCES,
                     8192,
                     8192,
@@ -177,6 +195,7 @@ pub fn spawn_server_with(
             if handle == INVALID_HANDLE_VALUE {
                 return;
             }
+            first = false;
             let connected = unsafe { ConnectNamedPipe(handle, std::ptr::null_mut()) } != 0
                 || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
             if connected && let Some(command) = read_command(handle) {
@@ -233,4 +252,42 @@ impl EventWriter {
 /// Convenience wrapper used by `main`.
 pub fn send(command: &str, pipe: Option<&str>) -> io::Result<String> {
     client(command, pipe)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unique(tag: &str) -> String {
+        format!("test-{tag}-{}", std::process::id())
+    }
+
+    #[test]
+    fn ping_unknown_and_oversized_commands_round_trip() {
+        let name = unique("rt");
+        let stop = Arc::new(AtomicBool::new(false));
+        let h = spawn_server(
+            EventWriter::open_ring(1_000_000, 64),
+            stop.clone(),
+            Some(name.clone()),
+        );
+        let mut ok = false;
+        for _ in 0..100 {
+            if let Ok(r) = client("ping", Some(&name)) {
+                assert_eq!(r.trim(), "ok: recording");
+                ok = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(ok, "server never came up");
+        assert!(
+            client("bogus-verb x", Some(&name))
+                .unwrap()
+                .starts_with("error: unknown command")
+        );
+        assert_eq!(client("ping", Some(&name)).unwrap().trim(), "ok: recording");
+        assert_eq!(client("stop", Some(&name)).unwrap().trim(), "ok: stopping");
+        h.join().unwrap();
+    }
 }

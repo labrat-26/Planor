@@ -1438,8 +1438,43 @@ pub fn validate_import_db(src: &Path) -> std::result::Result<(), String> {
     Ok(())
 }
 
-/// Safe online export of `src_conn` into a standalone defragmented `.db` file (`dest`).
+/// True when both paths resolve to the same existing file (or the same path text if neither exists).
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => a == b,
+    }
+}
+
+/// Reject export destinations that would clobber the live database or its sidecars.
+fn guard_export_dest(src_conn: &Connection, dest: &Path) -> std::result::Result<(), String> {
+    if dest.as_os_str().is_empty() {
+        return Err("export destination is empty".into());
+    }
+    if dest.is_dir() {
+        return Err(format!(
+            "export destination is a directory: {}",
+            dest.display()
+        ));
+    }
+    if let Some(active) = src_conn.path().map(PathBuf::from) {
+        let s = active.to_string_lossy().to_string();
+        for cand in [
+            active.clone(),
+            PathBuf::from(format!("{s}-wal")),
+            PathBuf::from(format!("{s}-shm")),
+        ] {
+            if same_file(&cand, dest) {
+                return Err("export destination is the active database".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Safe online export of src_conn into a standalone defragmented .db file (dest).
 pub fn export_connection(src_conn: &Connection, dest: &Path) -> std::result::Result<(), String> {
+    guard_export_dest(src_conn, dest)?;
     if let Some(parent) = dest.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -1451,9 +1486,7 @@ pub fn export_connection(src_conn: &Connection, dest: &Path) -> std::result::Res
     src_conn
         .execute("VACUUM INTO ?1", params![tmp_str])
         .map_err(|e| format!("SQLite VACUUM INTO failed: {e}"))?;
-    if dest.exists() {
-        fs::remove_file(dest).map_err(|e| format!("cannot overwrite destination: {e}"))?;
-    }
+    // rename replaces an existing destination atomically; no delete-then-move gap.
     fs::rename(&tmp, dest).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         format!("cannot move exported db into place: {e}")
@@ -1470,6 +1503,9 @@ pub fn export_db_file(active_path: &Path, dest: &Path) -> std::result::Result<()
 /// Replace `active_path` with validated `src` while no open handles exist on `active_path`.
 fn replace_db_file_offline(active_path: &Path, src: &Path) -> std::result::Result<(), String> {
     validate_import_db(src)?;
+    if same_file(active_path, src) {
+        return Err("import file is the active database".into());
+    }
     if let Some(parent) = active_path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -4123,6 +4159,91 @@ mod tests {
             Some(14)
         );
         let _ = fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn export_refuses_active_db_and_sidecars_and_dirs() {
+        let p = temp_db("exp_guard");
+        let conn = open_or_create(&p).unwrap();
+        let wal = PathBuf::from(format!("{}-wal", p.display()));
+        for bad in [
+            p.clone(),
+            wal,
+            p.parent().unwrap().to_path_buf(),
+            PathBuf::new(),
+        ] {
+            assert!(
+                export_connection(&conn, &bad).is_err(),
+                "must refuse {bad:?}"
+            );
+        }
+        let ok: String = conn
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ok, "ok");
+        drop(conn);
+        let _ = fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn export_overwrites_existing_destination_and_leaves_no_tmp() {
+        let p = temp_db("exp_over");
+        let dest = p.parent().unwrap().join("out.db");
+        fs::write(&dest, b"stale garbage").unwrap();
+        let conn = open_or_create(&p).unwrap();
+        export_connection(&conn, &dest).unwrap();
+        validate_import_db(&dest).unwrap();
+        assert!(!dest.with_extension("db.export.tmp").exists());
+        drop(conn);
+        let _ = fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn import_rejects_bad_inputs_and_preserves_active_db() {
+        let p = temp_db("imp_bad");
+        drop(open_or_create(&p).unwrap());
+        set_setting(&p, "layout", "gap_px", &toml::Value::Integer(7)).unwrap();
+        let dir = p.parent().unwrap().to_path_buf();
+        let garbage = dir.join("garbage.db");
+        fs::write(&garbage, b"this is not sqlite at all").unwrap();
+        let empty = dir.join("empty.db");
+        fs::write(&empty, b"").unwrap();
+        let no_meta = dir.join("nometa.db");
+        Connection::open(&no_meta)
+            .unwrap()
+            .execute_batch("CREATE TABLE x(a);")
+            .unwrap();
+        let newer = dir.join("newer.db");
+        {
+            let c = open_or_create(&newer).unwrap();
+            c.execute(
+                "UPDATE meta SET value = ?1 WHERE key = 'schema_version'",
+                params![(SCHEMA_VERSION + 1).to_string()],
+            )
+            .unwrap();
+        }
+        for bad in [
+            garbage,
+            empty,
+            no_meta,
+            newer,
+            dir.join("missing.db"),
+            dir.clone(),
+            p.clone(),
+        ] {
+            assert!(
+                import_db_file_offline(&p, &bad).is_err(),
+                "must reject {bad:?}"
+            );
+            let cfg = load_config_toml(&open_or_create(&p).unwrap()).unwrap();
+            assert_eq!(
+                cfg["layout"]["gap_px"].as_integer(),
+                Some(7),
+                "active db damaged by {bad:?}"
+            );
+        }
+        assert!(!p.with_extension("db.import.bak").exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

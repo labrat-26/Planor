@@ -114,15 +114,6 @@ fn fullscreen_grows_the_snapshot_to_the_monitor_and_back() {
         tile > 100 && tile < screen_w * 3 / 4,
         "precondition: window 1 is a half-screen tile, observed width {tile}"
     );
-    let partial = |seen: &[Boxes], lo: i32, hi: i32| {
-        seen.iter()
-            .filter(|f| {
-                let w = bw(f[1]);
-                w > lo && w < hi
-            })
-            .count()
-    };
-
     unsafe {
         SetWindowLongPtrW(h, GWL_STYLE, (WS_POPUP | WS_VISIBLE) as isize);
         SetWindowPos(
@@ -135,19 +126,9 @@ fn fullscreen_grows_the_snapshot_to_the_monitor_and_back() {
             SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOZORDER,
         );
     }
-    let seen = frames(&cap, 1000);
-    let n = partial(&seen, tile + 40, screen_w - 40);
-    assert!(
-        n >= 2,
-        "expected at least 2 frames between the tile ({tile}) and the screen ({screen_w}) while entering fullscreen, observed {n} of {} frames; widths {:?}",
-        seen.len(),
-        seen.iter().map(|f| bw(f[1])).collect::<Vec<_>>()
-    );
-    let end = bw(seen.last().unwrap()[1]);
-    assert!(
-        end > screen_w - 60,
-        "expected the fullscreen window to fill the screen (~{screen_w}), observed {end}"
-    );
+    // Enter: the snapshot stays 1:1 at the tile size while the neighbour slides away, then the real window lands.
+    let seen = frames(&cap, 4000);
+    assert_one_to_one_then_land(&widths_of(&seen, 1), tile, screen_w, "enter fullscreen");
 
     unsafe {
         SetWindowLongPtrW(h, GWL_STYLE, (WS_OVERLAPPEDWINDOW | WS_VISIBLE) as isize);
@@ -161,18 +142,16 @@ fn fullscreen_grows_the_snapshot_to_the_monitor_and_back() {
             SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOZORDER,
         );
     }
-    let seen = frames(&cap, 1000);
-    let n = partial(&seen, tile + 40, screen_w - 40);
-    assert!(
-        n >= 2,
-        "expected at least 2 frames between the screen and the tile while leaving fullscreen, observed {n} of {} frames; widths {:?}",
-        seen.len(),
-        seen.iter().map(|f| bw(f[1])).collect::<Vec<_>>()
-    );
-    let end = bw(seen.last().unwrap()[1]);
+    let seen = frames(&cap, 4000);
+    let widths = widths_of(&seen, 1);
+    let end = *widths.last().unwrap();
     assert!(
         end < screen_w * 3 / 4,
         "expected the window back to a tile after leaving fullscreen, observed width {end}"
+    );
+    assert!(
+        !widths[1..].contains(&0),
+        "leaving fullscreen: the window went blank: {widths:?}"
     );
     d.stop();
 }
@@ -403,6 +382,7 @@ fn a_new_window_slides_in_from_above_at_full_size() {
 #[test]
 #[ignore]
 fn a_closing_window_slides_back_out_through_the_top() {
+    // Closing slides the window sideways back under its neighbour (4bc3455): its width narrows, its height never changes.
     let (mut ws, mut d, cap) = two_settled("anim-close");
     ws.push(Sentinel::new(2, 0));
     thread::sleep(Duration::from_millis(1800));
@@ -418,15 +398,12 @@ fn a_closing_window_slides_back_out_through_the_top() {
     );
     drop(ws.pop().unwrap());
     let seen = frames_area(&cap, 2200);
-    let part = partial_h(&seen, 2, full_h);
+    assert_sideways_slide(&seen, 2, full_w, full_h, "close");
+    let narrowing: Vec<i32> = widths_of(&seen, 2).into_iter().filter(|&w| w > 0).collect();
     assert!(
-        part.len() >= 2,
-        "expected at least 2 frames with the window partly slid out, observed {} of {}; heights {:?}",
-        part.len(),
-        seen.len(),
-        seen.iter().map(|f| bh(f[2])).collect::<Vec<_>>()
+        narrowing.windows(2).all(|p| p[1] <= p[0] + 16),
+        "close: the window must only slide away, never back out: {narrowing:?}"
     );
-    assert_pure_slide(&part, full_w, "close");
     assert_eq!(
         bh(seen.last().unwrap()[2]),
         0,
@@ -504,38 +481,29 @@ fn the_maximize_button_resizes_the_window_smoothly_and_back() {
         tile > 100 && tile < work_w * 3 / 4,
         "precondition: window 1 is a half-screen tile, observed {tile}"
     );
-    let partial = |seen: &[Boxes], lo: i32, hi: i32| {
-        seen.iter()
-            .filter(|f| bw(f[1]) > lo && bw(f[1]) < hi)
-            .count()
-    };
     show(w1, SW_MAXIMIZE);
-    let seen = frames_area(&cap, 2200);
-    let n = partial(&seen, tile + 40, work_w - 40);
+    let seen = frames_area(&cap, 3500);
+    assert_one_to_one_then_land(&widths_of(&seen, 1), tile, work_w, "maximize");
+    // The neighbour slides out of the way smoothly meanwhile.
+    let slide = widths_of(&seen, 0)
+        .into_iter()
+        .filter(|&w| w > 40 && w < tile - 40)
+        .count();
     assert!(
-        n >= 2,
-        "expected at least 2 frames between the tile ({tile}) and the work area ({work_w}) while maximizing, observed {n} of {}; widths {:?}",
-        seen.len(),
-        seen.iter().map(|f| bw(f[1])).collect::<Vec<_>>()
-    );
-    let end = bw(seen.last().unwrap()[1]);
-    assert!(
-        end > work_w - 60,
-        "expected the window to fill the work area (~{work_w}), observed {end}"
+        slide >= 2,
+        "maximize: expected the neighbour to slide away over several frames, saw {slide}"
     );
     show(w1, SW_MAXIMIZE);
-    let seen = frames_area(&cap, 2200);
-    let n = partial(&seen, tile + 40, work_w - 40);
-    assert!(
-        n >= 2,
-        "expected at least 2 frames while unmaximizing, observed {n} of {}; widths {:?}",
-        seen.len(),
-        seen.iter().map(|f| bw(f[1])).collect::<Vec<_>>()
-    );
+    let seen = frames_area(&cap, 3500);
     let end = bw(seen.last().unwrap()[1]);
     assert!(
         (end - tile).abs() <= 24,
         "expected the previous size ({tile}) back, observed {end}"
+    );
+    assert!(
+        !widths_of(&seen, 1).contains(&0),
+        "unmaximize: the window went blank: {:?}",
+        widths_of(&seen, 1)
     );
     d.stop();
 }
@@ -586,6 +554,139 @@ fn assert_border_follows(frames: &[(BBox, BBox)], full_h: i32, what: &str) {
     );
 }
 
+/// Widths of window `i` over a capture, in frame order.
+fn widths_of(seen: &[Boxes], i: usize) -> Vec<i32> {
+    seen.iter().map(|f| bw(f[i])).collect()
+}
+/// Maximize and fullscreen keep the window's snapshot at its own size (1:1, never scaled) until the real window lands.
+/// Before the landing every frame shows window `i` at the tile width (a couple of native-flash frames at the very start
+/// are tolerated, a blank frame is not); after it every frame shows the window at full width.
+fn assert_one_to_one_then_land(widths: &[i32], tile: i32, full: i32, what: &str) {
+    let last_tile = widths
+        .iter()
+        .rposition(|&w| (w - tile).abs() <= 24)
+        .unwrap_or_else(|| {
+            panic!("{what}: the window was never seen at its tile width {tile}: {widths:?}")
+        });
+    let before = &widths[..=last_tile];
+    let off: Vec<i32> = before
+        .iter()
+        .copied()
+        .filter(|&w| (w - tile).abs() > 24)
+        .collect();
+    assert!(
+        off.len() <= 3,
+        "{what}: the snapshot was not held 1:1 at {tile} px; {} frames differed: {off:?}",
+        off.len()
+    );
+    assert!(
+        !before.contains(&0),
+        "{what}: the window went blank before landing: {widths:?}"
+    );
+    // The single bare frame at the landing is tracked separately (entering_fullscreen_never_vanishes_on_landing).
+    let after: Vec<i32> = widths[last_tile + 1..]
+        .iter()
+        .copied()
+        .filter(|&w| w > 8)
+        .collect();
+    assert!(
+        !after.is_empty() && after.iter().all(|&w| w > full - 60),
+        "{what}: expected the window at full width ({full}) once landed: {after:?}"
+    );
+}
+/// Once a window is on screen it must never vanish for a frame (a landing handoff that drops its overlay early).
+fn assert_never_vanishes(widths: &[i32], what: &str) {
+    if let Some(first) = widths.iter().position(|&w| w > 8) {
+        let blank: Vec<usize> = widths[first..]
+            .iter()
+            .enumerate()
+            .filter(|&(_, &w)| w <= 8)
+            .map(|(i, _)| i + first)
+            .collect();
+        assert!(
+            blank.is_empty(),
+            "{what}: the window vanished for a frame at {blank:?} (of {}): {widths:?}",
+            widths.len()
+        );
+    }
+}
+
+/// A window that slides sideways from or under its neighbour keeps its full height the whole time.
+fn assert_sideways_slide(seen: &[Boxes], i: usize, full_w: i32, full_h: i32, what: &str) -> usize {
+    let part: Vec<(i32, i32)> = seen
+        .iter()
+        .map(|f| (bw(f[i]), bh(f[i])))
+        .filter(|&(w, _)| w > 8 && w < full_w * 95 / 100)
+        .collect();
+    assert!(
+        part.len() >= 2,
+        "{what}: expected at least 2 frames with the window partly slid, saw {} of {}",
+        part.len(),
+        seen.len()
+    );
+    for &(w, h) in &part {
+        assert!(
+            (h - full_h).abs() <= 24,
+            "{what}: the window changed height ({h} vs {full_h}) while sliding sideways at width {w}: {part:?}"
+        );
+    }
+    part.len()
+}
+/// While a window slides, the focus border must never appear as a tall slice across it.
+fn assert_border_never_slices(frames: &[(BBox, BBox)], full_w: i32, full_h: i32, what: &str) {
+    let mut mid = 0;
+    for (border, win) in frames {
+        let Some(w) = win else { continue };
+        let ww = w.2 - w.0;
+        if ww < 24 || ww > full_w * 95 / 100 {
+            continue;
+        }
+        mid += 1;
+        if let Some(b) = border {
+            assert!(
+                b.3 - b.1 <= full_h / 2,
+                "{what}: a focus border ({b:?}) slices across the sliding window ({w:?})"
+            );
+        }
+    }
+    assert!(
+        mid >= 2,
+        "{what}: expected at least 2 mid-slide frames, saw {mid} of {}",
+        frames.len()
+    );
+}
+
+/// Entering fullscreen must never show a bare or wrong frame when the real window lands. FAILS intermittently (about 1
+/// run in 3): window 0 shows in window 1's slot for one frame at the landing (first bad commit 5156e25).
+#[test]
+#[ignore]
+fn entering_fullscreen_never_vanishes_on_landing() {
+    let (ws, mut d, cap) = two_settled("anim-fs-vanish");
+    let (mon, _) = primary_monitor();
+    let screen_w = mon.right - mon.left;
+    let h = ws[1].hwnd as HWND;
+    unsafe {
+        keybd_event_tap();
+        SetForegroundWindow(h);
+    }
+    thread::sleep(Duration::from_millis(400));
+    unsafe {
+        SetWindowLongPtrW(h, GWL_STYLE, (WS_POPUP | WS_VISIBLE) as isize);
+        SetWindowPos(
+            h,
+            null_mut(),
+            mon.left,
+            mon.top,
+            screen_w,
+            mon.bottom - mon.top,
+            SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOZORDER,
+        );
+    }
+    let seen = frames(&cap, 4000);
+    d.stop();
+    assert_never_vanishes(&widths_of(&seen, 1), "enter fullscreen");
+}
+
 #[test]
 #[ignore]
 fn the_border_travels_with_a_window_sliding_in() {
@@ -617,14 +718,14 @@ fn the_border_travels_with_a_window_sliding_out() {
     let (mut ws, mut d, cap) = two_settled("anim-border-close");
     ws.push(Sentinel::new(2, 0));
     thread::sleep(Duration::from_millis(1800));
-    let full_h = {
+    let (full_w, full_h) = {
         let f = frames_area(&cap, 150);
-        bh(f.last().unwrap()[2])
+        (bw(f.last().unwrap()[2]), bh(f.last().unwrap()[2]))
     };
     assert!(full_h > 100, "precondition: window 2 in view");
     drop(ws.pop().unwrap());
     let seen = border_vs_window(&cap, 2200, 2, (900, 1930));
-    assert_border_follows(&seen, full_h, "close");
+    assert_border_never_slices(&seen, full_w, full_h, "close");
     d.stop();
 }
 
@@ -688,38 +789,18 @@ fn closing_sprite_is_never_sliced_by_neighbour_focus_border() {
     let (mut ws, mut d, cap) = two_settled("anim-border-layer-close");
     ws.push(Sentinel::new(2, 0));
     thread::sleep(Duration::from_millis(1800));
-    let full_h = {
+    let (full_w, full_h) = {
         let f = frames_area(&cap, 150);
-        bh(f.last().unwrap()[2])
+        (bw(f.last().unwrap()[2]), bh(f.last().unwrap()[2]))
     };
     assert!(
         full_h > 100,
         "precondition: window 2 settled in view, observed {full_h}"
     );
     drop(ws.pop().unwrap());
-    // Sample inside window 2's right column: window 1 takes focus and slides underneath window 2.
-    // Window 1's blue focus border must render behind the closing sprite, never slicing across it.
+    // Window 1 takes focus and slides underneath window 2: its blue focus border must render behind the closing sprite.
     let seen = border_vs_window(&cap, 2200, 2, (980, 1900));
-    let mut mid_slide = 0;
-    for (border, win) in &seen {
-        let Some(w) = win else { continue };
-        let wh = w.3 - w.1;
-        if wh < 120 || wh > full_h * 90 / 100 {
-            continue;
-        }
-        mid_slide += 1;
-        if let Some(b) = border {
-            assert!(
-                b.1 >= w.3 - 16,
-                "closing sprite ({w:?}) was sliced by neighbour focus border ({b:?})"
-            );
-        }
-    }
-    assert!(
-        mid_slide >= 2,
-        "expected at least 2 mid-slide frames during close, saw {mid_slide} of {}",
-        seen.len()
-    );
+    assert_border_never_slices(&seen, full_w, full_h, "close under focus border");
     d.stop();
 }
 
@@ -727,7 +808,10 @@ fn closing_sprite_is_never_sliced_by_neighbour_focus_border() {
 #[test]
 #[ignore]
 fn dump_open_and_close_frames() {
-    let dir = PathBuf::from(std::env::var("PLANOR_FRAMES_DIR").expect("set PLANOR_FRAMES_DIR"));
+    let Some(dir) = std::env::var_os("PLANOR_FRAMES_DIR").map(PathBuf::from) else {
+        eprintln!("PLANOR_FRAMES_DIR is not set: nothing to dump");
+        return;
+    };
     fs::create_dir_all(&dir).unwrap();
     let (mut ws, mut d, cap) = two_settled("anim-dump");
     let work = primary_work();

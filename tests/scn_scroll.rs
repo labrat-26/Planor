@@ -110,11 +110,19 @@ fn chord_now(mods: &'static [u8], vk: u8) {
     send_chord_raw(mods, vk);
 }
 
+/// First pixel row below the primary work area, in capture rows. A parked window keeps its taskbar button, which shows
+/// the window's colour: scanning the taskbar strip reads that 26 px icon as a window that shrank to 26x26, so every
+/// capture in this file ignores rows at or below the work area (the same cut `scn_animation` makes).
+fn window_bottom() -> i32 {
+    let (mon, work) = primary();
+    work.3 - mon.1
+}
+
 /// One desktop frame with its output size and sentinel colour boxes. Retries until a frame arrives (5 s max).
 fn frame_boxes(cap: &Capture) -> (i32, i32, [BBox; N]) {
     let until = Instant::now() + Duration::from_secs(5);
     loop {
-        match cap.boxes() {
+        match cap.boxes_above(window_bottom()) {
             Ok((_, w, h, b)) => return (w, h, b),
             Err(e) => assert!(Instant::now() < until, "no desktop frame within 5 s: {e}"),
         }
@@ -318,7 +326,7 @@ fn sample_with_focus(
     let mut out = Vec::new();
     while Instant::now() < until {
         let before = fg_slot(hw);
-        let Ok((t, _w, _h, boxes)) = cap.boxes() else {
+        let Ok((t, _w, _h, boxes)) = cap.boxes_above(window_bottom()) else {
             continue;
         };
         let after = fg_slot(hw);
