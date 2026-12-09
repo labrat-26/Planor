@@ -81,7 +81,26 @@ export type PremadeQueryOutput =
   | DoctorReport
   | SettingsQueryOutput
   | IncidentQueryOutput
-  | PresetRowsOutput;
+  | PresetRowsOutput
+  | AnimAuditOutput;
+
+export interface AnimAuditFinding {
+  rule_code: string;
+  severity: "error" | "warning";
+  seq: number | null;
+  hwnd: number | null;
+  qpc_us: number;
+  count: number;
+  detail: string;
+}
+
+export interface AnimAuditOutput {
+  preset: "anim-audit";
+  session_id: number;
+  pass: boolean;
+  summary: Record<string, number>;
+  findings: AnimAuditFinding[];
+}
 
 export const PREMADE_QUERIES: QueryPreset[] = [
   { name: "list", description: "List all built-in diagnostic query presets" },
@@ -99,7 +118,8 @@ export const PREMADE_QUERIES: QueryPreset[] = [
   { name: "settings", description: "Non-default settings (with default/min/max) and active window rules" },
   { name: "timeline", description: "Unified chronological timeline of exceptions, marks, and notes" },
   { name: "flags", description: "Auto-flagger rule violations (border clipping, bad placement, overlaps, rule mismatches)" },
-  { name: "sessions", description: "Recent daemon sessions (pid, version, installed, elevated, OS build, monitors, exit reason)" },
+  { name: "anim-audit", description: "Audit animation health (edge-park stuck, async place storms, late manage, thumb snaps, proxy deformation) for --session <id> (default latest)" },
+  { name: "sessions", description: "Recent daemon sessions (pid, version, installed, elevated, OS build, monitors, exit reason)" }
 ];
 
 export function resolveDbPath(root: string, explicit?: string): string {
@@ -308,12 +328,216 @@ export function runDoctor(root: string, dbPath: string): DoctorReport {
   }
 }
 
+function auditSessionAnimations(db: DatabaseSync, sessionId: number, limit: number): AnimAuditOutput {
+  const screens = queryRows(
+    db,
+    `SELECT x, y, w, h, work_x, work_y, work_w, work_h FROM screens WHERE session_id = ?`,
+    [sessionId],
+    16,
+  );
+  const monBottomEdges = screens.map((s) => Number(s.y) + Number(s.h) - 1);
+  const isEdgeParkY = (y: number): boolean => monBottomEdges.some((b) => Math.abs(y - b) <= 2);
+
+  const traces = queryRows(
+    db,
+    `SELECT qpc_us, message FROM traces
+     WHERE session_id = ?
+       AND (message LIKE 'SCENE %' OR message LIKE 'EXPECT %' OR message LIKE 'PLACE %'
+         OR message LIKE 'FG %' OR message LIKE 'NEWBORN %' OR message LIKE 'THUMB %'
+         OR message LIKE 'SLOW %' OR message LIKE 'INVARIANT%')
+     ORDER BY qpc_us ASC`,
+    [sessionId],
+    20000,
+  );
+
+  const findings: AnimAuditFinding[] = [];
+  let curSeq: number | null = null;
+  const placeRun = new Map<string, { hwnd: number; got: string; want: string; count: number; firstQpc: number; edgeStuck: boolean }>();
+  const flushPlaceRuns = () => {
+    for (const run of placeRun.values()) {
+      if (run.edgeStuck && run.count >= 4) {
+        findings.push({
+          rule_code: "edge_park_stuck_on_settle",
+          severity: "error",
+          seq: curSeq,
+          hwnd: run.hwnd,
+          qpc_us: run.firstQpc,
+          count: run.count,
+          detail: `hwnd ${run.hwnd} stayed stuck at edge-park ${run.got} -> ${run.want} for ${run.count} consecutive frames`,
+        });
+      } else if (run.count >= 4) {
+        findings.push({
+          rule_code: "async_place_storm",
+          severity: "error",
+          seq: curSeq,
+          hwnd: run.hwnd,
+          qpc_us: run.firstQpc,
+          count: run.count,
+          detail: `hwnd ${run.hwnd} received ${run.count} repeated PLACE ${run.got} -> ${run.want} calls in seq=${curSeq}`,
+        });
+      }
+    }
+    placeRun.clear();
+  };
+
+  const unmanagedFg = new Map<number, { qpc: number; cls: string }>();
+  const seenThumbSnap = new Set<string>();
+
+  for (const row of traces) {
+    const qpc = Number(row.qpc_us);
+    const msg = String(row.message ?? "");
+
+    const sceneMatch = /^SCENE seq=(\d+)/.exec(msg);
+    if (sceneMatch) {
+      flushPlaceRuns();
+      curSeq = Number(sceneMatch[1]);
+      continue;
+    }
+
+    const placeMatch = /^PLACE (\d+) \((-?\d+), (-?\d+), (\d+), (\d+)\) -> \((-?\d+), (-?\d+), (\d+), (\d+)\)/.exec(msg);
+    if (placeMatch) {
+      const hwnd = Number(placeMatch[1]);
+      const gx = Number(placeMatch[2]), gy = Number(placeMatch[3]);
+      const got = `(${gx},${gy},${placeMatch[4]},${placeMatch[5]})`;
+      const want = `(${placeMatch[6]},${placeMatch[7]},${placeMatch[8]},${placeMatch[9]})`;
+      const key = `${hwnd}|${got}|${want}`;
+      const prev = placeRun.get(key);
+      if (prev) {
+        prev.count += 1;
+      } else {
+        placeRun.set(key, { hwnd, got, want, count: 1, firstQpc: qpc, edgeStuck: isEdgeParkY(gy) });
+      }
+      continue;
+    }
+
+    if (msg.startsWith("SLOW park:")) {
+      findings.push({
+        rule_code: "async_place_storm",
+        severity: "warning",
+        seq: curSeq,
+        hwnd: null,
+        qpc_us: qpc,
+        count: 1,
+        detail: msg,
+      });
+      continue;
+    }
+
+    const fgMatch = /^FG (\d+) managed=false .* class=(\S+)/.exec(msg);
+    if (fgMatch) {
+      const hwnd = Number(fgMatch[1]);
+      const cls = fgMatch[2];
+      if (cls !== "Shell_TrayWnd" && cls !== "Progman" && cls !== "WorkerW") {
+        if (!unmanagedFg.has(hwnd)) unmanagedFg.set(hwnd, { qpc, cls });
+      }
+      continue;
+    }
+
+    const expMatch = /^EXPECT id=(\d+) /.exec(msg);
+    if (expMatch) {
+      const hwnd = Number(expMatch[1]);
+      const fg = unmanagedFg.get(hwnd);
+      if (fg) {
+        const delayMs = Math.round((qpc - fg.qpc) / 1000);
+        if (delayMs > 100 && delayMs < 10_000) {
+          findings.push({
+            rule_code: "late_manage_flash",
+            severity: "warning",
+            seq: curSeq,
+            hwnd,
+            qpc_us: qpc,
+            count: 1,
+            detail: `hwnd ${hwnd} (${fg.cls}) took foreground ${delayMs}ms before Planor first managed it`,
+          });
+        }
+        unmanagedFg.delete(hwnd);
+      }
+      continue;
+    }
+
+    const nbMatch = /^NEWBORN (\d+) moved itself to Rect \{ x: (-?\d+), y: (-?\d+), w: (\d+), h: (\d+) \}/.exec(msg);
+    if (nbMatch) {
+      const hwnd = Number(nbMatch[1]);
+      const nx = Number(nbMatch[2]), ny = Number(nbMatch[3]);
+      if ((nx <= -30000 && ny <= -30000) || isEdgeParkY(ny)) {
+        findings.push({
+          rule_code: "newborn_fought_park",
+          severity: "error",
+          seq: curSeq,
+          hwnd,
+          qpc_us: qpc,
+          count: 1,
+          detail: `hold_newborn fought parked/minimized rect (${nx},${ny},${nbMatch[4]},${nbMatch[5]}) for hwnd ${hwnd}`,
+        });
+      }
+      continue;
+    }
+
+    const thMatch = /^THUMB id=(\d+) tile=(-?\d+),(-?\d+),(\d+),(\d+) clip=(-?\d+),(-?\d+),(\d+),(\d+) .* insets=(\d+),(\d+) .* dst=(-?\d+),(-?\d+),(\d+),(\d+)/.exec(msg);
+    if (thMatch) {
+      const hwnd = Number(thMatch[1]);
+      const tw = Number(thMatch[4]), th = Number(thMatch[5]);
+      const cw = Number(thMatch[8]), ch = Number(thMatch[9]);
+      const dw = Number(thMatch[14]), dh = Number(thMatch[15]);
+      if (tw === cw && th === ch && (dw < tw - 2 || dh < th - 2)) {
+        const k = `${curSeq}|${hwnd}|${tw}x${th}|${dw}x${dh}`;
+        if (!seenThumbSnap.has(k)) {
+          seenThumbSnap.add(k);
+          findings.push({
+            rule_code: "settling_thumb_snap",
+            severity: "warning",
+            seq: curSeq,
+            hwnd,
+            qpc_us: qpc,
+            count: 1,
+            detail: `THUMB for hwnd ${hwnd} drew ${dw}x${dh} for full tile ${tw}x${th} (insets=${thMatch[10]},${thMatch[11]})`,
+          });
+        }
+      }
+    }
+  }
+  flushPlaceRuns();
+
+  // Also include live auto-flagger findings persisted for this session.
+  const liveFlags = queryRows(
+    db,
+    `SELECT rule_code, severity, seq, window_hwnd, qpc_us, occurrences, detail
+     FROM verification_findings WHERE session_id = ? ORDER BY qpc_us ASC`,
+    [sessionId],
+    200,
+  );
+  for (const lf of liveFlags) {
+    findings.push({
+      rule_code: String(lf.rule_code),
+      severity: lf.severity === "error" ? "error" : "warning",
+      seq: lf.seq == null ? null : Number(lf.seq),
+      hwnd: lf.window_hwnd == null ? null : Number(lf.window_hwnd),
+      qpc_us: Number(lf.qpc_us),
+      count: Number(lf.occurrences ?? 1),
+      detail: String(lf.detail ?? ""),
+    });
+  }
+
+  const summary: Record<string, number> = {};
+  for (const f of findings) {
+    summary[f.rule_code] = (summary[f.rule_code] ?? 0) + 1;
+  }
+  return {
+    preset: "anim-audit",
+    session_id: sessionId,
+    pass: findings.length === 0,
+    summary,
+    findings: findings.slice(0, limit),
+  };
+}
+
 export function runPremadeQuery(
   root: string,
   dbPath: string,
   preset: string,
   incidentId?: number,
   limit = 50,
+  sessionId?: number,
 ): PremadeQueryOutput {
   const lim = Math.max(1, Math.min(500, Math.trunc(limit)));
   if (preset === "list") return PREMADE_QUERIES;
@@ -321,6 +545,16 @@ export function runPremadeQuery(
 
   const db = openReadOnly(dbPath);
   try {
+    if (preset === "anim-audit") {
+      const sid =
+        sessionId && Number.isFinite(sessionId)
+          ? Math.trunc(sessionId)
+          : Number(
+              queryRows(db, `SELECT MAX(id) AS id FROM sessions`, [], 1)[0]?.id ?? 0,
+            );
+      return auditSessionAnimations(db, sid, lim);
+    }
+
     if (preset === "settings") {
       return {
         non_default_settings: queryRows(

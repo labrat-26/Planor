@@ -765,6 +765,7 @@ struct SpriteDraw {
     underneath: bool,
 }
 struct DrawFrame<'a> {
+    backdrops: &'a [(Rect, u32)],
     pictures: &'a [(Rect, Rect, ID2D1Bitmap1)],
     sprites: &'a [SpriteDraw],
     /// Host-local rects of stationary live (non-proxy) tiles cleared over the underneath pass so real
@@ -851,6 +852,7 @@ impl Surface {
     }
     fn draw(&mut self, frame: &DrawFrame<'_>) -> Result<()> {
         let DrawFrame {
+            backdrops,
             pictures,
             sprites,
             live_occluders,
@@ -1094,6 +1096,25 @@ impl Surface {
                         .SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
                 }
 
+                for &(rect, color) in *backdrops {
+                    let brush = Self::brush_for(&mut self.brushes, rt, color)?;
+                    brush.SetOpacity(1.0);
+                    let x = (rect.x + off.x) as f32;
+                    let y = (rect.y + off.y) as f32;
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: x,
+                                top: y,
+                                right: x + rect.w as f32,
+                                bottom: y + rect.h as f32,
+                            },
+                            radiusX: radius,
+                            radiusY: radius,
+                        },
+                        brush,
+                    );
+                }
                 for (dst, src, bitmap) in *pictures {
                     let x = (dst.x + off.x) as f32;
                     let y = (dst.y + off.y) as f32;
@@ -1513,7 +1534,8 @@ impl Host {
             // (with its invisible resize borders), and a parked group member is often not exactly the tile
             // size yet. Scaling `clip` by source/tile size stretched peeks (title bars drawn elongated).
             // When the source is smaller than the clip, the destination shrinks with it instead.
-            let insets = win32::insets(id).unwrap_or(((size.cx - r.w).max(0) / 2, 0));
+            let dwm_insets = win32::insets(id).unwrap_or(((size.cx - r.w).max(0) / 2, 0));
+            let insets = thumbnail_insets((size.cx, size.cy), (r.w, r.h), dwm_insets);
             let Some((src, dst)) =
                 proxy_blit_rects(r, clip, (size.cx, size.cy), insets, (self.b.x, self.b.y))
             else {
@@ -1623,7 +1645,9 @@ impl Host {
                 continue;
             }
             let new_size = (size.cx, size.cy);
-            let insets = win32::insets(id).unwrap_or(((size.cx - state.tile.w).max(0) / 2, 0));
+            let dwm_insets = win32::insets(id).unwrap_or(((size.cx - state.tile.w).max(0) / 2, 0));
+            let insets =
+                thumbnail_insets((size.cx, size.cy), (state.tile.w, state.tile.h), dwm_insets);
             if let Some((src, dst)) = refresh_thumb_props_if_resized(
                 state.tile,
                 state.clip,
@@ -2385,16 +2409,58 @@ pub(crate) fn parked_motion_rect(origin: Rect, effective: Rect, t: f64, fullscre
         effective
     }
 }
-/// Compute non-deforming 1:1 GPU `(src, dst)` blit slices for a resizing tile's frozen pre-resize
-/// bitmap drawn at its interpolated desktop rectangle `r`, clipped to `clip` (inside the monitor
-/// work area).
+/// Only apply DWM invisible-border insets to a DWM thumbnail when `DwmQueryThumbnailSourceSize`
+/// actually includes those borders (`source_size > tile_size + 2`). Windows 11 often returns the
+/// visible frame size directly, where subtracting `win32::insets` shifts the thumbnail left by 7-8 px.
+pub(crate) fn thumbnail_insets(
+    source_size: (i32, i32),
+    tile_size: (i32, i32),
+    dwm_insets: (i32, i32),
+) -> (i32, i32) {
+    (
+        if source_size.0 > tile_size.0 + 2 {
+            dwm_insets.0
+        } else {
+            0
+        },
+        if source_size.1 > tile_size.1 + 2 {
+            dwm_insets.1
+        } else {
+            0
+        },
+    )
+}
+
+/// Deduplicate asynchronous `SetWindowPos` calls within a scene epoch so slow-reflowing apps
+/// (Chromium/Electron, WinUI 3) are not flooded with 60 Hz `SWP_ASYNCWINDOWPOS` storms while
+/// processing the first resize/park command. Retries only after `retry_after` elapses.
+pub(crate) fn filter_unsent_async_placements(
+    sent: &mut HashMap<(u64, isize), (Rect, Instant)>,
+    epoch: u64,
+    items: &[Placement],
+    now: Instant,
+    retry_after: Duration,
+) -> Vec<Placement> {
+    let mut out = Vec::with_capacity(items.len());
+    for &(id, want) in items {
+        let already_in_flight = sent.get(&(epoch, id)).is_some_and(|&(prev_rect, prev_at)| {
+            prev_rect == want && now.duration_since(prev_at) < retry_after
+        });
+        if !already_in_flight {
+            sent.insert((epoch, id), (want, now));
+            out.push((id, want));
+        }
+    }
+    out
+}
+
+/// Compute non-deforming 1:1 GPU `(src, dst)` blit slice for a resizing tile's frozen pre-resize
+/// bitmap drawn at its interpolated desktop rectangle `r`, clipped to `clip`.
 ///
-/// - When shrinking (`r.w <= src_full.w` / `r.h <= src_full.h`), crops 1:1 from `r`'s top-left so
-///   text, icons, and title bars are never squashed or distorted.
-/// - When growing (`r.w > src_full.w` / `r.h > src_full.h`), draws the captured pixels 1:1 at `r`'s
-///   top-left and fills any newly revealed right/bottom strip by extending a 1 px column/row sampled
-///   4 px inside the bitmap edge (avoiding DWM's 1 px outer window border) so the title bar and body
-///   background extend seamlessly at exact 1:1 vertical/horizontal scale with zero deformation.
+/// Always maintains strict 1:1 pixel ratio (`src.w == dst.w`, `src.h == dst.h`) with ZERO
+/// horizontal/vertical stretching and ZERO 1 px edge-column smearing. When growing beyond the
+/// captured bitmap dimensions, the caller paints a clean theme-matched matte backdrop behind the
+/// 1:1 window content.
 pub(crate) fn resizing_blit_slices(
     r: Rect,
     clip: Rect,
@@ -2407,14 +2473,6 @@ pub(crate) fn resizing_blit_slices(
     }
     let vis_w = r.w.min(src_full.w);
     let vis_h = r.h.min(src_full.h);
-    let to_host = |d: Rect| Rect {
-        x: d.x - host_origin.0,
-        y: d.y - host_origin.1,
-        w: d.w,
-        h: d.h,
-    };
-
-    // 1. Primary 1:1 unstretched window content anchored at `r`'s top-left.
     let body = Rect {
         x: r.x,
         y: r.y,
@@ -2429,80 +2487,18 @@ pub(crate) fn resizing_blit_slices(
                 w: bc.w,
                 h: bc.h,
             },
-            to_host(bc),
+            Rect {
+                x: bc.x - host_origin.0,
+                y: bc.y - host_origin.1,
+                w: bc.w,
+                h: bc.h,
+            },
         ));
     }
-
-    let edge_x = src_full.x + (src_full.w - 4).max(0);
-    let edge_y = src_full.y + (src_full.h - 4).max(0);
-
-    // 2. Trailing right extension when growing horizontally (1:1 vertical scale).
-    if r.w > src_full.w {
-        let right = Rect {
-            x: r.x + src_full.w,
-            y: r.y,
-            w: r.w - src_full.w,
-            h: vis_h,
-        };
-        if let Some(rc) = intersect(right, clip) {
-            out.push((
-                Rect {
-                    x: edge_x,
-                    y: src_full.y + (rc.y - r.y),
-                    w: 1,
-                    h: rc.h,
-                },
-                to_host(rc),
-            ));
-        }
-    }
-
-    // 3. Trailing bottom extension when growing vertically (1:1 horizontal scale).
-    if r.h > src_full.h {
-        let bottom = Rect {
-            x: r.x,
-            y: r.y + src_full.h,
-            w: vis_w,
-            h: r.h - src_full.h,
-        };
-        if let Some(bc) = intersect(bottom, clip) {
-            out.push((
-                Rect {
-                    x: src_full.x + (bc.x - r.x),
-                    y: edge_y,
-                    w: bc.w,
-                    h: 1,
-                },
-                to_host(bc),
-            ));
-        }
-    }
-
-    // 4. Bottom-right corner when growing in both axes simultaneously.
-    if r.w > src_full.w && r.h > src_full.h {
-        let corner = Rect {
-            x: r.x + src_full.w,
-            y: r.y + src_full.h,
-            w: r.w - src_full.w,
-            h: r.h - src_full.h,
-        };
-        if let Some(cc) = intersect(corner, clip) {
-            out.push((
-                Rect {
-                    x: edge_x,
-                    y: edge_y,
-                    w: 1,
-                    h: 1,
-                },
-                to_host(cc),
-            ));
-        }
-    }
-
     out
 }
 
-/// True when a shrinking tile's real OS window can be resized directly at `final_rect` on-screen
+/// True when a shrinking tile's real OS window
 /// behind its own opaque frozen overlay bitmap while the animation plays:
 /// `final_rect ⊆ origin` guarantees `interpolate(origin, final_rect, t)` covers `final_rect`
 /// for every `t ∈ [0, 1]`, so the app reflows unthrottled in parallel with the 180 ms slide and is
@@ -2732,6 +2728,7 @@ struct FrameScratch {
     actuals: Vec<Placement>,
     verify_items: Vec<Placement>,
     lines: Vec<BorderLine>,
+    backdrops: Vec<(Rect, u32)>,
     backing: Vec<(Rect, Rect, ID2D1Bitmap1)>,
     /// Animated window snapshots drawn this frame (GPU `DrawBitmap` with opacity), host-local.
     sprites: Vec<SpriteDraw>,
@@ -2789,6 +2786,7 @@ struct RenderState {
     cover_landed: HashMap<(isize, Instant), Instant>,
     cover_done: HashMap<isize, Instant>,
     cover_sent: HashSet<(u64, isize)>,
+    async_park_sent: HashMap<(u64, isize), (Rect, Instant)>,
     /// Hidden-behind-overlay staging state for newborn `Effect::Open` sprites in the current scene.
     open_stage: HashMap<isize, OpenStage>,
     /// Opening windows confirmed to have painted at full size on screen (never trust an off-screen park capture).
@@ -2850,6 +2848,7 @@ impl RenderState {
             cover_landed: HashMap::new(),
             cover_done: HashMap::new(),
             cover_sent: HashSet::new(),
+            async_park_sent: HashMap::new(),
             open_stage: HashMap::new(),
             open_painted: HashSet::new(),
             cover_timed_out_ids: HashSet::new(),
@@ -3039,6 +3038,7 @@ impl RenderState {
                             })
                             .collect();
                         let frame = DrawFrame {
+                            backdrops: &[],
                             pictures: &[],
                             sprites: &[],
                             live_occluders: &[],
@@ -3127,6 +3127,7 @@ impl RenderState {
         self.cover_landed.clear();
         self.cover_done.clear();
         self.cover_sent.clear();
+        self.async_park_sent.clear();
         self.cover_timed_out_ids.clear();
         win32::set_peeks(Vec::new());
         self.last_peeks = None;
@@ -3222,6 +3223,39 @@ impl RenderState {
                 (current && (composed || timed_out)).then_some((ol.epoch, !arrived))
             });
             if let Some((epoch, timed_out)) = async_landed {
+                if timed_out && let Some(ol) = self.open_landing.as_ref() {
+                    let mut stuck: Vec<Placement> = Vec::new();
+                    for &(id, _, want) in &ol.items {
+                        let got = win32::frame(id);
+                        if !got.is_some_and(|g| rect_matches(g, want)) {
+                            stuck.push((id, want));
+                            let edge_stuck = got.is_some_and(|g| {
+                                self.hosts
+                                    .values()
+                                    .any(|h| crate::flagger::is_edge_parked_on_monitor(g, h.b))
+                            });
+                            crate::flagger::emit_runtime_flag(
+                                if edge_stuck {
+                                    "edge_park_stuck_on_settle"
+                                } else {
+                                    "async_place_storm"
+                                },
+                                "error",
+                                "animation",
+                                epoch as i64,
+                                Some(id),
+                                Some(want),
+                                got,
+                                format!(
+                                    "OpenLanding timed out after 350ms for hwnd {id}: actual={got:?} expected={want:?} (rescuing synchronously)"
+                                ),
+                            );
+                        }
+                    }
+                    if !stuck.is_empty() {
+                        let _ = win32::place(&stuck);
+                    }
+                }
                 self.open_landed = Some(epoch);
                 self.open_timed_out = timed_out;
                 self.open_landing = None;
@@ -3662,6 +3696,7 @@ impl RenderState {
                     host.invalidate_gpu(&mut self.next_host_gen);
                 }
                 scratch.lines.clear();
+                scratch.backdrops.clear();
                 scratch.backing.clear();
                 scratch.sprites.clear();
                 scratch.cards.clear();
@@ -4203,10 +4238,41 @@ impl RenderState {
                                 } else {
                                     0
                                 };
+                                if r.w > src_full.w || r.h > src_full.h {
+                                    let matte = if crate::theme::system_is_dark() {
+                                        0x191919
+                                    } else {
+                                        0xF3F3F3
+                                    };
+                                    scratch.backdrops.push((
+                                        Rect {
+                                            x: r_clip.x - host.b.x + offset_x,
+                                            y: r_clip.y - host.b.y,
+                                            w: r_clip.w,
+                                            h: r_clip.h,
+                                        },
+                                        matte,
+                                    ));
+                                }
                                 if crate::obs::frames_active() {
                                     scratch.proxies.push((tile.id, r_clip, slices[0].0, 1));
                                 }
                                 for (src_r, dst_r) in slices {
+                                    if s.diagnostics
+                                        && let Some(msg) =
+                                            crate::flagger::check_proxy_aspect(src_r, dst_r)
+                                    {
+                                        crate::flagger::emit_runtime_flag(
+                                            "proxy_stretch_or_smear",
+                                            "error",
+                                            "animation",
+                                            s.epoch as i64,
+                                            Some(tile.id),
+                                            Some(r_clip),
+                                            Some(dst_r),
+                                            format!("hwnd {}: {msg}", tile.id),
+                                        );
+                                    }
                                     let drawn = Rect {
                                         x: dst_r.x + offset_x,
                                         ..dst_r
@@ -4679,6 +4745,7 @@ impl RenderState {
                             sig_matches && surface.gpu.GetDeviceRemovedReason().is_err();
                         if !sig_matches || removed_before_skip {
                             let frame = DrawFrame {
+                                backdrops: &scratch.backdrops,
                                 pictures: &scratch.backing,
                                 sprites: &scratch.sprites,
                                 live_occluders: &scratch.live_occluders,
@@ -4738,6 +4805,7 @@ impl RenderState {
                                     host.invalidate_gpu(&mut self.next_host_gen);
                                 }
                                 let retry_frame = DrawFrame {
+                                    backdrops: &scratch.backdrops,
                                     pictures: &[],
                                     sprites: &[],
                                     live_occluders: &[],
@@ -5051,6 +5119,7 @@ impl RenderState {
                     && t < 1.
                     && self.frame_of_scene == 0
                     && !crate::fault::is(crate::fault::Fault::NoParkWait);
+                let async_retry = Duration::from_millis(120);
                 if retries == 0 && defer_park {
                     // Sprite-owned windows (open, restore, fullscreen) park immediately on frame 0 so
                     // the real window never flashes on screen; already-settled moving neighbours defer
@@ -5062,11 +5131,27 @@ impl RenderState {
                         .copied()
                         .filter(|&(id, _)| s.sprites.iter().any(|sp| sp.id == id))
                         .collect();
-                    if !immediate.is_empty() {
-                        win32::place_async(&immediate);
+                    let to_send = filter_unsent_async_placements(
+                        &mut self.async_park_sent,
+                        s.epoch,
+                        &immediate,
+                        placed_at,
+                        async_retry,
+                    );
+                    if !to_send.is_empty() {
+                        win32::place_async(&to_send);
                     }
                     if !placed_async_landing && !scratch.async_landing.is_empty() {
-                        win32::place_async(&scratch.async_landing);
+                        let to_send = filter_unsent_async_placements(
+                            &mut self.async_park_sent,
+                            s.epoch,
+                            &scratch.async_landing,
+                            placed_at,
+                            async_retry,
+                        );
+                        if !to_send.is_empty() {
+                            win32::place_async(&to_send);
+                        }
                     }
                 } else if retries == 0 {
                     if crate::fault::is(crate::fault::Fault::NoParkWait)
@@ -5079,11 +5164,29 @@ impl RenderState {
                             std::thread::sleep(Duration::from_millis(40));
                             win32::place_async(&late);
                         });
-                    } else {
-                        win32::place_async(&scratch.parking);
+                    } else if !scratch.parking.is_empty() {
+                        let to_send = filter_unsent_async_placements(
+                            &mut self.async_park_sent,
+                            s.epoch,
+                            &scratch.parking,
+                            placed_at,
+                            async_retry,
+                        );
+                        if !to_send.is_empty() {
+                            win32::place_async(&to_send);
+                        }
                     }
                     if !placed_async_landing && !scratch.async_landing.is_empty() {
-                        win32::place_async(&scratch.async_landing);
+                        let to_send = filter_unsent_async_placements(
+                            &mut self.async_park_sent,
+                            s.epoch,
+                            &scratch.async_landing,
+                            placed_at,
+                            async_retry,
+                        );
+                        if !to_send.is_empty() {
+                            win32::place_async(&to_send);
+                        }
                     }
                 }
                 let result =
@@ -5585,6 +5688,16 @@ pub fn start() -> crossbeam_channel::Sender<Message> {
                     if waiting {
                         diag::trace(
                             "SLOW park: scroll started before parked windows left (100 ms)",
+                        );
+                        crate::flagger::emit_runtime_flag(
+                            "async_place_storm",
+                            "warning",
+                            "animation",
+                            s.epoch as i64,
+                            None,
+                            None,
+                            None,
+                            "SLOW park: parked windows did not leave within 100 ms".into(),
                         );
                     }
                     state.park_clear = true;
@@ -8268,14 +8381,13 @@ mod sprite_layer_and_staging_tests {
     }
 
     #[test]
-    fn resizing_blit_slices_keeps_one_to_one_aspect_when_shrinking_or_growing() {
+    fn resizing_blit_slices_keeps_one_to_one_aspect_without_edge_smear() {
         let full_src = Rect {
             x: 0,
             y: 0,
             w: 1920,
             h: 1140,
         };
-        // Shrinking 1920 -> 1438: single 1:1 cropped slice (src.w == dst.w, src.h == dst.h, zero deformation).
         let shrunk = Rect {
             x: 0,
             y: 0,
@@ -8288,7 +8400,6 @@ mod sprite_layer_and_staging_tests {
             "shrinking crops 1:1 without squashing the window or title bar"
         );
 
-        // Growing horizontally 957 -> 1438: 1:1 body slice + 1 px right-edge extension slice.
         let half_src = Rect {
             x: 0,
             y: 0,
@@ -8296,32 +8407,19 @@ mod sprite_layer_and_staging_tests {
             h: 1140,
         };
         let slices = resizing_blit_slices(shrunk, shrunk, half_src, (0, 0));
-        assert_eq!(slices.len(), 2);
         assert_eq!(
-            slices[0],
-            (half_src, half_src),
-            "captured window stays 1:1 unstretched"
+            slices,
+            vec![(half_src, half_src)],
+            "growing keeps captured window 1:1 unstretched with zero 1 px smear slices"
         );
-        assert_eq!(
-            slices[1],
-            (
-                Rect {
-                    x: 953,
-                    y: 0,
-                    w: 1,
-                    h: 1140,
-                },
-                Rect {
-                    x: 957,
-                    y: 0,
-                    w: 481,
-                    h: 1140,
-                }
-            ),
-            "newly revealed strip extends 1 px column at 1:1 vertical height"
-        );
+        for (src, dst) in &slices {
+            assert_eq!(
+                crate::flagger::check_proxy_aspect(*src, *dst),
+                None,
+                "resizing slices must never trip aspect deformation or smear checks"
+            );
+        }
 
-        // Growing vertically + clipped on left: body stays 1:1 and right/bottom/corner fill cleanly.
         let shifted = Rect {
             x: -500,
             y: 0,
@@ -8334,77 +8432,94 @@ mod sprite_layer_and_staging_tests {
             w: 500,
             h: 1200,
         };
-        let clipped_slices = resizing_blit_slices(
-            shifted,
-            clip,
-            Rect {
-                x: 0,
-                y: 0,
-                w: 800,
-                h: 1000,
-            },
-            (0, 0),
+        assert_eq!(
+            resizing_blit_slices(
+                shifted,
+                clip,
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: 800,
+                    h: 1000,
+                },
+                (0, 0),
+            ),
+            vec![(
+                Rect {
+                    x: 500,
+                    y: 0,
+                    w: 300,
+                    h: 1000,
+                },
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: 300,
+                    h: 1000,
+                },
+            )]
+        );
+    }
+
+    #[test]
+    fn thumbnail_insets_skips_border_crop_when_source_already_matches_tile() {
+        assert_eq!(thumbnail_insets((957, 1140), (957, 1140), (8, 0)), (0, 0));
+        assert_eq!(thumbnail_insets((1920, 1140), (1920, 1140), (8, 0)), (0, 0));
+        assert_eq!(thumbnail_insets((973, 1148), (957, 1140), (8, 0)), (8, 0));
+        assert_eq!(thumbnail_insets((1936, 1148), (1920, 1140), (8, 4)), (8, 4));
+    }
+
+    #[test]
+    fn filter_unsent_async_placements_deduplicates_within_retry_window() {
+        let mut sent = HashMap::new();
+        let now = Instant::now();
+        let retry = Duration::from_millis(120);
+        let target = Rect {
+            x: 2944,
+            y: 0,
+            w: 1920,
+            h: 1140,
+        };
+        let batch = vec![(101, target)];
+        assert_eq!(
+            filter_unsent_async_placements(&mut sent, 1, &batch, now, retry),
+            batch
+        );
+        assert!(
+            filter_unsent_async_placements(
+                &mut sent,
+                1,
+                &batch,
+                now + Duration::from_millis(16),
+                retry
+            )
+            .is_empty()
+        );
+        let stage = Rect {
+            x: 963,
+            y: 0,
+            w: 957,
+            h: 1140,
+        };
+        assert_eq!(
+            filter_unsent_async_placements(
+                &mut sent,
+                1,
+                &[(101, stage)],
+                now + Duration::from_millis(16),
+                retry
+            ),
+            vec![(101, stage)]
         );
         assert_eq!(
-            clipped_slices,
-            vec![
-                (
-                    Rect {
-                        x: 500,
-                        y: 0,
-                        w: 300,
-                        h: 1000,
-                    },
-                    Rect {
-                        x: 0,
-                        y: 0,
-                        w: 300,
-                        h: 1000,
-                    },
-                ),
-                (
-                    Rect {
-                        x: 796,
-                        y: 0,
-                        w: 1,
-                        h: 1000,
-                    },
-                    Rect {
-                        x: 300,
-                        y: 0,
-                        w: 200,
-                        h: 1000,
-                    },
-                ),
-                (
-                    Rect {
-                        x: 500,
-                        y: 996,
-                        w: 300,
-                        h: 1,
-                    },
-                    Rect {
-                        x: 0,
-                        y: 1000,
-                        w: 300,
-                        h: 200,
-                    },
-                ),
-                (
-                    Rect {
-                        x: 796,
-                        y: 996,
-                        w: 1,
-                        h: 1,
-                    },
-                    Rect {
-                        x: 300,
-                        y: 1000,
-                        w: 200,
-                        h: 200,
-                    },
-                ),
-            ]
+            filter_unsent_async_placements(
+                &mut sent,
+                1,
+                &[(101, stage)],
+                now + Duration::from_millis(140),
+                retry
+            ),
+            vec![(101, stage)]
         );
     }
 

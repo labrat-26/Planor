@@ -97,6 +97,7 @@ static SCENE: OnceLock<RwLock<Option<Arc<SceneSnapshot>>>> = OnceLock::new();
 static TOTAL_FLAGS: AtomicU64 = AtomicU64::new(0);
 static LAST_EMIT: OnceLock<Mutex<HashMap<(String, Option<isize>), Instant>>> = OnceLock::new();
 static LAST_PIN: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+static LAST_DIAG: OnceLock<RwLock<DiagnosticsConfig>> = OnceLock::new();
 
 fn scene_lock() -> &'static RwLock<Option<Arc<SceneSnapshot>>> {
     SCENE.get_or_init(|| RwLock::new(None))
@@ -108,6 +109,88 @@ fn emit_cooldown_lock() -> &'static Mutex<HashMap<(String, Option<isize>), Insta
 
 fn pin_cooldown_lock() -> &'static Mutex<Option<Instant>> {
     LAST_PIN.get_or_init(|| Mutex::new(None))
+}
+
+fn diag_lock() -> &'static RwLock<DiagnosticsConfig> {
+    LAST_DIAG.get_or_init(|| RwLock::new(DiagnosticsConfig::default()))
+}
+
+/// Update the active diagnostics config snapshot so render/daemon animation detectors can emit flags.
+pub fn set_diag(diag: &DiagnosticsConfig) {
+    if let Ok(mut g) = diag_lock().write() {
+        *g = diag.clone();
+    }
+}
+
+/// True when an OS frame sits on one of Planor's 1 px monitor edge-park strips (e.g. y = mon.h - 1).
+pub fn is_edge_parked_on_monitor(actual: Rect, mon_bounds: Rect) -> bool {
+    let at_bottom =
+        actual.y >= mon_bounds.y + mon_bounds.h - 2 && actual.y <= mon_bounds.y + mon_bounds.h + 2;
+    let at_top = actual.y + actual.h <= mon_bounds.y + 2 && actual.y + actual.h >= mon_bounds.y - 2;
+    let at_right =
+        actual.x >= mon_bounds.x + mon_bounds.w - 2 && actual.x <= mon_bounds.x + mon_bounds.w + 2;
+    let at_left =
+        actual.x + actual.w <= mon_bounds.x + 2 && actual.x + actual.w >= mon_bounds.x - 2;
+    at_bottom || at_top || at_right || at_left
+}
+
+/// Detect non-1:1 proxy scaling (> 3% aspect distortion) or wide 1 px edge-smear strips (> 32 px).
+pub fn check_proxy_aspect(src: Rect, dst: Rect) -> Option<String> {
+    if src.w <= 0 || src.h <= 0 || dst.w <= 0 || dst.h <= 0 {
+        return None;
+    }
+    if (src.w == 1 && dst.w > 32) || (src.h == 1 && dst.h > 32) {
+        return Some(format!(
+            "1px edge-smear proxy src={}x{} stretched to dst={}x{}",
+            src.w, src.h, dst.w, dst.h
+        ));
+    }
+    let sx = dst.w as f64 / src.w as f64;
+    let sy = dst.h as f64 / src.h as f64;
+    if sy > 0.0 {
+        let ratio = (sx / sy - 1.0).abs();
+        if ratio > 0.03 {
+            return Some(format!(
+                "deformed proxy aspect src={}x{} -> dst={}x{} (scale_x={sx:.2}, scale_y={sy:.2})",
+                src.w, src.h, dst.w, dst.h
+            ));
+        }
+    }
+    None
+}
+
+/// Emit a single animation/runtime auto-flagger finding from render or daemon threads.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_runtime_flag(
+    rule_code: &'static str,
+    severity: &'static str,
+    layer: &'static str,
+    seq: i64,
+    window_hwnd: Option<isize>,
+    expected_rect: Option<Rect>,
+    actual_rect: Option<Rect>,
+    detail: String,
+) {
+    let diag = diag_lock().read().map(|g| g.clone()).unwrap_or_default();
+    if diag.eff_flagger_level() == FlaggerLevel::Off {
+        return;
+    }
+    emit_candidates(
+        vec![FlagCandidate {
+            monitor_index: 0,
+            rule_code,
+            severity,
+            layer,
+            window_hwnd,
+            process_name: None,
+            expected_rect,
+            actual_rect,
+            detail,
+        }],
+        crate::perf::qpc_us(),
+        seq,
+        &diag,
+    );
 }
 
 pub fn total_flags() -> u64 {
@@ -458,6 +541,34 @@ pub fn evaluate_standard(snap: &SceneSnapshot) -> Vec<FlagCandidate> {
             let Some(actual) = t.actual_os else {
                 continue;
             };
+            if let Some(mon) = snap.monitors.iter().find(|m| m.name == t.monitor_name)
+                && is_edge_parked_on_monitor(actual, mon.bounds)
+            {
+                out.push(FlagCandidate {
+                    monitor_index: t.monitor_index,
+                    rule_code: "edge_park_stuck_on_settle",
+                    severity: "error",
+                    layer: "animation",
+                    window_hwnd: Some(t.hwnd),
+                    process_name: t.process_name.clone(),
+                    expected_rect: Some(t.expected),
+                    actual_rect: Some(actual),
+                    detail: format!(
+                        "settled tile {} ({}) is still stuck at edge-park ({},{},{}x{}) while expected at ({},{},{}x{})",
+                        t.hwnd,
+                        t.process_name.as_deref().unwrap_or("?"),
+                        actual.x,
+                        actual.y,
+                        actual.w,
+                        actual.h,
+                        t.expected.x,
+                        t.expected.y,
+                        t.expected.w,
+                        t.expected.h,
+                    ),
+                });
+                continue;
+            }
             let dx = (actual.x - t.expected.x).abs();
             let dy = (actual.y - t.expected.y).abs();
             let dw = (actual.w - t.expected.w).abs();
@@ -805,6 +916,7 @@ pub fn evaluate_pixels(
 
 /// Evaluate all enabled daemon-side rules for `snap` and emit deduplicated findings into `planor.db`.
 pub fn evaluate_and_emit_daemon(snap: &SceneSnapshot, diag: &DiagnosticsConfig) {
+    set_diag(diag);
     let level = diag.eff_flagger_level();
     if level == FlaggerLevel::Off {
         return;
@@ -1237,6 +1349,139 @@ mod tests {
                 .iter()
                 .any(|f| f.rule_code == "pixel_border_on_taskbar"),
             "expected pixel_border_on_taskbar, got {flagged:?}"
+        );
+    }
+
+    #[test]
+    fn edge_park_stuck_on_settle_flags_visible_tile_stuck_under_taskbar() {
+        let mut snap = SceneSnapshot {
+            qpc_us: 1,
+            seq: 6,
+            settled: true,
+            monitors: vec![MonitorSnap {
+                index: 0,
+                name: "M0".into(),
+                bounds: Rect {
+                    x: 0,
+                    y: 0,
+                    w: 1920,
+                    h: 1200,
+                },
+                work: Rect {
+                    x: 0,
+                    y: 0,
+                    w: 1920,
+                    h: 1140,
+                },
+                taskbar_rects: vec![Rect {
+                    x: 0,
+                    y: 1140,
+                    w: 1920,
+                    h: 60,
+                }],
+            }],
+            tiles: vec![TileSnap {
+                hwnd: 132456,
+                monitor_index: 0,
+                monitor_name: "M0".into(),
+                expected: Rect {
+                    x: 0,
+                    y: 0,
+                    w: 1920,
+                    h: 1140,
+                },
+                actual_os: Some(Rect {
+                    x: 0,
+                    y: 1199,
+                    w: 1920,
+                    h: 1140,
+                }),
+                parked: false,
+                hidden: false,
+                fullscreen: false,
+                focused: true,
+                stacked_inactive: false,
+                process_name: Some("paseo.exe".into()),
+                rule_action: Some("tile".into()),
+                is_elevated: Some(false),
+                is_cloaked: false,
+                is_minimized: false,
+                is_alive: true,
+                is_on_current_desktop: true,
+            }],
+            borders: Vec::new(),
+            holes: Vec::new(),
+            unmanaged_above: Vec::new(),
+        };
+        let flags = evaluate_standard(&snap);
+        assert!(
+            flags
+                .iter()
+                .any(|f| f.rule_code == "edge_park_stuck_on_settle"),
+            "must flag settled visible window stuck at edge-park y=1199, got: {flags:?}"
+        );
+
+        snap.tiles[0].actual_os = Some(snap.tiles[0].expected);
+        let flags_clean = evaluate_standard(&snap);
+        assert!(
+            !flags_clean
+                .iter()
+                .any(|f| f.rule_code == "edge_park_stuck_on_settle")
+        );
+    }
+
+    #[test]
+    fn check_proxy_aspect_flags_stretch_and_wide_smear_but_allows_one_to_one() {
+        assert_eq!(
+            check_proxy_aspect(
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: 957,
+                    h: 1140
+                },
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: 957,
+                    h: 1140
+                },
+            ),
+            None
+        );
+        assert!(
+            check_proxy_aspect(
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: 957,
+                    h: 1140
+                },
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: 1920,
+                    h: 1140
+                },
+            )
+            .is_some()
+        );
+        assert!(
+            check_proxy_aspect(
+                Rect {
+                    x: 953,
+                    y: 0,
+                    w: 1,
+                    h: 1140
+                },
+                Rect {
+                    x: 957,
+                    y: 0,
+                    w: 481,
+                    h: 1140
+                },
+            )
+            .is_some()
         );
     }
 }

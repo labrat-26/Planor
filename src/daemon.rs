@@ -585,7 +585,8 @@ pub(crate) struct Engine<B: WindowBackend> {
     pub hopped: bool,
     /// Newly managed windows and how many times they were put back after moving themselves (apps restore
     /// their own saved position just after they appear).
-    pub born: HashMap<isize, (Instant, u8)>,
+    born: HashMap<isize, (Instant, u8)>,
+    unmanaged_fg_seen: HashMap<isize, (Instant, String)>,
     /// `planor gestures record`: every touchpad frame until the deadline, written to the file afterwards.
     pub gesture_rec: Option<GestureRec>,
     pub gesture: Gesture,
@@ -701,6 +702,7 @@ impl<B: WindowBackend> Engine<B> {
             v_travel: 0.,
             hopped: false,
             born: HashMap::new(),
+            unmanaged_fg_seen: HashMap::new(),
             gesture_rec: None,
             gesture: Default::default(),
             seq: 0,
@@ -913,6 +915,23 @@ impl<B: WindowBackend> Engine<B> {
             self.born
                 .retain(|_, (t, _)| t.elapsed() < Duration::from_secs(3));
             self.born.insert(id, (Instant::now(), 0));
+            if let Some((seen_at, cls)) = self.unmanaged_fg_seen.remove(&id) {
+                let delay_ms = seen_at.elapsed().as_millis();
+                if delay_ms > 100 && delay_ms < 10_000 {
+                    crate::flagger::emit_runtime_flag(
+                        "late_manage_flash",
+                        "warning",
+                        "animation",
+                        self.seq as i64,
+                        Some(id),
+                        None,
+                        Some(rect),
+                        format!(
+                            "hwnd {id} ({cls}) took foreground {delay_ms}ms before Planor managed it"
+                        ),
+                    );
+                }
+            }
             // When the open sprite owns the window, it parks and slides the window in itself: arming
             // the legacy placeholder cover as well flashed a dark card and unparked the real window on screen.
             if !open_animated {
@@ -1016,6 +1035,14 @@ impl<B: WindowBackend> Engine<B> {
             || (r.x <= -30000 && r.y <= -30000)
         {
             self.born.remove(&id);
+            return;
+        }
+        if self
+            .displays
+            .iter()
+            .any(|(_, _, mon)| crate::flagger::is_edge_parked_on_monitor(r, *mon))
+            || self.is_parked_by_planor(id)
+        {
             return;
         }
         let Some((t, n)) = self.born.get_mut(&id) else {
@@ -5804,7 +5831,23 @@ impl<B: WindowBackend> Engine<B> {
                         self.null_fg_ticks = 0;
                         self.last_foreground = id;
                     }
-                    let target = self.managed_foreground_id(id);
+                    let mut target = self.managed_foreground_id(id);
+                    if id != 0 && target.is_none() && !self.skipped.contains(&id) {
+                        self.add(id);
+                        target = self.managed_foreground_id(id);
+                    }
+                    if id != 0 && target.is_none() {
+                        let cls = self.backend.class_of(id);
+                        if cls != "Shell_TrayWnd" && cls != "Progman" && cls != "WorkerW" {
+                            self.unmanaged_fg_seen
+                                .retain(|_, (t, _)| t.elapsed() < Duration::from_secs(10));
+                            self.unmanaged_fg_seen
+                                .entry(id)
+                                .or_insert_with(|| (Instant::now(), cls));
+                        }
+                    } else if id != 0 {
+                        self.unmanaged_fg_seen.remove(&id);
+                    }
                     let was_self = self.self_activated.take().is_some_and(|(a, at)| {
                         at.elapsed() <= Duration::from_millis(250) && (a == id || target == Some(a))
                     });
@@ -6374,6 +6417,7 @@ pub fn run() -> Result<()> {
         v_travel: 0.,
         hopped: false,
         born: HashMap::new(),
+        unmanaged_fg_seen: HashMap::new(),
         gesture_rec: None,
         gesture: Default::default(),
         seq: 0,

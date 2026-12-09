@@ -13799,6 +13799,53 @@ fn anim_hold_newborn_ignores_minimized_window_parking_rect() {
 }
 
 #[test]
+fn anim_hold_newborn_ignores_edge_parked_monitor_bottom_rect() {
+    let mut h = anim_rig(anim_cfg());
+    let w = anim_new_window(&mut h, 207);
+    h.engine.event(Event::Window(EVENT_OBJECT_SHOW, w));
+    h.settle();
+    h.engine.anim_until = None;
+    let before = scene_count(&h);
+
+    let mon_h = h.engine.displays[0].2.h;
+    h.desktop
+        .0
+        .lock()
+        .unwrap()
+        .windows
+        .get_mut(&w)
+        .unwrap()
+        .rect = Rect {
+        x: 0,
+        y: mon_h - 1,
+        w: 957,
+        h: 1140,
+    };
+    h.engine
+        .event(Event::Window(EVENT_OBJECT_LOCATIONCHANGE, w));
+    h.engine.tick().unwrap();
+    assert_eq!(
+        scene_count(&h),
+        before,
+        "edge-parked rect (0, mon.h - 1) must not trigger hold_newborn instant scene"
+    );
+}
+
+#[test]
+fn anim_foreground_event_immediately_manages_window_missed_on_show() {
+    let mut h = anim_rig(anim_cfg());
+    let w = anim_new_window(&mut h, 208);
+    let before = scene_count(&h);
+    h.engine.event(Event::Window(EVENT_SYSTEM_FOREGROUND, w));
+    h.settle();
+    assert!(
+        h.engine.owning(w).is_some(),
+        "EVENT_SYSTEM_FOREGROUND must immediately manage an eligible unmanaged window instead of waiting 500 ms for scan"
+    );
+    assert!(scene_count(&h) > before);
+}
+
+#[test]
 fn anim_minimize_then_restore_send_their_own_effects() {
     let mut h = anim_rig(anim_cfg());
     open_window(&mut h, 102);

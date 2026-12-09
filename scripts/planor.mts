@@ -129,8 +129,9 @@ async function main(): Promise<void> {
       const preset = positionals[1] ?? "list";
       const dbPath = resolveDbPath(ROOT, strFlag(flags, "db"));
       const inc = numFlag(flags, "incident");
+      const sessionId = numFlag(flags, "session");
       const limit = numFlag(flags, "limit", 50) ?? 50;
-      const res = runPremadeQuery(ROOT, dbPath, preset, inc, limit);
+      const res = runPremadeQuery(ROOT, dbPath, preset, inc, limit, sessionId);
       console.log(JSON.stringify(res, null, 2));
       return;
     }
