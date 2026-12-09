@@ -20,6 +20,14 @@ fn stall_threshold_us() -> i64 {
         * 1000
 }
 
+/// A heartbeat gap this long while no span is open is the machine asleep (suspend/resume, session lock),
+/// not a hung thread: the loops wake at least every 50 ms, so a busy loop would be inside a span.
+const SUSPEND_GAP_US: i64 = 5_000_000;
+
+fn is_suspend_gap(gap_us: i64, span_id: u8) -> bool {
+    gap_us >= SUSPEND_GAP_US && span_id == perf::SpanKind::Idle as u8
+}
+
 fn write_stall_bundle(thread_name: &'static str, stalled_ms: i64, span_name: &'static str) {
     let trigger_qpc_us = perf::qpc_us();
     let perf_json = serde_json::to_string_pretty(&perf::build_report(None)).ok();
@@ -91,6 +99,14 @@ impl Watchdog {
                         continue;
                     }
                     let gap_us = now - hb;
+                    if is_suspend_gap(gap_us, span_id) {
+                        // Resume from sleep: re-arm the heartbeat instead of reporting a phantom stall.
+                        match name {
+                            "daemon" => perf::heartbeat_daemon(),
+                            _ => perf::heartbeat_render(),
+                        }
+                        continue;
+                    }
                     if gap_us >= threshold_us && now - *last_warn >= 1_000_000 {
                         *last_warn = now;
                         let span_name = perf::SpanKind::from_u8(span_id).name();
@@ -192,6 +208,24 @@ mod tests {
         );
         perf::DAEMON_HEARTBEAT_QPC_US.store(perf::qpc_us(), Ordering::Relaxed);
         perf::RENDER_HEARTBEAT_QPC_US.store(perf::qpc_us(), Ordering::Relaxed);
+    }
+
+    #[test]
+    fn a_long_idle_gap_is_a_suspend_not_a_stall() {
+        let idle = perf::SpanKind::Idle as u8;
+        let tick = perf::SpanKind::DaemonTick as u8;
+        assert!(
+            is_suspend_gap(21_651_000_000, idle),
+            "6 h idle gap is sleep"
+        );
+        assert!(
+            !is_suspend_gap(350_000, idle),
+            "a short idle gap is still reported"
+        );
+        assert!(
+            !is_suspend_gap(21_651_000_000, tick),
+            "a hang inside a span is always a stall"
+        );
     }
 
     #[test]

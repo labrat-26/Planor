@@ -268,79 +268,116 @@ fn parse_hex_color(v: &toml::Value) -> Option<u32> {
         .and_then(|s| u32::from_str_radix(s.trim_start_matches('#'), 16).ok())
 }
 
+/// A config table, or an empty one when the section is absent (toml indexing panics on a missing key).
+fn cfg_get<'a>(cfg: &'a toml::Value, name: &str) -> &'a toml::Value {
+    static EMPTY: std::sync::LazyLock<toml::Value> =
+        std::sync::LazyLock::new(|| toml::Value::Table(toml::map::Map::new()));
+    cfg.get(name).unwrap_or(&EMPTY)
+}
+
 impl HotCfg {
     pub(crate) fn from_toml(cfg: &toml::Value) -> Self {
-        let layout = &cfg["layout"];
-        let borders = &cfg["borders"];
-        let animation = &cfg["animation"];
-        let touchpad = &cfg["touchpad"];
-        let mouse = &cfg["mouse"];
-        let diagnostics = &cfg["diagnostics"];
-        let borders_enabled = borders["enabled"].as_bool() == Some(true);
+        let layout = cfg_get(cfg, "layout");
+        let borders = cfg_get(cfg, "borders");
+        let animation = cfg_get(cfg, "animation");
+        let touchpad = cfg_get(cfg, "touchpad");
+        let mouse = cfg_get(cfg, "mouse");
+        let diagnostics = cfg_get(cfg, "diagnostics");
+        let borders_enabled = cfg_get(borders, "enabled").as_bool() == Some(true);
         let color = |k: &str| {
             if borders_enabled {
-                parse_hex_color(&borders[k])
+                parse_hex_color(cfg_get(borders, k))
             } else {
                 None
             }
         };
         Self {
-            gap_px: layout["gap_px"].as_integer().unwrap_or(6) as i32,
-            first_pair_split: layout["first_pair_split"].as_bool().unwrap_or(true),
-            default_tile_share: layout["default_tile_share"].as_float().unwrap_or(0.5),
-            peek_enabled: layout["peek_enabled"].as_bool() == Some(true),
-            peek_width_px: layout["peek_width_px"].as_integer().unwrap_or(48) as i32,
-            stack_peek_px: layout["stack_peek_px"].as_integer().map(|v| v as i32),
-            drag_edge_scroll_percent: layout["drag_edge_scroll_percent"]
+            gap_px: cfg_get(layout, "gap_px").as_integer().unwrap_or(6) as i32,
+            first_pair_split: cfg_get(layout, "first_pair_split")
+                .as_bool()
+                .unwrap_or(true),
+            default_tile_share: cfg_get(layout, "default_tile_share")
+                .as_float()
+                .unwrap_or(0.5),
+            peek_enabled: cfg_get(layout, "peek_enabled").as_bool() == Some(true),
+            peek_width_px: cfg_get(layout, "peek_width_px").as_integer().unwrap_or(48) as i32,
+            stack_peek_px: cfg_get(layout, "stack_peek_px")
+                .as_integer()
+                .map(|v| v as i32),
+            drag_edge_scroll_percent: cfg_get(layout, "drag_edge_scroll_percent")
                 .as_integer()
                 .unwrap_or(10)
                 .clamp(0, 40) as i32,
-            spawn_on_cursor_monitor: layout["spawn_on_cursor_monitor"].as_bool() == Some(true),
-            focus_follows_mouse: layout["focus_follows_mouse"].as_bool() == Some(true),
-            warp_cursor_to_focused: layout["warp_cursor_to_focused"].as_bool() == Some(true),
-            reveal_on_focus: layout["reveal_on_focus"].as_bool() != Some(false),
-            drag_stack_modifier_vk: match layout["drag_stack_modifier"].as_str() {
+            spawn_on_cursor_monitor: cfg_get(layout, "spawn_on_cursor_monitor").as_bool()
+                == Some(true),
+            focus_follows_mouse: cfg_get(layout, "focus_follows_mouse").as_bool() == Some(true),
+            warp_cursor_to_focused: cfg_get(layout, "warp_cursor_to_focused").as_bool()
+                == Some(true),
+            reveal_on_focus: cfg_get(layout, "reveal_on_focus").as_bool() != Some(false),
+            drag_stack_modifier_vk: match cfg_get(layout, "drag_stack_modifier").as_str() {
                 Some("Ctrl") => 17,
                 Some("Alt") => 18,
                 _ => 16,
             },
-            drag_stack_modifier_name: match layout["drag_stack_modifier"].as_str() {
+            drag_stack_modifier_name: match cfg_get(layout, "drag_stack_modifier").as_str() {
                 Some("Ctrl") => "Ctrl",
                 Some("Alt") => "Alt",
                 _ => "Shift",
             },
-            border_width_px: borders["width_px"].as_integer().unwrap_or(2) as f32,
-            border_radius_px: borders["corner_radius_px"].as_integer().unwrap_or(8) as f32,
+            border_width_px: cfg_get(borders, "width_px").as_integer().unwrap_or(2) as f32,
+            border_radius_px: cfg_get(borders, "corner_radius_px")
+                .as_integer()
+                .unwrap_or(8) as f32,
             focused_color: color("focused_color"),
             stacked_color: color("stacked_color"),
             pinned_color: color("pinned_color"),
-            disable_window_shadows: borders["disable_window_shadows"].as_bool() != Some(false),
-            anim_enabled: animation["enabled"].as_bool() == Some(true),
-            anim_duration_ms: animation["duration_ms"].as_integer().unwrap_or(180) as u64,
-            anim_spring: animation["curve"].as_str() == Some("spring"),
-            anim_placeholder: animation["placeholder"].as_bool() != Some(false),
-            anim_scroll: animation["scroll"].as_bool() == Some(true),
-            anim_open_close: animation["open_close"].as_bool() == Some(true),
-            anim_resize: animation["resize"].as_bool() == Some(true),
-            anim_drag_reflow: animation["drag_reflow"].as_bool() == Some(true),
-            anim_stack_switch: animation["stack_switch"].as_bool() == Some(true),
-            anim_native_replacement: animation["native_replacement"].as_bool() != Some(false),
-            anim_minimize: animation["minimize"].as_bool() != Some(false),
-            anim_fullscreen: animation["fullscreen"].as_bool() != Some(false),
-            anim_follow_reduced_motion: animation["follow_reduced_motion"].as_bool() != Some(false),
-            three_finger_enabled: touchpad["three_finger_enabled"].as_bool() == Some(true),
-            axis_lock_deadzone: touchpad["axis_lock_deadzone"].as_integer().unwrap_or(12) as f64,
-            swipe_step_px: touchpad["swipe_step_px"].as_integer().unwrap_or(60) as f64,
-            swipe_natural_direction: touchpad["swipe_natural_direction"].as_bool() == Some(true),
-            swipe_scroll_gain: touchpad["swipe_scroll_gain"].as_float().unwrap_or(1.),
-            swipe_inertia: touchpad["swipe_inertia"].as_bool() == Some(true),
-            scroll_autofocus: touchpad["scroll_autofocus"].as_bool() == Some(true),
-            swipe_drag_gain: touchpad["swipe_drag_gain"].as_float().unwrap_or(1.),
-            swipe_drag_accel: touchpad["swipe_drag_accel"].as_float().unwrap_or(0.),
-            drag_axis_lock: touchpad["drag_axis_lock"].as_bool() != Some(false),
-            swipe_fling_enabled: touchpad["swipe_fling_enabled"].as_bool() == Some(true),
-            swipe_fling_speed: touchpad["swipe_fling_speed"].as_integer().unwrap_or(900) as f64,
-            win_wheel_step_px: mouse["win_wheel_step_px"].as_integer().unwrap_or(240) as f64,
+            disable_window_shadows: cfg_get(borders, "disable_window_shadows").as_bool()
+                != Some(false),
+            anim_enabled: cfg_get(animation, "enabled").as_bool() == Some(true),
+            anim_duration_ms: cfg_get(animation, "duration_ms")
+                .as_integer()
+                .unwrap_or(180) as u64,
+            anim_spring: cfg_get(animation, "curve").as_str() == Some("spring"),
+            anim_placeholder: cfg_get(animation, "placeholder").as_bool() != Some(false),
+            anim_scroll: cfg_get(animation, "scroll").as_bool() == Some(true),
+            anim_open_close: cfg_get(animation, "open_close").as_bool() == Some(true),
+            anim_resize: cfg_get(animation, "resize").as_bool() == Some(true),
+            anim_drag_reflow: cfg_get(animation, "drag_reflow").as_bool() == Some(true),
+            anim_stack_switch: cfg_get(animation, "stack_switch").as_bool() == Some(true),
+            anim_native_replacement: cfg_get(animation, "native_replacement").as_bool()
+                != Some(false),
+            anim_minimize: cfg_get(animation, "minimize").as_bool() != Some(false),
+            anim_fullscreen: cfg_get(animation, "fullscreen").as_bool() != Some(false),
+            anim_follow_reduced_motion: cfg_get(animation, "follow_reduced_motion").as_bool()
+                != Some(false),
+            three_finger_enabled: cfg_get(touchpad, "three_finger_enabled").as_bool() == Some(true),
+            axis_lock_deadzone: cfg_get(touchpad, "axis_lock_deadzone")
+                .as_integer()
+                .unwrap_or(12) as f64,
+            swipe_step_px: cfg_get(touchpad, "swipe_step_px")
+                .as_integer()
+                .unwrap_or(60) as f64,
+            swipe_natural_direction: cfg_get(touchpad, "swipe_natural_direction").as_bool()
+                == Some(true),
+            swipe_scroll_gain: cfg_get(touchpad, "swipe_scroll_gain")
+                .as_float()
+                .unwrap_or(1.),
+            swipe_inertia: cfg_get(touchpad, "swipe_inertia").as_bool() == Some(true),
+            scroll_autofocus: cfg_get(touchpad, "scroll_autofocus").as_bool() == Some(true),
+            swipe_drag_gain: cfg_get(touchpad, "swipe_drag_gain")
+                .as_float()
+                .unwrap_or(1.),
+            swipe_drag_accel: cfg_get(touchpad, "swipe_drag_accel")
+                .as_float()
+                .unwrap_or(0.),
+            drag_axis_lock: cfg_get(touchpad, "drag_axis_lock").as_bool() != Some(false),
+            swipe_fling_enabled: cfg_get(touchpad, "swipe_fling_enabled").as_bool() == Some(true),
+            swipe_fling_speed: cfg_get(touchpad, "swipe_fling_speed")
+                .as_integer()
+                .unwrap_or(900) as f64,
+            win_wheel_step_px: cfg_get(mouse, "win_wheel_step_px")
+                .as_integer()
+                .unwrap_or(240) as f64,
             max_log_bytes: (diagnostics
                 .get("max_log_mb")
                 .or_else(|| diagnostics.get("max_db_mb"))
@@ -856,17 +893,23 @@ impl<B: WindowBackend> Engine<B> {
         }
     }
     fn add(&mut self, id: isize) {
-        self.add_with_frame(id, None, true)
+        self.add_with_frame(id, None, true, false)
     }
-    fn add_with_frame(&mut self, id: isize, precomputed_rect: Option<Rect>, cover_newborn: bool) {
-        if self.blocked()
-            || self.owning(id).is_some()
-            || self.skipped.contains(&id)
-            || !self.backend.eligible(id, &self.cfg)
-        {
+    /// `prechecked`: the caller (`scan`) already ran the ownership, eligibility and desktop filters this
+    /// turn; repeating them costs an OpenProcess + class/rule lookup per window (daemon.scan stalls).
+    fn add_with_frame(
+        &mut self,
+        id: isize,
+        precomputed_rect: Option<Rect>,
+        cover_newborn: bool,
+        prechecked: bool,
+    ) {
+        if self.blocked() || self.owning(id).is_some() || self.skipped.contains(&id) {
             return;
         }
-        if !self.backend.on_current_desktop(id) {
+        if !prechecked
+            && (!self.backend.eligible(id, &self.cfg) || !self.backend.on_current_desktop(id))
+        {
             return;
         }
         let hint = self.spawn_hint.take();
@@ -2340,7 +2383,7 @@ impl<B: WindowBackend> Engine<B> {
         let before: HashSet<isize> = self.journal.entries.keys().copied().collect();
         self.journal.begin_batch();
         for (id, rect) in candidates {
-            self.add_with_frame(id, rect, false)
+            self.add_with_frame(id, rect, false, true)
         }
         if self.journal.end_batch().is_err() {
             let unsaved: Vec<isize> = self
@@ -3570,7 +3613,7 @@ impl<B: WindowBackend> Engine<B> {
         let _ = self.clear();
         if self.pinned.remove(&id) {
             self.backend.set_topmost(id, false);
-            self.add_with_frame(id, None, false)
+            self.add_with_frame(id, None, false, false)
         } else if let Some(k) = self.owning(id) {
             self.backend.set_topmost(id, true);
             self.pinned.insert(id);

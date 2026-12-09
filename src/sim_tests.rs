@@ -15967,3 +15967,14 @@ fn sim_disable_window_shadows_config_exposed_and_defaults_true() {
     let hot_default = crate::daemon::HotCfg::from_toml(&test_cfg());
     assert!(hot_default.disable_window_shadows);
 }
+
+/// Exception #1 ("index not found" panic in HotCfg::from_toml): a config missing a whole section
+/// (older planor.db, partial reload) must fall back to defaults instead of panicking the daemon.
+#[test]
+fn hot_cfg_from_toml_survives_missing_sections() {
+    let empty = toml::Value::Table(toml::map::Map::new());
+    let hot = crate::daemon::HotCfg::from_toml(&empty);
+    assert_eq!(hot.gap_px, 6);
+    let partial: toml::Value = toml::from_str("[layout]\ngap_px = 9\n").unwrap();
+    assert_eq!(crate::daemon::HotCfg::from_toml(&partial).gap_px, 9);
+}
