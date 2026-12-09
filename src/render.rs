@@ -1559,9 +1559,14 @@ impl Host {
             // size yet. Scaling `clip` by source/tile size stretched peeks (title bars drawn elongated).
             // When the source is smaller than the clip, the destination shrinks with it instead.
             let dwm_insets = win32::insets(id).unwrap_or(((size.cx - r.w).max(0) / 2, 0));
-            let insets = thumbnail_insets((size.cx, size.cy), (r.w, r.h), dwm_insets);
+            let (src_size, insets) = thumbnail_source_and_insets(
+                (size.cx, size.cy),
+                win32::outer_size(id),
+                (r.w, r.h),
+                dwm_insets,
+            );
             let Some((src, dst)) =
-                proxy_blit_rects(r, clip, (size.cx, size.cy), insets, (self.b.x, self.b.y))
+                proxy_blit_rects(r, clip, src_size, insets, (self.b.x, self.b.y))
             else {
                 return false;
             };
@@ -1620,7 +1625,7 @@ impl Host {
             }
             state.tile = r;
             state.clip = clip;
-            state.source_size = (size.cx, size.cy);
+            state.source_size = src_size;
             state.blit = Some((src, dst));
             state.visible |= show;
             true
@@ -1668,10 +1673,13 @@ impl Host {
             if unsafe { DwmQueryThumbnailSourceSize(state.handle, &mut size) } < 0 {
                 continue;
             }
-            let new_size = (size.cx, size.cy);
             let dwm_insets = win32::insets(id).unwrap_or(((size.cx - state.tile.w).max(0) / 2, 0));
-            let insets =
-                thumbnail_insets((size.cx, size.cy), (state.tile.w, state.tile.h), dwm_insets);
+            let (new_size, insets) = thumbnail_source_and_insets(
+                (size.cx, size.cy),
+                win32::outer_size(id),
+                (state.tile.w, state.tile.h),
+                dwm_insets,
+            );
             if let Some((src, dst)) = refresh_thumb_props_if_resized(
                 state.tile,
                 state.clip,
@@ -2529,6 +2537,30 @@ pub(crate) fn thumbnail_insets(
         },
     )
 }
+/// Resolve the effective DWM thumbnail source bounds and left/top border crop (#79).
+/// Windows 11 often returns `DWMWA_EXTENDED_FRAME_BOUNDS` from `DwmQueryThumbnailSourceSize`
+/// even though `DwmUpdateThumbnailProperties::rcSource` is indexed in `GetWindowRect` pixels
+/// (starting at the invisible 7-8 px resize border). When `GetWindowRect` is wider/taller than
+/// `dwm_size` and the window has positive DWM border insets, use `outer_size` so `rcSource`
+/// crops the invisible left/top border without clipping the right/bottom edge.
+pub(crate) fn thumbnail_source_and_insets(
+    dwm_size: (i32, i32),
+    outer_size: Option<(i32, i32)>,
+    tile_size: (i32, i32),
+    dwm_insets: (i32, i32),
+) -> ((i32, i32), (i32, i32)) {
+    let src_w = match outer_size {
+        Some((ow, _)) if dwm_insets.0 > 0 && ow > dwm_size.0 + 2 => ow,
+        _ => dwm_size.0,
+    };
+    let src_h = match outer_size {
+        Some((_, oh)) if dwm_insets.1 > 0 && oh > dwm_size.1 + 2 => oh,
+        _ => dwm_size.1,
+    };
+    let src_size = (src_w, src_h);
+    let insets = thumbnail_insets(src_size, tile_size, dwm_insets);
+    (src_size, insets)
+}
 
 /// Deduplicate asynchronous `SetWindowPos` calls within a scene epoch so slow-reflowing apps
 /// (Chromium/Electron, WinUI 3) are not flooded with 60 Hz `SWP_ASYNCWINDOWPOS` storms while
@@ -2956,8 +2988,8 @@ struct FrameScratch {
         planor::anim::Underneath,
         Rect,
         Option<(Rect, u32)>,
+        (isize, Rect),
     )>,
-    /// Underneath cover cards awaiting anchor clip resolution once all tiles on the monitor are laid out.
     pending_underneath_cards: Vec<(
         CardDraw,
         planor::anim::Underneath,
@@ -4364,9 +4396,6 @@ impl RenderState {
                                         format!("sprite hwnd {}: {msg}", tile.id),
                                     );
                                 }
-                                if crate::obs::frames_active() {
-                                    scratch.proxies.push((tile.id, at, draw.src, 1));
-                                }
                                 let mut draw = draw;
                                 if sp.underneath.is_none()
                                     && matches!(
@@ -4388,8 +4417,12 @@ impl RenderState {
                                         u,
                                         bound,
                                         tile.color.map(|color| (at, color)),
+                                        (tile.id, at),
                                     ));
                                 } else {
+                                    if crate::obs::frames_active() {
+                                        scratch.proxies.push((tile.id, at, draw.src, 1));
+                                    }
                                     scratch.sprites.push(draw);
                                     // Draw the border only when the sprite itself is drawn (no empty hollow border
                                     // floating while waiting for a fresh capture) and above sprites.
@@ -4490,6 +4523,10 @@ impl RenderState {
                                 && &other.monitor == name
                                 && !other.hidden
                                 && !other.pinned
+                                && !s
+                                    .sprites
+                                    .iter()
+                                    .any(|sp| sp.id == other.id && sp.underneath.is_some())
                         }) {
                             let ob = intersect(other.bound, host.b).unwrap_or(host.b);
                             let other_prio =
@@ -4862,14 +4899,23 @@ impl RenderState {
                                     format!("vanishing sprite hwnd {}: {msg}", sp.id),
                                 );
                             }
-                            if crate::obs::frames_active() {
-                                scratch.proxies.push((sp.id, sp.from, draw.src, 1));
-                            }
+                            let world_at = Rect {
+                                x: dst_rect.x + host.b.x,
+                                y: dst_rect.y + host.b.y,
+                                ..dst_rect
+                            };
                             if let Some(u) = sp.underneath {
-                                scratch
-                                    .pending_underneath_sprites
-                                    .push((draw, u, work, None));
+                                scratch.pending_underneath_sprites.push((
+                                    draw,
+                                    u,
+                                    work,
+                                    None,
+                                    (sp.id, world_at),
+                                ));
                             } else {
+                                if crate::obs::frames_active() {
+                                    scratch.proxies.push((sp.id, world_at, draw.src, 1));
+                                }
                                 scratch.sprites.push(draw);
                             }
                         }
@@ -4877,7 +4923,7 @@ impl RenderState {
                 }
                 // Resolve clip rects for underneath sprites and cover cards now that all tiles on this
                 // monitor have recorded their live visual rectangles.
-                for (mut draw, u, clip_bound, border) in
+                for (mut draw, u, clip_bound, border, (tile_id, at)) in
                     scratch.pending_underneath_sprites.drain(..)
                 {
                     let anchor_vis = scratch
@@ -4896,6 +4942,11 @@ impl RenderState {
                         ..clip_world
                     });
                     draw.underneath = true;
+                    if crate::obs::frames_active()
+                        && let Some(vis) = intersect(at, clip_world)
+                    {
+                        scratch.proxies.push((tile_id, vis, draw.src, 1));
+                    }
                     scratch.sprites.push(draw);
                     if let Some((at, color)) = border {
                         scratch
@@ -8835,6 +8886,55 @@ mod sprite_layer_and_staging_tests {
         assert_eq!(thumbnail_insets((1920, 1140), (1920, 1140), (8, 0)), (0, 0));
         assert_eq!(thumbnail_insets((973, 1148), (957, 1140), (8, 0)), (8, 0));
         assert_eq!(thumbnail_insets((1936, 1148), (1920, 1140), (8, 4)), (8, 4));
+    }
+
+    #[test]
+    fn thumbnail_source_and_insets_aligns_stacked_chrome_preview_flush_with_active_tile() {
+        // Incident #79: Windows 11 DwmQueryThumbnailSourceSize returns the extended frame size
+        // (957x1044) while GetWindowRect (973x1052) and DwmUpdateThumbnailProperties::rcSource
+        // include Chrome's 8px invisible left/right resize borders. Using outer_size restores the
+        // 8px left crop so the stacked preview aligns pixel-for-pixel at x=963..1920.
+        let (src_size, insets) =
+            thumbnail_source_and_insets((957, 1044), Some((973, 1052)), (957, 1044), (8, 0));
+        assert_eq!(src_size, (973, 1044));
+        assert_eq!(insets, (8, 0));
+        let tile = Rect {
+            x: 963,
+            y: -954,
+            w: 957,
+            h: 1044,
+        };
+        let clip = Rect {
+            x: 963,
+            y: 0,
+            w: 957,
+            h: 90,
+        };
+        let (src, dst) = proxy_blit_rects(tile, clip, src_size, insets, (0, 0)).unwrap();
+        assert_eq!(
+            src,
+            Rect {
+                x: 8,
+                y: 954,
+                w: 957,
+                h: 90
+            }
+        );
+        assert_eq!(
+            dst,
+            Rect {
+                x: 963,
+                y: 0,
+                w: 957,
+                h: 90
+            }
+        );
+
+        // Borderless windows (insets=0) remain exact 1:1 with zero shift.
+        let (src_size2, insets2) =
+            thumbnail_source_and_insets((957, 1044), Some((957, 1044)), (957, 1044), (0, 0));
+        assert_eq!(src_size2, (957, 1044));
+        assert_eq!(insets2, (0, 0));
     }
 
     #[test]

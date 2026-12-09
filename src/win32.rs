@@ -513,7 +513,8 @@ pub fn insets(id: isize) -> Option<(i32, i32)> {
         .iter()
         .find(|x| x.0 == id && x.2)
     {
-        return Some((d.1.0.max(0), d.1.1.max(0)));
+        // DELTAS stores `full - actual`, which is negative on the left/top invisible borders (#79).
+        return Some(((-d.1.0).max(0), (-d.1.1).max(0)));
     }
     unsafe {
         let mut r = RECT::default();
@@ -522,6 +523,16 @@ pub fn insets(id: isize) -> Option<(i32, i32)> {
         }
         let v = raw_frame(id)?;
         Some(((v.x - r.left).max(0), (v.y - r.top).max(0)))
+    }
+}
+/// Full outer window size from `GetWindowRect` (including any invisible DWM resize borders).
+pub fn outer_size(id: isize) -> Option<(i32, i32)> {
+    unsafe {
+        let mut r = RECT::default();
+        if GetWindowRect(id as _, &mut r) == 0 {
+            return None;
+        }
+        Some(((r.right - r.left).max(0), (r.bottom - r.top).max(0)))
     }
 }
 pub fn monitors() -> Vec<(String, Rect, Rect)> {
@@ -1164,10 +1175,29 @@ fn refresh_touchpad() {
         );
     }
 }
+const SPI_GETDROPSHADOW: u32 = 0x1024;
+const SPI_SETDROPSHADOW: u32 = 0x1025;
+fn dropshadow_active() -> bool {
+    let mut on: i32 = 1;
+    unsafe { SystemParametersInfoW(SPI_GETDROPSHADOW, 0, (&mut on as *mut i32).cast(), 0) };
+    on != 0
+}
+fn set_dropshadow(on: bool) {
+    unsafe {
+        SystemParametersInfoW(
+            SPI_SETDROPSHADOW,
+            0,
+            usize::from(on) as *mut _,
+            0x02, // SPIF_SENDCHANGE (no permanent profile write so crashes/reboots stay clean)
+        );
+    }
+}
 #[derive(Serialize, Deserialize)]
 struct SystemBackup {
     snap: bool,
     values: Vec<(String, String, Option<u32>)>,
+    #[serde(default)]
+    dropshadow: Option<bool>,
 }
 /// Disable Windows Snap / tiling assist and the touchpad system gestures. The original values are
 /// saved in `backup` the first time (a crashed session keeps its backup), and put back by
@@ -1194,6 +1224,7 @@ pub fn tweak_system(backup: &std::path::Path) {
         }
         let saved = SystemBackup {
             snap: snap_active(),
+            dropshadow: Some(dropshadow_active()),
             values,
         };
         if let Ok(json) = serde_json::to_string(&saved) {
@@ -1205,6 +1236,7 @@ pub fn tweak_system(backup: &std::path::Path) {
         }
     }
     set_snap(false);
+    set_dropshadow(false);
     for (k, n) in SYSTEM_DWORDS {
         reg_set(k, n, Some(0));
     }
@@ -1225,6 +1257,9 @@ pub fn restore_system(backup: &std::path::Path) -> bool {
         return animations;
     };
     set_snap(saved.snap);
+    if let Some(was) = saved.dropshadow {
+        set_dropshadow(was);
+    }
     for (k, n, v) in &saved.values {
         reg_set(k, n, *v);
     }
@@ -1235,6 +1270,30 @@ pub fn restore_system(backup: &std::path::Path) -> bool {
     }
     refresh_touchpad();
     true
+}
+/// Toggle Windows window drop shadows at runtime (#86), respecting the backed-up original
+/// value when re-enabling. Isolated test instances never touch user system settings.
+pub fn apply_window_shadows(backup: &std::path::Path, disable: bool) {
+    if !instance().is_empty() {
+        return;
+    }
+    if disable {
+        set_dropshadow(false);
+    } else {
+        let is_db = backup.extension().and_then(|e| e.to_str()) == Some("db");
+        let raw = if is_db {
+            crate::db::system_backup_get(backup, "system")
+                .ok()
+                .flatten()
+        } else {
+            std::fs::read_to_string(backup).ok()
+        };
+        let restore_to = raw
+            .and_then(|s| serde_json::from_str::<SystemBackup>(&s).ok())
+            .and_then(|b| b.dropshadow)
+            .unwrap_or(true);
+        set_dropshadow(restore_to);
+    }
 }
 pub fn activate(id: isize) {
     unsafe {

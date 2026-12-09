@@ -580,8 +580,22 @@ pub fn resolve(
                 let (from, underneath) = if let Some(anchor) = r.origin.filter(|&a| a != r.id)
                     && let Some(anchor_rect) = slot_of(anchor)
                 {
+                    // When the anchor slid away from `slot` (same dimensions, different position,
+                    // overlapping `slot` before this scene — e.g. a full-width tile scrolling left
+                    // to make room for a new right-hand tile), tucking behind the anchor on the
+                    // left would open the new window on the wrong side and leave a mid-motion void
+                    // (#76). Slide in cleanly from the monitor edge right behind the moving anchor.
+                    let anchor_slid_off_slot = last_rect(anchor).is_some_and(|prev| {
+                        prev != anchor_rect
+                            && prev.w == anchor_rect.w
+                            && prev.h == anchor_rect.h
+                            && prev.x < slot.x + slot.w
+                            && prev.x + prev.w > slot.x
+                            && prev.y < slot.y + slot.h
+                            && prev.y + prev.h > slot.y
+                    });
                     let (tucked, clip) = tuck_behind(slot, anchor_rect, mon.horizontal());
-                    if tucked != slot {
+                    if !anchor_slid_off_slot && tucked != slot {
                         (
                             tucked,
                             Some(Underneath {

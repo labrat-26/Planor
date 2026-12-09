@@ -2576,3 +2576,51 @@ fn live_refresh_follows_the_fastest_monitor_not_only_dwm() {
     // Garbage DWM values are ignored.
     assert!(close(pacing::live_refresh_us(Some(5.0), 120.0), us(120.0)));
 }
+
+#[test]
+fn set_gap_rescales_fitting_and_half_width_columns_without_clipping() {
+    // Incidents #82, #83, #78: changing layout.gap_px 6 -> 8 must rescale columns so column 0 is
+    // never pushed to x = -2 and permanently parked in the overlay.
+    let area = Rect {
+        x: 0,
+        y: 0,
+        w: 1920,
+        h: 1140,
+    };
+    let mut s = Strip::new(area);
+    s.gap = 6;
+    s.insert(1, 400);
+    s.insert(2, 400);
+    s.columns[0].length = 957;
+    s.columns[1].length = 957;
+    assert_eq!(s.offset, 0);
+
+    s.set_gap(8);
+    assert_eq!(s.gap, 8);
+    assert_eq!(s.columns[0].length + s.gap + s.columns[1].length, 1920);
+    assert_eq!(s.offset, 0);
+    for (_, r) in s.rects(96) {
+        assert!(
+            r.x >= 0 && r.x + r.w <= 1920,
+            "column clipped after gap increase: {r:?}"
+        );
+    }
+
+    s.set_gap(6);
+    assert_eq!(s.columns[0].length + s.gap + s.columns[1].length, 1920);
+    assert_eq!(s.offset, 0);
+
+    let mut s3 = Strip::new(area);
+    s3.gap = 6;
+    s3.insert(1, 400);
+    s3.insert(2, 400);
+    s3.insert(3, 400);
+    for c in &mut s3.columns {
+        c.length = 957;
+    }
+    s3.set_gap(8);
+    assert_eq!(s3.columns[0].length, 956);
+    assert_eq!(s3.columns[1].length, 956);
+    assert_eq!(s3.columns[2].length, 956);
+    assert_eq!(s3.columns[0].length + s3.gap + s3.columns[1].length, 1920);
+}

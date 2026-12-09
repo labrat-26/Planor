@@ -34,6 +34,8 @@ corner_radius_px = 8
 focused_color = "#3B82F6"
 stacked_color = "#A855F7"
 pinned_color = "#F59E0B"
+# Disable Windows' system drop shadows while Planor is running (restored cleanly on exit).
+disable_window_shadows = true
 
 [animation]
 enabled = true

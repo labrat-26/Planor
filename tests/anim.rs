@@ -1017,3 +1017,60 @@ fn portrait_monitor_flanked_and_negative_coords_slides_cleanly() {
         (-1080, 0, 1080, 936)
     );
 }
+
+#[test]
+fn open_next_to_sliding_full_width_anchor_slides_from_right_edge_not_left() {
+    // Incident #76: full-width anchor (0,0,1920,1140) scrolled left to (-963,0,1920,1140) while a
+    // new half-width window opened at (963,0,957,1140). The new window must slide in from the right
+    // monitor edge (1920) behind the moving anchor — never tucked on the left at x=0.
+    let mon = Rect {
+        x: 0,
+        y: 0,
+        w: 1920,
+        h: 1140,
+    };
+    let anchor_prev = Rect {
+        x: 0,
+        y: 0,
+        w: 1920,
+        h: 1140,
+    };
+    let anchor_now = Rect {
+        x: -963,
+        y: 0,
+        w: 1920,
+        h: 1140,
+    };
+    let new_slot = Rect {
+        x: 963,
+        y: 0,
+        w: 957,
+        h: 1140,
+    };
+    let reqs = vec![Request {
+        id: 2,
+        effect: Effect::Open,
+        origin: Some(1),
+    }];
+    let sprites = resolve(
+        &reqs,
+        |id| (id == 1).then_some(anchor_prev),
+        |id| match id {
+            1 => Some(anchor_now),
+            2 => Some(new_slot),
+            _ => None,
+        },
+        |_| Some((mon, Entry::Right)),
+        8,
+    );
+    assert_eq!(sprites.len(), 1);
+    assert_eq!(
+        sprites[0].underneath, None,
+        "must not tuck underneath on the left"
+    );
+    assert_eq!(
+        sprites[0].from.x, 1920,
+        "must enter from the right monitor edge"
+    );
+    assert_eq!(sprites[0].to, new_slot);
+}

@@ -225,6 +225,7 @@ pub(crate) struct HotCfg {
     pub focused_color: Option<u32>,
     pub stacked_color: Option<u32>,
     pub pinned_color: Option<u32>,
+    pub disable_window_shadows: bool,
     /// Legacy drop-target highlight colour: no longer drawn (#112); kept so tests can assert it never appears.
     #[allow(dead_code)]
     pub anim_enabled: bool,
@@ -313,6 +314,7 @@ impl HotCfg {
             focused_color: color("focused_color"),
             stacked_color: color("stacked_color"),
             pinned_color: color("pinned_color"),
+            disable_window_shadows: borders["disable_window_shadows"].as_bool() != Some(false),
             anim_enabled: animation["enabled"].as_bool() == Some(true),
             anim_duration_ms: animation["duration_ms"].as_integer().unwrap_or(180) as u64,
             anim_spring: animation["curve"].as_str() == Some("spring"),
@@ -577,6 +579,11 @@ pub(crate) struct Engine<B: WindowBackend> {
     pub scroll_samples: std::collections::VecDeque<(Instant, f64, bool)>,
     pub scroll_start_focus: Option<(Key, isize)>,
     pub scroll_hold_fg: Option<isize>,
+    /// Window we just activated after closing a focused tile: suppresses transient Windows
+    /// Z-order fallback foreground spikes to other managed windows for 250 ms (#77).
+    pub close_handoff_fg: Option<(isize, Instant)>,
+    /// Fullscreen windows currently raised to HWND_TOPMOST by Planor (#91, #93).
+    pub fs_topmost: HashSet<isize>,
     pub scroll_dpi: Option<f64>,
     pub wheel_mode: Option<(Key, Instant, bool, bool)>,
     pub inertia: Option<(bool, f64, Instant, Option<f64>)>,
@@ -696,6 +703,8 @@ impl<B: WindowBackend> Engine<B> {
             scroll_samples: Default::default(),
             scroll_start_focus: None,
             scroll_hold_fg: None,
+            close_handoff_fg: None,
+            fs_topmost: HashSet::new(),
             scroll_dpi: None,
             wheel_mode: None,
             inertia: None,
@@ -1238,8 +1247,9 @@ impl<B: WindowBackend> Engine<B> {
                 crate::recorder::sync_with_config(&diag_cfg, crate::test_mode());
                 let _ = reload.send(self.cfg.clone());
                 for s in self.strips.values_mut() {
-                    s.gap = self.hot.gap_px;
+                    s.set_gap(self.hot.gap_px);
                 }
+                win32::apply_window_shadows(&self.journal.path, self.hot.disable_window_shadows);
                 self.force_place = true;
                 self.reveal()
             }
@@ -1378,8 +1388,12 @@ impl<B: WindowBackend> Engine<B> {
                         crate::recorder::sync_with_config(&diag_cfg, crate::test_mode());
                         let _ = reload.send(self.cfg.clone());
                         for s in self.strips.values_mut() {
-                            s.gap = self.hot.gap_px;
+                            s.set_gap(self.hot.gap_px);
                         }
+                        win32::apply_window_shadows(
+                            &self.journal.path,
+                            self.hot.disable_window_shadows,
+                        );
                         self.force_place = true;
                         self.reveal();
                         Ok(format!("imported {} and reloaded", src.display()))
@@ -1932,7 +1946,10 @@ impl<B: WindowBackend> Engine<B> {
             && self.inertia.is_none()
             && self.settle.is_none()
             && !self.dirty
-            && !self.last_scene_live;
+            && !self.last_scene_live
+            && self
+                .anim_until
+                .is_none_or(|u| Instant::now() >= u + Duration::from_millis(350));
         let stack_peek = self.cfg["layout"]["stack_peek_px"]
             .as_integer()
             .unwrap_or(DEFAULT_STACK_PEEK as i64) as i32;
@@ -2520,6 +2537,40 @@ impl<B: WindowBackend> Engine<B> {
             self.orphans.remove(&id);
         }
     }
+    /// Keep `HWND_TOPMOST` synchronized for fullscreen windows (#91, #93): a fullscreen window is
+    /// only topmost while it is the active, visible column on the active monitor and no gesture/drag
+    /// is moving it away. Dropping topmost immediately when scrolling away or focusing another column
+    /// prevents a borderless fullscreen browser from covering the strip or resisting off-screen parking.
+    fn sync_fullscreen_topmost(&mut self, live: bool) {
+        let want_topmost = if !live && self.drag.is_none() && self.pad.is_none() {
+            self.key().and_then(|k| {
+                let s = self.strips.get(&k)?;
+                let fs_id = s.fullscreen_id()?;
+                if s.active() == Some(fs_id) && s.in_view(fs_id) {
+                    Some(fs_id)
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        let to_drop: Vec<isize> = self
+            .fs_topmost
+            .iter()
+            .copied()
+            .filter(|&id| Some(id) != want_topmost)
+            .collect();
+        for id in to_drop {
+            self.backend.set_topmost(id, false);
+            self.fs_topmost.remove(&id);
+        }
+        if let Some(id) = want_topmost
+            && self.fs_topmost.insert(id)
+        {
+            self.backend.set_topmost(id, true);
+        }
+    }
     pub(crate) fn layout(&mut self) -> Result<()> {
         // Safety net for #108 L1 (the daemon loop calls `layout` every pass): any other way out of a live gesture
         // that sends no scene (momentum cancelled by a focus change, a settle that returned early, a blocked
@@ -2587,6 +2638,7 @@ impl<B: WindowBackend> Engine<B> {
         // carving those out would hide every border they draw, so isolated instances skip it unless a test
         // asks for it with PLANOR_HOLES.
         let live = self.pad_scrolling || self.inertia.is_some();
+        self.sync_fullscreen_topmost(live);
         if !(live && self.holes_checked.elapsed() < Duration::from_millis(150)) {
             self.holes_checked = Instant::now();
             let holes = self.holes();
@@ -2997,7 +3049,7 @@ impl<B: WindowBackend> Engine<B> {
                         hot.stacked_color
                     } else if focused_id == Some(id)
                         && name == &self.active
-                        && strip.active() == Some(id)
+                        && (strip.active() == Some(id) || self.scroll_hold_fg == Some(id))
                     {
                         hot.focused_color
                     } else {
@@ -3823,7 +3875,9 @@ impl<B: WindowBackend> Engine<B> {
             let prev_offset = s.offset;
             let prev_focus = s.focus;
             s.scroll(delta_px);
-            s.focus_nearest_center();
+            if self.hot.scroll_autofocus {
+                s.focus_nearest_center();
+            }
             if s.offset == prev_offset && s.focus == prev_focus {
                 return (false, true);
             }
@@ -4230,7 +4284,10 @@ impl<B: WindowBackend> Engine<B> {
             let along = vertical != s.area.horizontal();
             let mut handled = false;
             if along {
-                if s.active() == Some(start_win) && !s.columns.is_empty() {
+                if self.hot.scroll_autofocus
+                    && s.active() == Some(start_win)
+                    && !s.columns.is_empty()
+                {
                     s.settle_roll();
                     let max_col = s.columns.len().saturating_sub(1) as isize;
                     s.focus = (s.focus as isize + dir).clamp(0, max_col) as usize;
@@ -4323,13 +4380,16 @@ impl<B: WindowBackend> Engine<B> {
             .and_then(|s| s.active());
         self.action = "scroll";
         self.quick = true;
-        self.reveal();
         if from_wheel || self.hot.scroll_autofocus {
+            self.reveal();
             self.scroll_hold_fg = None;
             if let Some(id) = id {
                 self.activate_window(id)
             }
         } else {
+            // Free scroll (#87, #88): keep the exact scrolled offset where the user stopped
+            // without snapping back/forward, while marking dirty so the live overlay settles.
+            self.dirty = true;
             self.scroll_hold_fg = self.managed_foreground_id(self.backend.foreground());
         }
     }
@@ -5685,8 +5745,10 @@ impl<B: WindowBackend> Engine<B> {
             if full {
                 // Fullscreen sits above everything, topmost.
                 self.backend.set_topmost(id, true);
+                self.fs_topmost.insert(id);
             } else {
                 self.backend.set_topmost(id, false);
+                self.fs_topmost.remove(&id);
                 if self.fs_maximized.remove(&id) {
                     s.select(id);
                     s.maximize();
@@ -5860,9 +5922,35 @@ impl<B: WindowBackend> Engine<B> {
                     } else if id != 0 {
                         self.unmanaged_fg_seen.remove(&id);
                     }
-                    let was_self = self.self_activated.take().is_some_and(|(a, at)| {
-                        at.elapsed() <= Duration::from_millis(250) && (a == id || target == Some(a))
-                    });
+                    let was_self = match self.self_activated {
+                        Some((a, at)) if at.elapsed() <= Duration::from_millis(250) => {
+                            if a == id || target == Some(a) {
+                                self.self_activated = None;
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        Some(_) => {
+                            self.self_activated = None;
+                            false
+                        }
+                        None => false,
+                    };
+                    let mut stale_close_fallback = false;
+                    if let Some((want, at)) = self.close_handoff_fg {
+                        if at.elapsed() > Duration::from_millis(250)
+                            || id == want
+                            || target == Some(want)
+                        {
+                            self.close_handoff_fg = None;
+                        } else if target.is_some() {
+                            // Windows transiently activated another managed window in MRU order
+                            // while our post-close activate_window(want) was in flight (#77).
+                            stale_close_fallback = true;
+                            self.backend.activate(want);
+                        }
+                    }
                     if self.diag.enabled || crate::obs::active() {
                         // #56: name unmanaged foreground windows (Shell_TrayWnd = a taskbar click, Progman/WorkerW =
                         // show desktop) so a bundle shows what took focus before tiles went away.
@@ -5888,7 +5976,7 @@ impl<B: WindowBackend> Engine<B> {
                         || self.wheel_mode.is_some();
                     // Focus moving to or from an unmanaged window changes the border and the overlay order.
                     self.dirty = true;
-                    if !was_self {
+                    if !was_self && !stale_close_fallback {
                         // A foreground that goes to an unmanaged window (a popup, a menu, the note box) and comes back to
                         // the held window is not a real change: dropping the hold on the way out made the return reselect
                         // that window and undo the 3-finger scroll (N-028/N-029). The hold survives such a bounce.
@@ -5998,6 +6086,7 @@ impl<B: WindowBackend> Engine<B> {
                                     self.active = k.1.clone();
                                     self.reveal();
                                     self.activate_window(next);
+                                    self.close_handoff_fg = Some((next, Instant::now()));
                                 } else if let Some((other_mon, other_next)) =
                                     self.nearest_other_active_monitor(&k)
                                 {
@@ -6005,6 +6094,9 @@ impl<B: WindowBackend> Engine<B> {
                                     self.reveal();
                                     self.activate_window(other_next);
                                 }
+                            }
+                            if self.fs_topmost.remove(&id) {
+                                self.backend.set_topmost(id, false);
                             }
                             self.placed.remove(&id);
                             self.action = "open_close";
@@ -6369,6 +6461,7 @@ pub fn run() -> Result<()> {
     let desktop = backend.current_desktop();
     let max_refresh_hz = backend.max_refresh_hz();
     let hot = HotCfg::from_toml(&cfg);
+    win32::apply_window_shadows(&db_path, hot.disable_window_shadows);
     let mut engine = Engine {
         backend,
         pad: None,
@@ -6423,6 +6516,8 @@ pub fn run() -> Result<()> {
         scroll_samples: Default::default(),
         scroll_start_focus: None,
         scroll_hold_fg: None,
+        close_handoff_fg: None,
+        fs_topmost: HashSet::new(),
         scroll_dpi: None,
         wheel_mode: None,
         inertia: None,

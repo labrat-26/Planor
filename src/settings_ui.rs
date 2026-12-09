@@ -667,6 +667,9 @@ fn build_page(st: &mut State) {
             0
         }
     };
+    // Freeze viewport redraws while tearing down and recreating child controls so switching
+    // screens or reloading never flashes blank/white controls (#81).
+    unsafe { SendMessageW(st.viewport, WM_SETREDRAW, 0, 0) };
     clear_page(st);
     let dpi = st.dpi;
     let s = |px: i32| mul(px, dpi);
@@ -823,7 +826,15 @@ fn build_page(st: &mut State) {
     st.content_h = y + s(24);
     st.quiet = false;
     apply_scroll(st);
-    unsafe { InvalidateRect(st.page, std::ptr::null(), 1) };
+    unsafe {
+        SendMessageW(st.viewport, WM_SETREDRAW, 1, 0);
+        RedrawWindow(
+            st.viewport,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+        );
+    }
     if focus_id != 0 {
         // keep the keyboard where it was across a rebuild (Reset, a rules change, a save error)
         let h = unsafe { GetDlgItem(st.page, focus_id) };
@@ -2839,7 +2850,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     }
 }
 
-fn register(name: &str, proc: WNDPROC, style: u32) {
+fn register(name: &str, proc: WNDPROC, style: u32, bg: HBRUSH) {
     unsafe {
         let class = wide(name);
         let wc = WNDCLASSW {
@@ -2848,6 +2859,7 @@ fn register(name: &str, proc: WNDPROC, style: u32) {
             hInstance: GetModuleHandleW(std::ptr::null()),
             hIcon: theme::app_icon(32),
             hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
+            hbrBackground: bg,
             lpszClassName: class.as_ptr(),
             ..std::mem::zeroed()
         };
@@ -2882,10 +2894,16 @@ pub fn run(path: &Path) -> Result<()> {
     pages.push(RULES_PAGE.into());
     pages.push(NOTES_PAGE.into());
     pages.push(INSTALL_PAGE.into());
-    register("PlanorSettings", Some(main_proc), CS_HREDRAW | CS_VREDRAW);
-    register("PlanorViewport", Some(viewport_proc), 0);
-    register("PlanorPage", Some(page_proc), 0);
-    register("PlanorNav", Some(nav_proc), 0);
+    let init_bg = unsafe { CreateSolidBrush(pal.bg) };
+    register(
+        "PlanorSettings",
+        Some(main_proc),
+        CS_HREDRAW | CS_VREDRAW,
+        init_bg,
+    );
+    register("PlanorViewport", Some(viewport_proc), 0, init_bg);
+    register("PlanorPage", Some(page_proc), 0, init_bg);
+    register("PlanorNav", Some(nav_proc), 0, init_bg);
     unsafe {
         let dpi = GetDpiForSystem();
         let instance = GetModuleHandleW(std::ptr::null());

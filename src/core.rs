@@ -237,6 +237,48 @@ impl Strip {
         }
         self.scroll(0)
     }
+    /// The strip gap changed in config. Rescale columns that fit within the monitor (or columns
+    /// sized to the previous default half-width) so increasing the gap never pushes a column 1-2 px
+    /// off-screen into permanent overlay parking, and decreasing it leaves no dead space (#82, #83).
+    pub fn set_gap(&mut self, gap: i32) {
+        let old_gap = self.gap;
+        if gap == old_gap {
+            return;
+        }
+        let n = self.columns.len();
+        let span = self.area.length();
+        let old_cols_sum: i32 = self.columns.iter().map(|c| c.length).sum();
+        let old_total = old_cols_sum + old_gap * n.saturating_sub(1) as i32;
+        self.gap = gap;
+        if n >= 2 && self.fullscreen.is_none() {
+            if old_total <= span {
+                let new_total = old_cols_sum + gap * (n as i32 - 1);
+                if new_total > span || old_total == span {
+                    let usable = (span - gap * (n as i32 - 1)).max(0);
+                    let ratio = usable as f64 / old_cols_sum.max(1) as f64;
+                    let mut used = 0;
+                    for c in &mut self.columns[..n - 1] {
+                        c.length = ((c.length as f64 * ratio).round() as i32).max(c.minimum);
+                        used += c.length;
+                    }
+                    let last = &mut self.columns[n - 1];
+                    last.length = (usable - used).max(last.minimum);
+                }
+            } else {
+                // Multi-column scrolling strip: keep half-width columns aligned to the new gap so
+                // any adjacent pair still fits the monitor cleanly without 1-2 px clipping.
+                let old_half_lo = (span - old_gap) / 2;
+                let old_half_hi = (span - old_gap + 1) / 2;
+                let new_half = ((span - gap) / 2).max(1);
+                for c in &mut self.columns {
+                    if c.length == old_half_lo || c.length == old_half_hi {
+                        c.length = new_half.max(c.minimum);
+                    }
+                }
+            }
+        }
+        self.scroll(0)
+    }
     pub fn group(&mut self, id: WindowId, target: WindowId) {
         if id == target || self.locate(id).is_none() || self.locate(target).is_none() {
             return;

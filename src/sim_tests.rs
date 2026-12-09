@@ -4354,6 +4354,7 @@ fn touchpad_fling_velocity_edges_shipped_inertia_one_motion_and_wrapping() {
     shipped_cfg["touchpad"]["swipe_inertia"] = toml::Value::Boolean(true);
     shipped_cfg["touchpad"]["swipe_natural_direction"] = toml::Value::Boolean(true);
     shipped_cfg["touchpad"]["swipe_scroll_gain"] = toml::Value::Float(4.0);
+    shipped_cfg["touchpad"]["scroll_autofocus"] = toml::Value::Boolean(true);
     let mut h = SimHarness::with_setup(three_monitor_rig(), shipped_cfg, three_per_monitor);
     let k0 = (h.engine.desktop.unwrap(), "MON0".to_string());
     // Make col 2 wide (1600px) so a short flick under 50% keeps focus == 2 before lift (matching bundle 212643035).
@@ -4535,6 +4536,7 @@ fn touchpad_fling_velocity_edges_shipped_inertia_one_motion_and_wrapping() {
         let mut cfg = test_cfg();
         cfg["touchpad"]["swipe_inertia"] = toml::Value::Boolean(true);
         cfg["touchpad"]["swipe_natural_direction"] = toml::Value::Boolean(true);
+        cfg["touchpad"]["scroll_autofocus"] = toml::Value::Boolean(true);
         let mut hf = SimHarness::with_setup(primary_only_rig(), cfg, |sim| {
             for i in 0..n_cols {
                 sim.add_window(SimWindow::new(
@@ -8788,11 +8790,10 @@ fn sim_three_finger_scroll_autofocus_default_off_and_opt_in() {
     assert_eq!(h.desktop.foreground(), 101);
 
     do_three_finger_scroll(&mut h, 10, -25.0);
-    let scrolled_active = h.engine.strips[&key].active();
-    assert_ne!(
-        scrolled_active,
-        Some(101),
-        "3-finger scroll should advance the strip view"
+    let scrolled_offset = h.engine.strips[&key].offset;
+    assert!(
+        scrolled_offset > 0,
+        "3-finger free scroll should advance strip offset (got {scrolled_offset})"
     );
     assert_eq!(
         h.desktop.foreground(),
@@ -8804,9 +8805,8 @@ fn sim_three_finger_scroll_autofocus_default_off_and_opt_in() {
         h.engine.tick().unwrap();
     }
     assert_eq!(
-        h.engine.strips[&key].active(),
-        scrolled_active,
-        "tick() foreground reconciliation must hold the scrolled view until OS focus actually changes"
+        h.engine.strips[&key].offset, scrolled_offset,
+        "tick() foreground reconciliation must hold the exact free-scrolled offset until OS focus actually changes"
     );
 
     // Genuine OS foreground change to 103 clears scroll_hold_fg and reconciles normally.
@@ -10186,8 +10186,8 @@ fn scroll_hold_fg_survives_a_resumed_gesture_while_foreground_stays_parked() {
         }
     };
     gesture(&mut h, 10, -25.0);
-    let first = h.engine.strips[&key].active();
-    assert_ne!(first, Some(101));
+    let first_offset = h.engine.strips[&key].offset;
+    assert!(first_offset > 0, "first gesture must advance strip offset");
     assert_eq!(
         h.engine.scroll_hold_fg,
         Some(101),
@@ -10206,14 +10206,16 @@ fn scroll_hold_fg_survives_a_resumed_gesture_while_foreground_stays_parked() {
         Some(101),
         "hold persists across the resumed gesture"
     );
-    let second = h.engine.strips[&key].active();
-    assert_ne!(second, Some(101));
+    let second_offset = h.engine.strips[&key].offset;
+    assert!(
+        second_offset >= first_offset && second_offset > 0,
+        "resumed gesture must keep advancing free-scroll offset"
+    );
     for _ in 0..5 {
         h.engine.tick().unwrap();
     }
     assert_eq!(
-        h.engine.strips[&key].active(),
-        second,
+        h.engine.strips[&key].offset, second_offset,
         "ticks must not snap back to the held fg"
     );
 
@@ -13444,8 +13446,8 @@ fn a_foreground_bounce_through_an_unmanaged_window_keeps_the_scrolled_view() {
     for _ in 0..4 {
         h.engine.tick().unwrap();
     }
-    let scrolled = h.engine.strips[&key].active();
-    assert_ne!(scrolled, Some(101), "the swipe moved the view");
+    let scrolled_offset = h.engine.strips[&key].offset;
+    assert!(scrolled_offset > 0, "the swipe moved the view");
     assert_eq!(
         h.desktop.foreground(),
         101,
@@ -13463,8 +13465,7 @@ fn a_foreground_bounce_through_an_unmanaged_window_keeps_the_scrolled_view() {
         h.engine.tick().unwrap();
     }
     assert_eq!(
-        h.engine.strips[&key].active(),
-        scrolled,
+        h.engine.strips[&key].offset, scrolled_offset,
         "the foreground returning to the window that already had it must not undo the scroll"
     );
     h.stop_clean();
@@ -15325,6 +15326,7 @@ fn touchpad_three_finger_scroll_flick_and_mid_inertia_cancel_across_four_windows
     let mut h = SimHarness::with_setup(three_monitor_rig(), cfg, three_per_monitor);
     // Add a 4th window on MON0 so the landscape strip overflows by >1 full monitor width.
     focus(&mut h, 103);
+
     h.settle();
     open_window(&mut h, 104);
     let key0 = (1, "MON0".to_string());
@@ -15611,4 +15613,357 @@ fn combined_three_to_four_window_workflow_resize_group_scroll_maximize_ungroup_c
         .clone();
     assert!(!last_tiles.iter().any(|t| t.0 == 102 || t.0 == 104));
     assert_strip_geometry_clean(&h, "MON0", &[101, 103], "step 7 final reflow");
+}
+
+#[test]
+fn sim_gap_change_reload_rescales_columns_without_clipping_or_parking() {
+    // Incidents #82, #83, #78: changing layout.gap_px 6 -> 8 on reload must rescale columns so
+    // column 0 is never pushed to x = -2 and permanently parked in the overlay.
+    let mut cfg = test_cfg();
+    cfg["layout"]["gap_px"] = toml::Value::Integer(6);
+    let mut h = SimHarness::with_setup(primary_only_rig(), cfg, |sim| {
+        sim.add_window(SimWindow::new(
+            101,
+            Rect {
+                x: 0,
+                y: 0,
+                w: 900,
+                h: 1000,
+            },
+        ));
+        sim.add_window(SimWindow::new(
+            102,
+            Rect {
+                x: 900,
+                y: 0,
+                w: 900,
+                h: 1000,
+            },
+        ));
+    });
+    let key = (h.engine.desktop.unwrap(), "MON0".to_string());
+    let span = h.engine.strips[&key].area.length();
+    assert_eq!(h.engine.strips[&key].offset, 0);
+
+    let mut cfg8 = h.engine.cfg.clone();
+    cfg8["layout"]["gap_px"] = toml::Value::Integer(8);
+    h.desktop.0.lock().unwrap().config = cfg8;
+    let _ = h.engine.command(Command::Reload, &h.reload_tx);
+    h.settle();
+
+    let s = &h.engine.strips[&key];
+    assert_eq!(s.gap, 8);
+    assert_eq!(
+        s.offset, 0,
+        "increasing gap must not force a 2px scroll offset"
+    );
+    assert_eq!(s.columns[0].length + s.gap + s.columns[1].length, span);
+    for (_, r) in s.rects(96) {
+        assert!(
+            r.x >= 0 && r.x + r.w <= span,
+            "tile clipped after gap reload: {r:?}"
+        );
+    }
+    h.stop_clean();
+}
+
+#[test]
+fn sim_free_scroll_keeps_exact_offset_and_preserves_border_on_two_column_strip() {
+    // Incidents #87, #88, #89:
+    // (a) With scroll_autofocus=false on a 3-column strip, stopping mid-scroll must keep the exact
+    //     offset after pad_settle fires (true free scroll, no post-stop snap jerk).
+    let mut cfg = test_cfg();
+    cfg["touchpad"]["three_finger_enabled"] = toml::Value::Boolean(true);
+    cfg["touchpad"]["swipe_natural_direction"] = toml::Value::Boolean(true);
+    cfg["touchpad"]["swipe_scroll_gain"] = toml::Value::Float(4.0);
+    cfg["touchpad"]["swipe_inertia"] = toml::Value::Boolean(false);
+    cfg["touchpad"]["scroll_autofocus"] = toml::Value::Boolean(false);
+    let mut h = SimHarness::with_setup(primary_only_rig(), cfg.clone(), |sim| {
+        sim.add_window(SimWindow::new(
+            101,
+            Rect {
+                x: 0,
+                y: 0,
+                w: 900,
+                h: 1000,
+            },
+        ));
+        sim.add_window(SimWindow::new(
+            102,
+            Rect {
+                x: 400,
+                y: 0,
+                w: 900,
+                h: 1000,
+            },
+        ));
+        sim.add_window(SimWindow::new(
+            103,
+            Rect {
+                x: 800,
+                y: 0,
+                w: 900,
+                h: 1000,
+            },
+        ));
+    });
+    focus(&mut h, 101);
+    let key = (h.engine.desktop.unwrap(), "MON0".to_string());
+    let mut x = 500.0;
+    h.engine.event(Event::Contacts(vec![
+        (x, 100.0),
+        (x + 20.0, 100.0),
+        (x + 40.0, 100.0),
+    ]));
+    for _ in 0..4 {
+        x -= 15.0;
+        h.engine.event(Event::Contacts(vec![
+            (x, 100.0),
+            (x + 20.0, 100.0),
+            (x + 40.0, 100.0),
+        ]));
+        h.settle();
+    }
+    let offset_at_lift = h.engine.strips[&key].offset;
+    assert!(
+        offset_at_lift > 0 && offset_at_lift < 900,
+        "mid-scroll offset={offset_at_lift}"
+    );
+    h.engine.event(Event::Contacts(vec![]));
+    if h.engine.settle.is_some() {
+        h.engine.settle = Some(Instant::now() - Duration::from_millis(1));
+    }
+    for _ in 0..4 {
+        h.engine.tick().unwrap();
+    }
+    assert_eq!(
+        h.engine.strips[&key].offset, offset_at_lift,
+        "pad_settle with scroll_autofocus=false must NOT snap the strip offset (#87, #88)"
+    );
+    h.stop_clean();
+
+    // (b) On a 2-column strip that fits on screen (max_offset=0), 3-finger swipes left/right with
+    //     scroll_autofocus=false must never desync focus or make the focus border vanish (#89).
+    let mut h2 = SimHarness::with_setup(primary_only_rig(), cfg, |sim| {
+        sim.add_window(SimWindow::new(
+            201,
+            Rect {
+                x: 0,
+                y: 0,
+                w: 900,
+                h: 1000,
+            },
+        ));
+        sim.add_window(SimWindow::new(
+            202,
+            Rect {
+                x: 900,
+                y: 0,
+                w: 900,
+                h: 1000,
+            },
+        ));
+    });
+    focus(&mut h2, 201);
+    let key2 = (h2.engine.desktop.unwrap(), "MON0".to_string());
+    for dir in [-40.0, 40.0] {
+        let mut px = 400.0;
+        h2.engine.event(Event::Contacts(vec![
+            (px, 100.0),
+            (px + 20.0, 100.0),
+            (px + 40.0, 100.0),
+        ]));
+        for _ in 0..4 {
+            px += dir;
+            h2.engine.event(Event::Contacts(vec![
+                (px, 100.0),
+                (px + 20.0, 100.0),
+                (px + 40.0, 100.0),
+            ]));
+            h2.settle();
+        }
+        h2.engine.event(Event::Contacts(vec![]));
+        if h2.engine.settle.is_some() {
+            h2.engine.settle = Some(Instant::now() - Duration::from_millis(1));
+        }
+        for _ in 0..4 {
+            h2.engine.tick().unwrap();
+        }
+        let bordered: Vec<isize> = h2
+            .desktop
+            .0
+            .lock()
+            .unwrap()
+            .scenes
+            .last()
+            .expect("scene emitted")
+            .tile_colors
+            .iter()
+            .filter_map(|&(id, c)| c.map(|_| id))
+            .collect();
+        assert_eq!(
+            bordered,
+            vec![201],
+            "focus border must remain on OS foreground 201 (dir={dir})"
+        );
+        assert_eq!(h2.engine.strips[&key2].active(), Some(201));
+    }
+    h2.stop_clean();
+}
+
+#[test]
+fn sim_close_focused_window_ignores_transient_mru_foreground_jump() {
+    // Incident #77: closing col 1 of [101, 102, 103, 104] hands focus to 103; if Windows fires a
+    // transient EVENT_SYSTEM_FOREGROUND for MRU fallback 104 3 ms later, Planor must NOT jump the
+    // strip to 104 and back.
+    let mut h = SimHarness::with_setup(primary_only_rig(), test_cfg(), |sim| {
+        sim.add_window(SimWindow::new(
+            101,
+            Rect {
+                x: 0,
+                y: 0,
+                w: 900,
+                h: 1000,
+            },
+        ));
+        sim.add_window(SimWindow::new(
+            102,
+            Rect {
+                x: 400,
+                y: 0,
+                w: 900,
+                h: 1000,
+            },
+        ));
+        sim.add_window(SimWindow::new(
+            103,
+            Rect {
+                x: 800,
+                y: 0,
+                w: 900,
+                h: 1000,
+            },
+        ));
+        sim.add_window(SimWindow::new(
+            104,
+            Rect {
+                x: 1200,
+                y: 0,
+                w: 900,
+                h: 1000,
+            },
+        ));
+    });
+    let key = (h.engine.desktop.unwrap(), "MON0".to_string());
+    focus(&mut h, 102);
+    // Simulate closing 102 via hide/destroy.
+    {
+        let mut st = h.desktop.0.lock().unwrap();
+        st.windows.remove(&102);
+    }
+    h.engine.event(Event::Window(EVENT_OBJECT_DESTROY, 102));
+    h.settle();
+    let expected_next = h.engine.strips[&key]
+        .active()
+        .expect("next tile after close");
+    let expected_offset = h.engine.strips[&key].offset;
+    assert_ne!(
+        expected_next, 104,
+        "test requires 104 to be a different column from next"
+    );
+
+    // Transient Windows Z-order MRU fallback fires FG for 104 within 250 ms.
+    h.desktop.0.lock().unwrap().foreground = 104;
+    h.engine.event(Event::Window(EVENT_SYSTEM_FOREGROUND, 104));
+    h.settle();
+    assert_eq!(
+        h.engine.strips[&key].active(),
+        Some(expected_next),
+        "transient Windows MRU fallback during close must not hijack focus (#77)"
+    );
+    assert_eq!(
+        h.engine.strips[&key].offset, expected_offset,
+        "transient Windows MRU fallback during close must not jump strip offset (#77)"
+    );
+    h.stop_clean();
+}
+
+#[test]
+fn sim_fullscreen_drops_topmost_on_focus_switch_and_restores_on_return() {
+    // Incidents #91, #93: a fullscreen window is HWND_TOPMOST only while it is the active,
+    // on-screen tile. Switching focus or scrolling away must drop topmost immediately so it never
+    // covers the strip or resists parking; focusing back restores topmost.
+    let mut h = SimHarness::with_setup(primary_only_rig(), test_cfg(), |sim| {
+        sim.add_window(SimWindow::new(
+            101,
+            Rect {
+                x: 0,
+                y: 0,
+                w: 900,
+                h: 1000,
+            },
+        ));
+        sim.add_window(SimWindow::new(
+            102,
+            Rect {
+                x: 900,
+                y: 0,
+                w: 900,
+                h: 1000,
+            },
+        ));
+    });
+    let key = (h.engine.desktop.unwrap(), "MON0".to_string());
+    let bounds = h.engine.displays[0].2;
+    focus(&mut h, 102);
+    // Make 102 enter borderless fullscreen matching monitor bounds.
+    {
+        let mut st = h.desktop.0.lock().unwrap();
+        let w = st.windows.get_mut(&102).unwrap();
+        w.rect = bounds;
+        w.caption = false;
+    }
+    h.engine
+        .event(Event::Window(EVENT_OBJECT_LOCATIONCHANGE, 102));
+    h.settle();
+    assert_eq!(h.engine.strips[&key].fullscreen_id(), Some(102));
+    assert!(
+        h.engine.fs_topmost.contains(&102),
+        "active fullscreen tile must be topmost"
+    );
+
+    // Switch focus away to 101 -> 102 must immediately drop HWND_TOPMOST!
+    focus(&mut h, 101);
+    assert!(
+        !h.engine.fs_topmost.contains(&102),
+        "fullscreen tile must drop topmost when another column takes focus (#93)"
+    );
+
+    // Focus back to 102 -> topmost is restored cleanly.
+    focus(&mut h, 102);
+    assert!(
+        h.engine.fs_topmost.contains(&102),
+        "fullscreen tile must restore topmost when focused back on-screen (#91/#93)"
+    );
+    h.stop_clean();
+}
+
+#[test]
+fn sim_disable_window_shadows_config_exposed_and_defaults_true() {
+    // Incident #86: [borders].disable_window_shadows is exposed in settings_model and defaults true.
+    let mut model = crate::settings_model::Model::from_text(
+        std::path::Path::new("planor.toml"),
+        crate::EXAMPLE,
+    )
+    .expect("load settings model");
+    let idx = model
+        .entries
+        .iter()
+        .position(|e| e.section == "borders" && e.key == "disable_window_shadows")
+        .expect("borders.disable_window_shadows must exist in settings model");
+    assert_eq!(model.value(idx), toml::Value::Boolean(true));
+    assert!(model.set(idx, toml::Value::Boolean(false)).is_ok());
+    assert_eq!(model.value(idx), toml::Value::Boolean(false));
+    let hot_default = crate::daemon::HotCfg::from_toml(&test_cfg());
+    assert!(hot_default.disable_window_shadows);
 }
