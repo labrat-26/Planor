@@ -195,6 +195,8 @@ fn offline_round_trip(label: &str, offline_secs: u64) {
         fg_index(&ws)
     );
     press(&[ALT], RIGHT);
+    // The focus change lands asynchronously; wait for the end state instead of reading it once.
+    let _ = eventually(3, || fg_index(&ws) == Some(prim[1]));
     let f = fg_index(&ws);
     assert!(
         f == Some(prim[1]) && reachable(&ws[prim[1]]),
@@ -264,8 +266,12 @@ fn offline_round_trip(label: &str, offline_secs: u64) {
                 (0..4).all(|k| (r[k] - rects[i][k]).abs() <= ROUND_TRIP_TOL)
             })
     });
-    // Pass 1 (no focus changes): sentinels reachable before the outage are back in place on their
-    // original monitor, at their settled rect.
+    // Pass 1: sentinels reachable before the outage are back on their original monitor at their settled size and
+    // height. Their x may differ from the reference by the strip offset: the focus walk and the reveal checks during
+    // the outage legitimately scroll the strip (a reveal brings the window in with one peek), so the offset depends on
+    // the path taken. What must hold: it never shifts by more than one reveal peek (peek_width_px 48 + gap_px 6).
+    const MAX_REVEAL_SHIFT: i32 = 54 + ROUND_TRIP_TOL;
+    let mut shift_of: Vec<Option<(usize, i32)>> = vec![None; ws.len()];
     for (i, w) in ws.iter().enumerate().filter(|(i, _)| reach0[*i]) {
         let r = w.rect();
         let (re, mo) = (reachable(w), monitor_of(w));
@@ -274,13 +280,27 @@ fn offline_round_trip(label: &str, offline_secs: u64) {
             "window {i} after /extend: expected reachable on original monitor {} (reachable before the outage), observed reachable={re} monitor={mo:?} rect={r:?}",
             origin[i]
         );
-        for k in 0..4 {
+        for k in [1, 3] {
             assert!(
                 (r[k] - rects[i][k]).abs() <= ROUND_TRIP_TOL,
-                "window {i} after /extend: expected settled rect {:?} (+-{ROUND_TRIP_TOL}px), observed {r:?}",
+                "window {i} after /extend: expected the settled vertical extent {:?} (+-{ROUND_TRIP_TOL}px), observed {r:?}",
                 rects[i]
             );
         }
+        assert!(
+            ((r[2] - r[0]) - (rects[i][2] - rects[i][0])).abs() <= ROUND_TRIP_TOL,
+            "window {i} after /extend: expected the settled width {}, observed rect {r:?}",
+            rects[i][2] - rects[i][0]
+        );
+        shift_of[i] = Some((origin[i], r[0] - rects[i][0]));
+    }
+    for (i, a) in shift_of.iter().enumerate() {
+        let Some((_, dx)) = a else { continue };
+        assert!(
+            dx.abs() <= MAX_REVEAL_SHIFT,
+            "window {i} after /extend: expected an x shift of at most one reveal peek ({MAX_REVEAL_SHIFT} px) from the settled rect {:?}, observed {dx} px",
+            rects[i]
+        );
     }
     // Pass 2: every other sentinel can be revealed and ends up on its original monitor.
     for (i, w) in ws.iter().enumerate().filter(|(i, _)| !reach0[*i]) {
@@ -383,15 +403,7 @@ fn offline_then_kill_recover() {
     assert_layout_restored(&m0);
 
     // Restart without re-tiling so the check measures recovery only (same as S3).
-    let path = d.dir.join("planor/planor.toml");
-    fs::write(
-        &path,
-        fs::read_to_string(&path).unwrap().replace(
-            "tile_existing_on_startup = true",
-            "tile_existing_on_startup = false",
-        ),
-    )
-    .unwrap();
+    set_tile_on_startup(&d, false);
     d.start();
     assert!(
         wait_settled(&d, 0, Duration::from_millis(2500)),

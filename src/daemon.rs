@@ -891,6 +891,16 @@ impl<B: WindowBackend> Engine<B> {
         let mut origin = None;
         let open_animated = self.anim_wanted(planor::anim::Effect::Open, id);
         if open_animated {
+            // Move the new window off screen at once, before the renderer stages it: until then the real window shows at
+            // its native size and place for a compositor frame (#162). Same size, so the renderer still sees a newborn.
+            let park = self
+                .displays
+                .iter()
+                .map(|m| m.2.x + m.2.w)
+                .max()
+                .unwrap_or(0)
+                + 1024;
+            let _ = self.backend.place_async(&[(id, Rect { x: park, ..rect })]);
             origin = self.anim_origin(&name);
             self.anim.request(planor::anim::Request {
                 id,

@@ -14477,3 +14477,285 @@ fn anim_maximize_after_close_and_reopen_expands_on_first_click() {
     assert_eq!(sprites.len(), 1, "one maximize sprite: {sprites:?}");
     assert_eq!(sprites[0].effect, planor::anim::Effect::FullscreenEnter);
 }
+/// N-025 / N-026: a right-click menu (`#32768`) and the file-copy dialog (`OperationStatusWindow`) that overlap a
+/// tile must never sit under Planor's border / overlay: each punches a hole where it is, like any occluder.
+#[test]
+fn context_menus_and_the_copy_dialog_are_never_covered_by_the_overlay() {
+    let menu_rect = Rect {
+        x: 500,
+        y: 300,
+        w: 220,
+        h: 300,
+    };
+    let copy_rect = Rect {
+        x: 900,
+        y: 200,
+        w: 480,
+        h: 160,
+    };
+    let mut h = SimHarness::with_setup(primary_only_rig(), test_cfg(), |sim| {
+        for (i, id) in [101, 102, 103].into_iter().enumerate() {
+            sim.add_window(SimWindow::new(
+                id,
+                Rect {
+                    x: 100 + 300 * i as i32,
+                    y: 100,
+                    w: 800,
+                    h: 700,
+                },
+            ));
+        }
+        let mut menu = SimWindow::new(950, menu_rect);
+        menu.class = "#32768".into();
+        menu.topmost = true;
+        menu.toolwindow = true;
+        sim.add_window(menu);
+        let mut copy = SimWindow::new(951, copy_rect);
+        copy.class = "OperationStatusWindow".into();
+        sim.add_window(copy);
+        sim.foreground = 102;
+    });
+    h.engine.expire_timers_for_test();
+    h.engine.tick().unwrap();
+    h.settle_quiet();
+    let holes = h
+        .desktop
+        .0
+        .lock()
+        .unwrap()
+        .scenes
+        .last()
+        .unwrap()
+        .holes
+        .clone();
+    assert!(
+        holes.contains(&menu_rect),
+        "expected the context menu {menu_rect:?} to punch an overlay hole, observed holes {holes:?}"
+    );
+    assert!(
+        holes.contains(&copy_rect),
+        "expected the copy dialog {copy_rect:?} to punch an overlay hole, observed holes {holes:?}"
+    );
+    h.stop_clean();
+}
+
+/// N-018: scrolling a portrait strip must never make a window that still overlaps the monitor disappear: every tile whose
+/// slot intersects the work area is drawn in the scene (the bottom window included), at every offset.
+#[test]
+fn no_portrait_window_that_overlaps_the_monitor_disappears_while_scrolling() {
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    let key = (1, "MON2".to_string());
+    for step in 0..14 {
+        h.engine.strips.get_mut(&key).unwrap().offset = step * 110;
+        h.engine.dirty = true;
+        h.settle_quiet();
+        let (area, slots) = {
+            let s = &h.engine.strips[&key];
+            (s.area, s.rects(96))
+        };
+        let drawn: Vec<isize> = {
+            let d = h.desktop.0.lock().unwrap();
+            d.scenes.last().unwrap().tiles.iter().map(|t| t.0).collect()
+        };
+        for (id, r) in slots {
+            let overlaps = r.x < area.x + area.w
+                && r.x + r.w > area.x
+                && r.y < area.y + area.h
+                && r.y + r.h > area.y;
+            assert!(
+                !overlaps || drawn.contains(&id),
+                "expected window {id} ({r:?}) overlapping the portrait area {area:?} to be drawn at offset step {step}, observed drawn {drawn:?}"
+            );
+        }
+    }
+    h.stop_clean();
+}
+
+/// N-037: a video window (a browser / player window that is mostly a GPU surface, here a class used by video players) must
+/// be groupable like any other tile: dropping it over the middle of a neighbour with the group modifier makes a group.
+#[test]
+fn a_video_window_can_be_grouped_by_dropping_it_on_a_neighbour() {
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    h.engine.group_mode = true;
+    {
+        let mut g = h.desktop.0.lock().unwrap();
+        for id in [101, 102] {
+            let w = g.windows.get_mut(&id).unwrap();
+            w.class = "Chrome_WidgetWin_1".into();
+            w.process = "chrome.exe".into();
+        }
+    }
+    let key = (1, "MON0".to_string());
+    focus(&mut h, 101);
+    let rb = h.rect(102);
+    mouse_drag(&mut h, 101, (rb.x + rb.w / 2, rb.y + rb.h / 2));
+    h.engine.tick().unwrap();
+    h.engine
+        .advance_drag_timers_for_test(Duration::from_millis(300));
+    h.engine.tick().unwrap();
+    h.desktop.0.lock().unwrap().keys_down.insert(0x10);
+    h.engine.tick().unwrap();
+    drop_now(&mut h, 101);
+    let st = &h.engine.strips[&key];
+    let (c, _) = st.locate(101).expect("101 is still tiled");
+    assert!(
+        st.columns[c].members.contains(&102),
+        "expected the video window 101 grouped with 102 after the modifier drop, observed columns {:?}",
+        st.columns
+            .iter()
+            .map(|c| c.members.clone())
+            .collect::<Vec<_>>()
+    );
+    h.stop_clean();
+}
+
+/// N-010: a held drag never drops by itself. With the button down and the pointer resting (any length of time, with
+/// the drag timers and ticks running), the drag stays active and nothing is tiled or grouped until the button goes up.
+#[test]
+fn a_held_drag_never_drops_by_itself() {
+    for (mon, id, over) in [("MON0", 101, 102), ("MON2", 301, 302)] {
+        let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+        h.engine.group_mode = true;
+        focus(&mut h, id);
+        let key = (1, mon.to_string());
+        let order = |h: &SimHarness| {
+            h.engine.strips[&key]
+                .columns
+                .iter()
+                .map(|c| c.members.clone())
+                .collect::<Vec<_>>()
+        };
+        let before = order(&h);
+        let r = h.rect(over);
+        mouse_hold(&mut h, id, (r.x + r.w / 2, r.y + r.h / 2));
+        for step in 0..40 {
+            h.engine
+                .advance_drag_timers_for_test(Duration::from_millis(250));
+            h.engine.tick().unwrap();
+            assert!(
+                h.engine.drag.is_some(),
+                "{mon}: expected the held drag of {id} to stay active, observed it gone after {} ms of rest",
+                (step + 1) * 250
+            );
+            assert_eq!(
+                order(&h),
+                before,
+                "{mon}: expected no re-tiling while the button is held (step {step})"
+            );
+        }
+        h.stop_clean();
+    }
+}
+
+/// N-004 / N-007: under any mix of focus walks, scrolls, stack toggles and monitor moves, no managed window is ever lost
+/// (every one stays in exactly one strip, reachable by a focus walk) and an idle strip never moves by itself.
+#[test]
+fn no_window_is_lost_and_an_idle_strip_never_jumps_under_random_input() {
+    let keys = [
+        "focus_left",
+        "focus_right",
+        "focus_up",
+        "focus_down",
+        "move_left",
+        "move_right",
+        "stack_toggle",
+        "focus_monitor_next",
+        "focus_monitor_prev",
+    ];
+    let mut seed = 0x2545_F491_4F6C_DD1Du64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    let all: Vec<isize> = h
+        .engine
+        .strips
+        .values()
+        .flat_map(|s| s.columns.iter().flat_map(|c| c.members.clone()))
+        .collect();
+    assert!(
+        all.len() >= 9,
+        "setup: nine windows tiled, observed {all:?}"
+    );
+    for round in 0..300 {
+        let name = keys[(next() % keys.len() as u64) as usize];
+        h.cmd(Command::Key { name: name.into() });
+        h.settle();
+        let mut seen: Vec<isize> = h
+            .engine
+            .strips
+            .values()
+            .flat_map(|s| s.columns.iter().flat_map(|c| c.members.clone()))
+            .collect();
+        seen.sort();
+        let mut want = all.clone();
+        want.sort();
+        assert_eq!(
+            seen, want,
+            "round {round} after {name}: every managed window stays in exactly one strip"
+        );
+        let offsets: Vec<_> = h
+            .engine
+            .strips
+            .iter()
+            .map(|(k, s)| (k.clone(), s.offset))
+            .collect();
+        for _ in 0..5 {
+            h.engine.tick().unwrap();
+            h.settle_quiet();
+        }
+        let after: Vec<_> = h
+            .engine
+            .strips
+            .iter()
+            .map(|(k, s)| (k.clone(), s.offset))
+            .collect();
+        assert_eq!(
+            offsets, after,
+            "round {round} after {name}: an idle strip must not move by itself"
+        );
+    }
+    h.stop_clean();
+}
+
+/// N-006: after an unmanaged (external) window takes the foreground and gives it back, a three-finger swipe still scrolls
+/// the strip, on both orientations.
+#[test]
+fn a_three_finger_swipe_still_scrolls_after_an_external_window_had_focus() {
+    for (mon, id, from, to) in [
+        ("MON0", 101, (300., 200.), (200., 200.)),
+        ("MON2", 301, (200., 400.), (200., 300.)),
+    ] {
+        let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+        let key = (1, mon.to_string());
+        to_start(&mut h, mon);
+        {
+            let mut g = h.desktop.0.lock().unwrap();
+            let mut ext = SimWindow::new(
+                960,
+                Rect {
+                    x: 300,
+                    y: 200,
+                    w: 900,
+                    h: 600,
+                },
+            );
+            ext.class = "TaskManagerWindow".into();
+            ext.elevated = true;
+            g.add_window(ext);
+        }
+        focus(&mut h, 960);
+        focus(&mut h, id);
+        let before = h.engine.strips[&key].offset;
+        swipe(&mut h, 3, from, to, 12);
+        settle_now(&mut h);
+        let after = h.engine.strips[&key].offset;
+        assert_ne!(
+            after, before,
+            "{mon}: expected the three-finger swipe to scroll the strip after an external window had focus, observed offset {before} -> {after}"
+        );
+    }
+}
