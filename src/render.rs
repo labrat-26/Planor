@@ -763,6 +763,8 @@ struct SpriteDraw {
     clip: Option<Rect>,
     /// True when this sprite draws below `pictures` (non-empty open/close).
     underneath: bool,
+    /// Optional host-local matte backdrop painted behind a growing 1:1 fullscreen/maximize sprite.
+    backdrop: Option<(Rect, u32)>,
 }
 struct DrawFrame<'a> {
     backdrops: &'a [(Rect, u32)],
@@ -888,7 +890,9 @@ impl Surface {
                 rt.BeginDraw();
                 rt.Clear(Some(&D2D1_COLOR_F::default()));
 
-                let draw_sprite = |sp: &SpriteDraw| {
+                let draw_sprite = |brushes: &mut HashMap<u32, ID2D1SolidColorBrush>,
+                                   sp: &SpriteDraw|
+                 -> Result<()> {
                     if let Some(clip) = sp.clip {
                         rt.PushAxisAlignedClip(
                             &D2D_RECT_F {
@@ -898,6 +902,25 @@ impl Surface {
                                 bottom: (clip.y + clip.h + off.y) as f32,
                             },
                             D2D1_ANTIALIAS_MODE_ALIASED,
+                        );
+                    }
+                    if let Some((bg, color)) = sp.backdrop {
+                        let brush = Self::brush_for(brushes, rt, color)?;
+                        brush.SetOpacity(sp.opacity.clamp(0., 1.));
+                        let bx = (bg.x + off.x) as f32;
+                        let by = (bg.y + off.y) as f32;
+                        rt.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F {
+                                    left: bx,
+                                    top: by,
+                                    right: bx + bg.w as f32,
+                                    bottom: by + bg.h as f32,
+                                },
+                                radiusX: radius,
+                                radiusY: radius,
+                            },
+                            brush,
                         );
                     }
                     let (x, y) = (sp.dst.x + off.x as f32, sp.dst.y + off.y as f32);
@@ -921,6 +944,7 @@ impl Surface {
                     if sp.clip.is_some() {
                         rt.PopAxisAlignedClip();
                     }
+                    Ok(())
                 };
 
                 let draw_border = |brushes: &mut HashMap<u32, ID2D1SolidColorBrush>,
@@ -1059,7 +1083,7 @@ impl Surface {
                 // slide cleanly out from / back underneath neighbouring tiles.
                 let mut drew_underneath = false;
                 for sp in sprites.iter().filter(|sp| sp.underneath) {
-                    draw_sprite(sp);
+                    draw_sprite(&mut self.brushes, sp)?;
                     drew_underneath = true;
                 }
                 for card in cards.iter().filter(|c| c.underneath) {
@@ -1147,7 +1171,7 @@ impl Surface {
                 }
                 // Top-layer animated window snapshots (empty-screen open/close, minimize/restore, fullscreen).
                 for sp in sprites.iter().filter(|sp| !sp.underneath) {
-                    draw_sprite(sp);
+                    draw_sprite(&mut self.brushes, sp)?;
                 }
                 for card in cards.iter().filter(|c| !c.underneath) {
                     draw_card(&mut self.brushes, card)?;
@@ -2461,6 +2485,47 @@ pub(crate) fn filter_unsent_async_placements(
 /// horizontal/vertical stretching and ZERO 1 px edge-column smearing. When growing beyond the
 /// captured bitmap dimensions, the caller paints a clean theme-matched matte backdrop behind the
 /// 1:1 window content.
+/// Compute strict 1:1 non-deforming `(src, dst, needs_backdrop)` for a `FullscreenEnter` or
+/// `FullscreenExit` sprite animated at desktop rect `frame_r` from pre-switch capture `src_full`.
+/// Never stretches or squashes the window or title bar; when `frame_r` exceeds `src_full`, returns
+/// `needs_backdrop = true` so the caller paints a clean rounded matte canvas behind the 1:1 window.
+pub(crate) fn fullscreen_sprite_blit(
+    frame_r: Rect,
+    src_full: Rect,
+    host_origin: (i32, i32),
+) -> Option<(Rect, Rect, bool)> {
+    if frame_r.w <= 0 || frame_r.h <= 0 || src_full.w <= 0 || src_full.h <= 0 {
+        return None;
+    }
+    let vis_w = frame_r.w.min(src_full.w);
+    let vis_h = frame_r.h.min(src_full.h);
+    let src = Rect {
+        x: src_full.x,
+        y: src_full.y,
+        w: vis_w,
+        h: vis_h,
+    };
+    let dst = Rect {
+        x: frame_r.x - host_origin.0,
+        y: frame_r.y - host_origin.1,
+        w: vis_w,
+        h: vis_h,
+    };
+    let needs_backdrop = frame_r.w > src_full.w || frame_r.h > src_full.h;
+    Some((src, dst, needs_backdrop))
+}
+
+/// Only newborn appearing sprites (`Open` / `Restore`) park immediately on frame 0 so the newly
+/// created OS window never flashes on screen. Already-visible `FullscreenEnter` / `FullscreenExit`
+/// windows must defer parking/resizing until frame 1 after frame 0's `DwmFlush` commits the opaque
+/// overlay so they never flash raw resizing or wallpaper on frame 0 (#71).
+pub(crate) fn should_park_immediately_on_frame_0(
+    id: isize,
+    sprites: &[planor::anim::Sprite],
+) -> bool {
+    sprites.iter().any(|sp| sp.id == id && sp.effect.appears())
+}
+
 pub(crate) fn resizing_blit_slices(
     r: Rect,
     clip: Rect,
@@ -3634,41 +3699,80 @@ impl RenderState {
             }
             let mut wr = RECT::default();
             let window_rect = (GetWindowRect(sp.id as _, &mut wr) != 0).then(|| win32::rect(wr));
+            let capture_ref = if fullscreen { sp.from } else { visible };
             let insets = wgc_capture_insets(
                 size,
-                visible,
+                capture_ref,
                 window_rect,
                 win32::insets(sp.id).unwrap_or((0, 0)),
             );
-            // A full-screen switch scales the whole picture (its size is the old state, not `visible`).
-            let src = if fullscreen {
-                Rect {
-                    x: insets.0,
-                    y: insets.1,
-                    w: (size.0 - 2 * insets.0).max(1),
-                    h: (size.1 - insets.1).max(1),
-                }
-            } else {
-                proxy_blit_rects(visible, visible, size, insets, origin)?.0
-            };
             let frame = planor::anim::sample(sp.effect, sp.from, sp.to, t);
             // Whole pixels only: a fractional offset made Direct2D resample the picture and smear the title bar.
             let frame = planor::anim::Frame {
                 rect: planor::anim::snap(sp.from, sp.to, frame.rect),
                 ..frame
             };
+            let (src, dst, backdrop) = if fullscreen {
+                let src_full = Rect {
+                    x: insets.0,
+                    y: insets.1,
+                    w: (size.0 - 2 * insets.0).max(1),
+                    h: (size.1 - insets.1).max(1),
+                };
+                let frame_r = Rect {
+                    x: frame.rect.x as i32,
+                    y: frame.rect.y as i32,
+                    w: frame.rect.w as i32,
+                    h: frame.rect.h as i32,
+                };
+                let (s_rect, d_rect, needs_bg) = fullscreen_sprite_blit(frame_r, src_full, origin)?;
+                let bg = needs_bg.then(|| {
+                    let matte = if crate::theme::system_is_dark() {
+                        0x191919
+                    } else {
+                        0xF3F3F3
+                    };
+                    (
+                        Rect {
+                            x: frame_r.x - origin.0,
+                            y: frame_r.y - origin.1,
+                            w: frame_r.w,
+                            h: frame_r.h,
+                        },
+                        matte,
+                    )
+                });
+                (
+                    s_rect,
+                    planor::anim::RectF {
+                        x: d_rect.x as f32,
+                        y: d_rect.y as f32,
+                        w: d_rect.w as f32,
+                        h: d_rect.h as f32,
+                    },
+                    bg,
+                )
+            } else {
+                let s_rect = proxy_blit_rects(visible, visible, size, insets, origin)?.0;
+                (
+                    s_rect,
+                    planor::anim::RectF {
+                        x: frame.rect.x - origin.0 as f32,
+                        y: frame.rect.y - origin.1 as f32,
+                        w: frame.rect.w,
+                        h: frame.rect.h,
+                    },
+                    None,
+                )
+            };
             Some(SpriteDraw {
-                dst: planor::anim::RectF {
-                    x: frame.rect.x - origin.0 as f32,
-                    y: frame.rect.y - origin.1 as f32,
-                    w: frame.rect.w,
-                    h: frame.rect.h,
-                },
+                dst,
                 src,
                 opacity: frame.opacity,
                 bitmap,
                 clip: None,
                 underneath: sp.underneath.is_some(),
+                backdrop,
             })
         }
     }
@@ -4111,6 +4215,30 @@ impl RenderState {
                                 h: f.h as i32,
                             };
                             if let Some(draw) = draw {
+                                let dst_rect = Rect {
+                                    x: draw.dst.x as i32,
+                                    y: draw.dst.y as i32,
+                                    w: draw.dst.w as i32,
+                                    h: draw.dst.h as i32,
+                                };
+                                if s.diagnostics
+                                    && let Some(msg) =
+                                        crate::flagger::check_proxy_aspect(draw.src, dst_rect)
+                                {
+                                    crate::flagger::emit_runtime_flag(
+                                        "proxy_stretch_or_smear",
+                                        "error",
+                                        "animation",
+                                        s.epoch as i64,
+                                        Some(tile.id),
+                                        Some(at),
+                                        Some(dst_rect),
+                                        format!("sprite hwnd {}: {msg}", tile.id),
+                                    );
+                                }
+                                if crate::obs::frames_active() {
+                                    scratch.proxies.push((tile.id, at, draw.src, 1));
+                                }
                                 if let Some(u) = sp.underneath {
                                     scratch.pending_underneath_sprites.push((
                                         draw,
@@ -5121,15 +5249,15 @@ impl RenderState {
                     && !crate::fault::is(crate::fault::Fault::NoParkWait);
                 let async_retry = Duration::from_millis(120);
                 if retries == 0 && defer_park {
-                    // Sprite-owned windows (open, restore, fullscreen) park immediately on frame 0 so
-                    // the real window never flashes on screen; already-settled moving neighbours defer
-                    // parking until after frame 0's DwmFlush so DWM never composes them away before
-                    // the overlay covers them (#129).
+                    // Newborn appearing sprites (open, restore) park immediately on frame 0 so the
+                    // real window never flashes on screen; already-settled windows (moving neighbours
+                    // and FullscreenEnter/Exit) defer parking/resizing until after frame 0's DwmFlush
+                    // so DWM never composes them away before the opaque overlay covers them (#129, #71).
                     let immediate: Vec<Placement> = scratch
                         .parking
                         .iter()
                         .copied()
-                        .filter(|&(id, _)| s.sprites.iter().any(|sp| sp.id == id))
+                        .filter(|&(id, _)| should_park_immediately_on_frame_0(id, &s.sprites))
                         .collect();
                     let to_send = filter_unsent_async_placements(
                         &mut self.async_park_sent,
@@ -8582,5 +8710,93 @@ mod sprite_layer_and_staging_tests {
         assert!(!can_preresize_on_screen(bound, half, bound, false, false));
         assert!(!can_preresize_on_screen(bound, half, bound, true, true));
         assert!(!can_preresize_on_screen(half, bound, bound, true, false));
+    }
+
+    #[test]
+    fn fullscreen_sprite_blit_keeps_one_to_one_aspect_for_enter_and_exit() {
+        let half_src = Rect {
+            x: 0,
+            y: 0,
+            w: 957,
+            h: 1140,
+        };
+        let growing = Rect {
+            x: 480,
+            y: 0,
+            w: 1440,
+            h: 1140,
+        };
+        let (src, dst, needs_bg) =
+            fullscreen_sprite_blit(growing, half_src, (0, 0)).expect("enter blit");
+        assert_eq!((src.w, src.h), (957, 1140));
+        assert_eq!((dst.x, dst.y, dst.w, dst.h), (480, 0, 957, 1140));
+        assert!(
+            needs_bg,
+            "growing fullscreen sprite requests matte backdrop"
+        );
+        assert_eq!(crate::flagger::check_proxy_aspect(src, dst), None);
+
+        let full_src = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1140,
+        };
+        let shrinking = Rect {
+            x: 480,
+            y: 0,
+            w: 1440,
+            h: 1140,
+        };
+        let (src2, dst2, needs_bg2) =
+            fullscreen_sprite_blit(shrinking, full_src, (0, 0)).expect("exit blit");
+        assert_eq!((src2.w, src2.h), (1440, 1140));
+        assert_eq!((dst2.x, dst2.y, dst2.w, dst2.h), (480, 0, 1440, 1140));
+        assert!(!needs_bg2, "shrinking fullscreen sprite needs no backdrop");
+        assert_eq!(crate::flagger::check_proxy_aspect(src2, dst2), None);
+    }
+
+    #[test]
+    fn should_park_immediately_on_frame_0_defers_fullscreen_switches() {
+        let r = Rect {
+            x: 0,
+            y: 0,
+            w: 957,
+            h: 1140,
+        };
+        let sprites = vec![
+            planor::anim::Sprite {
+                id: 1,
+                effect: planor::anim::Effect::Open,
+                from: r,
+                to: r,
+                underneath: None,
+            },
+            planor::anim::Sprite {
+                id: 2,
+                effect: planor::anim::Effect::Restore,
+                from: r,
+                to: r,
+                underneath: None,
+            },
+            planor::anim::Sprite {
+                id: 3,
+                effect: planor::anim::Effect::FullscreenEnter,
+                from: r,
+                to: r,
+                underneath: None,
+            },
+            planor::anim::Sprite {
+                id: 4,
+                effect: planor::anim::Effect::FullscreenExit,
+                from: r,
+                to: r,
+                underneath: None,
+            },
+        ];
+        assert!(should_park_immediately_on_frame_0(1, &sprites));
+        assert!(should_park_immediately_on_frame_0(2, &sprites));
+        assert!(!should_park_immediately_on_frame_0(3, &sprites));
+        assert!(!should_park_immediately_on_frame_0(4, &sprites));
     }
 }

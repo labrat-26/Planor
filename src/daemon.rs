@@ -4270,7 +4270,7 @@ impl<B: WindowBackend> Engine<B> {
         }
         self.scroll_start_focus = None;
         let enabled = self.hot.swipe_inertia;
-        if enabled && speed_ips.abs() > (150.0 / 96.0) {
+        if enabled && speed_ips.abs() > (220.0 / 96.0) {
             self.inertia = Some((vertical, speed, now, scroll_dpi));
             self.settle = None;
         } else {
@@ -4287,9 +4287,9 @@ impl<B: WindowBackend> Engine<B> {
         let now = Instant::now();
         let dt = now.duration_since(last).as_secs_f64().min(0.1);
         let (_, clamped) = self.scroll_by(speed * dt, vertical, false, dpi);
-        let speed = speed * 0.9f64.powf(dt / 0.032);
+        let speed = speed * 0.78f64.powf(dt / 0.032);
         let speed_ips = speed / dpi.unwrap_or(96.0).max(1.0);
-        if clamped || speed_ips.abs() < (40.0 / 96.0) || self.blocked() {
+        if clamped || speed_ips.abs() < (120.0 / 96.0) || self.blocked() {
             self.inertia = None;
             self.settle = Some(now + Duration::from_millis(120));
         } else {
