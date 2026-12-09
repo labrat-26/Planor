@@ -5446,9 +5446,11 @@ impl RenderState {
             let (dwm_frame, dwm_refresh, dwm_compose_qpc_us, dwm_missed, dwm_dropped) =
                 win32::dwm_frame_counters().unwrap_or_default();
             if s.diagnostics && s.duration > 0 && !s.live && t < 1. && dwm_frame > 0 {
+                let interval_us = self.last.elapsed().as_micros() as f64;
                 if let Some((prev_epoch, prev_dwm)) = self.last_dwm_frame
                     && prev_epoch == s.epoch
                     && dwm_frame > prev_dwm + 1
+                    && interval_us >= self.live_refresh_us * 1.5
                 {
                     let skipped = dwm_frame - prev_dwm - 1;
                     crate::flagger::emit_runtime_flag(

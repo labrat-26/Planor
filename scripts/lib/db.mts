@@ -514,7 +514,10 @@ function auditSessionAnimations(db: DatabaseSync, sessionId: number, limit: numb
     const dwm = Number(rf.dwm_frame);
     if (prevRf && prevRf.epoch === epoch && start - prevRf.start < 100_000) {
       const dDwm = dwm - prevRf.dwm;
-      if (dDwm >= 2) {
+      const dtUs = start - prevRf.start;
+      // Only flag genuine skipped display refreshes (dt >= 25 ms at 60 Hz AND dwm_frame jumped >= 2);
+      // Windows 11 DWM can increment cFrame by +2 inside a normal 16.7 ms refresh without dropping frames.
+      if (dDwm >= 2 && dtUs >= 25_000) {
         findings.push({
           rule_code: "dwm_frame_skip",
           severity: "warning",
