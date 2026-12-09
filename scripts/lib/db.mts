@@ -498,7 +498,38 @@ function auditSessionAnimations(db: DatabaseSync, sessionId: number, limit: numb
   }
   flushPlaceRuns();
 
-  // Also include live auto-flagger findings persisted for this session.
+  // Detect mid-animation DWM composition skips (dwm_frame jumps >= 2 within an active scene).
+  const rframes = queryRows(
+    db,
+    `SELECT scene_epoch, frame_id, start_qpc_us, dwm_frame
+     FROM render_frames WHERE session_id = ? AND dwm_frame > 0
+     ORDER BY frame_id ASC`,
+    [sessionId],
+    20000,
+  );
+  let prevRf: { epoch: number; start: number; dwm: number } | null = null;
+  for (const rf of rframes) {
+    const epoch = Number(rf.scene_epoch);
+    const start = Number(rf.start_qpc_us);
+    const dwm = Number(rf.dwm_frame);
+    if (prevRf && prevRf.epoch === epoch && start - prevRf.start < 100_000) {
+      const dDwm = dwm - prevRf.dwm;
+      if (dDwm >= 2) {
+        findings.push({
+          rule_code: "dwm_frame_skip",
+          severity: "warning",
+          seq: epoch,
+          hwnd: null,
+          qpc_us: start,
+          count: dDwm - 1,
+          detail: `DWM skipped ${dDwm - 1} composition(s) on seq=${epoch} frame=${rf.frame_id} (dwm ${prevRf.dwm} -> ${dwm}, dt=${((start - prevRf.start) / 1000).toFixed(1)}ms)`,
+        });
+      }
+    }
+    prevRf = { epoch, start, dwm };
+  }
+
+  // Also include live auto-flagger findings
   const liveFlags = queryRows(
     db,
     `SELECT rule_code, severity, seq, window_hwnd, qpc_us, occurrences, detail

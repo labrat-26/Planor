@@ -2214,7 +2214,7 @@ pub(crate) fn partition_landing_placements(
 /// one composition showed only wallpaper and the borders (#121).
 pub(crate) fn handoff_action(action: &str) -> bool {
     match action {
-        "open_close" => true,
+        "open_close" | "fullscreen" => true,
         // Injected fault `drop_handoff` (test mode only) restores the #121 bug.
         "scroll" => !crate::fault::is(crate::fault::Fault::DropHandoff),
         _ => false,
@@ -2524,6 +2524,23 @@ pub(crate) fn should_park_immediately_on_frame_0(
     sprites: &[planor::anim::Sprite],
 ) -> bool {
     sprites.iter().any(|sp| sp.id == id && sp.effect.appears())
+}
+
+/// Target size for parking a sprite-owned window during `t < 1.`.
+/// For `FullscreenEnter` / `FullscreenExit`, keep `sp.from` size while parked so the app does not
+/// trigger a mid-animation DXGI/XAML swapchain rebuild at ~90 ms that stalls DWM mid-slide (#72).
+/// The actual resize happens once at `t = 1.` behind the opaque `fullscreen` handoff overlay.
+pub(crate) fn fullscreen_park_rect(sp: &planor::anim::Sprite, tile_rect: Rect) -> Rect {
+    if matches!(
+        sp.effect,
+        planor::anim::Effect::FullscreenEnter | planor::anim::Effect::FullscreenExit
+    ) && sp.from.w > 0
+        && sp.from.h > 0
+    {
+        sp.from
+    } else {
+        tile_rect
+    }
 }
 
 pub(crate) fn resizing_blit_slices(
@@ -2852,6 +2869,7 @@ struct RenderState {
     cover_done: HashMap<isize, Instant>,
     cover_sent: HashSet<(u64, isize)>,
     async_park_sent: HashMap<(u64, isize), (Rect, Instant)>,
+    last_dwm_frame: Option<(u64, u64)>,
     /// Hidden-behind-overlay staging state for newborn `Effect::Open` sprites in the current scene.
     open_stage: HashMap<isize, OpenStage>,
     /// Opening windows confirmed to have painted at full size on screen (never trust an off-screen park capture).
@@ -2914,6 +2932,7 @@ impl RenderState {
             cover_done: HashMap::new(),
             cover_sent: HashSet::new(),
             async_park_sent: HashMap::new(),
+            last_dwm_frame: None,
             open_stage: HashMap::new(),
             open_painted: HashSet::new(),
             cover_timed_out_ids: HashSet::new(),
@@ -4177,29 +4196,14 @@ impl RenderState {
                                         | OpenStage::Capturing { rect, .. },
                                     ) => rect,
                                     _ => {
-                                        let holes_overlap = scratch
-                                            .mine
-                                            .iter()
-                                            .any(|&h| intersect(tile.rect, h).is_some());
-                                        if matches!(sp.effect, planor::anim::Effect::FullscreenExit)
-                                            && can_preresize_on_screen(
-                                                sp.from,
-                                                tile.rect,
-                                                bound,
-                                                draw.is_some(),
-                                                holes_overlap,
-                                            )
-                                        {
-                                            tile.rect
-                                        } else {
-                                            parked_target_rect_for_monitor(
-                                                park,
-                                                tile.rect,
-                                                host.b,
-                                                bound,
-                                                &all_monitors,
-                                            )
-                                        }
+                                        let park_size = fullscreen_park_rect(sp, tile.rect);
+                                        parked_target_rect_for_monitor(
+                                            park,
+                                            park_size,
+                                            host.b,
+                                            bound,
+                                            &all_monitors,
+                                        )
                                     }
                                 }
                             };
@@ -5439,9 +5443,33 @@ impl RenderState {
                 DwmFlush();
                 f.elapsed().as_micros() as u64
             };
+            let (dwm_frame, dwm_refresh, dwm_compose_qpc_us, dwm_missed, dwm_dropped) =
+                win32::dwm_frame_counters().unwrap_or_default();
+            if s.diagnostics && s.duration > 0 && !s.live && t < 1. && dwm_frame > 0 {
+                if let Some((prev_epoch, prev_dwm)) = self.last_dwm_frame
+                    && prev_epoch == s.epoch
+                    && dwm_frame > prev_dwm + 1
+                {
+                    let skipped = dwm_frame - prev_dwm - 1;
+                    crate::flagger::emit_runtime_flag(
+                        "dwm_frame_skip",
+                        "warning",
+                        "animation",
+                        s.epoch as i64,
+                        None,
+                        None,
+                        None,
+                        format!(
+                            "DWM skipped {skipped} composition(s) mid-animation on seq={} frame={} (action={}, dwm {} -> {})",
+                            s.epoch, self.frame_of_scene, s.action, prev_dwm, dwm_frame
+                        ),
+                    );
+                }
+                self.last_dwm_frame = Some((s.epoch, dwm_frame));
+            } else if t >= 1. || s.duration == 0 {
+                self.last_dwm_frame = None;
+            }
             if crate::obs::frames_active() {
-                let (dwm_frame, dwm_refresh, dwm_compose_qpc_us, dwm_missed, dwm_dropped) =
-                    win32::dwm_frame_counters().unwrap_or_default();
                 crate::obs::emit(crate::obs::Record::Frame(crate::obs::FrameRecord {
                     t: crate::perf::qpc_us(),
                     frame: crate::obs::frame_id(),
@@ -8798,5 +8826,51 @@ mod sprite_layer_and_staging_tests {
         assert!(should_park_immediately_on_frame_0(2, &sprites));
         assert!(!should_park_immediately_on_frame_0(3, &sprites));
         assert!(!should_park_immediately_on_frame_0(4, &sprites));
+    }
+
+    #[test]
+    fn fullscreen_action_uses_settle_handoff_and_keeps_from_size_while_parked() {
+        assert!(
+            handoff_action("fullscreen"),
+            "fullscreen/maximize must hold its 1:1 overlay across landing until the window unparks (#72)"
+        );
+        let half = Rect {
+            x: 963,
+            y: 0,
+            w: 957,
+            h: 1140,
+        };
+        let full = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1140,
+        };
+        let enter = planor::anim::Sprite {
+            id: 1,
+            effect: planor::anim::Effect::FullscreenEnter,
+            from: half,
+            to: full,
+            underneath: None,
+        };
+        let exit = planor::anim::Sprite {
+            id: 1,
+            effect: planor::anim::Effect::FullscreenExit,
+            from: full,
+            to: half,
+            underneath: None,
+        };
+        let open = planor::anim::Sprite {
+            id: 2,
+            effect: planor::anim::Effect::Open,
+            from: half,
+            to: full,
+            underneath: None,
+        };
+        // FullscreenEnter/Exit keep sp.from size while parked during t < 1. so no mid-flight swapchain rebuild stalls DWM.
+        assert_eq!(fullscreen_park_rect(&enter, full), half);
+        assert_eq!(fullscreen_park_rect(&exit, half), full);
+        // Open still parks at its target tile_rect.
+        assert_eq!(fullscreen_park_rect(&open, full), full);
     }
 }
