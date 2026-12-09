@@ -134,7 +134,7 @@ pub fn is_edge_parked_on_monitor(actual: Rect, mon_bounds: Rect) -> bool {
     at_bottom || at_top || at_right || at_left
 }
 
-/// Detect non-1:1 proxy scaling (> 3% aspect distortion) or wide 1 px edge-smear strips (> 32 px).
+/// Detect non-1:1 proxy scaling (> 3% on either axis or aspect distortion) or wide 1 px edge-smear strips (> 32 px).
 pub fn check_proxy_aspect(src: Rect, dst: Rect) -> Option<String> {
     if src.w <= 0 || src.h <= 0 || dst.w <= 0 || dst.h <= 0 {
         return None;
@@ -147,14 +147,14 @@ pub fn check_proxy_aspect(src: Rect, dst: Rect) -> Option<String> {
     }
     let sx = dst.w as f64 / src.w as f64;
     let sy = dst.h as f64 / src.h as f64;
-    if sy > 0.0 {
-        let ratio = (sx / sy - 1.0).abs();
-        if ratio > 0.03 {
-            return Some(format!(
-                "deformed proxy aspect src={}x{} -> dst={}x{} (scale_x={sx:.2}, scale_y={sy:.2})",
-                src.w, src.h, dst.w, dst.h
-            ));
-        }
+    if (sx - 1.0).abs() > 0.03
+        || (sy - 1.0).abs() > 0.03
+        || (sy > 0.0 && (sx / sy - 1.0).abs() > 0.03)
+    {
+        return Some(format!(
+            "deformed proxy scale src={}x{} -> dst={}x{} (scale_x={sx:.2}, scale_y={sy:.2})",
+            src.w, src.h, dst.w, dst.h
+        ));
     }
     None
 }
@@ -449,6 +449,45 @@ pub fn evaluate_light(snap: &SceneSnapshot) -> Vec<FlagCandidate> {
                     detail: format!(
                         "border for hwnd {} overlaps taskbar by {}x{} at ({},{})",
                         b.hwnd, ov.w, ov.h, ov.x, ov.y
+                    ),
+                });
+                break;
+            }
+        }
+        for other in &snap.monitors {
+            if other.index == b.monitor_index {
+                continue;
+            }
+            let mut bleed: Option<Rect> = None;
+            for strip in border_edge_strips(b.rect, b.stroke_px) {
+                for piece in crate::daemon::subtract_rects(strip, &snap.holes) {
+                    if let Some(ov) = intersect_gt(piece, other.bounds, 0) {
+                        bleed = Some(ov);
+                        break;
+                    }
+                }
+                if bleed.is_some() {
+                    break;
+                }
+            }
+            if let Some(ov) = bleed {
+                let proc_name = snap
+                    .tiles
+                    .iter()
+                    .find(|t| t.hwnd == b.hwnd)
+                    .and_then(|t| t.process_name.clone());
+                out.push(FlagCandidate {
+                    monitor_index: other.index,
+                    rule_code: "border_bleed_other_monitor",
+                    severity: "error",
+                    layer: "geometry",
+                    window_hwnd: Some(b.hwnd),
+                    process_name: proc_name,
+                    expected_rect: Some(mon.work),
+                    actual_rect: Some(ov),
+                    detail: format!(
+                        "border for hwnd {} on monitor {} bleeds onto monitor {} by {}x{} at ({},{})",
+                        b.hwnd, mon.index, other.index, ov.w, ov.h, ov.x, ov.y
                     ),
                 });
                 break;
@@ -1483,5 +1522,239 @@ mod tests {
             )
             .is_some()
         );
+    }
+
+    #[test]
+    fn check_proxy_aspect_catches_uniform_upscale_downscale_and_vertical_smear() {
+        // Exact 1:1 and tiny <=2% rounding are allowed.
+        assert!(
+            check_proxy_aspect(
+                Rect {
+                    x: 8,
+                    y: 0,
+                    w: 960,
+                    h: 1140
+                },
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: 960,
+                    h: 1140
+                },
+            )
+            .is_none()
+        );
+        assert!(
+            check_proxy_aspect(
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: 960,
+                    h: 1140
+                },
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: 964,
+                    h: 1144
+                },
+            )
+            .is_none()
+        );
+        // Uniform 2x blurry upscale (same aspect ratio, but 2x stretched!) must be caught.
+        assert!(
+            check_proxy_aspect(
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: 480,
+                    h: 285
+                },
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: 960,
+                    h: 570
+                },
+            )
+            .is_some()
+        );
+        // Uniform 0.5x squash must be caught.
+        assert!(
+            check_proxy_aspect(
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: 1920,
+                    h: 1140
+                },
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: 960,
+                    h: 570
+                },
+            )
+            .is_some()
+        );
+        // Vertical 1 px bottom edge smear across 400 px must be caught.
+        assert!(
+            check_proxy_aspect(
+                Rect {
+                    x: 0,
+                    y: 1139,
+                    w: 960,
+                    h: 1
+                },
+                Rect {
+                    x: 0,
+                    y: 740,
+                    w: 960,
+                    h: 400
+                },
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn multi_monitor_border_bleed_and_taskbar_overlap_flagged() {
+        let left_bounds = Rect {
+            x: -1920,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        };
+        let left_work = Rect {
+            x: -1920,
+            y: 0,
+            w: 1920,
+            h: 1032,
+        };
+        let right_bounds = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        };
+        let right_work = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1032,
+        };
+        let snap = SceneSnapshot {
+            qpc_us: 1,
+            seq: 1,
+            settled: true,
+            monitors: vec![
+                MonitorSnap {
+                    index: 0,
+                    name: "MON_L".into(),
+                    bounds: left_bounds,
+                    work: left_work,
+                    taskbar_rects: taskbar_rects_for_monitor(left_bounds, left_work),
+                },
+                MonitorSnap {
+                    index: 1,
+                    name: "MON_R".into(),
+                    bounds: right_bounds,
+                    work: right_work,
+                    taskbar_rects: taskbar_rects_for_monitor(right_bounds, right_work),
+                },
+            ],
+            tiles: vec![TileSnap {
+                monitor_index: 1,
+                monitor_name: "MON_R".into(),
+                ..base_tile(
+                    501,
+                    Rect {
+                        x: 0,
+                        y: 0,
+                        w: 960,
+                        h: 1032,
+                    },
+                )
+            }],
+            borders: vec![BorderSnap {
+                hwnd: 501,
+                monitor_index: 1,
+                // Bleeds 4 px left into MON_L and 6 px down into MON_R taskbar.
+                rect: Rect {
+                    x: -4,
+                    y: 0,
+                    w: 968,
+                    h: 1038,
+                },
+                stroke_px: 3,
+                rgb: [0x4c, 0x8d, 0xf6],
+            }],
+            holes: vec![],
+            unmanaged_above: vec![],
+        };
+        let flags = evaluate_light(&snap);
+        assert!(
+            flags
+                .iter()
+                .any(|f| f.rule_code == "border_bleed_other_monitor")
+        );
+        assert!(flags.iter().any(|f| f.rule_code == "border_on_taskbar"));
+    }
+
+    #[test]
+    fn edge_park_detection_covers_all_four_edges_and_negative_monitor() {
+        let neg = Rect {
+            x: -1920,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        };
+        // Bottom, top, right, left 1 px edge-park strips.
+        assert!(is_edge_parked_on_monitor(
+            Rect {
+                x: -1920,
+                y: 1079,
+                w: 960,
+                h: 1032
+            },
+            neg
+        ));
+        assert!(is_edge_parked_on_monitor(
+            Rect {
+                x: -1920,
+                y: -1031,
+                w: 960,
+                h: 1032
+            },
+            neg
+        ));
+        assert!(is_edge_parked_on_monitor(
+            Rect {
+                x: -1,
+                y: 0,
+                w: 960,
+                h: 1032
+            },
+            neg
+        ));
+        assert!(is_edge_parked_on_monitor(
+            Rect {
+                x: -2879,
+                y: 0,
+                w: 960,
+                h: 1032
+            },
+            neg
+        ));
+        // Normal visible tiled window inside negative monitor is NOT edge-parked.
+        assert!(!is_edge_parked_on_monitor(
+            Rect {
+                x: -1920,
+                y: 0,
+                w: 960,
+                h: 1032
+            },
+            neg
+        ));
     }
 }

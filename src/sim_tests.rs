@@ -14759,3 +14759,856 @@ fn a_three_finger_swipe_still_scrolls_after_an_external_window_had_focus() {
         );
     }
 }
+
+#[test]
+fn anim_rapid_maximize_unmaximize_mid_flight_preserves_fullscreen_handoff_and_layout() {
+    let mut h = anim_rig(anim_cfg());
+    open_window(&mut h, 102);
+    focus(&mut h, 102);
+    h.settle();
+    let work = h.engine.displays.iter().find(|m| m.0 == "MON0").unwrap().1;
+    let tile_before = last_tile_rect(&h, 102);
+
+    // 1. Trigger maximize (column fullscreen) via hotkey.
+    let before_enter = scene_count(&h);
+    h.desktop
+        .0
+        .lock()
+        .unwrap()
+        .windows
+        .get_mut(&102)
+        .unwrap()
+        .zoomed = true;
+    h.engine
+        .event(Event::Window(EVENT_OBJECT_LOCATIONCHANGE, 102));
+    h.settle();
+    let enter_scenes: Vec<_> = h.desktop.0.lock().unwrap().scenes[before_enter..].to_vec();
+    assert!(
+        enter_scenes.iter().any(|s| s.action == "fullscreen"),
+        "maximize must tag scene action as `fullscreen` so renderer holds handoff overlay"
+    );
+    let enter_sprites = sprites_since(&h, before_enter);
+    assert!(
+        enter_sprites
+            .iter()
+            .any(|sp| sp.id == 102 && sp.effect == planor::anim::Effect::FullscreenEnter),
+        "expected FullscreenEnter sprite on maximize: {enter_sprites:?}"
+    );
+    let max_rect = last_tile_rect(&h, 102);
+    assert_eq!(
+        max_rect.w, work.w,
+        "maximized tile must span monitor work width"
+    );
+
+    // 2. Immediately toggle maximize off before any other input.
+    let before_exit = scene_count(&h);
+    h.desktop
+        .0
+        .lock()
+        .unwrap()
+        .windows
+        .get_mut(&102)
+        .unwrap()
+        .zoomed = true;
+    h.engine
+        .event(Event::Window(EVENT_OBJECT_LOCATIONCHANGE, 102));
+    h.settle();
+    let exit_scenes: Vec<_> = h.desktop.0.lock().unwrap().scenes[before_exit..].to_vec();
+    assert!(
+        exit_scenes.iter().any(|s| s.action == "fullscreen"),
+        "unmaximize must also tag scene action as `fullscreen`"
+    );
+    let exit_sprites = sprites_since(&h, before_exit);
+    assert!(
+        exit_sprites
+            .iter()
+            .any(|sp| sp.id == 102 && sp.effect == planor::anim::Effect::FullscreenExit),
+        "expected FullscreenExit sprite on unmaximize: {exit_sprites:?}"
+    );
+    let r101 = last_tile_rect(&h, 101);
+    let r102 = last_tile_rect(&h, 102);
+    assert_eq!(
+        r102.w, tile_before.w,
+        "tile must return to pre-maximize width"
+    );
+    assert!(
+        r101.x + r101.w <= r102.x || r102.x + r102.w <= r101.x,
+        "tiles must not overlap after rapid maximize/unmaximize: {r101:?} vs {r102:?}"
+    );
+}
+
+#[test]
+fn anim_close_mid_fullscreen_clears_ghost_tiles_and_reflows_neighbour() {
+    let mut h = anim_rig(anim_cfg());
+    open_window(&mut h, 102);
+    focus(&mut h, 102);
+    h.settle();
+    let work = h.engine.displays.iter().find(|m| m.0 == "MON0").unwrap().1;
+
+    h.desktop
+        .0
+        .lock()
+        .unwrap()
+        .windows
+        .get_mut(&102)
+        .unwrap()
+        .zoomed = true;
+    h.engine
+        .event(Event::Window(EVENT_OBJECT_LOCATIONCHANGE, 102));
+    h.settle();
+    assert_eq!(last_tile_rect(&h, 102).w, work.w);
+
+    // Close 102 while maximized (hide + destroy): must remove 102 cleanly and expand 101 to full work width.
+    let before_close = scene_count(&h);
+    h.desktop
+        .0
+        .lock()
+        .unwrap()
+        .windows
+        .get_mut(&102)
+        .unwrap()
+        .visible = false;
+    h.engine.event(Event::Window(EVENT_OBJECT_HIDE, 102));
+    h.desktop.0.lock().unwrap().windows.remove(&102);
+    h.engine.event(Event::Window(EVENT_OBJECT_DESTROY, 102));
+    h.settle();
+
+    let last = h.desktop.0.lock().unwrap().scenes.last().unwrap().clone();
+    assert!(
+        !last.tiles.iter().any(|t| t.0 == 102),
+        "closed fullscreen window must leave no ghost tile/border: {:?}",
+        last.tiles
+    );
+    let r101 = last_tile_rect(&h, 101);
+    assert_eq!(
+        r101.w, work.w,
+        "remaining tile must reflow to fill work area"
+    );
+    assert_eq!(r101.h, work.h);
+    assert!(
+        sprites_since(&h, before_close)
+            .iter()
+            .any(|sp| sp.id == 102 && sp.effect == planor::anim::Effect::Close),
+        "closing maximized window should emit a Close sprite"
+    );
+}
+
+#[test]
+fn anim_multi_monitor_negative_x_fullscreen_and_open_close_never_bleed_across_monitors() {
+    let mut h = SimHarness::with_setup(three_monitor_rig(), anim_cfg(), three_per_monitor);
+    let mon2_bounds = mon_bounds(&h, "MON2");
+    let mon0_before = last_tile_rect(&h, 101);
+    assert!(
+        mon2_bounds.x < 0,
+        "MON2 should live in negative-X desktop space"
+    );
+
+    // Focus a tile on negative-X portrait monitor MON2 and toggle maximize + unmaximize.
+    focus(&mut h, 301);
+    h.settle();
+    let before = scene_count(&h);
+    h.desktop
+        .0
+        .lock()
+        .unwrap()
+        .windows
+        .get_mut(&301)
+        .unwrap()
+        .zoomed = true;
+    h.engine
+        .event(Event::Window(EVENT_OBJECT_LOCATIONCHANGE, 301));
+    h.settle();
+    h.desktop
+        .0
+        .lock()
+        .unwrap()
+        .windows
+        .get_mut(&301)
+        .unwrap()
+        .zoomed = true;
+    h.engine
+        .event(Event::Window(EVENT_OBJECT_LOCATIONCHANGE, 301));
+    h.settle();
+    for sp in sprites_since(&h, before) {
+        if sp.id == 301 {
+            assert!(
+                sp.to.x >= mon2_bounds.x && sp.to.x + sp.to.w <= mon2_bounds.x + mon2_bounds.w,
+                "MON2 sprite leaked outside MON2 bounds {mon2_bounds:?}: {sp:?}"
+            );
+        }
+    }
+    assert_eq!(
+        last_tile_rect(&h, 101),
+        mon0_before,
+        "MON2 fullscreen transition must never disturb MON0 tiles"
+    );
+}
+
+#[test]
+fn anim_foreground_event_manages_untracked_window_immediately() {
+    let mut h = anim_rig(anim_cfg());
+    let before = scene_count(&h);
+    // Simulate Firefox / Electron appearing and taking foreground without a prior EVENT_OBJECT_SHOW.
+    let id = anim_new_window(&mut h, 205);
+    h.desktop.0.lock().unwrap().foreground = id;
+    h.engine.event(Event::Window(EVENT_SYSTEM_FOREGROUND, id));
+    h.settle();
+    assert!(
+        h.engine.owning(id).is_some(),
+        "foreground window must be managed immediately on EVENT_SYSTEM_FOREGROUND without waiting for scan"
+    );
+    let last = h.desktop.0.lock().unwrap().scenes.last().unwrap().clone();
+    assert!(last.tiles.iter().any(|t| t.0 == id));
+    assert!(
+        sprites_since(&h, before)
+            .iter()
+            .any(|sp| sp.id == id && sp.effect == planor::anim::Effect::Open),
+        "newly managed foreground window should animate with Open sprite"
+    );
+}
+
+#[test]
+fn anim_unmanaged_popup_carves_overlay_hole_without_disturbing_tiles() {
+    let mut h = anim_rig(anim_cfg());
+    open_window(&mut h, 102);
+    let r101_before = last_tile_rect(&h, 101);
+    let r102_before = last_tile_rect(&h, 102);
+
+    // Add an unmanaged elevated window (Task Manager) overlapping the seam between 101 and 102.
+    let popup_rect = Rect {
+        x: 700,
+        y: 200,
+        w: 500,
+        h: 400,
+    };
+    {
+        let mut g = h.desktop.0.lock().unwrap();
+        let mut ext = SimWindow::new(990, popup_rect);
+        ext.class = "TaskManagerWindow".into();
+        ext.elevated = true;
+        g.add_window(ext);
+        g.foreground = 990;
+    }
+    h.engine.event(Event::Window(EVENT_SYSTEM_FOREGROUND, 990));
+    h.engine
+        .event(Event::Window(EVENT_OBJECT_LOCATIONCHANGE, 990));
+    h.settle();
+
+    assert_eq!(last_tile_rect(&h, 101), r101_before);
+    assert_eq!(last_tile_rect(&h, 102), r102_before);
+    let holes = h
+        .desktop
+        .0
+        .lock()
+        .unwrap()
+        .scenes
+        .last()
+        .unwrap()
+        .holes
+        .clone();
+    assert!(
+        holes
+            .iter()
+            .any(|r| r.x <= popup_rect.x && r.x + r.w >= popup_rect.x + popup_rect.w),
+        "unmanaged window overlapping strip seam must carve an overlay hole so borders never paint over it: {holes:?}"
+    );
+}
+
+fn assert_strip_geometry_clean(h: &SimHarness, mon: &str, expected_ids: &[isize], ctx: &str) {
+    let key = (1, mon.to_string());
+    let strip = &h.engine.strips[&key];
+    let work = h.engine.displays.iter().find(|m| m.0 == mon).unwrap().1;
+    let all_members: Vec<isize> = strip
+        .columns
+        .iter()
+        .flat_map(|c| c.members.iter().copied())
+        .collect();
+    for &id in expected_ids {
+        assert!(
+            all_members.contains(&id),
+            "{ctx} ({mon}): missing expected window {id} from strip {all_members:?}"
+        );
+    }
+    let active_rects: Vec<(isize, Rect)> = strip
+        .rects(0)
+        .into_iter()
+        .filter(|(id, _)| {
+            strip
+                .columns
+                .iter()
+                .any(|c| c.members.get(c.active) == Some(id))
+        })
+        .collect();
+    // Active columns must be strictly disjoint and within monitor cross-axis work bounds.
+    for i in 0..active_rects.len() {
+        let (id_a, a) = active_rects[i];
+        assert!(
+            a.w > 0 && a.h > 0,
+            "{ctx} ({mon}): degenerate tile {id_a}: {a:?}"
+        );
+        if work.horizontal() {
+            assert!(
+                a.y >= work.y && a.y + a.h <= work.y + work.h,
+                "{ctx} ({mon}): tile {id_a} bled past vertical work area {work:?}: {a:?}"
+            );
+        } else {
+            assert!(
+                a.x >= work.x && a.x + a.w <= work.x + work.w,
+                "{ctx} ({mon}): tile {id_a} bled past horizontal work area {work:?}: {a:?}"
+            );
+        }
+        for &(id_b, b) in &active_rects[(i + 1)..] {
+            let ox = (a.x + a.w).min(b.x + b.w) - a.x.max(b.x);
+            let oy = (a.y + a.h).min(b.y + b.h) - a.y.max(b.y);
+            assert!(
+                ox <= 0 || oy <= 0,
+                "{ctx} ({mon}): tiles {id_a} ({a:?}) and {id_b} ({b:?}) overlapped"
+            );
+        }
+    }
+}
+
+#[test]
+fn resize_three_windows_leading_trailing_min_max_and_portrait_stay_disjoint() {
+    for (mon, ids) in [("MON0", [101isize, 102, 103]), ("MON2", [301, 302, 303])] {
+        let mut cfg = anim_cfg();
+        cfg["animation"]["resize"] = toml::Value::Boolean(true);
+        let mut h = SimHarness::with_setup(three_monitor_rig(), cfg, three_per_monitor);
+        let key = (1, mon.to_string());
+        to_start(&mut h, mon);
+        focus(&mut h, ids[0]);
+        h.settle();
+        assert_strip_geometry_clean(&h, mon, &ids, "initial 3-window layout");
+
+        // 1. Grow and shrink first column via trailing border wheel.
+        let zone = h
+            .engine
+            .edge_zones()
+            .into_iter()
+            .find(|z| z.1 == key && !z.3)
+            .expect("trailing edge zone on first column");
+        let c = (zone.0.x + zone.0.w / 2, zone.0.y + zone.0.h / 2);
+        h.desktop.0.lock().unwrap().cursor = c;
+        let before_len = h.engine.strips[&key].columns[zone.2].length;
+        let grow_delta = if mon == "MON0" { 120 } else { -120 };
+        for _ in 0..4 {
+            h.engine.event(Event::Wheel {
+                delta: grow_delta,
+                tilt: false,
+                shift: false,
+                x: c.0,
+                y: c.1,
+            });
+            h.settle_quiet();
+        }
+        assert!(
+            h.engine.strips[&key].columns[zone.2].length > before_len,
+            "{mon}: border wheel must grow column 0 among 3 windows"
+        );
+        assert_strip_geometry_clean(&h, mon, &ids, "after growing col 0");
+
+        for _ in 0..6 {
+            h.engine.event(Event::Wheel {
+                delta: -grow_delta,
+                tilt: false,
+                shift: false,
+                x: c.0,
+                y: c.1,
+            });
+            h.settle_quiet();
+        }
+        assert_strip_geometry_clean(&h, mon, &ids, "after shrinking col 0");
+
+        // 2. Focus middle window (ids[1]) and resize its trailing border + enforce minimum-size rejection.
+        focus(&mut h, ids[1]);
+        h.settle();
+        if let Some(mid_zone) = h
+            .engine
+            .edge_zones()
+            .into_iter()
+            .find(|z| z.1 == key && z.2 == 1)
+        {
+            let mc = (
+                mid_zone.0.x + mid_zone.0.w / 2,
+                mid_zone.0.y + mid_zone.0.h / 2,
+            );
+            h.desktop.0.lock().unwrap().cursor = mc;
+            for _ in 0..3 {
+                h.engine.event(Event::Wheel {
+                    delta: 120,
+                    tilt: false,
+                    shift: false,
+                    x: mc.0,
+                    y: mc.1,
+                });
+                h.settle_quiet();
+            }
+            assert_strip_geometry_clean(&h, mon, &ids, "after resizing middle col");
+        }
+
+        // 3. Simulate app minimum-size rejection on middle window: must update minimum without overlap.
+        let mid_rect = h.rect(ids[1]);
+        let rejected = if mon == "MON0" {
+            Rect {
+                w: mid_rect.w + 180,
+                ..mid_rect
+            }
+        } else {
+            Rect {
+                h: mid_rect.h + 180,
+                ..mid_rect
+            }
+        };
+        let seq = h.engine.seq;
+        h.engine
+            .event(Event::Rejected(seq, vec![(ids[1], rejected)]));
+        h.settle();
+        assert_strip_geometry_clean(&h, mon, &ids, "after Event::Rejected on middle window");
+    }
+}
+
+#[test]
+fn grouping_three_windows_into_stack_cycle_peek_maximize_close_and_ungroup() {
+    let mut cfg = anim_cfg();
+    cfg["animation"]["stack_switch"] = toml::Value::Boolean(true);
+    let mut h = SimHarness::with_setup(three_monitor_rig(), cfg, three_per_monitor);
+    let key = (1, "MON0".to_string());
+    let work = h.engine.displays.iter().find(|m| m.0 == "MON0").unwrap().1;
+    to_start(&mut h, "MON0");
+    focus(&mut h, 102);
+    h.settle();
+
+    // 1. Group 102 with 101 via stack_toggle -> 2 columns: [101, 102] and [103].
+    let before = scene_count(&h);
+    h.engine.event(Event::Key("stack_toggle".into()));
+    h.settle();
+    assert_eq!(h.engine.strips[&key].columns.len(), 2);
+    assert_eq!(h.engine.strips[&key].columns[0].members.len(), 2);
+    assert!(
+        h.desktop.0.lock().unwrap().scenes[before..]
+            .iter()
+            .any(|s| s.action == "stack_switch"),
+        "stack_toggle must emit stack_switch action (covered by handoff_action)"
+    );
+    assert_strip_geometry_clean(&h, "MON0", &[101, 102, 103], "after 2+1 grouping");
+
+    // 2. Focus 103 and stack_toggle -> all 3 windows in a single 3-member stack spanning full work width.
+    focus(&mut h, 103);
+    h.settle();
+    h.engine.event(Event::Key("stack_toggle".into()));
+    h.settle();
+    assert_eq!(h.engine.strips[&key].columns.len(), 1);
+    assert_eq!(h.engine.strips[&key].columns[0].members.len(), 3);
+    assert_eq!(h.engine.strips[&key].columns[0].length, work.w);
+    assert_strip_geometry_clean(&h, "MON0", &[101, 102, 103], "after 3-window stack");
+
+    // 3. Cycle through all 3 members via Peek and cross-axis navigation.
+    for &id in &[101isize, 102, 103] {
+        h.engine.event(Event::Peek(id));
+        h.settle();
+        assert_eq!(
+            h.engine.strips[&key].active(),
+            Some(id),
+            "peek must activate {id}"
+        );
+        assert_strip_geometry_clean(&h, "MON0", &[101, 102, 103], "after peek cycle");
+    }
+    h.engine.event(Event::Key("focus_up".into()));
+    h.settle();
+    let after_up = h.engine.strips[&key].active();
+    assert_ne!(
+        after_up,
+        Some(103),
+        "cross-axis nav must cycle inside 3-window stack"
+    );
+    h.engine.event(Event::Key("focus_down".into()));
+    h.settle();
+    assert_eq!(h.engine.strips[&key].active(), Some(103));
+
+    // 4. Close active member 103 from the 3-member stack -> promotes remaining 2 cleanly, zero ghost tile.
+    h.desktop
+        .0
+        .lock()
+        .unwrap()
+        .windows
+        .get_mut(&103)
+        .unwrap()
+        .visible = false;
+    h.engine.event(Event::Window(EVENT_OBJECT_HIDE, 103));
+    h.desktop.0.lock().unwrap().windows.remove(&103);
+    h.engine.event(Event::Window(EVENT_OBJECT_DESTROY, 103));
+    h.settle();
+    assert_eq!(h.engine.strips[&key].columns.len(), 1);
+    assert_eq!(h.engine.strips[&key].columns[0].members.len(), 2);
+    assert!(
+        !h.desktop
+            .0
+            .lock()
+            .unwrap()
+            .scenes
+            .last()
+            .unwrap()
+            .tiles
+            .iter()
+            .any(|t| t.0 == 103)
+    );
+    assert_strip_geometry_clean(
+        &h,
+        "MON0",
+        &[101, 102],
+        "after closing active member of 3-stack",
+    );
+
+    // 5. Ungroup back to 2 side-by-side columns.
+    h.engine.event(Event::Key("stack_toggle".into()));
+    h.settle();
+    assert_eq!(h.engine.strips[&key].columns.len(), 2);
+    assert_strip_geometry_clean(&h, "MON0", &[101, 102], "after ungrouping remaining pair");
+}
+
+#[test]
+fn grouping_three_windows_via_drag_and_detaching_on_landscape_and_portrait() {
+    for (mon, ids) in [("MON0", [101isize, 102, 103]), ("MON2", [301, 302, 303])] {
+        let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+        let key = (1, mon.to_string());
+        to_start(&mut h, mon);
+        focus(&mut h, ids[0]);
+        h.settle();
+
+        // Latch group mode and drag window 0 onto window 1 to form a 2-window group.
+        h.engine.event(Event::Key("toggle_group_mode".into()));
+        assert!(h.engine.group_mode);
+        let target_r = h.rect(ids[1]);
+        let drop_pt = (target_r.x + target_r.w / 2, target_r.y + target_r.h / 2);
+        h.desktop.0.lock().unwrap().cursor = drop_pt;
+        h.engine
+            .event(Event::Window(EVENT_SYSTEM_MOVESIZESTART, ids[0]));
+        h.desktop
+            .0
+            .lock()
+            .unwrap()
+            .windows
+            .get_mut(&ids[0])
+            .unwrap()
+            .rect = Rect {
+            x: target_r.x + 10,
+            y: target_r.y + 10,
+            ..h.rect(ids[0])
+        };
+        h.engine
+            .event(Event::Window(EVENT_OBJECT_LOCATIONCHANGE, ids[0]));
+        h.engine.tick().unwrap();
+        h.engine
+            .event(Event::Window(EVENT_SYSTEM_MOVESIZEEND, ids[0]));
+        h.settle();
+
+        assert!(
+            !h.engine.group_mode,
+            "{mon}: group mode must auto-unlatch after drop"
+        );
+        assert!(h.engine.drag.is_none(), "{mon}: drag must clear cleanly");
+        assert_eq!(
+            h.engine.strips[&key].columns.len(),
+            2,
+            "{mon}: dragging {0} onto {1} in group mode must reduce 3 columns to 2",
+            ids[0],
+            ids[1]
+        );
+        assert_strip_geometry_clean(&h, mon, &ids, "after drag-grouping 2 of 3");
+    }
+}
+
+#[test]
+fn touchpad_three_finger_scroll_flick_and_mid_inertia_cancel_across_four_windows() {
+    let mut cfg = anim_cfg();
+    cfg["touchpad"]["swipe_fling_enabled"] = toml::Value::Boolean(false);
+    let mut h = SimHarness::with_setup(three_monitor_rig(), cfg, three_per_monitor);
+    // Add a 4th window on MON0 so the landscape strip overflows by >1 full monitor width.
+    focus(&mut h, 103);
+    h.settle();
+    open_window(&mut h, 104);
+    let key0 = (1, "MON0".to_string());
+    to_start(&mut h, "MON0");
+    focus(&mut h, 101);
+    h.settle();
+    let widths_before: Vec<(isize, i32, i32)> = [101isize, 102, 103, 104]
+        .iter()
+        .map(|&id| {
+            let r = last_tile_rect(&h, id);
+            (id, r.w, r.h)
+        })
+        .collect();
+
+    // 1. 3-finger horizontal scroll forward across 4 windows on MON0.
+    let off0 = h.engine.strips[&key0].offset;
+    let before_scroll = scene_count(&h);
+    swipe(&mut h, 3, (600., 300.), (250., 300.), 14);
+    settle_now(&mut h);
+    let off1 = h.engine.strips[&key0].offset;
+    assert!(
+        off1 > off0,
+        "3-finger swipe across 4 windows must advance strip offset ({off0} -> {off1})"
+    );
+    assert!(
+        h.desktop.0.lock().unwrap().scenes[before_scroll..]
+            .iter()
+            .any(|s| s.action == "scroll"),
+        "settled 3-finger scroll must tag action=scroll for handoff"
+    );
+    // Scrolling must never resize any window.
+    for (id, w0, h0) in &widths_before {
+        let r = last_tile_rect(&h, *id);
+        assert_eq!(
+            (r.w, r.h),
+            (*w0, *h0),
+            "3-finger scroll resized window {id}"
+        );
+    }
+    assert_strip_geometry_clean(
+        &h,
+        "MON0",
+        &[101, 102, 103, 104],
+        "after 4-window scroll forward",
+    );
+
+    // 2. Scroll back toward start and verify clean mid-inertia cancellation on hotkey.
+    h.engine.inertia = Some((
+        false,
+        1200.0,
+        Instant::now() - Duration::from_millis(20),
+        Some(96.0),
+    ));
+    h.engine.fast_tick();
+    if let Some((_, speed_after, _, _)) = h.engine.inertia {
+        assert!(
+            speed_after.abs() < 1200.0,
+            "crisp inertia must decay every tick"
+        );
+    }
+    h.engine.event(Event::Key("focus_left".into()));
+    h.settle();
+    assert!(
+        h.engine.inertia.is_none(),
+        "hotkey must immediately cancel active inertia"
+    );
+    assert!(
+        !h.engine.pad_scrolling,
+        "pad_scrolling must clear on cancel"
+    );
+    assert_strip_geometry_clean(&h, "MON0", &[101, 102, 103, 104], "after inertia cancel");
+
+    // 3. Portrait 3-window vertical 3-finger scroll on MON2.
+    let key2 = (1, "MON2".to_string());
+    to_start(&mut h, "MON2");
+    focus(&mut h, 301);
+    h.settle();
+    let p_off0 = h.engine.strips[&key2].offset;
+    swipe(&mut h, 3, (300., 600.), (300., 250.), 14);
+    settle_now(&mut h);
+    assert!(
+        h.engine.strips[&key2].offset > p_off0,
+        "portrait 3-finger vertical swipe must advance MON2 strip offset"
+    );
+    assert_strip_geometry_clean(
+        &h,
+        "MON2",
+        &[301, 302, 303],
+        "after portrait 3-window scroll",
+    );
+}
+
+#[test]
+fn touchpad_four_finger_double_tap_and_pad_drag_reorder_with_three_windows() {
+    let mut cfg = note_cfg();
+    cfg["touchpad"]["swipe_fling_enabled"] = toml::Value::Boolean(false);
+    let mut h = SimHarness::with_setup(three_monitor_rig(), cfg, three_per_monitor);
+    let key = (1, "MON0".to_string());
+    to_start(&mut h, "MON0");
+    focus(&mut h, 101);
+    h.settle();
+
+    // 1. 4-finger double tap toggles group mode ON, then OFF.
+    assert!(!h.engine.group_mode);
+    for _ in 0..2 {
+        h.engine.event(Event::Contacts(four(400., 400.)));
+        h.engine.event(Event::Contacts(vec![]));
+    }
+    assert!(
+        h.engine.group_mode,
+        "4-finger double tap must latch group mode ON"
+    );
+    for _ in 0..2 {
+        h.engine.event(Event::Contacts(four(400., 400.)));
+        h.engine.event(Event::Contacts(vec![]));
+    }
+    assert!(
+        !h.engine.group_mode,
+        "second 4-finger double tap must turn group mode OFF"
+    );
+
+    // 2. 4-finger pad drag moves window 101 across the 3-window strip and drops cleanly.
+    let r101 = h.rect(101);
+    h.desktop.0.lock().unwrap().cursor = (r101.x + r101.w / 2, r101.y + r101.h / 2);
+    h.engine.event(Event::Contacts(four(300., 400.)));
+    let mut x = 300.;
+    let mut reached_phase = None;
+    for _ in 0..160 {
+        x += 8.;
+        h.engine.event(Event::Contacts(four(x, 400.)));
+        h.engine.tick().unwrap();
+        if matches!(
+            phase(&h),
+            Some(crate::daemon::DragPhase::PastThreeQuarters { .. })
+        ) {
+            reached_phase = phase(&h);
+            break;
+        }
+    }
+    assert!(
+        reached_phase.is_some(),
+        "4-finger drag must reach reorder phase over neighbour (pad={:?} phase={:?} cursor={:?})",
+        h.engine.pad.is_some(),
+        phase(&h),
+        h.desktop.0.lock().unwrap().cursor
+    );
+    h.engine.event(Event::Contacts(vec![]));
+    h.settle();
+    assert!(
+        h.engine.drag.is_none(),
+        "4-finger drag must finish cleanly on lift"
+    );
+    assert!(h.engine.pad.is_none(), "pad state must clear on lift");
+    let order: Vec<isize> = h.engine.strips[&key]
+        .columns
+        .iter()
+        .map(|c| c.members[c.active])
+        .collect();
+    assert_eq!(
+        order.len(),
+        3,
+        "all 3 windows must remain in strip: {order:?}"
+    );
+    assert_ne!(
+        order[0],
+        101,
+        "4-finger drag across strip must reorder 101 past its neighbour: {order:?} (reached={reached_phase:?}, cursor={:?})",
+        h.desktop.0.lock().unwrap().cursor
+    );
+    assert_strip_geometry_clean(&h, "MON0", &[101, 102, 103], "after 4-finger drag reorder");
+}
+
+#[test]
+fn combined_three_to_four_window_workflow_resize_group_scroll_maximize_ungroup_close() {
+    let mut cfg = anim_cfg();
+    cfg["animation"]["resize"] = toml::Value::Boolean(true);
+    cfg["animation"]["stack_switch"] = toml::Value::Boolean(true);
+    cfg["touchpad"]["swipe_fling_enabled"] = toml::Value::Boolean(false);
+    let mut h = SimHarness::with_setup(three_monitor_rig(), cfg, three_per_monitor);
+    let key = (1, "MON0".to_string());
+    let work = h.engine.displays.iter().find(|m| m.0 == "MON0").unwrap().1;
+    to_start(&mut h, "MON0");
+    focus(&mut h, 101);
+    h.settle();
+
+    // Step 1: Resize col 0 wider among 3 windows.
+    let zone = h
+        .engine
+        .edge_zones()
+        .into_iter()
+        .find(|z| z.1 == key && !z.3)
+        .unwrap();
+    let c = (zone.0.x + zone.0.w / 2, zone.0.y + zone.0.h / 2);
+    h.desktop.0.lock().unwrap().cursor = c;
+    h.engine.event(Event::Wheel {
+        delta: 120,
+        tilt: false,
+        shift: false,
+        x: c.0,
+        y: c.1,
+    });
+    h.settle();
+    assert_strip_geometry_clean(&h, "MON0", &[101, 102, 103], "step 1 resize");
+
+    // Step 2: Group 103 with 102 -> [101] + [102, 103].
+    focus(&mut h, 103);
+    h.settle();
+    h.engine.event(Event::Key("stack_toggle".into()));
+    h.settle();
+    assert_eq!(h.engine.strips[&key].columns.len(), 2);
+    assert_strip_geometry_clean(&h, "MON0", &[101, 102, 103], "step 2 group");
+
+    // Step 3: Open 4th window 104 -> 3 columns ([101], [102, 103], [104]).
+    open_window(&mut h, 104);
+    assert_eq!(h.engine.strips[&key].columns.len(), 3);
+    assert_strip_geometry_clean(&h, "MON0", &[101, 102, 103, 104], "step 3 open 4th");
+
+    // Step 4: 3-finger touchpad scroll across the 4-window strip.
+    swipe(&mut h, 3, (600., 300.), (300., 300.), 12);
+    settle_now(&mut h);
+    assert_strip_geometry_clean(&h, "MON0", &[101, 102, 103, 104], "step 4 touchpad scroll");
+
+    // Step 5: Maximize & unmaximize 101 via title-bar zoom.
+    focus(&mut h, 101);
+    h.settle();
+    h.desktop
+        .0
+        .lock()
+        .unwrap()
+        .windows
+        .get_mut(&101)
+        .unwrap()
+        .zoomed = true;
+    h.engine
+        .event(Event::Window(EVENT_OBJECT_LOCATIONCHANGE, 101));
+    h.settle();
+    assert_eq!(last_tile_rect(&h, 101).w, work.w);
+    h.desktop
+        .0
+        .lock()
+        .unwrap()
+        .windows
+        .get_mut(&101)
+        .unwrap()
+        .zoomed = true;
+    h.engine
+        .event(Event::Window(EVENT_OBJECT_LOCATIONCHANGE, 101));
+    h.settle();
+    assert_strip_geometry_clean(&h, "MON0", &[101, 102, 103, 104], "step 5 max/unmax");
+
+    // Step 6: Peek 102 inside the [102, 103] stack and ungroup -> 4 columns.
+    h.engine.event(Event::Peek(102));
+    h.settle();
+    h.engine.event(Event::Key("stack_toggle".into()));
+    h.settle();
+    assert_eq!(h.engine.strips[&key].columns.len(), 4);
+    assert_strip_geometry_clean(&h, "MON0", &[101, 102, 103, 104], "step 6 ungroup");
+
+    // Step 7: Close 102 and 104 -> remaining 2 windows [101, 103] reflow cleanly with zero ghosts.
+    for &gone in &[102isize, 104] {
+        h.desktop
+            .0
+            .lock()
+            .unwrap()
+            .windows
+            .get_mut(&gone)
+            .unwrap()
+            .visible = false;
+        h.engine.event(Event::Window(EVENT_OBJECT_HIDE, gone));
+        h.desktop.0.lock().unwrap().windows.remove(&gone);
+        h.engine.event(Event::Window(EVENT_OBJECT_DESTROY, gone));
+        h.settle();
+    }
+    assert_eq!(h.engine.strips[&key].columns.len(), 2);
+    let last_tiles = h
+        .desktop
+        .0
+        .lock()
+        .unwrap()
+        .scenes
+        .last()
+        .unwrap()
+        .tiles
+        .clone();
+    assert!(!last_tiles.iter().any(|t| t.0 == 102 || t.0 == 104));
+    assert_strip_geometry_clean(&h, "MON0", &[101, 103], "step 7 final reflow");
+}

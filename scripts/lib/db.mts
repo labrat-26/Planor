@@ -532,6 +532,56 @@ function auditSessionAnimations(db: DatabaseSync, sessionId: number, limit: numb
     prevRf = { epoch, start, dwm };
   }
 
+  // Detect overlapping render_proxies on the same frame (window punch-through / double-overlap).
+  const frameProxies = queryRows(
+    db,
+    `SELECT f.scene_epoch, p.frame_id, f.start_qpc_us, p.hwnd, p.x, p.y, p.w, p.h, p.kind
+     FROM render_proxies p
+     JOIN render_frames f ON p.session_id = f.session_id AND p.frame_id = f.frame_id
+     WHERE p.session_id = ? ORDER BY p.frame_id ASC`,
+    [sessionId],
+    50000,
+  );
+  const byFrame = new Map<number, typeof frameProxies>();
+  for (const row of frameProxies) {
+    const fid = Number(row.frame_id);
+    let list = byFrame.get(fid);
+    if (!list) {
+      list = [];
+      byFrame.set(fid, list);
+    }
+    list.push(row);
+  }
+  const seenOverlap = new Set<string>();
+  for (const [fid, list] of byFrame) {
+    if (list.length < 2) continue;
+    for (let i = 0; i < list.length; i++) {
+      for (let j = i + 1; j < list.length; j++) {
+        const a = list[i];
+        const b = list[j];
+        if (a.hwnd === b.hwnd) continue;
+        const ox = Math.min(Number(a.x) + Number(a.w), Number(b.x) + Number(b.w)) - Math.max(Number(a.x), Number(b.x));
+        const oy = Math.min(Number(a.y) + Number(a.h), Number(b.y) + Number(b.h)) - Math.max(Number(a.y), Number(b.y));
+        if (ox >= 64 && oy >= 64) {
+          const epoch = Number(a.scene_epoch);
+          const k = `${epoch}|${Math.min(Number(a.hwnd), Number(b.hwnd))}|${Math.max(Number(a.hwnd), Number(b.hwnd))}`;
+          if (!seenOverlap.has(k)) {
+            seenOverlap.add(k);
+            findings.push({
+              rule_code: "proxy_overlap_punchthrough",
+              severity: "error",
+              seq: epoch,
+              hwnd: Number(a.hwnd),
+              qpc_us: Number(a.start_qpc_us),
+              count: 1,
+              detail: `Overlapping proxies on seq=${epoch} frame=${fid}: hwnd ${a.hwnd} (${a.x},${a.y},${a.w}x${a.h} kind=${a.kind}) overlaps hwnd ${b.hwnd} (${b.x},${b.y},${b.w}x${b.h} kind=${b.kind}) by ${ox}x${oy}`,
+            });
+          }
+        }
+      }
+    }
+  }
+
   // Also include live auto-flagger findings
   const liveFlags = queryRows(
     db,

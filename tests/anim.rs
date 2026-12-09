@@ -897,3 +897,123 @@ fn portrait_non_empty_open_and_close_slide_underneath_vertically() {
         })
     );
 }
+
+#[test]
+fn underneath_clip_tracks_simultaneously_resizing_neighbour_with_zero_bleed() {
+    let bound = r(0, 0, 1920, 1140);
+    // Neighbour shrinks from full width (1920) to left half (960) while new window slides out on RightOf.
+    let n_from = r(0, 0, 1920, 1140);
+    let n_to = r(0, 0, 960, 1140);
+    for step in 0..=20 {
+        let p = step as f64 / 20.0;
+        let nf = snap(
+            n_from,
+            n_to,
+            sample(Effect::FullscreenExit, n_from, n_to, p).rect,
+        );
+        let anchor = r(nf.x as i32, nf.y as i32, nf.w as i32, nf.h as i32);
+        let clip = clip_rect_for_underneath(bound, anchor, ClipSide::RightOf);
+        if step == 0 {
+            assert_eq!(
+                clip, None,
+                "at t=0 neighbour fills monitor so underneath sprite must be 100% clipped"
+            );
+        } else {
+            let c = clip.expect("revealed half-plane exists once neighbour shrinks");
+            assert!(
+                c.x >= anchor.x + anchor.w,
+                "clip must never bleed over neighbour at step={step}"
+            );
+            assert!(
+                c.x + c.w <= bound.x + bound.w && c.y >= bound.y && c.y + c.h <= bound.y + bound.h
+            );
+        }
+    }
+    // Portrait monitor: neighbour shrinks vertically while sibling emerges Below.
+    let pbound = r(-1080, 0, 1080, 1872);
+    let pn_from = r(-1080, 0, 1080, 1872);
+    let pn_to = r(-1080, 0, 1080, 936);
+    for step in 1..=20 {
+        let p = step as f64 / 20.0;
+        let nf = snap(
+            pn_from,
+            pn_to,
+            sample(Effect::FullscreenExit, pn_from, pn_to, p).rect,
+        );
+        let anchor = r(nf.x as i32, nf.y as i32, nf.w as i32, nf.h as i32);
+        let c = clip_rect_for_underneath(pbound, anchor, ClipSide::Below).unwrap();
+        assert!(
+            c.y >= anchor.y + anchor.h,
+            "portrait clip must never bleed over top neighbour"
+        );
+        assert_eq!(c.x, pbound.x);
+        assert_eq!(c.w, pbound.w);
+    }
+}
+
+#[test]
+fn rapid_interrupt_fullscreen_and_open_close_keeps_whole_pixels_and_valid_bounds() {
+    let half = r(0, 0, 960, 1140);
+    let full = r(0, 0, 1920, 1140);
+    // Mid-flight FullscreenEnter at p=0.4 interrupted by FullscreenExit back to half.
+    let mid_f = snap(
+        half,
+        full,
+        sample(Effect::FullscreenEnter, half, full, 0.4).rect,
+    );
+    let mid = r(
+        mid_f.x as i32,
+        mid_f.y as i32,
+        mid_f.w as i32,
+        mid_f.h as i32,
+    );
+    assert!(mid.w > half.w && mid.w < full.w);
+    for step in 0..=20 {
+        let p = step as f64 / 20.0;
+        let f = snap(mid, half, sample(Effect::FullscreenExit, mid, half, p).rect);
+        assert_eq!(f.x.fract(), 0.0);
+        assert_eq!(f.y.fract(), 0.0);
+        assert_eq!(f.w.fract(), 0.0);
+        assert_eq!(f.h.fract(), 0.0);
+        assert!(f.w >= half.w as f32 && f.w <= mid.w as f32);
+        assert_eq!(f.h, 1140.0);
+    }
+    // Mid-flight Open interrupted by Close keeps exact tile size on every frame.
+    let off = open_from(half, full, Entry::Top);
+    let mid_open = snap(off, half, sample(Effect::Open, off, half, 0.35).rect);
+    let mid_o = r(
+        mid_open.x as i32,
+        mid_open.y as i32,
+        mid_open.w as i32,
+        mid_open.h as i32,
+    );
+    assert_eq!((mid_o.w, mid_o.h), (half.w, half.h));
+    for step in 0..=20 {
+        let p = step as f64 / 20.0;
+        let f = snap(mid_o, off, sample(Effect::Close, mid_o, off, p).rect);
+        assert_eq!((f.w, f.h), (half.w as f32, half.h as f32));
+        assert_eq!(f.x.fract(), 0.0);
+        assert_eq!(f.y.fract(), 0.0);
+    }
+}
+
+#[test]
+fn portrait_monitor_flanked_and_negative_coords_slides_cleanly() {
+    let portrait = r(-1080, 0, 1080, 1920);
+    let right_mon = r(0, 0, 1920, 1080);
+    let left_mon = r(-3000, 0, 1920, 1080);
+    assert_eq!(entry_for(portrait, &[right_mon], false), Entry::Left);
+    assert_eq!(entry_for(portrait, &[left_mon], false), Entry::Right);
+    assert_eq!(
+        entry_for(portrait, &[left_mon, right_mon], false),
+        Entry::Left
+    );
+    let slot = r(-1080, 0, 1080, 936);
+    let start = open_from(slot, portrait, Entry::Left);
+    assert_eq!(start, r(-2160, 0, 1080, 936));
+    let end = snap(start, slot, sample(Effect::Open, start, slot, 1.0).rect);
+    assert_eq!(
+        (end.x as i32, end.y as i32, end.w as i32, end.h as i32),
+        (-1080, 0, 1080, 936)
+    );
+}

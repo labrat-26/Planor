@@ -2214,10 +2214,85 @@ pub(crate) fn partition_landing_placements(
 /// one composition showed only wallpaper and the borders (#121).
 pub(crate) fn handoff_action(action: &str) -> bool {
     match action {
-        "open_close" | "fullscreen" => true,
+        "open_close" | "fullscreen" | "resize" | "stack_switch" | "minimize" | "drag_reflow" => {
+            true
+        }
         // Injected fault `drop_handoff` (test mode only) restores the #121 bug.
         "scroll" => !crate::fault::is(crate::fault::Fault::DropHandoff),
         _ => false,
+    }
+}
+
+/// Paint order layer for tiles on a monitor during animated transitions (#73):
+/// 0 = outgoing/off-screen tile (paints first / underneath),
+/// 1 = ordinary unfocused on-screen tile,
+/// 2 = focused/active on-screen tile (paints last / on top so outgoing tiles never punch through).
+pub(crate) fn tile_paint_priority(tile_rect: Rect, bound: Rect, has_focus_color: bool) -> u8 {
+    if intersect(tile_rect, bound).is_none() {
+        0
+    } else if has_focus_color {
+        2
+    } else {
+        1
+    }
+}
+
+/// True when an outgoing tile leaving the monitor during `drag_reflow` should stay anchored at its
+/// pre-drop `tile_origin` underneath an incoming tile landing over `tile_origin`, instead of
+/// sliding away in the opposite direction and ripping open a black/wallpaper gap (#73).
+pub(crate) fn drag_reflow_anchor_outgoing(
+    action: &str,
+    tile_origin: Rect,
+    tile_rect: Rect,
+    bound: Rect,
+    has_overlapping_incoming: bool,
+) -> bool {
+    action == "drag_reflow"
+        && has_overlapping_incoming
+        && intersect(tile_origin, bound).is_some()
+        && intersect(tile_rect, bound).is_none()
+}
+
+/// Trim a lower-priority/outgoing proxy's clipped rect `bg` to exclude an overlapping
+/// higher-priority/focused tile's visual rect `fg` along the strip axis (#73).
+/// Guarantees ZERO pixel overlap between the two proxies (even when DWM thumbnails `kind=0`
+/// are active, which ignore Direct2D draw order) while keeping 100% monitor coverage.
+pub(crate) fn trim_rect_excluding_foreground(bg: Rect, fg: Rect, horizontal: bool) -> Option<Rect> {
+    if intersect(bg, fg).is_none() {
+        return Some(bg);
+    }
+    if horizontal {
+        let left_w = (fg.x - bg.x).max(0);
+        let right_x = fg.x + fg.w;
+        let right_w = ((bg.x + bg.w) - right_x).max(0);
+        if left_w == 0 && right_w == 0 {
+            return None;
+        }
+        if left_w >= right_w {
+            Some(Rect { w: left_w, ..bg })
+        } else {
+            Some(Rect {
+                x: right_x,
+                w: right_w,
+                ..bg
+            })
+        }
+    } else {
+        let top_h = (fg.y - bg.y).max(0);
+        let bot_y = fg.y + fg.h;
+        let bot_h = ((bg.y + bg.h) - bot_y).max(0);
+        if top_h == 0 && bot_h == 0 {
+            return None;
+        }
+        if top_h >= bot_h {
+            Some(Rect { h: top_h, ..bg })
+        } else {
+            Some(Rect {
+                y: bot_y,
+                h: bot_h,
+                ..bg
+            })
+        }
     }
 }
 
@@ -2487,6 +2562,62 @@ pub(crate) fn filter_unsent_async_placements(
 /// 1:1 window content.
 /// Compute strict 1:1 non-deforming `(src, dst, needs_backdrop)` for a `FullscreenEnter` or
 /// `FullscreenExit` sprite animated at desktop rect `frame_r` from pre-switch capture `src_full`.
+/// Compute the visible interior rectangle inside a WGC capture bitmap, stripping both side insets
+/// (`insets.0`), the top inset (`insets.1`), and the invisible Windows 11 bottom resize shadow by
+/// clamping to `visible_size` (matching `proxy_blit_rects`).
+pub(crate) fn capture_visible_src_rect(
+    capture_size: (i32, i32),
+    visible_size: (i32, i32),
+    insets: (i32, i32),
+) -> Rect {
+    let ox = insets.0.max(0);
+    let oy = insets.1.max(0);
+    let max_w = (capture_size.0 - 2 * ox).max(1);
+    let max_h = (capture_size.1 - oy).max(1);
+    Rect {
+        x: ox,
+        y: oy,
+        w: if visible_size.0 > 0 {
+            max_w.min(visible_size.0)
+        } else {
+            max_w
+        },
+        h: if visible_size.1 > 0 {
+            max_h.min(visible_size.1)
+        } else {
+            max_h
+        },
+    }
+}
+
+/// True when a growing resizing tile still has visible clipped pixels on screen (`r_clip`) that
+/// extend past the captured 1:1 bitmap (`src_full`), so it needs a matte backdrop even if the 1:1
+/// body itself was scrolled past the monitor edge.
+pub(crate) fn resizing_tile_needs_backdrop(r: Rect, r_clip: Rect, src_full: Rect) -> bool {
+    r_clip.w > 0 && r_clip.h > 0 && (r.w > src_full.w || r.h > src_full.h)
+}
+
+/// True when an `OpenLanding` timeout should synchronously rescue `want` for a tile. Skips
+/// destroyed (`got == None`), minimized (`is_iconic` or Windows iconic parking rect), invisible,
+/// or already-landed windows so timeout rescue never unminimizes or flags a gone window.
+pub(crate) fn open_landing_needs_rescue(
+    got: Option<Rect>,
+    want: Rect,
+    is_iconic: bool,
+    is_visible: bool,
+) -> bool {
+    if is_iconic || !is_visible {
+        return false;
+    }
+    let Some(g) = got else {
+        return false;
+    };
+    if g.x <= -30000 && g.y <= -30000 {
+        return false;
+    }
+    !rect_matches(g, want)
+}
+
 /// Never stretches or squashes the window or title bar; when `frame_r` exceeds `src_full`, returns
 /// `needs_backdrop = true` so the caller paints a clean rounded matte canvas behind the 1:1 window.
 pub(crate) fn fullscreen_sprite_blit(
@@ -3311,7 +3442,11 @@ impl RenderState {
                     let mut stuck: Vec<Placement> = Vec::new();
                     for &(id, _, want) in &ol.items {
                         let got = win32::frame(id);
-                        if !got.is_some_and(|g| rect_matches(g, want)) {
+                        let is_iconic = IsIconic(id as _) != 0;
+                        let is_visible =
+                            windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(id as _)
+                                != 0;
+                        if open_landing_needs_rescue(got, want, is_iconic, is_visible) {
                             stuck.push((id, want));
                             let edge_stuck = got.is_some_and(|g| {
                                 self.hosts
@@ -3731,58 +3866,35 @@ impl RenderState {
                 rect: planor::anim::snap(sp.from, sp.to, frame.rect),
                 ..frame
             };
-            let (src, dst, backdrop) = if fullscreen {
-                let src_full = Rect {
-                    x: insets.0,
-                    y: insets.1,
-                    w: (size.0 - 2 * insets.0).max(1),
-                    h: (size.1 - insets.1).max(1),
+            let src_full = capture_visible_src_rect(size, (capture_ref.w, capture_ref.h), insets);
+            let frame_r = Rect {
+                x: frame.rect.x as i32,
+                y: frame.rect.y as i32,
+                w: frame.rect.w as i32,
+                h: frame.rect.h as i32,
+            };
+            let (src, d_rect, needs_bg) = fullscreen_sprite_blit(frame_r, src_full, origin)?;
+            let backdrop = needs_bg.then(|| {
+                let matte = if crate::theme::system_is_dark() {
+                    0x191919
+                } else {
+                    0xF3F3F3
                 };
-                let frame_r = Rect {
-                    x: frame.rect.x as i32,
-                    y: frame.rect.y as i32,
-                    w: frame.rect.w as i32,
-                    h: frame.rect.h as i32,
-                };
-                let (s_rect, d_rect, needs_bg) = fullscreen_sprite_blit(frame_r, src_full, origin)?;
-                let bg = needs_bg.then(|| {
-                    let matte = if crate::theme::system_is_dark() {
-                        0x191919
-                    } else {
-                        0xF3F3F3
-                    };
-                    (
-                        Rect {
-                            x: frame_r.x - origin.0,
-                            y: frame_r.y - origin.1,
-                            w: frame_r.w,
-                            h: frame_r.h,
-                        },
-                        matte,
-                    )
-                });
                 (
-                    s_rect,
-                    planor::anim::RectF {
-                        x: d_rect.x as f32,
-                        y: d_rect.y as f32,
-                        w: d_rect.w as f32,
-                        h: d_rect.h as f32,
+                    Rect {
+                        x: frame_r.x - origin.0,
+                        y: frame_r.y - origin.1,
+                        w: frame_r.w,
+                        h: frame_r.h,
                     },
-                    bg,
+                    matte,
                 )
-            } else {
-                let s_rect = proxy_blit_rects(visible, visible, size, insets, origin)?.0;
-                (
-                    s_rect,
-                    planor::anim::RectF {
-                        x: frame.rect.x - origin.0 as f32,
-                        y: frame.rect.y - origin.1 as f32,
-                        w: frame.rect.w,
-                        h: frame.rect.h,
-                    },
-                    None,
-                )
+            });
+            let dst = planor::anim::RectF {
+                x: d_rect.x as f32,
+                y: d_rect.y as f32,
+                w: d_rect.w as f32,
+                h: d_rect.h as f32,
             };
             Some(SpriteDraw {
                 dst,
@@ -3877,7 +3989,19 @@ impl RenderState {
                                     && cy < host.b.y + host.b.h
                             })
                 });
-                for tile in s.tiles.iter().filter(|tile| &tile.monitor == name) {
+                // Paint outgoing/off-screen tiles FIRST (layer 0), ordinary on-screen tiles MIDDLE (1),
+                // and the focused/dropped tile LAST (layer 2) so an outgoing neighbour can never punch
+                // through the focused tile during an animated drag drop (#73).
+                let mut mon_tiles: Vec<&Tile> = s
+                    .tiles
+                    .iter()
+                    .filter(|tile| &tile.monitor == name)
+                    .collect();
+                mon_tiles.sort_by_key(|tile| {
+                    let b = intersect(tile.bound, host.b).unwrap_or(host.b);
+                    tile_paint_priority(tile.rect, b, tile.color.is_some())
+                });
+                for tile in mon_tiles {
                     if GetPropW(tile.id as _, self.tag.as_ptr()) as usize != tile.cookie
                         || IsIconic(tile.id as _) != 0
                     {
@@ -4243,6 +4367,21 @@ impl RenderState {
                                 if crate::obs::frames_active() {
                                     scratch.proxies.push((tile.id, at, draw.src, 1));
                                 }
+                                let mut draw = draw;
+                                if sp.underneath.is_none()
+                                    && matches!(
+                                        sp.effect,
+                                        planor::anim::Effect::FullscreenEnter
+                                            | planor::anim::Effect::FullscreenExit
+                                    )
+                                {
+                                    draw.clip = Some(Rect {
+                                        x: bound.x - host.b.x,
+                                        y: bound.y - host.b.y,
+                                        w: bound.w,
+                                        h: bound.h,
+                                    });
+                                }
                                 if let Some(u) = sp.underneath {
                                     scratch.pending_underneath_sprites.push((
                                         draw,
@@ -4273,10 +4412,28 @@ impl RenderState {
                     let (o, r) = if skip_cover_motion {
                         (tile.rect, tile.rect)
                     } else {
-                        (
-                            self.origins[&tile.id],
-                            interpolate(self.origins[&tile.id], tile.rect, t),
-                        )
+                        let orig = self.origins[&tile.id];
+                        let has_overlapping_incoming = s.action == "drag_reflow"
+                            && s.tiles.iter().any(|other| {
+                                other.id != tile.id
+                                    && &other.monitor == name
+                                    && intersect(other.rect, bound).is_some()
+                                    && intersect(other.rect, orig).is_some()
+                            });
+                        let anchored = t < 1.
+                            && drag_reflow_anchor_outgoing(
+                                s.action,
+                                orig,
+                                tile.rect,
+                                bound,
+                                has_overlapping_incoming,
+                            );
+                        let cur = if anchored {
+                            orig
+                        } else {
+                            interpolate(orig, tile.rect, t)
+                        };
+                        (orig, cur)
                     };
                     scratch.next.insert(tile.id, r);
                     let moving = !skip_cover_motion && t < 1. && o != tile.rect;
@@ -4322,6 +4479,38 @@ impl RenderState {
                     let clip = clip.and_then(|c| {
                         shrink_clip_for_underneath(c, o, r, tile.rect, monitor_has_underneath)
                     });
+                    // Exclude any higher-priority (focused/on-screen) tile's live rect from a
+                    // lower-priority/outgoing proxy's clip so DWM thumbnails (`kind=0`) and Direct2D
+                    // pictures (`kind=1`) NEVER overlap or punch through each other (#73).
+                    let tile_prio = tile_paint_priority(tile.rect, bound, tile.color.is_some());
+                    let clip = if tile_prio < 2 && (moving || open_handoff) {
+                        let mut trimmed = clip;
+                        for other in s.tiles.iter().filter(|other| {
+                            other.id != tile.id
+                                && &other.monitor == name
+                                && !other.hidden
+                                && !other.pinned
+                        }) {
+                            let ob = intersect(other.bound, host.b).unwrap_or(host.b);
+                            let other_prio =
+                                tile_paint_priority(other.rect, ob, other.color.is_some());
+                            if other_prio <= tile_prio {
+                                continue;
+                            }
+                            let other_o =
+                                self.origins.get(&other.id).copied().unwrap_or(other.rect);
+                            let other_r = interpolate(other_o, other.rect, t);
+                            let other_rs = stand_in_rect(other_o, other_r, t, open_handoff);
+                            if let Some(fg_c) = intersect(other_rs, ob) {
+                                trimmed = trimmed.and_then(|bg_c| {
+                                    trim_rect_excluding_foreground(bg_c, fg_c, host.b.horizontal())
+                                });
+                            }
+                        }
+                        trimmed
+                    } else {
+                        clip
+                    };
                     let mut drew_resizing_backing = false;
                     if resizing_motion
                         && let Some(r_clip) = intersect(r, bound)
@@ -4355,22 +4544,18 @@ impl RenderState {
                             } else {
                                 (0, 0)
                             };
-                            let src_full = Rect {
-                                x: insets.0,
-                                y: insets.1,
-                                w: (src_size.0 - 2 * insets.0).max(1),
-                                h: (src_size.1 - insets.1).max(1),
-                            };
+                            let src_full = capture_visible_src_rect(src_size, (o.w, o.h), insets);
                             let slices =
                                 resizing_blit_slices(r, r_clip, src_full, (host.b.x, host.b.y));
-                            if !slices.is_empty() {
+                            let needs_bg = resizing_tile_needs_backdrop(r, r_clip, src_full);
+                            if !slices.is_empty() || needs_bg {
                                 let offset_x = if crate::fault::is(crate::fault::Fault::ProxyOffset)
                                 {
                                     3
                                 } else {
                                     0
                                 };
-                                if r.w > src_full.w || r.h > src_full.h {
+                                if needs_bg {
                                     let matte = if crate::theme::system_is_dark() {
                                         0x191919
                                     } else {
@@ -4386,8 +4571,10 @@ impl RenderState {
                                         matte,
                                     ));
                                 }
-                                if crate::obs::frames_active() {
-                                    scratch.proxies.push((tile.id, r_clip, slices[0].0, 1));
+                                if crate::obs::frames_active()
+                                    && let Some(&(src0, _)) = slices.first()
+                                {
+                                    scratch.proxies.push((tile.id, r_clip, src0, 1));
                                 }
                                 for (src_r, dst_r) in slices {
                                     if s.diagnostics
@@ -4603,7 +4790,9 @@ impl RenderState {
                             // When a frozen resizing bitmap owns the visual, pre-resize the parked
                             // window to `effective_rect` in parallel so it is ready at `t = 1.`;
                             // otherwise keep `origin` size so the DWM thumbnail does not collapse.
-                            let park_rect = if drew_resizing_backing {
+                            let park_rect = if drew_resizing_backing
+                                || intersect(effective_rect, bound).is_none()
+                            {
                                 effective_rect
                             } else {
                                 parked_motion_rect(o, effective_rect, t, tile.fullscreen)
@@ -4652,6 +4841,30 @@ impl RenderState {
                         if let Some(key) = key
                             && let Some(draw) = Self::sprite_draw(host, sp, key, sp.from, t)
                         {
+                            let dst_rect = Rect {
+                                x: draw.dst.x as i32,
+                                y: draw.dst.y as i32,
+                                w: draw.dst.w as i32,
+                                h: draw.dst.h as i32,
+                            };
+                            if s.diagnostics
+                                && let Some(msg) =
+                                    crate::flagger::check_proxy_aspect(draw.src, dst_rect)
+                            {
+                                crate::flagger::emit_runtime_flag(
+                                    "proxy_stretch_or_smear",
+                                    "error",
+                                    "animation",
+                                    s.epoch as i64,
+                                    Some(sp.id),
+                                    Some(sp.from),
+                                    Some(dst_rect),
+                                    format!("vanishing sprite hwnd {}: {msg}", sp.id),
+                                );
+                            }
+                            if crate::obs::frames_active() {
+                                scratch.proxies.push((sp.id, sp.from, draw.src, 1));
+                            }
                             if let Some(u) = sp.underneath {
                                 scratch
                                     .pending_underneath_sprites
@@ -6637,10 +6850,7 @@ mod tests {
         );
         // Mid-animation, non-open/close, or both empty -> None.
         assert_eq!(open_landing_items("open_close", 0.5, &[], &[newborn]), None);
-        assert_eq!(
-            open_landing_items("drag_reflow", 1.0, &[], &[newborn]),
-            None
-        );
+        assert_eq!(open_landing_items("idle", 1.0, &[], &[newborn]), None);
         assert_eq!(open_landing_items("open_close", 1.0, &[], &[]), None);
     }
 
@@ -8874,5 +9084,904 @@ mod sprite_layer_and_staging_tests {
         assert_eq!(fullscreen_park_rect(&exit, half), full);
         // Open still parks at its target tile_rect.
         assert_eq!(fullscreen_park_rect(&open, full), full);
+    }
+
+    #[test]
+    fn capture_visible_src_rect_strips_bottom_shadow_and_clamps_to_capture() {
+        // Windows 11 DWM frame: left=8, right=8, top=0, bottom=8 shadow (976x1148 for 960x1140 visible).
+        assert_eq!(
+            capture_visible_src_rect((976, 1148), (960, 1140), (8, 0)),
+            Rect {
+                x: 8,
+                y: 0,
+                w: 960,
+                h: 1140
+            },
+            "must strip the 8 px invisible bottom shadow border so vertical grows never expose a seam"
+        );
+        // High-DPI 150% monitor: left=12, right=12, top=0, bottom=12 shadow.
+        assert_eq!(
+            capture_visible_src_rect((1464, 1722), (1440, 1710), (12, 0)),
+            Rect {
+                x: 12,
+                y: 0,
+                w: 1440,
+                h: 1710
+            }
+        );
+        // Borderless Chromium/Electron window with zero insets.
+        assert_eq!(
+            capture_visible_src_rect((960, 1140), (960, 1140), (0, 0)),
+            Rect {
+                x: 0,
+                y: 0,
+                w: 960,
+                h: 1140
+            }
+        );
+        // Stale smaller capture must clamp to capture dimensions rather than sampling out of bounds.
+        assert_eq!(
+            capture_visible_src_rect((640, 480), (960, 1140), (0, 0)),
+            Rect {
+                x: 0,
+                y: 0,
+                w: 640,
+                h: 480
+            }
+        );
+    }
+
+    #[test]
+    fn sprite_blit_keeps_strict_one_to_one_across_transitions_and_negative_monitors() {
+        let cases: &[(&str, Rect, Rect, Rect, (i32, i32))] = &[
+            (
+                "negative-x landscape grow",
+                Rect {
+                    x: -1920,
+                    y: 0,
+                    w: 960,
+                    h: 1140,
+                },
+                Rect {
+                    x: -1920,
+                    y: 0,
+                    w: 1920,
+                    h: 1140,
+                },
+                Rect {
+                    x: 8,
+                    y: 0,
+                    w: 960,
+                    h: 1140,
+                },
+                (-1920, 0),
+            ),
+            (
+                "negative-y stacked shrink",
+                Rect {
+                    x: 0,
+                    y: -1080,
+                    w: 1920,
+                    h: 1080,
+                },
+                Rect {
+                    x: 0,
+                    y: -1080,
+                    w: 960,
+                    h: 1080,
+                },
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: 1920,
+                    h: 1080,
+                },
+                (0, -1080),
+            ),
+            (
+                "portrait vertical grow",
+                Rect {
+                    x: 1920,
+                    y: 0,
+                    w: 1080,
+                    h: 960,
+                },
+                Rect {
+                    x: 1920,
+                    y: 0,
+                    w: 1080,
+                    h: 1920,
+                },
+                Rect {
+                    x: 8,
+                    y: 0,
+                    w: 1080,
+                    h: 960,
+                },
+                (1920, 0),
+            ),
+            (
+                "mixed grow-w shrink-h",
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: 960,
+                    h: 1400,
+                },
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: 1920,
+                    h: 1080,
+                },
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: 960,
+                    h: 1400,
+                },
+                (0, 0),
+            ),
+            (
+                "close/minimize stale smaller capture",
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: 960,
+                    h: 1140,
+                },
+                Rect {
+                    x: 0,
+                    y: -1140,
+                    w: 960,
+                    h: 1140,
+                },
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: 600,
+                    h: 800,
+                },
+                (0, 0),
+            ),
+        ];
+        for &(label, from, to, src_full, origin) in cases {
+            for step in 0..=20 {
+                let p = step as f64 / 20.0;
+                let sampled = planor::anim::snap(
+                    from,
+                    to,
+                    planor::anim::sample(planor::anim::Effect::FullscreenEnter, from, to, p).rect,
+                );
+                let frame_r = Rect {
+                    x: sampled.x as i32,
+                    y: sampled.y as i32,
+                    w: sampled.w as i32,
+                    h: sampled.h as i32,
+                };
+                let (src, dst, needs_bg) =
+                    fullscreen_sprite_blit(frame_r, src_full, origin).expect(label);
+                assert_eq!(
+                    (src.w, src.h),
+                    (dst.w, dst.h),
+                    "{label} step={step}: must stay strict 1:1 (no stretch/squash)"
+                );
+                assert!(
+                    crate::flagger::check_proxy_aspect(src, dst).is_none(),
+                    "{label} step={step}: flagger must report zero deformation"
+                );
+                assert_eq!(
+                    needs_bg,
+                    frame_r.w > src_full.w || frame_r.h > src_full.h,
+                    "{label} step={step}: backdrop flag mismatch"
+                );
+                assert!(src.x >= src_full.x && src.x + src.w <= src_full.x + src_full.w);
+                assert!(src.y >= src_full.y && src.y + src.h <= src_full.y + src_full.h);
+            }
+        }
+    }
+
+    #[test]
+    fn resizing_blit_slices_and_backdrop_handle_scrolled_past_source_and_portrait_grow() {
+        let clip = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1140,
+        };
+        let src_full = capture_visible_src_rect((976, 1148), (960, 1140), (8, 0));
+        // Growing tile scrolled left so its 1:1 body [-1000..-40] is completely off-screen,
+        // while its expanded right half [0..920] is still visible inside `clip`.
+        let r = Rect {
+            x: -1000,
+            y: 0,
+            w: 1920,
+            h: 1140,
+        };
+        let r_clip = intersect(r, clip).unwrap();
+        let slices = resizing_blit_slices(r, r_clip, src_full, (0, 0));
+        assert!(slices.is_empty(), "body is scrolled off left edge");
+        assert!(
+            resizing_tile_needs_backdrop(r, r_clip, src_full),
+            "visible grown region must still paint matte backdrop instead of falling through to DWM thumbnail"
+        );
+
+        // Portrait vertical grow on a negative-X monitor.
+        let pclip = Rect {
+            x: -1080,
+            y: 0,
+            w: 1080,
+            h: 1872,
+        };
+        let psrc = capture_visible_src_rect((1096, 944), (1080, 936), (8, 0));
+        assert_eq!(
+            psrc,
+            Rect {
+                x: 8,
+                y: 0,
+                w: 1080,
+                h: 936
+            }
+        );
+        for step in 0..=10 {
+            let h = 936 + (936 * step) / 10;
+            let pr = Rect {
+                x: -1080,
+                y: 0,
+                w: 1080,
+                h,
+            };
+            let pr_clip = intersect(pr, pclip).unwrap();
+            let pslices = resizing_blit_slices(pr, pr_clip, psrc, (-1080, 0));
+            assert_eq!(pslices.len(), 1);
+            let (s, d) = pslices[0];
+            assert_eq!((s.w, s.h), (d.w, d.h));
+            assert!(crate::flagger::check_proxy_aspect(s, d).is_none());
+            assert_eq!(resizing_tile_needs_backdrop(pr, pr_clip, psrc), h > 936);
+        }
+    }
+
+    #[test]
+    fn handoff_action_covers_every_animated_parking_action() {
+        for action in [
+            "open_close",
+            "fullscreen",
+            "scroll",
+            "resize",
+            "stack_switch",
+            "minimize",
+        ] {
+            assert!(
+                handoff_action(action),
+                "animated action `{action}` parks windows and must hold overlay until DWM composes landing"
+            );
+        }
+        assert!(!handoff_action("idle"));
+        assert!(handoff_action("drag_reflow"));
+    }
+
+    #[test]
+    fn open_landing_needs_rescue_guards_destroyed_minimized_iconic_and_landed() {
+        let want = Rect {
+            x: 0,
+            y: 0,
+            w: 960,
+            h: 1140,
+        };
+        // Edge-parked under taskbar -> must rescue.
+        assert!(open_landing_needs_rescue(
+            Some(Rect {
+                x: 0,
+                y: 1199,
+                w: 960,
+                h: 1140
+            }),
+            want,
+            false,
+            true,
+        ));
+        // Stuck at park_x -> must rescue.
+        assert!(open_landing_needs_rescue(
+            Some(Rect {
+                x: 2944,
+                y: 0,
+                w: 960,
+                h: 1140
+            }),
+            want,
+            false,
+            true,
+        ));
+        // Already landed within 2 px -> skip.
+        assert!(!open_landing_needs_rescue(
+            Some(Rect {
+                x: 1,
+                y: 0,
+                w: 961,
+                h: 1140
+            }),
+            want,
+            false,
+            true,
+        ));
+        // Destroyed window -> never rescue or flag.
+        assert!(!open_landing_needs_rescue(None, want, false, true));
+        // Minimized window -> never unminimize on timeout.
+        assert!(!open_landing_needs_rescue(
+            Some(Rect {
+                x: -31992,
+                y: -32000,
+                w: 160,
+                h: 28
+            }),
+            want,
+            true,
+            true,
+        ));
+        // Windows iconic parking rect even if IsIconic lagged -> never rescue.
+        assert!(!open_landing_needs_rescue(
+            Some(Rect {
+                x: -31992,
+                y: -32000,
+                w: 160,
+                h: 28
+            }),
+            want,
+            false,
+            true,
+        ));
+        // Hidden window -> skip.
+        assert!(!open_landing_needs_rescue(
+            Some(Rect {
+                x: 2944,
+                y: 0,
+                w: 960,
+                h: 1140
+            }),
+            want,
+            false,
+            false,
+        ));
+    }
+
+    #[test]
+    fn open_staging_rect_rejects_unmanaged_holes_and_uses_occluded_fallback() {
+        let bound = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1140,
+        };
+        let new_slot = Rect {
+            x: 964,
+            y: 0,
+            w: 956,
+            h: 1140,
+        };
+        let tiles = vec![
+            Tile {
+                id: 1,
+                cookie: 1,
+                monitor: "M0".into(),
+                rect: Rect {
+                    x: 0,
+                    y: 0,
+                    w: 956,
+                    h: 1140,
+                },
+                bound,
+                os_frame: None,
+                color: None,
+                pinned: false,
+                hidden: false,
+                fullscreen: false,
+                preview: false,
+                cover: None,
+            },
+            Tile {
+                id: 2,
+                cookie: 2,
+                monitor: "M0".into(),
+                rect: new_slot,
+                bound,
+                os_frame: None,
+                color: None,
+                pinned: false,
+                hidden: false,
+                fullscreen: false,
+                preview: false,
+                cover: None,
+            },
+        ];
+        let mut origins = HashMap::new();
+        origins.insert(1, bound);
+        let sprites = vec![planor::anim::Sprite {
+            id: 2,
+            effect: planor::anim::Effect::Open,
+            from: Rect {
+                x: 0,
+                y: 0,
+                w: 956,
+                h: 1140,
+            },
+            to: new_slot,
+            underneath: None,
+        }];
+        // Without holes, newborn can stage at its own slot behind neighbour 1's full-width frame-0 stand-in.
+        assert_eq!(
+            open_staging_rect(2, new_slot, "M0", bound, &tiles, &origins, &sprites, &[]),
+            Some(new_slot)
+        );
+        // With an unmanaged popup hole over the right half, staging must move away from the hole.
+        let hole = Rect {
+            x: 1200,
+            y: 200,
+            w: 300,
+            h: 300,
+        };
+        let staged = open_staging_rect(
+            2,
+            new_slot,
+            "M0",
+            bound,
+            &tiles,
+            &origins,
+            &sprites,
+            &[hole],
+        );
+        assert!(
+            staged.is_some_and(|r| intersect(r, hole).is_none()
+                && r.w == new_slot.w
+                && r.h == new_slot.h),
+            "staged newborn must never be exposed through an unmanaged overlay hole: {staged:?}"
+        );
+        // With holes blocking both halves, staging returns None rather than flashing through a hole.
+        let holes = [
+            hole,
+            Rect {
+                x: 200,
+                y: 200,
+                w: 300,
+                h: 300,
+            },
+        ];
+        assert_eq!(
+            open_staging_rect(2, new_slot, "M0", bound, &tiles, &origins, &sprites, &holes),
+            None
+        );
+    }
+
+    #[test]
+    fn parked_target_rect_for_monitor_never_overlaps_any_monitor_in_heterogeneous_topologies() {
+        let topologies: &[(&str, Vec<Rect>)] = &[
+            (
+                "negative-left + primary + portrait-right",
+                vec![
+                    Rect {
+                        x: -1920,
+                        y: 0,
+                        w: 1920,
+                        h: 1080,
+                    },
+                    Rect {
+                        x: 0,
+                        y: 0,
+                        w: 1920,
+                        h: 1200,
+                    },
+                    Rect {
+                        x: 1920,
+                        y: -360,
+                        w: 1080,
+                        h: 1920,
+                    },
+                ],
+            ),
+            (
+                "ultrawide stacked above narrower laptop",
+                vec![
+                    Rect {
+                        x: 0,
+                        y: -1440,
+                        w: 3440,
+                        h: 1440,
+                    },
+                    Rect {
+                        x: 760,
+                        y: 0,
+                        w: 1920,
+                        h: 1080,
+                    },
+                ],
+            ),
+            (
+                "L-shaped 3-monitor",
+                vec![
+                    Rect {
+                        x: 0,
+                        y: 0,
+                        w: 2560,
+                        h: 1440,
+                    },
+                    Rect {
+                        x: 2560,
+                        y: 0,
+                        w: 1920,
+                        h: 1080,
+                    },
+                    Rect {
+                        x: 0,
+                        y: -1080,
+                        w: 1920,
+                        h: 1080,
+                    },
+                ],
+            ),
+        ];
+        for (name, mons) in topologies {
+            let park_x = mons.iter().map(|m| m.x + m.w).max().unwrap() + 1024;
+            for &mon in mons {
+                let bound = Rect {
+                    h: mon.h - 48,
+                    ..mon
+                };
+                let tile = Rect {
+                    x: mon.x,
+                    y: mon.y,
+                    w: mon.w / 2,
+                    h: bound.h,
+                };
+                let parked = parked_target_rect_for_monitor(park_x, tile, mon, bound, mons);
+                assert!(
+                    parked.y >= -32768 && parked.y + parked.h <= WIN32_COORD_LIMIT,
+                    "{name}: parked y out of Win32 16-bit range: {parked:?}"
+                );
+                for &other in mons {
+                    assert!(
+                        intersect(parked, other).is_none(),
+                        "{name}: parked rect {parked:?} overlapped monitor {other:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn three_window_simultaneous_resize_reflow_blits_stay_strict_one_to_one_without_overlap() {
+        let clip = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1140,
+        };
+        let scenarios: &[(&str, Vec<(Rect, Rect)>)] = &[
+            (
+                "open 3rd window shrinks 2 existing tiles",
+                vec![
+                    (
+                        Rect {
+                            x: 0,
+                            y: 0,
+                            w: 957,
+                            h: 1140,
+                        },
+                        Rect {
+                            x: 0,
+                            y: 0,
+                            w: 636,
+                            h: 1140,
+                        },
+                    ),
+                    (
+                        Rect {
+                            x: 963,
+                            y: 0,
+                            w: 957,
+                            h: 1140,
+                        },
+                        Rect {
+                            x: 642,
+                            y: 0,
+                            w: 636,
+                            h: 1140,
+                        },
+                    ),
+                ],
+            ),
+            (
+                "close middle of 3 windows grows left and shifts+grows right",
+                vec![
+                    (
+                        Rect {
+                            x: 0,
+                            y: 0,
+                            w: 636,
+                            h: 1140,
+                        },
+                        Rect {
+                            x: 0,
+                            y: 0,
+                            w: 957,
+                            h: 1140,
+                        },
+                    ),
+                    (
+                        Rect {
+                            x: 1284,
+                            y: 0,
+                            w: 636,
+                            h: 1140,
+                        },
+                        Rect {
+                            x: 963,
+                            y: 0,
+                            w: 957,
+                            h: 1140,
+                        },
+                    ),
+                ],
+            ),
+            (
+                "border-resize middle of 3 expands middle while shrinking both neighbours",
+                vec![
+                    (
+                        Rect {
+                            x: 0,
+                            y: 0,
+                            w: 636,
+                            h: 1140,
+                        },
+                        Rect {
+                            x: 0,
+                            y: 0,
+                            w: 450,
+                            h: 1140,
+                        },
+                    ),
+                    (
+                        Rect {
+                            x: 642,
+                            y: 0,
+                            w: 636,
+                            h: 1140,
+                        },
+                        Rect {
+                            x: 456,
+                            y: 0,
+                            w: 1008,
+                            h: 1140,
+                        },
+                    ),
+                    (
+                        Rect {
+                            x: 1284,
+                            y: 0,
+                            w: 636,
+                            h: 1140,
+                        },
+                        Rect {
+                            x: 1470,
+                            y: 0,
+                            w: 450,
+                            h: 1140,
+                        },
+                    ),
+                ],
+            ),
+        ];
+        for (label, pairs) in scenarios {
+            for step in 0..=20 {
+                let t = step as f64 / 20.0;
+                let mut drawn_dsts: Vec<Rect> = Vec::new();
+                for &(orig, fin) in pairs {
+                    // Simulate Windows 11 DWM capture with (8,0) side insets + 8px bottom shadow.
+                    let src_full = capture_visible_src_rect(
+                        (orig.w + 16, orig.h + 8),
+                        (orig.w, orig.h),
+                        (8, 0),
+                    );
+                    assert_eq!((src_full.w, src_full.h), (orig.w, orig.h));
+                    let cur = interpolate(orig, fin, t);
+                    let Some(r_clip) = intersect(cur, clip) else {
+                        continue;
+                    };
+                    let slices = resizing_blit_slices(cur, r_clip, src_full, (0, 0));
+                    let needs_bg = resizing_tile_needs_backdrop(cur, r_clip, src_full);
+                    assert_eq!(
+                        needs_bg,
+                        cur.w > src_full.w || cur.h > src_full.h,
+                        "{label} step={step}: backdrop flag mismatch"
+                    );
+                    for (s, d) in slices {
+                        assert_eq!((s.w, s.h), (d.w, d.h), "{label} step={step}: 1:1 broken");
+                        assert!(
+                            crate::flagger::check_proxy_aspect(s, d).is_none(),
+                            "{label} step={step}: flagger flagged deformation"
+                        );
+                        assert!(s.x >= src_full.x && s.x + s.w <= src_full.x + src_full.w);
+                        assert!(s.y >= src_full.y && s.y + s.h <= src_full.y + src_full.h);
+                        drawn_dsts.push(d);
+                    }
+                }
+                // No two concurrently resizing tiles may overlap on any frame.
+                for i in 0..drawn_dsts.len() {
+                    for j in (i + 1)..drawn_dsts.len() {
+                        assert!(
+                            intersect(drawn_dsts[i], drawn_dsts[j]).is_none(),
+                            "{label} step={step}: resizing tiles overlapped: {:?} vs {:?}",
+                            drawn_dsts[i],
+                            drawn_dsts[j]
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn incident_73_drag_drop_keeps_focused_tile_on_top_and_prevents_black_gap() {
+        let bound = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1140,
+        };
+        let paseo_dest = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1140,
+        };
+        let studio_orig = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1140,
+        };
+        let studio_dest = Rect {
+            x: 1926,
+            y: 0,
+            w: 957,
+            h: 1140,
+        };
+
+        // Outgoing unfocused studio64 (priority 0) MUST paint below focused dropped paseo (priority 2).
+        assert_eq!(tile_paint_priority(studio_dest, bound, false), 0);
+        assert_eq!(tile_paint_priority(paseo_dest, bound, false), 1);
+        assert_eq!(tile_paint_priority(paseo_dest, bound, true), 2);
+        assert!(
+            tile_paint_priority(studio_dest, bound, false)
+                < tile_paint_priority(paseo_dest, bound, true)
+        );
+
+        // During drag_reflow, studio64 leaving off-screen stays anchored at studio_orig underneath paseo.
+        assert!(drag_reflow_anchor_outgoing(
+            "drag_reflow",
+            studio_orig,
+            studio_dest,
+            bound,
+            true,
+        ));
+        // Normal scroll still slides outgoing tiles off-screen normally.
+        assert!(!drag_reflow_anchor_outgoing(
+            "scroll",
+            studio_orig,
+            studio_dest,
+            bound,
+            true,
+        ));
+
+        // Replay Incident #73 seq 87 (dropped left at x=-131) and seq 89 (dropped right at x=1493):
+        // at every t in [0..1], the union of anchored studio64 + sliding paseo covers 100% of [0..1920]
+        // (ZERO black gap) and paseo always paints on top.
+        for drop_x in [-131i32, 1493] {
+            let paseo_orig = Rect {
+                x: drop_x,
+                y: 0,
+                w: 1920,
+                h: 1140,
+            };
+            for step in 0..=20 {
+                let t = step as f64 / 20.0;
+                let paseo_cur = interpolate(paseo_orig, paseo_dest, t);
+                let studio_cur = if t < 1. { studio_orig } else { studio_dest };
+                let mut covered_l = bound.w;
+                let mut covered_r = 0;
+                for r in [studio_cur, paseo_cur] {
+                    if let Some(c) = intersect(r, bound) {
+                        covered_l = covered_l.min(c.x);
+                        covered_r = covered_r.max(c.x + c.w);
+                    }
+                }
+                assert_eq!(
+                    (covered_l, covered_r),
+                    (0, bound.w),
+                    "drop_x={drop_x} step={step}: monitor must have zero black/empty gap"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn trim_rect_excluding_foreground_eliminates_dwm_thumb_overlap_and_black_gaps() {
+        let bound = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1140,
+        };
+        // Incident #73 seq 89: studio64 anchored [0..1920], paseo sliding right->left [1092..1920].
+        let fg = Rect {
+            x: 1092,
+            y: 0,
+            w: 828,
+            h: 1140,
+        };
+        let trimmed = trim_rect_excluding_foreground(bound, fg, true).unwrap();
+        assert_eq!(
+            trimmed,
+            Rect {
+                x: 0,
+                y: 0,
+                w: 1092,
+                h: 1140
+            }
+        );
+        assert!(
+            intersect(trimmed, fg).is_none(),
+            "zero overlap even for kind=0 DWM thumbs"
+        );
+        assert_eq!(
+            trimmed.w + fg.w,
+            bound.w,
+            "100% coverage with zero black gap"
+        );
+
+        // Incident #73 seq 87: paseo sliding left->right [0..1789].
+        let fg_l = Rect {
+            x: 0,
+            y: 0,
+            w: 1789,
+            h: 1140,
+        };
+        let trimmed_r = trim_rect_excluding_foreground(bound, fg_l, true).unwrap();
+        assert_eq!(
+            trimmed_r,
+            Rect {
+                x: 1789,
+                y: 0,
+                w: 131,
+                h: 1140
+            }
+        );
+        assert!(intersect(trimmed_r, fg_l).is_none());
+
+        // Fully occluded at t=1.0 -> returns None (outgoing proxy not drawn at all).
+        assert_eq!(trim_rect_excluding_foreground(bound, bound, true), None);
+
+        // Portrait vertical drop: fg covers [600..1920] -> bg trimmed to [0..600].
+        let pbound = Rect {
+            x: 0,
+            y: 0,
+            w: 1080,
+            h: 1920,
+        };
+        let pfg = Rect {
+            x: 0,
+            y: 600,
+            w: 1080,
+            h: 1320,
+        };
+        let ptrim = trim_rect_excluding_foreground(pbound, pfg, false).unwrap();
+        assert_eq!(
+            ptrim,
+            Rect {
+                x: 0,
+                y: 0,
+                w: 1080,
+                h: 600
+            }
+        );
+        assert!(intersect(ptrim, pfg).is_none());
     }
 }

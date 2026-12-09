@@ -5133,7 +5133,9 @@ impl<B: WindowBackend> Engine<B> {
                 };
                 let was_zone = match prev_phase {
                     DragPhase::MiddleGroup { target, .. } if target == tid => Some(true),
-                    DragPhase::PastThreeQuarters { target, .. } if target == tid => Some(false),
+                    DragPhase::PastThreeQuarters { target, .. } if target == tid => {
+                        Some(!group_mode)
+                    }
                     _ => None,
                 };
                 let (_progress, band) =
