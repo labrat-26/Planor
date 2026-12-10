@@ -779,6 +779,10 @@ impl<B: WindowBackend> Engine<B> {
         }
     }
     #[cfg(test)]
+    pub(crate) fn blocked_for_test(&self) -> bool {
+        self.blocked()
+    }
+    #[cfg(test)]
     pub(crate) fn expire_timers_for_test(&mut self) {
         let past = Instant::now() - Duration::from_secs(5);
         if self.deadline.is_some() {
@@ -1922,7 +1926,9 @@ impl<B: WindowBackend> Engine<B> {
         if self.desktop_checked.elapsed() >= Duration::from_millis(150) {
             self.desktop_checked = Instant::now();
             let d = self.backend.current_desktop();
-            if d != self.desktop {
+            // A failed query (explorer.exe down or restarting) is "unknown", not "another desktop": clearing here
+            // set `desktop = None`, which blocks the whole engine until explorer returned (2026-12-10 note #16).
+            if d.is_some() && d != self.desktop {
                 if self.diag.enabled || crate::obs::active() {
                     // #56: a virtual-desktop switch (or a failed desktop query, `None`) clears every visual.
                     diag::trace(format!(

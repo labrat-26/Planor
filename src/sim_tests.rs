@@ -16074,3 +16074,86 @@ fn a_rejected_window_that_is_still_maximized_is_restored_so_it_can_tile() {
     assert!(h.engine.strips[&(1, "MON0".to_string())].columns[c].length <= len);
     h.stop_clean();
 }
+
+// ---- 2026-12-10 note #16: "explorer crashed and window became unresponsive" ----
+//
+// While explorer.exe is down the virtual-desktop query fails (`None`). The tick treated that as a desktop switch:
+// it cleared every visual and set `desktop = None`, which blocks the whole engine (`blocked()`), so no window
+// responded until explorer came back. A failed query is "unknown", not "another desktop": keep the layout.
+
+#[test]
+fn a_failed_virtual_desktop_query_keeps_the_layout_and_does_not_block_the_engine() {
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    let key = (1, "MON0".to_string());
+    let cols_before = h.engine.strips[&key].columns.len();
+    assert!(cols_before > 0);
+
+    // Explorer is gone: the desktop query returns nothing.
+    h.desktop.0.lock().unwrap().current_desktop = None;
+    h.tick_now();
+    h.tick_now();
+
+    assert_eq!(
+        h.engine.desktop,
+        Some(1),
+        "an unknown desktop must not replace the known one"
+    );
+    assert!(
+        !h.engine.blocked_for_test(),
+        "the engine must stay responsive while explorer is down"
+    );
+    assert_eq!(
+        h.engine.strips[&key].columns.len(),
+        cols_before,
+        "the layout must survive"
+    );
+
+    // It still reacts: a focus change selects the window.
+    focus(&mut h, 102);
+    h.settle();
+    assert_eq!(h.engine.strips[&key].active(), Some(102));
+
+    // Explorer is back on the same desktop: nothing is rescanned or lost.
+    h.desktop.0.lock().unwrap().current_desktop = Some(1);
+    h.tick_now();
+    assert_eq!(h.engine.desktop, Some(1));
+    assert_eq!(h.engine.strips[&key].columns.len(), cols_before);
+    h.stop_clean();
+}
+
+// ---- 2026-12-10 notes #14, #15: the same oversize rejection on the portrait monitor ----
+// Incident #40/#31: window 330302 got `1454x2519` against a `1440x2512` portrait work area; the column grew
+// past the strip, the tile was parked as `clipped`, and clicking it only "peeked" (moved) it.
+
+#[test]
+fn a_rejected_frame_taller_than_a_portrait_work_area_is_clamped_to_it() {
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    let key = (1, "MON2".to_string());
+    to_start(&mut h, "MON2");
+    focus(&mut h, 302);
+    h.settle();
+    let len = strip_len(&h, "MON2");
+    let cur = h.rect(302);
+    let seq = h.engine.seq;
+    h.engine.event(Event::Rejected(
+        seq,
+        vec![(
+            302,
+            Rect {
+                y: cur.y - 7,
+                h: len + 7,
+                ..cur
+            },
+        )],
+    ));
+    h.settle_quiet();
+    let (c, _) = h.engine.strips[&key].locate(302).unwrap();
+    assert!(h.engine.strips[&key].columns[c].length <= len);
+    let area = h.engine.displays.iter().find(|m| m.0 == "MON2").unwrap().1;
+    let r = h.rect(302);
+    assert!(
+        r.y >= area.y && r.y + r.h <= area.y + area.h,
+        "focused portrait tile must stay on its monitor: {r:?} vs {area:?}"
+    );
+    h.stop_clean();
+}
