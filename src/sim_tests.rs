@@ -15978,3 +15978,99 @@ fn hot_cfg_from_toml_survives_missing_sections() {
     let partial: toml::Value = toml::from_str("[layout]\ngap_px = 9\n").unwrap();
     assert_eq!(crate::daemon::HotCfg::from_toml(&partial).gap_px, 9);
 }
+
+// ---- 2026-12-09 afternoon Win+W notes #2-#6, #8, #9, #13: a column grown past the work area ----
+//
+// Evidence (exp/planor.db incidents #10-#14, #19, #20, #25): `Event::Rejected` reported a window frame wider than
+// the tile (1932 / 1937 px on a 1920 px work area: a window that was still maximized, or a stale frame). The
+// handler grew the column to that width, so the tile no longer fit its strip: the daemon parked it as `clipped`
+// (a thumbnail stand-in nobody can click or right-click) and re-placed it on every frame (the "video glitches").
+// The owner's rule: the largest a window gets is its maximized (work area) size.
+
+/// Work-area length of the strip on `mon` along its axis.
+fn strip_len(h: &SimHarness, mon: &str) -> i32 {
+    h.engine.strips[&(1, mon.to_string())].area.length()
+}
+
+#[test]
+fn a_rejected_frame_wider_than_the_work_area_never_grows_the_column_past_it() {
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    let key = (1, "MON0".to_string());
+    to_start(&mut h, "MON0");
+    focus(&mut h, 102);
+    h.settle();
+    let area = h.engine.displays.iter().find(|m| m.0 == "MON0").unwrap().1;
+    let len = strip_len(&h, "MON0");
+    let cur = h.rect(102);
+
+    // The window reports 17 px more than the whole work area (a maximized frame, `-8,0,1937,1148` in the incident).
+    let seq = h.engine.seq;
+    h.engine.event(Event::Rejected(
+        seq,
+        vec![(
+            102,
+            Rect {
+                x: cur.x - 8,
+                w: len + 17,
+                ..cur
+            },
+        )],
+    ));
+    h.settle_quiet();
+
+    let (c, _) = h.engine.strips[&key].locate(102).unwrap();
+    assert!(
+        h.engine.strips[&key].columns[c].length <= len,
+        "column {} grew past the {len} px work area",
+        h.engine.strips[&key].columns[c].length
+    );
+    let r = h.rect(102);
+    assert!(
+        r.x >= area.x && r.x + r.w <= area.x + area.w,
+        "the focused tile must stay fully on its monitor (not parked as clipped): {r:?} vs {area:?}"
+    );
+    h.stop_clean();
+}
+
+#[test]
+fn a_rejected_window_that_is_still_maximized_is_restored_so_it_can_tile() {
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    to_start(&mut h, "MON0");
+    focus(&mut h, 102);
+    h.settle();
+    let len = strip_len(&h, "MON0");
+    let cur = h.rect(102);
+
+    // A window that was maximized (during a drag, where `window_state` is skipped) ignores the tile size.
+    h.desktop
+        .0
+        .lock()
+        .unwrap()
+        .windows
+        .get_mut(&102)
+        .unwrap()
+        .zoomed = true;
+    let seq = h.engine.seq;
+    h.engine.event(Event::Rejected(
+        seq,
+        vec![(
+            102,
+            Rect {
+                x: cur.x - 8,
+                w: len + 17,
+                ..cur
+            },
+        )],
+    ));
+    h.settle_quiet();
+
+    assert!(
+        !h.desktop.is_zoomed(102),
+        "a rejected placement on a maximized window must restore it, not chase its maximized size"
+    );
+    let (c, _) = h.engine.strips[&(1, "MON0".to_string())]
+        .locate(102)
+        .unwrap();
+    assert!(h.engine.strips[&(1, "MON0".to_string())].columns[c].length <= len);
+    h.stop_clean();
+}

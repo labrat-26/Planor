@@ -5830,19 +5830,39 @@ impl<B: WindowBackend> Engine<B> {
                 self.activate_window(id)
             }
             Event::Rejected(seq, entries) if seq == self.seq && !self.blocked() => {
+                let mut grown = false;
                 for (id, r) in entries {
                     if let Some(k) = self.owning(id)
                         && self.placed.get(&id).is_some_and(|(n, _)| *n == seq)
                     {
+                        // A window still maximized (e.g. maximized during a drag, when `window_state` is skipped)
+                        // ignores the tile size and reports its maximized frame: give it back its normal state
+                        // instead of growing the column to that frame (2026-12-09 notes #7-#9, #13).
+                        if self.backend.is_zoomed(id) {
+                            self.backend.restore_window(id);
+                            self.force_place = true;
+                            self.dirty = true;
+                            continue;
+                        }
                         let s = self.strips.get_mut(&k).unwrap();
                         let i = s.locate(id).unwrap().0;
-                        let length = if s.area.horizontal() { r.w } else { r.h };
+                        // The most a window can be is its work area (maximized size): a wider frame is a stale or
+                        // maximized one, and a column past the area is clipped, parked and re-placed every frame
+                        // (2026-12-09 notes #2-#6: 1932 / 1937 px on a 1920 px area).
+                        let length =
+                            if s.area.horizontal() { r.w } else { r.h }.min(s.area.length());
                         if length > s.columns[i].length {
                             s.resize(i, length, false);
                             self.force_place = true;
-                            self.dirty = true
+                            self.dirty = true;
+                            grown = true;
                         }
                     }
+                }
+                // A column that grew while it was the focused one must slide back fully on screen, otherwise
+                // it ends up clipped and parked as a thumbnail nobody can click.
+                if grown {
+                    self.reveal();
                 }
             }
             Event::Frame(f) => {
