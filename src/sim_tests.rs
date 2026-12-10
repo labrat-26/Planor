@@ -16157,3 +16157,69 @@ fn a_rejected_frame_taller_than_a_portrait_work_area_is_clamped_to_it() {
     );
     h.stop_clean();
 }
+
+// ---- 2026-12-09 note #7: a window picked up but not dropped onto a tile goes back to the exact same slot ----
+// Incident #16: the drag ended at (885,-30), i.e. on the TASKBAR strip of the monitor above (inside its bounds,
+// outside its work area), with no neighbour under the pointer. That counts as a drop on that monitor and moved
+// the window there; the owner expects it back at its exact original position.
+
+type Rects = Vec<(isize, Rect)>;
+type DropOutcome = (Rects, Rects, Vec<Vec<isize>>);
+
+fn drop_without_target_at(cursor: (i32, i32)) -> DropOutcome {
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    to_start(&mut h, "MON0");
+    focus(&mut h, 102);
+    h.settle();
+    let rects =
+        |h: &SimHarness| -> Rects { [101, 102, 103].iter().map(|&i| (i, h.rect(i))).collect() };
+    let before = rects(&h);
+    let r = h.rect(102);
+    {
+        let mut g = h.desktop.0.lock().unwrap();
+        g.cursor = (r.x + r.w / 2, r.y + 10);
+    }
+    h.engine
+        .event(Event::Window(EVENT_SYSTEM_MOVESIZESTART, 102));
+    h.settle_quiet();
+    {
+        let mut g = h.desktop.0.lock().unwrap();
+        let w = g.windows.get_mut(&102).unwrap();
+        w.rect.x = cursor.0 - r.w / 2;
+        w.rect.y = cursor.1 - 10;
+        g.cursor = cursor;
+    }
+    h.engine.tick().unwrap();
+    h.settle_quiet();
+    h.engine.event(Event::Window(EVENT_SYSTEM_MOVESIZEEND, 102));
+    h.settle();
+    let after = rects(&h);
+    let order: Vec<Vec<isize>> = h
+        .engine
+        .strips
+        .values()
+        .map(|s| s.columns.iter().flat_map(|c| c.members.clone()).collect())
+        .collect();
+    h.stop_clean();
+    (before, after, order)
+}
+
+#[test]
+fn a_drop_on_the_taskbar_strip_of_another_monitor_returns_the_window_to_its_slot() {
+    // MON0 work area is y 0..1152 of a 1200 px monitor: y 1160 is its taskbar. MON1 (right of MON0) has its own.
+    for (name, cursor) in [
+        ("MON0 taskbar strip", (960, 1176)),
+        ("MON1 taskbar strip", (3200, 1416)),
+        ("MON2 taskbar strip", (-700, 2536)),
+    ] {
+        let (before, after, order) = drop_without_target_at(cursor);
+        assert_eq!(
+            after, before,
+            "{name}: a drop with no target must put every window back exactly"
+        );
+        assert!(
+            order.iter().any(|o| o == &vec![101, 102, 103]),
+            "{name}: column order must be unchanged: {order:?}"
+        );
+    }
+}

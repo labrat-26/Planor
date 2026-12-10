@@ -4938,30 +4938,33 @@ impl<B: WindowBackend> Engine<B> {
 
         // #111: four-finger pad drags stay bound to their starting monitor (only fling transfers).
         // Mouse drags resolve the monitor currently under the cursor; disconnected gaps yield None.
-        let k =
-            if d.pad_drag && !self.flung {
-                d.key.clone()
-            } else {
-                let Some((monitor, _, _)) = self.displays.iter().find(|(_, _, r)| {
-                    p.0 >= r.x && p.0 < r.x + r.w && p.1 >= r.y && p.1 < r.y + r.h
-                }) else {
-                    d.target = None;
-                    d.entry_edge = None;
-                    d.target_rect = None;
-                    d.dwell_since = None;
-                    d.phase = DragPhase::None;
-                    d.mode = planor::Drag::None;
-                    d.destination = None;
-                    d.edge_scroll_at = None;
-                    d.edge_scroll_frac = 0.0;
-                    d.edge_scroll_dir = 0;
-                    d.edge_scroll_since = None;
-                    d.edge_scroll_vel = 0.0;
-                    self.dirty = true;
-                    return;
-                };
-                (d.key.0, monitor.clone())
+        let k = if d.pad_drag && !self.flung {
+            d.key.clone()
+        } else {
+            // Another monitor is a drop target only inside its work area: its taskbar strip is not a place to
+            // tile into, so a release there puts the window back in its slot (2026-12-09 note #7).
+            let home_name = d.key.1.clone();
+            let Some((monitor, _, _)) = self.displays.iter().find(|(name, work, r)| {
+                let area = if *name == home_name { r } else { work };
+                p.0 >= area.x && p.0 < area.x + area.w && p.1 >= area.y && p.1 < area.y + area.h
+            }) else {
+                d.target = None;
+                d.entry_edge = None;
+                d.target_rect = None;
+                d.dwell_since = None;
+                d.phase = DragPhase::None;
+                d.mode = planor::Drag::None;
+                d.destination = None;
+                d.edge_scroll_at = None;
+                d.edge_scroll_frac = 0.0;
+                d.edge_scroll_dir = 0;
+                d.edge_scroll_since = None;
+                d.edge_scroll_vel = 0.0;
+                self.dirty = true;
+                return;
             };
+            (d.key.0, monitor.clone())
+        };
         if d.destination.as_ref() != Some(&k) {
             // #116: crossed onto another monitor -> immediately stop scrolling the old monitor and
             // reset neighbour target/dwell state for the new monitor's strip.
