@@ -832,3 +832,56 @@ fn dump_open_and_close_frames() {
     }
     d.stop();
 }
+
+/// A launching app shows itself, then restores its own saved position and size a moment later (Chrome, Electron,
+/// most Win32 apps: the `NEWBORN ... moved itself` lines in the diagnostics). Until the daemon has parked and
+/// animated it, the real window must never be visible at the app's own place or size.
+/// Owner report 2026-12-10: "flashing, especially when launching an app".
+#[test]
+#[ignore]
+fn a_launching_app_that_moves_itself_never_shows_at_its_own_place_or_size() {
+    let (mut ws, mut d, cap) = two_settled("anim-launch-flash");
+    let maker = thread::spawn(|| {
+        thread::sleep(Duration::from_millis(100));
+        let s = Sentinel::new(2, 0); // shows at (170, 70), 360x240
+        thread::sleep(Duration::from_millis(60));
+        unsafe {
+            SetWindowPos(
+                s.hwnd as HWND,
+                null_mut(),
+                700,
+                300,
+                820,
+                560,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+        s
+    });
+    let seen = frames_area(&cap, 2600);
+    ws.push(maker.join().unwrap());
+    let last = seen.last().expect("no frames captured");
+    let (full_w, full_h) = (bw(last[2]), bh(last[2]));
+    assert!(
+        full_w > 100 && full_h > 100,
+        "expected window 2 in view when settled, observed {last:?}"
+    );
+    // A frame showing window 2 at the app's own sizes (360 wide at launch, 820 after its own move) is a flash.
+    let native: Vec<(usize, BBox)> = seen
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| {
+            let w = bw(f[2]);
+            w > 8 && ((w - 360).abs() <= 24 || (w - 820).abs() <= 24) && (w - full_w).abs() > 60
+        })
+        .map(|(i, f)| (i, f[2]))
+        .collect();
+    assert!(
+        native.is_empty(),
+        "launch: the real window showed at its own size in {} frames (of {}): {:?}",
+        native.len(),
+        seen.len(),
+        &native[..native.len().min(8)]
+    );
+    d.stop();
+}
