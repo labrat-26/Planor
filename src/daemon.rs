@@ -1076,7 +1076,16 @@ impl<B: WindowBackend> Engine<B> {
                 .max()
                 .unwrap_or(0)
                 + 1024;
-            let _ = self.backend.place_async(&[(id, Rect { x: park, ..rect })]);
+            if let Err(e) = self.backend.place_async(&[(id, Rect { x: park, ..rect })]) {
+                crate::win32::record_place_error(
+                    Some(id),
+                    e.as_ref(),
+                    &format!(
+                        "parking a newborn window for its open animation ({}) failed",
+                        self.backend.process_name(id)
+                    ),
+                );
+            }
             origin = self.anim_origin(&name);
             self.anim.request(planor::anim::Request {
                 id,
@@ -5911,7 +5920,20 @@ impl<B: WindowBackend> Engine<B> {
                 ))
             }
         }
-        moves.is_empty() || self.backend.place_async(&moves).is_ok()
+        if moves.is_empty() {
+            return true;
+        }
+        match self.backend.place_async(&moves) {
+            Ok(()) => true,
+            Err(e) => {
+                crate::win32::record_place_error(
+                    moves.first().map(|m| m.0),
+                    e.as_ref(),
+                    "moving owned dialogs with their window failed",
+                );
+                false
+            }
+        }
     }
     fn window_state(&mut self, id: isize) {
         if self.drag.is_some() {

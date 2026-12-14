@@ -396,7 +396,7 @@ impl WindowBackend for Win32Backend {
             return;
         }
         unsafe {
-            SetWindowPos(
+            if SetWindowPos(
                 id as _,
                 HWND_TOP,
                 0,
@@ -404,7 +404,11 @@ impl WindowBackend for Win32Backend {
                 0,
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
+            ) == 0
+            {
+                let e = std::io::Error::last_os_error();
+                win32::record_place_error(Some(id), &e, "raising a window above the tiles failed");
+            }
         }
     }
 
@@ -414,7 +418,7 @@ impl WindowBackend for Win32Backend {
             return;
         }
         unsafe {
-            SetWindowPos(
+            if SetWindowPos(
                 id as _,
                 if topmost {
                     HWND_TOPMOST
@@ -426,14 +430,18 @@ impl WindowBackend for Win32Backend {
                 0,
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
+            ) == 0
+            {
+                let e = std::io::Error::last_os_error();
+                win32::record_place_error(Some(id), &e, "changing a window's topmost state failed");
+            }
         }
     }
 
     fn move_window_async(&self, id: isize, x: i32, y: i32) {
         win32::unpark(id);
         unsafe {
-            SetWindowPos(
+            if SetWindowPos(
                 id as _,
                 std::ptr::null_mut(),
                 x,
@@ -441,7 +449,11 @@ impl WindowBackend for Win32Backend {
                 0,
                 0,
                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
-            );
+            ) == 0
+            {
+                let e = std::io::Error::last_os_error();
+                win32::record_place_error(Some(id), &e, "SetWindowPos (async window move) failed");
+            }
         }
     }
 
@@ -562,6 +574,9 @@ pub(crate) mod sim {
         pub in_movesize: Option<bool>,
         /// Simulates a hung app (IsHungAppWindow): synchronous placement calls on it would block the caller.
         pub hung: bool,
+        /// When set, `place` refuses to move this window with that Win32 error code (an elevated app refusing
+        /// through UIPI, ERROR_ACCESS_DENIED = 5).
+        pub refuse_move_code: Option<i32>,
     }
 
     impl SimWindow {
@@ -595,6 +610,7 @@ pub(crate) mod sim {
                 elevated: false,
                 in_movesize: None,
                 hung: false,
+                refuse_move_code: None,
             }
         }
     }
@@ -1169,12 +1185,20 @@ pub(crate) mod sim {
 
         fn place(&self, items: &[(isize, Rect)]) -> Result<()> {
             let mut g = self.0.lock().unwrap();
+            let mut first_err: Option<std::io::Error> = None;
             for &(id, r) in items {
                 if let Some(w) = g.windows.get_mut(&id) {
+                    if let Some(code) = w.refuse_move_code {
+                        first_err.get_or_insert_with(|| std::io::Error::from_raw_os_error(code));
+                        continue;
+                    }
                     w.rect = r;
                 }
             }
-            Ok(())
+            match first_err {
+                Some(e) => Err(e.into()),
+                None => Ok(()),
+            }
         }
 
         fn show_no_activate(&self, id: isize) {

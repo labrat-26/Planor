@@ -401,19 +401,24 @@ fn win_w_2026_12_14_note_1_the_settings_window_is_tiled_focused_and_has_a_border
             "tile {other} {o:?} must not overlap the Settings tile {r:?}"
         );
     }
-    // It is not an unmanaged occluder any more: no overlay hole is cut for it.
+    // It is not an unmanaged occluder any more: no overlay hole is cut for it, and no other unmanaged window's
+    // hole reaches into its slot (the daemon subtracts managed tiles above from every hole).
+    let overlaps = |hole: &Rect, r: &Rect| {
+        hole.x < r.x + r.w && hole.x + hole.w > r.x && hole.y < r.y + r.h && hole.y + hole.h > r.y
+    };
+    let holes = h
+        .desktop
+        .0
+        .lock()
+        .unwrap()
+        .scenes
+        .last()
+        .unwrap()
+        .holes
+        .clone();
     assert!(
-        h.desktop
-            .0
-            .lock()
-            .unwrap()
-            .scenes
-            .last()
-            .unwrap()
-            .holes
-            .iter()
-            .all(|hole| *hole != r),
-        "a managed Settings window must not be punched out of the overlay as an unmanaged window"
+        holes.iter().all(|hole| !overlaps(hole, &r)),
+        "a managed Settings window must not be punched out of the overlay (holes {holes:?}, Settings tile {r:?})"
     );
     // The control: Explorer's copy dialog still floats.
     let copy = {
@@ -434,6 +439,10 @@ fn win_w_2026_12_14_note_1_the_settings_window_is_tiled_focused_and_has_a_border
     assert!(
         h.engine.owning(copy).is_none(),
         "Explorer's copy/move progress dialog must stay unmanaged"
+    );
+    assert!(
+        h.engine.owning(id).is_some(),
+        "the Settings window stays a managed tile next to an unmanaged dialog"
     );
     h.stop_clean();
 }

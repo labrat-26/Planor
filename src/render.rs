@@ -486,6 +486,15 @@ pub(crate) fn is_device_lost_hr(code: i32) -> bool {
             | D2DERR_RECREATE_TARGET
     )
 }
+/// The OS error code or HRESULT of a boxed Windows/GPU error, for the `exceptions.error_code` column.
+fn error_code(err: &(dyn std::error::Error + 'static)) -> Option<i64> {
+    if let Some(we) = err.downcast_ref::<windows::core::Error>() {
+        return Some(we.code().0 as i64);
+    }
+    err.downcast_ref::<std::io::Error>()
+        .and_then(|e| e.raw_os_error())
+        .map(i64::from)
+}
 fn is_device_lost_error(err: &(dyn std::error::Error + 'static)) -> bool {
     if let Some(we) = err.downcast_ref::<windows::core::Error>()
         && is_device_lost_hr(we.code().0)
@@ -3352,7 +3361,7 @@ impl RenderState {
     /// that did not change deliver no frame and cost one `TryGetNextFrame` call.
     fn refresh_live_pictures(&mut self) -> bool {
         let mut changed = false;
-        let mut dead_gen = None;
+        let mut dead = None;
         for host in self.hosts.values_mut() {
             let Some(surface) = &host.surface else {
                 continue;
@@ -3367,14 +3376,14 @@ impl RenderState {
                         if is_device_lost_hr(e.code().0)
                             || unsafe { surface.gpu.GetDeviceRemovedReason() }.is_err()
                         {
-                            dead_gen = Some(surface.device_gen);
+                            dead = Some((surface.device_gen, Some(e.code().0 as i64)));
                         }
                     }
                 }
             }
         }
-        if let Some(dg) = dead_gen {
-            self.invalidate_device_generation(dg);
+        if let Some((dg, code)) = dead {
+            self.invalidate_device_generation(dg, code);
             return false;
         }
         changed
@@ -3421,12 +3430,22 @@ impl RenderState {
         self.hosts.values().any(|h| h.surface.is_none())
     }
 
-    fn invalidate_device_generation(&mut self, dead_gen: u64) {
+    fn invalidate_device_generation(&mut self, dead_gen: u64, error_code: Option<i64>) {
         let reset = reset_shared_devices_if_generation(dead_gen);
         diag::trace(format!(
             "DEVICE invalidate gen={dead_gen} shared_reset={reset} hosts={}",
             self.hosts.len()
         ));
+        crate::db::record_error(
+            "d3d_error",
+            "render::device",
+            error_code,
+            None,
+            None,
+            format!(
+                "overlay GPU device generation {dead_gen} lost; its overlay surfaces are dropped until recovery"
+            ),
+        );
         for host in self.hosts.values_mut() {
             if host
                 .surface
@@ -3449,15 +3468,15 @@ impl RenderState {
             return;
         }
         self.device_health_checked = Instant::now();
-        let dead_gen = self.hosts.values().find_map(|h| {
+        let dead = self.hosts.values().find_map(|h| {
             let s = h.surface.as_ref()?;
             unsafe { s.gpu.GetDeviceRemovedReason() }
-                .is_err()
-                .then_some(s.device_gen)
+                .err()
+                .map(|e| (s.device_gen, Some(e.code().0 as i64)))
         });
-        if let Some(dead_gen) = dead_gen {
+        if let Some((dead_gen, code)) = dead {
             diag::trace("overlay GPU device loss detected while idle; invalidating surfaces");
-            self.invalidate_device_generation(dead_gen);
+            self.invalidate_device_generation(dead_gen, code);
         }
     }
 
@@ -3466,6 +3485,7 @@ impl RenderState {
     unsafe fn try_recover_surfaces(&mut self) {
         let now = Instant::now();
         let mut dead_gen: Option<u64> = None;
+        let mut dead_code: Option<i64> = None;
         let mut recovered = false;
         for host in self.hosts.values_mut() {
             if host.surface.is_some() || !host.recovery.can_try(now) {
@@ -3523,6 +3543,7 @@ impl RenderState {
                                 let removed = unsafe { s.gpu.GetDeviceRemovedReason() }.is_err();
                                 if is_device_lost_error(e.as_ref()) || removed {
                                     dead_gen = Some(s.device_gen);
+                                    dead_code = error_code(e.as_ref());
                                 }
                                 if host.recovery.record_failure(now) {
                                     diag::trace(format!(
@@ -3541,6 +3562,14 @@ impl RenderState {
                 Err(e) => {
                     if host.recovery.record_failure(now) {
                         diag::trace(format!("overlay GPU surface recovery pending: {e}"));
+                        crate::db::record_error(
+                            "d3d_error",
+                            "render::recover",
+                            error_code(e.as_ref()),
+                            None,
+                            None,
+                            format!("overlay GPU surface recovery failed: {e}"),
+                        );
                     }
                 }
             }
@@ -3559,7 +3588,7 @@ impl RenderState {
             self.scene = Some(idle_scene_from_settled(settled));
         }
         if let Some(dg) = dead_gen {
-            self.invalidate_device_generation(dg);
+            self.invalidate_device_generation(dg, dead_code);
         }
     }
 
@@ -3720,7 +3749,17 @@ impl RenderState {
                         if let Some(ol) = self.open_landing.as_mut() {
                             ol.last_rescue = Some(Instant::now());
                         }
-                        win32::place(&stuck).is_err()
+                        match win32::place(&stuck) {
+                            Ok(()) => false,
+                            Err(e) => {
+                                win32::record_place_error(
+                                    stuck.first().map(|p| p.0),
+                                    e.as_ref(),
+                                    "OpenLanding timeout rescue placement failed",
+                                );
+                                true
+                            }
+                        }
                     };
                     if rescue_failed {
                         // Keep the opaque stand-in in place. A failed synchronous rescue must not expose
@@ -3891,7 +3930,7 @@ impl RenderState {
         let sources_ms = handle_start.elapsed().as_millis();
         {
             let _fspan = crate::perf::SpanGuard::new(crate::perf::SpanKind::RenderFrames);
-            let mut dead_gen: Option<u64> = None;
+            let mut dead: Option<(u64, Option<i64>)> = None;
             for host in self.hosts.values_mut() {
                 let Some(surface) = &host.surface else {
                     continue;
@@ -3908,14 +3947,14 @@ impl RenderState {
                             && (is_device_lost_hr(e.code().0)
                                 || unsafe { surface.gpu.GetDeviceRemovedReason() }.is_err())
                         {
-                            dead_gen = Some(surface.device_gen);
+                            dead = Some((surface.device_gen, Some(e.code().0 as i64)));
                             break;
                         }
                     }
                 }
             }
-            if let Some(dg) = dead_gen {
-                self.invalidate_device_generation(dg);
+            if let Some((dg, code)) = dead {
+                self.invalidate_device_generation(dg, code);
             }
         }
         if handle_start.elapsed().as_millis() >= 30 {
@@ -3963,7 +4002,7 @@ impl RenderState {
         if refresh_thumbs {
             self.last_thumb_refresh = Instant::now();
         }
-        let mut dead_gen: Option<u64> = None;
+        let mut dead: Option<(u64, Option<i64>)> = None;
         for host in self.hosts.values_mut() {
             if refresh_thumbs {
                 host.refresh_resized_thumbnails();
@@ -4006,14 +4045,14 @@ impl RenderState {
                         && (is_device_lost_hr(e.code().0)
                             || unsafe { surface.gpu.GetDeviceRemovedReason() }.is_err())
                     {
-                        dead_gen = Some(surface.device_gen);
+                        dead = Some((surface.device_gen, Some(e.code().0 as i64)));
                         break;
                     }
                 }
             }
         }
-        if let Some(dg) = dead_gen {
-            self.invalidate_device_generation(dg);
+        if let Some((dg, code)) = dead {
+            self.invalidate_device_generation(dg, code);
         }
     }
 
@@ -5717,7 +5756,13 @@ impl RenderState {
                             }
                         }
                     }
-                    let _ = win32::place(&to_land);
+                    if let Err(e) = win32::place(&to_land) {
+                        win32::record_place_error(
+                            to_land.first().map(|p| p.0),
+                            e.as_ref(),
+                            "sprite landing placement failed",
+                        );
+                    }
                 }
                 to_land
             } else {
@@ -5933,11 +5978,19 @@ impl RenderState {
                     break;
                 }
                 let e = result
+                    .as_ref()
                     .err()
                     .map(|e| e.to_string())
                     .unwrap_or_else(|| "application constrained placement".into());
                 if retries == 2 {
                     eprintln!("DeferWindowPos: {e} at {}:{}", file!(), line!());
+                    if let Some(err) = result.as_ref().err() {
+                        win32::record_place_error(
+                            scratch.landing.first().map(|p| p.0),
+                            err.as_ref(),
+                            "synchronous placement failed after 3 attempts (DeferWindowPos)",
+                        );
+                    }
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(2 << retries));

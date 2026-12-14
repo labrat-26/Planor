@@ -17,6 +17,7 @@ use crossbeam_queue::ArrayQueue;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     fs,
     path::{Path, PathBuf},
     sync::{
@@ -339,6 +340,7 @@ pub enum DbEvent {
     VideoMonitor(VideoMonitorRow),
     VideoFrame(VideoFrameRow),
     WindowSeen(WindowSeenRow),
+    Exception(ExceptionRow),
     Screen(ScreenRow),
     Finding(FindingRow),
 }
@@ -668,27 +670,172 @@ pub fn install_panic_hook() {
         if let Ok(path) = resolve_db_path()
             && let Ok(conn) = Connection::open(&path)
         {
-            let _ = conn.execute(
-                "INSERT INTO exceptions
-                 (session_id, qpc_us, created_at_ms, kind, thread_name, location, error_code, hwnd, exe_path, message, backtrace, pinned)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1)",
-                params![
-                    current_session_id(),
-                    row.qpc_us,
-                    row.created_at_ms,
-                    row.kind,
-                    row.thread_name,
-                    row.location,
-                    row.error_code,
-                    row.hwnd.map(|h| h as i64),
-                    row.exe_path,
-                    row.message,
-                    row.backtrace
-                ],
-            );
+            let _ = insert_exception_row(&conn, current_session_id(), &row);
         }
         prev(info);
     }));
+}
+
+const EXCEPTION_INSERT_SQL: &str = "INSERT INTO exceptions
+     (session_id, qpc_us, created_at_ms, kind, thread_name, location, error_code, hwnd, exe_path, message, backtrace, pinned)
+     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1)";
+
+/// Insert one `exceptions` row for `session_id`. Shared by the panic hook, the offline path of
+/// `record_exception`, and the live `db-writer` batch.
+fn insert_exception_row(
+    conn: &Connection,
+    session_id: Option<i64>,
+    row: &ExceptionRow,
+) -> rusqlite::Result<usize> {
+    conn.execute(
+        EXCEPTION_INSERT_SQL,
+        params![
+            session_id,
+            row.qpc_us,
+            row.created_at_ms,
+            &row.kind,
+            &row.thread_name,
+            &row.location,
+            row.error_code,
+            row.hwnd.map(|h| h as i64),
+            row.exe_path.as_deref(),
+            &row.message,
+            &row.backtrace
+        ],
+    )
+}
+
+/// Record a panic, Win32/D3D error, or UIPI denial into `exceptions` (live writer when running, else a direct
+/// write). Panics go straight to SQLite from `install_panic_hook`; runtime error sites use `record_error`, which
+/// adds rate limiting.
+pub fn record_exception(row: ExceptionRow) {
+    #[cfg(test)]
+    if let Some(path) = test_exception_db() {
+        record_exception_at(&path, &row);
+        return;
+    }
+    if WRITER_ACTIVE.load(Ordering::Relaxed) {
+        emit(DbEvent::Exception(row));
+        return;
+    }
+    if let Ok(path) = resolve_db_path() {
+        record_exception_at(&path, &row);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: where `record_exception` writes for this thread instead of the resolved DB path.
+    static TEST_EXCEPTION_DB: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn test_exception_db() -> Option<PathBuf> {
+    TEST_EXCEPTION_DB.with(|c| c.borrow().clone())
+}
+
+/// Test-only: route this thread's `record_error` / `record_exception` rows into `path` (None restores the normal
+/// path). Used by the simulation harness so a placement test can assert the rows it wrote.
+#[cfg(test)]
+pub fn set_test_exception_db(path: Option<PathBuf>) {
+    TEST_EXCEPTION_DB.with(|c| *c.borrow_mut() = path);
+}
+
+/// Offline path of `record_exception`: open `path` and insert one row.
+fn record_exception_at(path: &Path, row: &ExceptionRow) {
+    if let Ok(conn) = open_or_create(path) {
+        let _ = insert_exception_row(&conn, current_session_id(), row);
+    }
+}
+
+/// How often the same non-panic error may be stored again (same kind, location, hwnd, error code and message).
+/// Five minutes: an elevated window that refuses every raise is retried on each settle and must not flood `exceptions`.
+pub const EXCEPTION_REPEAT_WINDOW: Duration = Duration::from_secs(300);
+
+/// Identity of one non-panic error for rate limiting: kind, location, hwnd, error code and message.
+type ExceptionKey = (String, String, Option<isize>, Option<i64>, String);
+
+/// Rate limiter for non-panic `exceptions` rows: the same error is stored at most once per repeat window, so a
+/// placement retried every frame or a window that refuses every move cannot flood the table.
+struct ExceptionGate {
+    last: HashMap<ExceptionKey, Instant>,
+}
+
+impl ExceptionGate {
+    /// Record `at` for this error. Returns true when the error is new or its last row is older than `window`.
+    fn admit(&mut self, key: ExceptionKey, at: Instant, window: Duration) -> bool {
+        if let Some(&prev) = self.last.get(&key)
+            && at.saturating_duration_since(prev) < window
+        {
+            return false;
+        }
+        if self.last.len() >= 64 {
+            self.last
+                .retain(|_, &mut t| at.saturating_duration_since(t) < window);
+        }
+        self.last.insert(key, at);
+        true
+    }
+}
+
+fn exception_gate() -> &'static Mutex<ExceptionGate> {
+    static GATE: OnceLock<Mutex<ExceptionGate>> = OnceLock::new();
+    GATE.get_or_init(|| {
+        Mutex::new(ExceptionGate {
+            last: HashMap::new(),
+        })
+    })
+}
+
+/// Classify a failed Win32 call by its OS error code: an access-denied refusal of a higher-integrity (elevated)
+/// window is a UIPI denial (`uipi_denied`); any other code, or none, is a `win32_error`.
+pub fn win32_error_kind(code: Option<i64>) -> &'static str {
+    match code {
+        Some(c) if c == windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED as i64 => "uipi_denied",
+        _ => "win32_error",
+    }
+}
+
+/// Record a Win32, D3D/DXGI, IPC or UIPI error into `exceptions`, rate-limited: the same error (kind, location,
+/// hwnd, error code and message) is stored at most once per `EXCEPTION_REPEAT_WINDOW`; a different error is stored
+/// immediately. `kind` must be one of the `exceptions.kind` values other than `panic` (`win32_error`, `d3d_error`,
+/// `ipc_error`, `uipi_denied`, `db_error`, `other`). `error_code` is the Win32 error code or the HRESULT. Returns
+/// true when this call stored (or queued) a row.
+pub fn record_error(
+    kind: &str,
+    location: &str,
+    error_code: Option<i64>,
+    hwnd: Option<isize>,
+    exe_path: Option<&str>,
+    message: impl Into<String>,
+) -> bool {
+    let message = message.into();
+    let key: ExceptionKey = (
+        kind.to_string(),
+        location.to_string(),
+        hwnd,
+        error_code,
+        message.clone(),
+    );
+    {
+        let mut gate = exception_gate().lock().unwrap_or_else(|e| e.into_inner());
+        if !gate.admit(key, Instant::now(), EXCEPTION_REPEAT_WINDOW) {
+            return false;
+        }
+    }
+    record_exception(ExceptionRow {
+        qpc_us: crate::perf::qpc_us(),
+        created_at_ms: now_unix_ms(),
+        kind: kind.to_string(),
+        thread_name: thread::current().name().unwrap_or("unnamed").to_string(),
+        location: location.to_string(),
+        error_code,
+        hwnd,
+        exe_path: exe_path.map(str::to_string),
+        message,
+        backtrace: String::new(),
+    });
+    true
 }
 
 /// Serialized recovery row for `recovery_windows`:
@@ -2402,6 +2549,9 @@ fn flush_batch(
                         sc.taskbar_px,
                         sc.park_edge,
                     ])?;
+                }
+                DbEvent::Exception(ex) => {
+                    insert_exception_row(&tx, Some(session_id), &ex)?;
                 }
                 DbEvent::Finding(f) => {
                     let hwnd_i64 = f.window_hwnd.map(|h| h as i64);
@@ -4403,6 +4553,171 @@ mod tests {
             .flatten()
             .collect();
         assert_eq!(remaining, vec!["stall-trace"]);
+        drop(conn);
+        let _ = fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn exception_gate_admits_new_errors_and_rate_limits_repeats() {
+        let mut gate = ExceptionGate {
+            last: HashMap::new(),
+        };
+        let window = Duration::from_secs(60);
+        let t0 = Instant::now();
+        let key: ExceptionKey = (
+            "uipi_denied".into(),
+            "win32::place".into(),
+            Some(4242),
+            Some(5),
+            "SetWindowPos failed: access denied".into(),
+        );
+        assert!(
+            gate.admit(key.clone(), t0, window),
+            "the first error is stored"
+        );
+        assert!(
+            !gate.admit(key.clone(), t0 + Duration::from_secs(59), window),
+            "the same error inside the repeat window is dropped"
+        );
+        assert!(
+            gate.admit(key.clone(), t0 + Duration::from_secs(60), window),
+            "after the repeat window it is stored again"
+        );
+        let other_kind: ExceptionKey = (
+            "win32_error".into(),
+            "win32::place".into(),
+            Some(4242),
+            Some(5),
+            "SetWindowPos failed: access denied".into(),
+        );
+        assert!(
+            gate.admit(other_kind, t0, window),
+            "a different kind is a different error"
+        );
+        let other_hwnd: ExceptionKey = (
+            "uipi_denied".into(),
+            "win32::place".into(),
+            Some(77),
+            Some(5),
+            "SetWindowPos failed: access denied".into(),
+        );
+        assert!(
+            gate.admit(other_hwnd, t0, window),
+            "the same refusal for another window is stored"
+        );
+    }
+
+    #[test]
+    fn win32_error_kind_classifies_access_denied_as_uipi_denied() {
+        let denied = windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED as i64;
+        assert_eq!(win32_error_kind(Some(denied)), "uipi_denied");
+        assert_eq!(win32_error_kind(Some(1400)), "win32_error");
+        assert_eq!(win32_error_kind(None), "win32_error");
+    }
+
+    #[test]
+    fn recorded_errors_are_stored_and_listed_by_the_crashes_preset() {
+        let p = temp_db("exceptions");
+        drop(open_or_create(&p).unwrap());
+        let row =
+            |kind: &str, code: Option<i64>, hwnd: Option<isize>, message: &str| ExceptionRow {
+                qpc_us: 1_000_000,
+                created_at_ms: 1_700_000_000_000,
+                kind: kind.to_string(),
+                thread_name: "render".to_string(),
+                location: "win32::place".to_string(),
+                error_code: code,
+                hwnd,
+                exe_path: Some(r"C:\Windows\System32\Taskmgr.exe".to_string()),
+                message: message.to_string(),
+                backtrace: String::new(),
+            };
+        // The offline path `record_error` uses when the live writer is not running.
+        record_exception_at(
+            &p,
+            &row(
+                "uipi_denied",
+                Some(5),
+                Some(4242),
+                "SetWindowPos (async move/park) failed: access denied",
+            ),
+        );
+        record_exception_at(
+            &p,
+            &row(
+                "d3d_error",
+                Some(0x887A_0005),
+                None,
+                "overlay GPU device generation 7 lost; its overlay surfaces are dropped until recovery",
+            ),
+        );
+        record_exception_at(
+            &p,
+            &row(
+                "win32_error",
+                Some(87),
+                Some(77),
+                "synchronous placement failed after 3 attempts (DeferWindowPos)",
+            ),
+        );
+
+        let out = run_premade_query(&p, "crashes", None, 50).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let rows = v["rows"].as_array().expect("crashes rows");
+        assert_eq!(
+            rows.len(),
+            3,
+            "q crashes must list every recorded error: {out}"
+        );
+        assert_eq!(rows[0]["kind"], "win32_error");
+        assert_eq!(rows[0]["error_code"], 87);
+        assert_eq!(rows[1]["kind"], "d3d_error");
+        assert_eq!(rows[1]["error_code"], 0x887A_0005_i64);
+        assert!(rows[1]["hwnd"].is_null());
+        assert_eq!(rows[2]["kind"], "uipi_denied");
+        assert_eq!(rows[2]["error_code"], 5);
+        assert_eq!(rows[2]["hwnd"], 4242);
+        assert_eq!(rows[2]["location"], "win32::place");
+        assert_eq!(rows[2]["exe_path"], r"C:\Windows\System32\Taskmgr.exe");
+        assert!(
+            rows[2]["message"]
+                .as_str()
+                .unwrap()
+                .contains("access denied")
+        );
+        let _ = fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn writer_batch_stores_exception_rows_with_their_session() {
+        let p = temp_db("exceptions_writer");
+        let mut conn = open_or_create(&p).unwrap();
+        let sid = insert_session(&conn).unwrap();
+        let mut batch = vec![DbEvent::Exception(ExceptionRow {
+            qpc_us: 1234,
+            created_at_ms: 1_700_000_000_001,
+            kind: "d3d_error".into(),
+            thread_name: "render".into(),
+            location: "render::device".into(),
+            error_code: Some(0x887A_0006),
+            hwnd: None,
+            exe_path: None,
+            message: "overlay GPU device generation 3 lost".into(),
+            backtrace: String::new(),
+        })];
+        let mut keyframe_row_ids = HashMap::new();
+        flush_batch(&mut conn, sid, &[], &mut keyframe_row_ids, &mut batch).unwrap();
+        let (got_sid, kind, code, message): (Option<i64>, String, Option<i64>, String) = conn
+            .query_row(
+                "SELECT session_id, kind, error_code, message FROM exceptions",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(got_sid, Some(sid));
+        assert_eq!(kind, "d3d_error");
+        assert_eq!(code, Some(0x887A_0006));
+        assert_eq!(message, "overlay GPU device generation 3 lost");
         drop(conn);
         let _ = fs::remove_dir_all(p.parent().unwrap());
     }

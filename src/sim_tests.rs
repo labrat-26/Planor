@@ -13810,6 +13810,49 @@ fn open_window(h: &mut SimHarness, id: isize) {
     h.settle();
 }
 
+/// A window that refuses Planor's placement with ERROR_ACCESS_DENIED (an elevated app refusing through UIPI) is
+/// recorded in the `exceptions` table, so `q crashes` shows it: the open animation parks the newborn window
+/// asynchronously, that move fails, and the row carries the UIPI kind, the hwnd and the Win32 code.
+#[test]
+fn a_uipi_refused_placement_is_recorded_in_the_exceptions_table() {
+    let db = std::env::temp_dir().join(format!("planor-sim-exceptions-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&db);
+    crate::db::open_or_create(&db).unwrap();
+    crate::db::set_test_exception_db(Some(db.clone()));
+    let mut h = anim_rig(anim_cfg());
+    let w = anim_new_window(&mut h, 201);
+    h.desktop
+        .0
+        .lock()
+        .unwrap()
+        .windows
+        .get_mut(&w)
+        .unwrap()
+        .refuse_move_code = Some(5);
+    h.engine.event(Event::Window(EVENT_OBJECT_SHOW, w));
+    // Quiet settle: the refused window stays at its own rectangle instead of the park column.
+    h.settle_quiet();
+    crate::db::set_test_exception_db(None);
+    let out = crate::db::run_premade_query(&db, "crashes", None, 20).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let rows = v["rows"].as_array().expect("crashes rows");
+    let row = rows
+        .iter()
+        .find(|r| r["hwnd"] == w && r["kind"] == "uipi_denied")
+        .unwrap_or_else(|| panic!("expected a uipi_denied exception for hwnd {w}, observed {out}"));
+    assert_eq!(row["error_code"], 5);
+    assert_eq!(row["location"], "win32::place");
+    assert!(
+        row["message"]
+            .as_str()
+            .unwrap()
+            .contains("parking a newborn window"),
+        "the row names the failed move: {row}"
+    );
+    h.stop_clean();
+    let _ = std::fs::remove_file(&db);
+}
+
 fn scene_count(h: &SimHarness) -> usize {
     h.desktop.0.lock().unwrap().scenes.len()
 }

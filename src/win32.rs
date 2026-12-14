@@ -1629,6 +1629,34 @@ fn prepare_move(id: isize, r: Rect) -> Option<Rect> {
         })
     }
 }
+/// Record a failed window move into `exceptions`. A window that has already gone (`ERROR_INVALID_WINDOW_HANDLE`, normal
+/// while windows close mid-animation) is not recorded. An access-denied refusal of a higher-integrity window becomes
+/// `uipi_denied`, any other Win32 error `win32_error`; `db::record_error` deduplicates repeats inside its window.
+pub(crate) fn record_place_error(
+    hwnd: Option<isize>,
+    err: &(dyn std::error::Error + 'static),
+    what: &str,
+) {
+    let code = err
+        .downcast_ref::<io::Error>()
+        .and_then(|e| e.raw_os_error())
+        .map(i64::from)
+        .or_else(|| {
+            err.downcast_ref::<windows::core::Error>()
+                .map(|e| e.code().0 as i64)
+        });
+    if code == Some(windows_sys::Win32::Foundation::ERROR_INVALID_WINDOW_HANDLE as i64) {
+        return;
+    }
+    crate::db::record_error(
+        crate::db::win32_error_kind(code),
+        "win32::place",
+        code,
+        hwnd,
+        None,
+        format!("{what}: {err}"),
+    );
+}
 pub fn place_async(items: &[(isize, Rect)]) {
     let _ = place_async_checked(items);
 }
@@ -1655,7 +1683,9 @@ pub fn place_async_checked(items: &[(isize, Rect)]) -> Result<()> {
             SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS,
         ) == 0
         {
-            return Err(io::Error::last_os_error().into());
+            let e = io::Error::last_os_error();
+            record_place_error(Some(id), &e, "SetWindowPos (async move/park) failed");
+            return Err(e.into());
         }
         Ok(())
     })
@@ -2142,6 +2172,51 @@ mod animation_fallback_live {
             "nothing left to restore the second time"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod placement_error_tests {
+    use super::*;
+
+    /// A denied move becomes a `uipi_denied` row with the window and the Win32 code; the same error repeated inside
+    /// the rate-limit window is stored once; a window that already went (ERROR_INVALID_WINDOW_HANDLE) is not stored.
+    #[test]
+    fn placement_errors_are_recorded_as_uipi_denials_and_gone_windows_are_ignored() {
+        let db =
+            std::env::temp_dir().join(format!("planor-win32-errors-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&db);
+        crate::db::open_or_create(&db).unwrap();
+        crate::db::set_test_exception_db(Some(db.clone()));
+        record_place_error(
+            Some(77),
+            &io::Error::from_raw_os_error(5),
+            "SetWindowPos (async move/park) failed",
+        );
+        record_place_error(
+            Some(77),
+            &io::Error::from_raw_os_error(5),
+            "SetWindowPos (async move/park) failed",
+        );
+        record_place_error(
+            Some(78),
+            &io::Error::from_raw_os_error(1400),
+            "window already gone",
+        );
+        crate::db::set_test_exception_db(None);
+        let out = crate::db::run_premade_query(&db, "crashes", None, 20).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let rows = v["rows"].as_array().expect("crashes rows");
+        assert_eq!(
+            rows.len(),
+            1,
+            "one denied move is stored once and a gone window is skipped: {out}"
+        );
+        assert_eq!(rows[0]["kind"], "uipi_denied");
+        assert_eq!(rows[0]["hwnd"], 77);
+        assert_eq!(rows[0]["error_code"], 5);
+        assert_eq!(rows[0]["location"], "win32::place");
+        let _ = std::fs::remove_file(&db);
     }
 }
 
