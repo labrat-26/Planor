@@ -2358,21 +2358,24 @@ impl<B: WindowBackend> Engine<B> {
     }
     pub(crate) fn scan(&mut self) {
         let _span = perf::SpanGuard::new(perf::SpanKind::DaemonScan);
-        let mut candidates: Vec<(isize, Option<Rect>)> = if self.blocked() {
-            Vec::new()
-        } else {
-            self.backend
-                .windows()
-                .into_iter()
-                .filter(|&id| {
-                    self.owning(id).is_none()
-                        && !self.skipped.contains(&id)
-                        && !self.pinned.contains(&id)
-                        && self.backend.eligible(id, &self.cfg)
-                        && self.backend.on_current_desktop(id)
-                })
-                .map(|id| (id, self.backend.frame(id)))
-                .collect()
+        let mut candidates: Vec<(isize, Option<Rect>)> = {
+            let _phase = perf::SpanGuard::new(perf::SpanKind::DaemonScanEnumerate);
+            if self.blocked() {
+                Vec::new()
+            } else {
+                self.backend
+                    .windows()
+                    .into_iter()
+                    .filter(|&id| {
+                        self.owning(id).is_none()
+                            && !self.skipped.contains(&id)
+                            && !self.pinned.contains(&id)
+                            && self.backend.eligible(id, &self.cfg)
+                            && self.backend.on_current_desktop(id)
+                    })
+                    .map(|id| (id, self.backend.frame(id)))
+                    .collect()
+            }
         };
         candidates.sort_by_key(|(_, rect)| {
             rect.map(|r| {
@@ -2388,6 +2391,7 @@ impl<B: WindowBackend> Engine<B> {
         });
         let before: HashSet<isize> = self.journal.entries.keys().copied().collect();
         self.journal.begin_batch();
+        let _manage_phase = perf::SpanGuard::new(perf::SpanKind::DaemonScanManage);
         for (id, rect) in candidates {
             self.add_with_frame(id, rect, false, true)
         }
@@ -6650,6 +6654,7 @@ pub fn run() -> Result<()> {
                 || last_ipc_poll.elapsed() >= Duration::from_millis(4)
             {
                 last_ipc_poll = Instant::now();
+                let _ipc_span = perf::SpanGuard::new(perf::SpanKind::DaemonIpc);
                 server.poll(|cmd| engine.command(cmd, &reload))?
             } else {
                 false

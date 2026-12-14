@@ -170,10 +170,12 @@ pub enum SpanKind {
     StartupFirstPlace = 22,
     /// GPU execution time of one overlay draw (D3D11 timestamp queries), recorded frames later.
     GpuDraw = 23,
+    DaemonScanEnumerate = 24,
+    DaemonScanManage = 25,
 }
 
 impl SpanKind {
-    pub const ALL: [SpanKind; 23] = [
+    pub const ALL: [SpanKind; 25] = [
         SpanKind::DaemonTick,
         SpanKind::DaemonLayout,
         SpanKind::DaemonEvent,
@@ -197,6 +199,8 @@ impl SpanKind {
         SpanKind::GestureToPlace,
         SpanKind::StartupFirstPlace,
         SpanKind::GpuDraw,
+        SpanKind::DaemonScanEnumerate,
+        SpanKind::DaemonScanManage,
     ];
 
     pub fn from_u8(v: u8) -> Self {
@@ -224,6 +228,8 @@ impl SpanKind {
             21 => SpanKind::GestureToPlace,
             22 => SpanKind::StartupFirstPlace,
             23 => SpanKind::GpuDraw,
+            24 => SpanKind::DaemonScanEnumerate,
+            25 => SpanKind::DaemonScanManage,
             _ => SpanKind::Idle,
         }
     }
@@ -254,6 +260,8 @@ impl SpanKind {
             SpanKind::GestureToPlace => "gesture.to_place",
             SpanKind::StartupFirstPlace => "startup.first_place",
             SpanKind::GpuDraw => "gpu.draw",
+            SpanKind::DaemonScanEnumerate => "daemon.scan.enumerate",
+            SpanKind::DaemonScanManage => "daemon.scan.manage",
         }
     }
 
@@ -271,7 +279,9 @@ impl SpanKind {
             | SpanKind::DaemonScan
             | SpanKind::DaemonIpc
             | SpanKind::DaemonJournal
-            | SpanKind::DaemonTopology => "daemon",
+            | SpanKind::DaemonTopology
+            | SpanKind::DaemonScanEnumerate
+            | SpanKind::DaemonScanManage => "daemon",
             SpanKind::RenderScene
             | SpanKind::RenderHosts
             | SpanKind::RenderSources
@@ -309,6 +319,8 @@ impl SpanKind {
                 | SpanKind::DaemonIpc
                 | SpanKind::DaemonJournal
                 | SpanKind::DaemonTopology
+                | SpanKind::DaemonScanEnumerate
+                | SpanKind::DaemonScanManage
         )
     }
 
@@ -389,8 +401,8 @@ struct Store {
 }
 
 struct AggState {
-    buckets: [Vec<u64>; 24],
-    max_record: [Option<(i64, u64, u32, u64)>; 24],
+    buckets: [Vec<u64>; 26],
+    max_record: [Option<(i64, u64, u32, u64)>; 26],
     ring: VecDeque<SpanRecord>,
     markers: VecDeque<InstantMarker>,
     counters: VecDeque<CounterSample>,
@@ -401,7 +413,7 @@ impl Default for AggState {
     fn default() -> Self {
         Self {
             buckets: std::array::from_fn(|_| Vec::new()),
-            max_record: [None; 24],
+            max_record: [None; 26],
             ring: VecDeque::with_capacity(4096),
             markers: VecDeque::with_capacity(256),
             counters: VecDeque::with_capacity(COUNTER_CAP),
@@ -1230,7 +1242,7 @@ pub fn reset() {
         for b in &mut agg.buckets {
             b.clear();
         }
-        agg.max_record = [None; 24];
+        agg.max_record = [None; 26];
         agg.ring.clear();
         agg.markers.clear();
         agg.counters.clear();
@@ -1377,6 +1389,20 @@ mod tests {
         let report = build_report(None);
         assert!(report.spans.iter().any(|s| s.name == "daemon.tick"));
         reset();
+    }
+
+    #[test]
+    fn daemon_scan_phase_spans_are_classified_and_round_trip() {
+        for (kind, name) in [
+            (SpanKind::DaemonScanEnumerate, "daemon.scan.enumerate"),
+            (SpanKind::DaemonScanManage, "daemon.scan.manage"),
+        ] {
+            assert_eq!(kind.name(), name);
+            assert_eq!(SpanKind::from_name(name), Some(kind));
+            assert_eq!(SpanKind::from_u8(kind as u8), kind);
+            assert!(kind.is_daemon_thread());
+            assert_eq!(kind.category(), "daemon");
+        }
     }
 
     #[test]
@@ -1620,7 +1646,7 @@ pub fn report_from_obs(path: &std::path::Path) -> std::io::Result<PerfReport> {
     let mut last_t: i64 = 0;
     let mut stalls = 0u64;
     let mut first_place_ms: Option<f64> = None;
-    let mut buckets: [Vec<u64>; 24] = std::array::from_fn(|_| Vec::new());
+    let mut buckets: [Vec<u64>; 26] = std::array::from_fn(|_| Vec::new());
     let mut all_spans: Vec<SpanRecord> = Vec::new();
     let mut counters: Vec<CounterSample> = Vec::new();
 
