@@ -5548,6 +5548,34 @@ impl RenderState {
                     );
                     host.desired_rgn_holes.clear();
                     host.desired_rgn_holes.extend_from_slice(&scratch.rgn_holes);
+                    if s.diagnostics
+                        && !scratch.region_holes.is_empty()
+                        && !scratch.thumb_rects.is_empty()
+                        && scratch.rgn_holes.is_empty()
+                    {
+                        // Holes and DWM thumbnails are both on this monitor but no hole overlaps a thumbnail: nothing is
+                        // cut out of the overlay's window region. If an unmanaged window then shows a stand-in drawn
+                        // over it (2026-12-14 note: Settings window cut by the left tile's thumbnail while render_holes
+                        // listed it), this row says the region rule did not see the overlap. At most once a second.
+                        thread_local! {
+                            static LAST_NO_CUT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+                        }
+                        let due = LAST_NO_CUT.with(|c| {
+                            let due = c
+                                .get()
+                                .is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
+                            if due {
+                                c.set(Some(Instant::now()));
+                            }
+                            due
+                        });
+                        if due {
+                            diag::trace(format!(
+                                "RGN_NO_CUT holes={:?} thumbs={:?}",
+                                scratch.region_holes, scratch.thumb_rects
+                            ));
+                        }
+                    }
                     host.apply_rgn_holes(&scratch.rgn_holes);
                     for &id in &scratch.deferred_thumbs {
                         host.show_thumbnail(id);

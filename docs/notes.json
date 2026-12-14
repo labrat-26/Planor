@@ -373,6 +373,37 @@
       "status": "fixed",
       "note": "owner chose to keep reduced motion on and shorten the card: its waits are now counted in frames (2 frames hold, 3 frames settle, capped at the old 40 and 48 ms, floored at 16 and 24 ms), 60 Hz: hold 40 -> 34 ms, settle 48 ms unchanged; 120 Hz: 17 and 25 ms. A window that has not landed keeps the card (spinner after 120 ms, hard cap 320 ms). Small gain at 60 Hz because the card ends when the window has landed and settled, and landing time is set by the app; the real duration was never recorded, so COVER_END now traces elapsed, landed, size match and refresh. Not proven that the card was the flash",
       "test": "tests/core.rs::cover_waits_are_frames_with_a_two_frame_floor_and_the_old_values_as_a_cap"
+    },
+    {
+      "id": "N-048",
+      "time_utc": "18:23:02",
+      "text": "owner decisions 2026-12-14: reduced motion must stop all Planor movement by default, with a setting; a restored minimized window must land next to the focused window",
+      "status": "fixed",
+      "note": "animation.reduced_motion_scope = \"all\" (default) | \"effects\": under reduced motion with follow_reduced_motion, \"all\" makes every scene instant (before: only sprites were off, the neighbours still slid 180 ms); the settings window offers both. A restored window already landed right of the focused window: now pinned by tests (column order, focus, neighbours). Touchpad fling momentum is not affected",
+      "test": "src/sim_tests/owner_decisions.rs::reduced_motion_scope_all_is_the_default_and_stops_reflow_and_scroll_too"
+    },
+    {
+      "id": "N-049",
+      "time_utc": "18:33:31",
+      "text": "daemon hung and Explorer became unresponsive (Win+W 2026-12-10 #16 on another PC, incident 40): one daemon.layout span of 102.19 s, 102 watchdog STALL marks, a 7.28 s tick",
+      "status": "fixed",
+      "note": "PROBABLE cause, not proven: layout() runs on the daemon thread and raises unmanaged windows with a synchronous SetWindowPos (keep_unmanaged_in_front, raise_no_activate) and sets topmost (set_topmost) on other processes' windows; SetWindowPos on a hung app blocks until the app pumps messages (#133). The data names no window (no sub-span, no call trace), so the hung window is an assumption. Now: a hung window is skipped (IsHungAppWindow) in the raise and in set_topmost, and a RAISE trace names a skipped window. NOT done: posting the raise with SWP_ASYNCWINDOWPOS (it made the live close-animation tests fail on every run), so a window that starts hanging inside the 5 s before Windows flags it can still block the daemon thread. Also in this export the old build cleared on a failed desktop query (already fixed). Minimal capture if it recurs: the RAISE rows and a Win+W during the hang",
+      "test": "src/sim_tests/hung_windows.rs::a_hung_unmanaged_window_behind_a_tile_is_not_raised_but_a_healthy_one_is"
+    },
+    {
+      "id": "N-050",
+      "time_utc": "18:33:31",
+      "text": "scenario tests found three defects: Pause and Stop left queued animation requests that played a stale sprite on resume; a restored or parked window that overlaps no monitor was tiled on the first monitor, not next to the focused window; a scan (startup, topology change) tiled a window carried under a held mouse button",
+      "status": "fixed",
+      "note": "Pause and Stop clear the queued animation requests; a window overlapping no monitor goes to the active (focused) monitor, per the owner decision that a restored window lands next to the focused one; scan() leaves a carried window held like add() does",
+      "test": "src/sim_tests/speed_ops.rs::restoring_a_window_that_was_parked_when_minimized_returns_it_to_its_own_monitor"
+    },
+    {
+      "id": "N-051",
+      "time_utc": "18:33:31",
+      "text": "Settings window opened, partly hidden by a tile, not tiled, no border (Win+W 2026-12-14 #1, incident 2, planor-export.db)",
+      "status": "open",
+      "note": "OPEN, root cause not proven. Proven: the Settings window (class PlanorSettings, hwnd 133374) is unmanaged by design (win32::never_tiled_class: it floats), so it is never tiled and gets no focus border; its real z-order is above the Keep tile (visible over it at x 1229+); the screenshot and video show its left part (x 858-1222) overdrawn by the overlay: the left Chrome tile is parked with a DWM thumbnail (render_proxies hwnd 591296, kind 0, rect 0,0,1223,1392) while render_holes for the same frames (78-81, age 1 ms) list the Settings rect 858,270,1086,753. So the hole did not cut the thumbnail. Not shown by the data: why (the applied window region is not recorded). Added: an RGN_NO_CUT trace when holes and thumbnails are present and no hole overlaps a thumbnail. Needs: repeat with traces on (the row says whether the region rule saw the overlap), or a live test with a clipped parked tile and an unmanaged window over it. Contract options for the owner: A keep Settings a floating dialog and fix the hole (recommended); B tile it like an app; C make it topmost"
     }
   ]
 }

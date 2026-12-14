@@ -58,6 +58,11 @@ minimize = true
 fullscreen = true
 # Switch the animations off while Windows has "Animation effects" turned off (Settings > Accessibility > Visual effects).
 follow_reduced_motion = true
+# What "Animation effects off" stops while follow_reduced_motion is on. "all": everything Planor moves is placed at once (no
+# sprites, no sliding of neighbours, no animated scroll or reflow). "effects": only the window effects (open, close, minimize,
+# full screen) are switched off; neighbours still slide and the strip still scrolls smoothly. Touchpad fling momentum
+# follows the fingers and is not affected.
+reduced_motion_scope = "all"
 # Windows that keep their own animation: comma-separated program names, for example "code.exe, slack.exe".
 exclude_apps = ""
 

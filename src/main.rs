@@ -92,6 +92,7 @@ fn config() -> Result<toml::Value> {
 pub(crate) fn choices(key: &str) -> Option<&'static [&'static str]> {
     match key {
         "curve" => Some(&["ease_out_cubic", "spring"]),
+        "reduced_motion_scope" => Some(&["all", "effects"]),
         "drag_stack_modifier" => Some(&["Shift", "Ctrl", "Alt"]),
         "video_codec" => Some(&["lz4_delta", "lz4_bgra", "png"]),
         "auto_flagger_level" => Some(&["off", "light", "standard", "deep", "full"]),

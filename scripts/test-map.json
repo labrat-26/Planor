@@ -3,7 +3,7 @@
   "rules": [
     {
       "pattern": "^src/core\\.rs$",
-      "unit": ["--lib planor", "--bin planor (sim_tests)", "--bin planor (other)", "--test core", "--test prop_core"],
+      "unit": ["--lib planor", "--bin planor (sim_tests)", "--bin planor (other)", "--test core", "--test prop_core", "--test anim"],
       "live": ["live::state_json_matches_real_windows", "scn_scroll::settled_layout_geometry", "scn_focus::focus_walk_right_then_left_n3"]
     },
     {
@@ -58,7 +58,7 @@
     },
     {
       "pattern": "^(src/anim\\.rs|tests/anim\\.rs|tests/scn_animation\\.rs)$",
-      "unit": ["--bin planor (sim_tests)", "--bin planor (other)", "--test core"],
+      "unit": ["--bin planor (sim_tests)", "--bin planor (other)", "--test core", "--test anim"],
       "live": ["scn_animation"]
     },
     {

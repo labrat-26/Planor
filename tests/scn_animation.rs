@@ -408,7 +408,7 @@ fn a_new_window_slides_in_from_above_at_full_size() {
 
 #[test]
 #[ignore]
-fn a_closing_window_slides_back_out_through_the_top() {
+fn a_closing_window_slides_sideways_back_under_its_neighbour() {
     // Closing slides the window sideways back under its neighbour (4bc3455): its width narrows, its height never changes.
     let (mut ws, mut d, cap) = two_settled("anim-close");
     ws.push(Sentinel::new(2, 0));

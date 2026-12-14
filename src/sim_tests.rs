@@ -14109,6 +14109,9 @@ fn anim_foreground_event_immediately_manages_window_missed_on_show() {
 fn anim_minimize_then_restore_send_their_own_effects() {
     let mut h = anim_rig(anim_cfg());
     open_window(&mut h, 102);
+    let work = h.engine.displays.iter().find(|m| m.0 == "MON0").unwrap().1;
+    let bounds = mon_bounds(&h, "MON0");
+    let slot = last_tile_rect(&h, 102);
     let before = scene_count(&h);
     h.desktop
         .0
@@ -14126,6 +14129,39 @@ fn anim_minimize_then_restore_send_their_own_effects() {
         s.iter().map(|x| x.effect).collect::<Vec<_>>(),
         vec![planor::anim::Effect::Minimize]
     );
+    // Minimize slides the window straight down past the taskbar from its own slot (same size, same column), and its
+    // neighbour takes the freed space: no gap, no overlap.
+    let min = &s[0];
+    assert_eq!(min.from, slot, "minimize must start from the window's slot");
+    assert_eq!(
+        (min.to.x, min.to.w, min.to.h),
+        (slot.x, slot.w, slot.h),
+        "minimize must keep the window's column and size: {min:?}"
+    );
+    assert!(
+        min.to.y >= bounds.y + bounds.h,
+        "minimize must end below the monitor edge ({}), observed y {}",
+        bounds.y + bounds.h,
+        min.to.y
+    );
+    assert!(
+        !h.desktop
+            .0
+            .lock()
+            .unwrap()
+            .scenes
+            .last()
+            .unwrap()
+            .tiles
+            .iter()
+            .any(|t| t.0 == 102),
+        "a minimized window must leave the layout"
+    );
+    assert_eq!(
+        (last_tile_rect(&h, 101).x, last_tile_rect(&h, 101).w),
+        (work.x, work.w),
+        "the neighbour must take the whole work width after the minimize"
+    );
     let before = scene_count(&h);
     h.desktop
         .0
@@ -14141,6 +14177,33 @@ fn anim_minimize_then_restore_send_their_own_effects() {
     assert_eq!(
         s.iter().map(|x| x.effect).collect::<Vec<_>>(),
         vec![planor::anim::Effect::Restore]
+    );
+    // Restore slides back up from where minimize ended into the window's tile; the tiles are inside the work area and
+    // do not overlap (where in the strip the window lands is an owner decision, so it is not pinned here).
+    let res = &s[0];
+    assert_eq!(
+        res.from.y,
+        bounds.y + bounds.h,
+        "restore must start below the monitor edge: {res:?}"
+    );
+    let r101 = last_tile_rect(&h, 101);
+    let r102 = last_tile_rect(&h, 102);
+    assert_eq!(
+        res.to, r102,
+        "the restore sprite must end exactly on the final tile"
+    );
+    for r in [r101, r102] {
+        assert!(
+            r.x >= work.x
+                && r.x + r.w <= work.x + work.w
+                && r.y >= work.y
+                && r.y + r.h <= work.y + work.h,
+            "tile {r:?} must lie inside the work area {work:?}"
+        );
+    }
+    assert!(
+        r101.x + r101.w <= r102.x || r102.x + r102.w <= r101.x,
+        "restored tiles must not overlap: {r101:?} vs {r102:?}"
     );
 }
 
@@ -15028,6 +15091,7 @@ fn anim_rapid_maximize_unmaximize_mid_flight_preserves_fullscreen_handoff_and_la
     h.settle();
     let work = h.engine.displays.iter().find(|m| m.0 == "MON0").unwrap().1;
     let tile_before = last_tile_rect(&h, 102);
+    let neighbour_before = last_tile_rect(&h, 101);
 
     // 1. Trigger maximize (column fullscreen) via hotkey.
     let before_enter = scene_count(&h);
@@ -15088,12 +15152,61 @@ fn anim_rapid_maximize_unmaximize_mid_flight_preserves_fullscreen_handoff_and_la
     let r101 = last_tile_rect(&h, 101);
     let r102 = last_tile_rect(&h, 102);
     assert_eq!(
-        r102.w, tile_before.w,
-        "tile must return to pre-maximize width"
+        r102, tile_before,
+        "the tile must return to exactly the rect it had before the maximize"
+    );
+    assert_eq!(
+        r101, neighbour_before,
+        "the neighbour must return to exactly the rect it had before the maximize"
     );
     assert!(
         r101.x + r101.w <= r102.x || r102.x + r102.w <= r101.x,
         "tiles must not overlap after rapid maximize/unmaximize: {r101:?} vs {r102:?}"
+    );
+}
+
+/// The maximize button is pressed twice before the first fullscreen scene has settled (the user double-clicks the
+/// button, or an app toggles it): the layout must end exactly where it started, with no tile lost or left full width.
+#[test]
+fn anim_maximize_toggled_before_the_first_scene_settles_restores_the_exact_layout() {
+    let mut h = anim_rig(anim_cfg());
+    open_window(&mut h, 102);
+    focus(&mut h, 102);
+    h.settle();
+    let before: Vec<(isize, Rect)> = [101, 102]
+        .iter()
+        .map(|&id| (id, last_tile_rect(&h, id)))
+        .collect();
+    let press = |h: &mut SimHarness| {
+        h.desktop
+            .0
+            .lock()
+            .unwrap()
+            .windows
+            .get_mut(&102)
+            .unwrap()
+            .zoomed = true;
+        h.engine
+            .event(Event::Window(EVENT_OBJECT_LOCATIONCHANGE, 102));
+    };
+    press(&mut h);
+    // The first scene is sent but not settled (no h.settle()): the second press arrives mid-flight.
+    h.engine.tick().unwrap();
+    press(&mut h);
+    h.settle();
+    for (id, rect) in &before {
+        assert_eq!(
+            last_tile_rect(&h, *id),
+            *rect,
+            "window {id} must end at its pre-maximize rect after a mid-flight toggle"
+        );
+    }
+    assert!(
+        h.engine.strips[&(1, "MON0".into())]
+            .columns
+            .iter()
+            .all(|c| !c.members.is_empty()),
+        "no empty column may be left behind"
     );
 }
 
@@ -15202,6 +15315,94 @@ fn anim_multi_monitor_negative_x_fullscreen_and_open_close_never_bleed_across_mo
         mon0_before,
         "MON2 fullscreen transition must never disturb MON0 tiles"
     );
+}
+
+/// Open and close (not only maximize) on the portrait monitor that lives at negative X: no sprite may cross sideways into
+/// another monitor, and the windows of the other monitors must not move at all.
+#[test]
+fn anim_open_and_close_on_the_negative_x_portrait_monitor_stay_inside_it() {
+    let mut h = SimHarness::with_setup(three_monitor_rig(), anim_cfg(), three_per_monitor);
+    let mon2 = mon_bounds(&h, "MON2");
+    assert!(mon2.x < 0, "MON2 must be at negative X");
+    let others_before: Vec<(isize, Rect)> = [101, 102, 103, 201, 202, 203]
+        .iter()
+        .filter(|&&id| h.engine.owning(id).is_some())
+        .map(|&id| (id, last_tile_rect(&h, id)))
+        .collect();
+    assert!(
+        !others_before.is_empty(),
+        "precondition: windows on the other monitors"
+    );
+    focus(&mut h, 301);
+    h.settle();
+    let before = scene_count(&h);
+    let id = h.desktop.0.lock().unwrap().add_window(SimWindow::new(
+        390,
+        Rect {
+            x: mon2.x + 100,
+            y: mon2.y + 100,
+            w: 800,
+            h: 600,
+        },
+    ));
+    // A new window opens on the monitor under the cursor.
+    h.desktop.0.lock().unwrap().cursor = (mon2.x + mon2.w / 2, mon2.y + mon2.h / 2);
+    h.engine.event(Event::Window(EVENT_OBJECT_SHOW, id));
+    h.settle();
+    let opened = sprites_since(&h, before);
+    assert!(
+        opened
+            .iter()
+            .any(|sp| sp.id == id && sp.effect == planor::anim::Effect::Open),
+        "the new MON2 window must get an Open sprite: {opened:?}"
+    );
+    assert_eq!(
+        h.engine.owning(id).map(|k| k.1),
+        Some("MON2".to_string()),
+        "the new window must be managed on MON2"
+    );
+    let before = scene_count(&h);
+    h.desktop.0.lock().unwrap().windows.remove(&id);
+    h.engine.event(Event::Window(EVENT_OBJECT_DESTROY, id));
+    h.settle();
+    let closed = sprites_since(&h, before);
+    assert!(
+        closed
+            .iter()
+            .any(|sp| sp.id == id && sp.effect == planor::anim::Effect::Close),
+        "closing the MON2 window must get a Close sprite: {closed:?}"
+    );
+    // A slide may start or end outside the desktop (the strip of a portrait monitor slides in from its side), but
+    // it must never pass over another monitor, and it rests inside MON2.
+    let other_bounds: Vec<(String, Rect)> = ["MON0", "MON1"]
+        .iter()
+        .map(|n| (n.to_string(), mon_bounds(&h, n)))
+        .collect();
+    for sp in opened.iter().chain(closed.iter()).filter(|sp| sp.id == id) {
+        for r in [sp.from, sp.to] {
+            for (name, ob) in &other_bounds {
+                let overlap =
+                    r.x < ob.x + ob.w && ob.x < r.x + r.w && r.y < ob.y + ob.h && ob.y < r.y + r.h;
+                assert!(
+                    !overlap,
+                    "a {:?} sprite rect {r:?} overlaps {name} {ob:?}: {sp:?}",
+                    sp.effect
+                );
+            }
+        }
+    }
+    let rest = last_tile_rect(&h, 301);
+    assert!(
+        rest.x >= mon2.x && rest.x + rest.w <= mon2.x + mon2.w,
+        "after the close the MON2 tile {rest:?} must rest inside MON2 {mon2:?}"
+    );
+    for (other, rect) in &others_before {
+        assert_eq!(
+            last_tile_rect(&h, *other),
+            *rect,
+            "window {other} on another monitor must not move when MON2 opens or closes a window"
+        );
+    }
 }
 
 #[test]
@@ -16482,3 +16683,9 @@ fn a_drop_on_the_taskbar_strip_of_another_monitor_returns_the_window_to_its_slot
         );
     }
 }
+mod cover_launch;
+mod hung_windows;
+mod multi_scenarios;
+mod owner_decisions;
+mod speed_ops;
+mod tearoff;

@@ -19,7 +19,7 @@ Crate root: `src/` (daemon, core layout, SQLite DB, embedded DXGI recorder, rend
 
 ```bash
 # Build & test (owner rule: rebuilds & restarts target/release/planor.exe first; --no-restart only if asked)
-node scripts/planor.mts verify --tier unit --parallel   # seconds: core, prop_core, sim_tests, bin, lib, planor-rec
+node scripts/planor.mts verify --tier unit --parallel   # seconds: core, prop_core, anim, sim_tests, bin, lib, planor-rec
 node scripts/planor.mts verify --tier fast              # unit + 4 quick live smoke checks
 node scripts/planor.mts verify --changed --tier unit    # only tests mapped in scripts/test-map.json
 node scripts/planor.mts verify --tier live --only scn_drag     # a whole file, or file::test; no --only = every live file
@@ -68,7 +68,7 @@ The Rust binary exposes the exact same portable DB interface without Node:
 - **Report only what you ran**: "Not verified" is valid and required. Give exact pass/fail counts.
 - **Headless daemon logging**: Put debugging output behind `diag::trace` (flows into SQLite `traces`) and fatal/Win32 errors into `db::record_exception`; never add `println!` to daemon/runtime modules (enforced by pre-commit hook).
 - **No LLM in visual verifier**: `tools/planor-rec` must never call an LLM. Wallpaper stays `RGB(0,0,90)`.
-- **Pre-commit hook** (`node scripts/planor.mts hooks install`): enforces `cargo fmt --all -- --check`, blocks `.ps1` additions, blocks `println!` in runtime modules, runs `core`, `prop_core`, `sim_tests`, and runs `node scripts/planor.mts notes check`.
+- **Pre-commit hook** (`node scripts/planor.mts hooks install`): enforces `cargo fmt --all -- --check`, blocks `.ps1` additions, blocks `println!` in runtime modules, runs `core`, `prop_core`, `anim`, `sim_tests`, and runs `node scripts/planor.mts notes check`.
 
 ## Diagnostics, Embedded Video Recorder & Export/Import
 

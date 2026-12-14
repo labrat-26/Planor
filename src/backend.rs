@@ -72,6 +72,11 @@ pub(crate) trait WindowBackend {
     fn set_topmost(&self, id: isize, topmost: bool);
     /// Raise to the top of its z band without activating it (an unmanaged window must sit above the tiles).
     fn raise_no_activate(&self, id: isize);
+    /// Whether the window's app has stopped pumping messages (`IsHungAppWindow`). A synchronous call on such a window
+    /// blocks the caller until the app recovers, so the daemon thread must not make one (#133).
+    fn is_hung(&self, _id: isize) -> bool {
+        false
+    }
     fn move_window_async(&self, id: isize, x: i32, y: i32);
     /// Executable file name of the window's process (`code.exe`), lowercase; empty when unknown.
     fn process_name(&self, _id: isize) -> String {
@@ -379,7 +384,17 @@ impl WindowBackend for Win32Backend {
         unsafe { ShowWindow(id as _, SW_RESTORE) };
     }
 
+    fn is_hung(&self, id: isize) -> bool {
+        win32::is_hung(id)
+    }
+
     fn raise_no_activate(&self, id: isize) {
+        // Another process's window: a hung app is skipped, the call would block the daemon thread until it recovers.
+        // Not posted with SWP_ASYNCWINDOWPOS: that made the live close-animation tests fail every run (2026-12-14), so a
+        // thread that hangs between this check and the call can still block (Windows flags a hang after about 5 s).
+        if win32::is_hung(id) {
+            return;
+        }
         unsafe {
             SetWindowPos(
                 id as _,
@@ -394,6 +409,10 @@ impl WindowBackend for Win32Backend {
     }
 
     fn set_topmost(&self, id: isize, topmost: bool) {
+        // Synchronous on purpose (the lifted window must be on top before the next frame), so a hung app is skipped.
+        if win32::is_hung(id) {
+            return;
+        }
         unsafe {
             SetWindowPos(
                 id as _,
@@ -1176,6 +1195,15 @@ pub(crate) mod sim {
                 w.iconic = false;
                 w.zoomed = false;
             }
+        }
+
+        fn is_hung(&self, id: isize) -> bool {
+            self.0
+                .lock()
+                .unwrap()
+                .windows
+                .get(&id)
+                .is_some_and(|w| w.hung)
         }
 
         fn raise_no_activate(&self, id: isize) {

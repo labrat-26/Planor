@@ -63,6 +63,7 @@ const ALL_UNIT_SPECS: UnitSpec[] = [
   { name: "--lib planor", args: ["test", "--lib"] },
   { name: "--test core", args: ["test", "--test", "core"] },
   { name: "--test prop_core", args: ["test", "--test", "prop_core"] },
+  { name: "--test anim", args: ["test", "--test", "anim"] },
   { name: "--bin planor (other)", args: ["test", "--bin", "planor", "--", "--skip", "sim_tests"] },
   { name: "--bin planor (sim_tests)", args: ["test", "--bin", "planor", "sim_tests"] },
   { name: "-p planor-rec", args: ["test", "-p", "planor-rec"] },

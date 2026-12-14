@@ -2377,3 +2377,5 @@ mod tests {
         ));
     }
 }
+#[cfg(test)]
+mod scenario_tests;

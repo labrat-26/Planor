@@ -316,6 +316,7 @@ done
 echo "[pre-commit] running core, property & simulated daemon unit tests..."
 cargo test --test core --quiet
 cargo test --test prop_core --quiet
+cargo test --test anim --quiet
 cargo test --bin planor sim_tests --quiet
 
 echo "[pre-commit] checking tracked notes (docs/notes.json <-> docs/NOTES_OPEN.md)..."

@@ -243,6 +243,9 @@ pub(crate) struct HotCfg {
     pub anim_minimize: bool,
     pub anim_fullscreen: bool,
     pub anim_follow_reduced_motion: bool,
+    /// `animation.reduced_motion_scope`: "all" (the default, also for an unknown value) also stops the slides and the scroll
+    /// animation under reduced motion; "effects" stops only the window effects.
+    pub anim_reduced_motion_all: bool,
     pub three_finger_enabled: bool,
     pub axis_lock_deadzone: f64,
     pub swipe_step_px: f64,
@@ -350,6 +353,8 @@ impl HotCfg {
             anim_fullscreen: cfg_get(animation, "fullscreen").as_bool() != Some(false),
             anim_follow_reduced_motion: cfg_get(animation, "follow_reduced_motion").as_bool()
                 != Some(false),
+            anim_reduced_motion_all: cfg_get(animation, "reduced_motion_scope").as_str()
+                != Some("effects"),
             three_finger_enabled: cfg_get(touchpad, "three_finger_enabled").as_bool() == Some(true),
             axis_lock_deadzone: cfg_get(touchpad, "axis_lock_deadzone")
                 .as_integer()
@@ -633,7 +638,7 @@ pub(crate) struct Engine<B: WindowBackend> {
     /// Windows that appeared under a held mouse button (a browser tab torn off into a new window): they are not
     /// managed until the button is released, so the neighbours do not reflow and the window does not park and slide
     /// in while the user still carries it (2026-12-10 note #4).
-    held_births: HashMap<isize, Instant>,
+    pub(crate) held_births: HashMap<isize, Instant>,
     /// When the left mouse button was last released (`Event::Button`), for the release grace in
     /// `birth_held_by_user` (a torn-off tab window can appear a few ms after the button-up).
     pub last_button_up: Option<Instant>,
@@ -1021,18 +1026,31 @@ impl<B: WindowBackend> Engine<B> {
             return;
         };
         // A new window goes to the monitor under the cursor (setting `spawn_on_cursor_monitor`),
-        // otherwise to the monitor it mostly overlaps.
+        // otherwise to the monitor it mostly overlaps. A window that overlaps none (a restored minimized window reports
+        // an off-screen frame; a parked one sits at the park column) goes next to the focused window, on the active
+        // monitor (owner decision 2026-12-14), not on the first monitor.
+        let overlap = |b: &Rect| {
+            ((rect.x + rect.w).min(b.x + b.w) - rect.x.max(b.x)).max(0) as i64
+                * ((rect.y + rect.h).min(b.y + b.h) - rect.y.max(b.y)).max(0) as i64
+        };
         let Some((name, area, _)) = hint
             .and_then(|n| self.displays.iter().find(|m| m.0 == n).cloned())
             .or_else(|| {
-                self.displays
+                let best = self
+                    .displays
                     .iter()
                     .rev()
-                    .max_by_key(|(_, _, b)| {
-                        ((rect.x + rect.w).min(b.x + b.w) - rect.x.max(b.x)).max(0) as i64
-                            * ((rect.y + rect.h).min(b.y + b.h) - rect.y.max(b.y)).max(0) as i64
-                    })
-                    .cloned()
+                    .max_by_key(|(_, _, b)| overlap(b))
+                    .cloned()?;
+                if overlap(&best.2) == 0 {
+                    return self
+                        .displays
+                        .iter()
+                        .find(|m| m.0 == self.active)
+                        .cloned()
+                        .or(Some(best));
+                }
+                Some(best)
             })
         else {
             return;
@@ -1122,14 +1140,26 @@ impl<B: WindowBackend> Engine<B> {
         planor::anim::effect_enabled(
             hot.anim_enabled,
             per,
-            if self.anim_global_applied {
-                self.anim_user_motion
-            } else {
-                self.backend.os_animations_enabled()
-            },
+            self.windows_motion_on(),
             hot.anim_follow_reduced_motion,
             planor::anim::opted_out(&self.backend.process_name(id), exclude),
         )
+    }
+    /// Windows' "Animation effects" as the user has it: what it was when Planor switched the native animations off, else
+    /// what it is now.
+    fn windows_motion_on(&self) -> bool {
+        if self.anim_global_applied {
+            self.anim_user_motion
+        } else {
+            self.backend.os_animations_enabled()
+        }
+    }
+    /// Reduced motion with scope "all": nothing Planor moves is animated (the slides of the neighbours and the scroll
+    /// included, not only the sprites of the window effects).
+    fn reduced_motion_stops_all_movement(&self) -> bool {
+        self.hot.anim_follow_reduced_motion
+            && self.hot.anim_reduced_motion_all
+            && !self.windows_motion_on()
     }
     /// Switch the native Windows animation off for a window Planor now animates itself. Per window first (close,
     /// minimize and restore of this window); a window that refuses (elevated, another user) and every new window's
@@ -1368,6 +1398,8 @@ impl<B: WindowBackend> Engine<B> {
                 perf::SHUTTING_DOWN.store(true, std::sync::atomic::Ordering::Relaxed);
                 self.clear_scroll_state();
                 self.paused = true;
+                // Queued open/close/minimize requests belong to scenes that will never be sent now.
+                self.anim.clear_pending();
                 // A failed renderer clear must not keep the daemon alive either (#133): restore regardless.
                 let _ = self.clear();
                 // The OS minimize/restore animations switched off for Planor's own animations go back first, so a
@@ -1404,6 +1436,8 @@ impl<B: WindowBackend> Engine<B> {
             Command::Pause => {
                 self.clear_scroll_state();
                 self.paused = true;
+                // A request queued before the pause would play as a stale sprite on resume.
+                self.anim.clear_pending();
                 self.clear()?;
                 self.restore_native_animations();
             }
@@ -1898,6 +1932,13 @@ impl<B: WindowBackend> Engine<B> {
                 && !self.pinned.contains(&w)
                 && self.backend.overlay_occluder(w)
             {
+                // Never wait for a hung app on the daemon thread: the raise would block until it recovers.
+                if self.backend.is_hung(w) {
+                    if self.diag.enabled || crate::obs::active() {
+                        diag::trace(format!("RAISE {w} skipped: hung app"));
+                    }
+                    continue;
+                }
                 behind.push(w);
             }
         }
@@ -2500,6 +2541,11 @@ impl<B: WindowBackend> Engine<B> {
             // Each window is its own bounded step; a 40-window startup scan takes ~300 ms in total and was reported
             // as a daemon stall on every start. One window blocking for the threshold still is one.
             perf::heartbeat_daemon();
+            // A window carried under a held mouse button (a torn-off tab) is managed after the release, also when a scan
+            // (startup, a topology change) finds it first.
+            if self.birth_held_by_user(id) {
+                continue;
+            }
             self.add_with_frame(id, rect, false, true)
         }
         if self.journal.end_batch().is_err() {
@@ -3423,6 +3469,7 @@ impl<B: WindowBackend> Engine<B> {
         let duration = if !std::mem::take(&mut self.instant)
             && hot.anim_enabled
             && hot.anim_action_enabled(action)
+            && !self.reduced_motion_stops_all_movement()
         {
             // Live touchpad scrolling re-targets every few milliseconds; a short ease per update
             // smooths it without the strip trailing the fingers.
