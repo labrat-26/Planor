@@ -6,6 +6,7 @@ include!("common/helpers.rs");
 // Colour boxes come from `Capture::boxes`: sentinel i has colour SENTINEL_RGB[i % 3], so at most 3 sentinels.
 
 const N: usize = 3;
+const DEFAULT_TEST_ANIMATION_MS: &str = "400";
 
 type Boxes = [BBox; N];
 
@@ -22,8 +23,11 @@ fn animated_daemon(label: &str) -> Daemon {
         cfg.contains("native_replacement = true"),
         "example config key missing"
     );
-    // 1500 ms instead of 180: the capture loop reads whole frames on the CPU (~25 ms each), and the colour boxes only
-    // see a window above ~78% opacity. A slower run samples the same animation more densely; its shape is unchanged.
+    // Use deterministic test-only acceleration: 400 ms is 3.75x faster than the old 1500 ms override,
+    // while still giving the ~25 ms CPU capture loop enough samples to observe each transition.
+    let ms =
+        std::env::var("PLANOR_ANIM_MS").unwrap_or_else(|_| DEFAULT_TEST_ANIMATION_MS.to_string());
+    eprintln!("scn_animation test duration_ms={ms} (override with PLANOR_ANIM_MS)");
     let cfg = cfg
         .replace(
             "native_replacement = true",
@@ -33,20 +37,13 @@ fn animated_daemon(label: &str) -> Daemon {
                 "native_replacement = true"
             },
         )
-        .replace(
-            "duration_ms = 180",
-            &format!(
-                "duration_ms = {}",
-                std::env::var("PLANOR_ANIM_MS").unwrap_or_else(|_| "1500".into())
-            ),
-        );
+        .replace("duration_ms = 180", &format!("duration_ms = {ms}"));
     // These tests measure the animation itself, so they must not depend on the machine's Windows "Animation effects"
     // setting (reduced motion would otherwise suppress every slide).
     let cfg = cfg.replace(
         "follow_reduced_motion = true",
         "follow_reduced_motion = false",
     );
-    let ms = std::env::var("PLANOR_ANIM_MS").unwrap_or_else(|_| "1500".into());
     assert!(
         cfg.contains(&format!("duration_ms = {ms}")),
         "example duration key missing"

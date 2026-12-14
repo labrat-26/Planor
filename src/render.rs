@@ -2677,6 +2677,8 @@ pub(crate) fn open_landing_needs_rescue(
     !rect_matches(g, want)
 }
 
+const FULLSCREEN_SNAPSHOT_WAIT_MS: u64 = 250;
+
 /// Never stretches or squashes the window or title bar; when `frame_r` exceeds `src_full`, returns
 /// `needs_backdrop = true` so the caller paints a clean rounded matte canvas behind the 1:1 window.
 pub(crate) fn fullscreen_sprite_blit(
@@ -2703,6 +2705,21 @@ pub(crate) fn fullscreen_sprite_blit(
     };
     let needs_backdrop = frame_r.w > src_full.w || frame_r.h > src_full.h;
     Some((src, dst, needs_backdrop))
+}
+
+/// A fullscreen sprite needs a capture that covers its source rectangle before the renderer can move the live
+/// window off-screen. Larger captures are valid: the blitter crops them to `sp.from` and keeps a strict 1:1 scale.
+pub(crate) fn fullscreen_snapshot_ready(
+    sp: &planor::anim::Sprite,
+    capture_size: (i32, i32),
+) -> bool {
+    matches!(
+        sp.effect,
+        planor::anim::Effect::FullscreenEnter | planor::anim::Effect::FullscreenExit
+    ) && capture_size.0 > 0
+        && capture_size.1 > 0
+        && capture_size.0.saturating_add(24) >= sp.from.w
+        && capture_size.1.saturating_add(24) >= sp.from.h
 }
 
 /// Only newborn appearing sprites (`Open` / `Restore`) park immediately on frame 0 so the newly
@@ -3064,6 +3081,8 @@ struct RenderState {
     last_dwm_frame: Option<(u64, u64)>,
     /// Hidden-behind-overlay staging state for newborn `Effect::Open` sprites in the current scene.
     open_stage: HashMap<isize, OpenStage>,
+    /// Fullscreen sprites that did not acquire a 1:1 source snapshot before the bounded capture wait expired.
+    fullscreen_snapshot_skipped: HashSet<isize>,
     /// Opening windows confirmed to have painted at full size on screen (never trust an off-screen park capture).
     open_painted: HashSet<isize>,
     cover_timed_out_ids: HashSet<isize>,
@@ -3126,6 +3145,7 @@ impl RenderState {
             async_park_sent: HashMap::new(),
             last_dwm_frame: None,
             open_stage: HashMap::new(),
+            fullscreen_snapshot_skipped: HashSet::new(),
             open_painted: HashSet::new(),
             cover_timed_out_ids: HashSet::new(),
             live_refresh_us: planor::pacing::live_refresh_us(
@@ -3172,6 +3192,38 @@ impl RenderState {
         self.hosts.values().any(|h| {
             !h.pictures.is_empty() || !h.pending_sources.is_empty() || !h.thumbs.is_empty()
         })
+    }
+    fn fullscreen_snapshots_pending(&self, scene: &Scene) -> Vec<isize> {
+        scene
+            .sprites
+            .iter()
+            .filter_map(|sp| {
+                if !matches!(
+                    sp.effect,
+                    planor::anim::Effect::FullscreenEnter | planor::anim::Effect::FullscreenExit
+                ) {
+                    return None;
+                }
+                let ready = scene
+                    .tiles
+                    .iter()
+                    .find(|tile| tile.id == sp.id)
+                    .and_then(|tile| {
+                        self.hosts
+                            .get(&tile.monitor)?
+                            .pictures
+                            .get(&(tile.id, tile.cookie))?
+                            .bitmap
+                            .as_ref()
+                            .map(|bm| {
+                                let px = unsafe { bm.GetPixelSize() };
+                                (px.width as i32, px.height as i32)
+                            })
+                    })
+                    .is_some_and(|size| fullscreen_snapshot_ready(sp, size));
+                (!ready).then_some(sp.id)
+            })
+            .collect()
     }
     /// Copy the newest captured frame into the picture of every window drawn as a live stand-in
     /// (`live_ids`). True when at least one picture changed, so the overlay needs a redraw; windows
@@ -3773,6 +3825,7 @@ impl RenderState {
         self.anim_done = false;
         self.cover_sent.clear();
         self.open_stage.clear();
+        self.fullscreen_snapshot_skipped.clear();
         self.open_painted
             .retain(|id| s.tiles.iter().any(|t| t.id == *id));
         self.cover_timed_out_ids.clear();
@@ -3875,6 +3928,19 @@ impl RenderState {
             // full-screen switch freezes the picture taken before the switch: the window resizes itself at that
             // moment, and the frames captured mid-resize are blank (the sprite flashed empty on about a third of
             // live runs).
+            if fullscreen
+                && source.bitmap.as_ref().is_some_and(|bm| {
+                    let px = bm.GetPixelSize();
+                    !fullscreen_snapshot_ready(sp, (px.width as i32, px.height as i32))
+                })
+            {
+                // A native-size or otherwise undersized frame cannot represent the source-size snapshot. Drop it
+                // and capture again while the live window remains at `sp.from`.
+                source.bitmap = None;
+            }
+            if fullscreen && source.bitmap.is_none() {
+                let _ = source.update(surface, 0);
+            }
             if matches!(sp.effect, planor::anim::Effect::Open) {
                 // Drop a pre-resize newborn capture (e.g. 340x200) before updating so `update` allocates
                 // the full-size texture rather than `update_live` freezing on the small frame and stretching
@@ -4239,6 +4305,7 @@ impl RenderState {
                     // flicker the live smoothness check caught). The sprite joins as soon as its snapshot exists.
                     if (t < 1. || open_handoff)
                         && !tile.pinned
+                        && !self.fullscreen_snapshot_skipped.contains(&tile.id)
                         && let Some(sp) = s.sprites.iter().find(|sp| sp.id == tile.id)
                     {
                         let key = if host
@@ -4383,12 +4450,21 @@ impl RenderState {
                         } else {
                             Self::sprite_draw(host, sp, key, tile.rect, t.min(1.))
                         };
-                        // A window that appears has nothing to show before its content exists, so it may wait. A
-                        // full-screen switch without a snapshot must not hide the window (it vanished for the whole
-                        // animation on some runs): it takes the normal path and simply switches.
-                        if draw.is_some() || (t < 1. && sp.effect.appears()) {
+                        let fullscreen_effect = matches!(
+                            sp.effect,
+                            planor::anim::Effect::FullscreenEnter
+                                | planor::anim::Effect::FullscreenExit
+                        );
+                        let fullscreen_waiting = fullscreen_effect && draw.is_none() && t < 1.;
+                        // A missing or undersized fullscreen capture must not fall through to ordinary live resizing:
+                        // hold the real window at its source rect while capture retries, then use the normal resize
+                        // fallback only if the bounded wait expires. Appearing windows keep their existing wait behavior.
+                        if draw.is_some() || (t < 1. && (sp.effect.appears() || fullscreen_effect))
+                        {
                             let waiting = if t >= 1. {
                                 fullscreen_preserved_rect(tile.rect, tile.os_frame, tile.fullscreen)
+                            } else if fullscreen_waiting {
+                                sp.from
                             } else {
                                 match open_stage {
                                     Some(
@@ -6134,6 +6210,15 @@ pub fn start() -> crossbeam_channel::Sender<Message> {
             // A keyboard scroll opens gaps between its stand-ins from the second frame on. A window parked in the
             // first frame (asynchronously) may still be on screen then and show through the gap for a composition
             // (#123). Hold the animation at t = 0 (no gaps yet) until every parked window has left, at most 100 ms.
+            let fullscreen_pending = state.fullscreen_snapshots_pending(&s);
+            let wait_for_fullscreen_snapshot = !fullscreen_pending.is_empty()
+                && state.scene_started.elapsed()
+                    < Duration::from_millis(FULLSCREEN_SNAPSHOT_WAIT_MS);
+            if !fullscreen_pending.is_empty() && !wait_for_fullscreen_snapshot {
+                state
+                    .fullscreen_snapshot_skipped
+                    .extend(fullscreen_pending.iter().copied());
+            }
             let open_staging = !s.live
                 && s.duration > 0
                 && state.scene_started.elapsed() < Duration::from_millis(280)
@@ -6141,7 +6226,7 @@ pub fn start() -> crossbeam_channel::Sender<Message> {
                     matches!(sp.effect, planor::anim::Effect::Open)
                         && !matches!(state.open_stage.get(&sp.id), Some(OpenStage::Ready))
                 });
-            if open_staging {
+            if open_staging || wait_for_fullscreen_snapshot {
                 state.begin = Instant::now();
                 state.park_wait_started = state.begin;
             } else if !s.live && s.duration > 0 && state.frame_of_scene > 0 && !state.park_clear {
@@ -9172,6 +9257,36 @@ mod sprite_layer_and_staging_tests {
         assert_eq!((dst2.x, dst2.y, dst2.w, dst2.h), (480, 0, 1440, 1140));
         assert!(!needs_bg2, "shrinking fullscreen sprite needs no backdrop");
         assert_eq!(crate::flagger::check_proxy_aspect(src2, dst2), None);
+    }
+
+    #[test]
+    fn fullscreen_snapshot_waits_for_a_source_sized_capture() {
+        let from = Rect {
+            x: 960,
+            y: 0,
+            w: 951,
+            h: 1080,
+        };
+        let sprite = planor::anim::Sprite {
+            id: 1,
+            effect: planor::anim::Effect::FullscreenEnter,
+            from,
+            to: Rect {
+                x: 0,
+                w: 1920,
+                ..from
+            },
+            underneath: None,
+        };
+        assert!(!fullscreen_snapshot_ready(&sprite, (337, 185)));
+        assert!(fullscreen_snapshot_ready(&sprite, (927, 1056)));
+        assert!(fullscreen_snapshot_ready(&sprite, (1920, 1080)));
+
+        let open = planor::anim::Sprite {
+            effect: planor::anim::Effect::Open,
+            ..sprite
+        };
+        assert!(!fullscreen_snapshot_ready(&open, (1920, 1080)));
     }
 
     #[test]
