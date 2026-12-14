@@ -42,6 +42,7 @@ owner's rules; if still unsure, use Windows' default behaviour and record it her
 | Open/close duration | 180 ms (existing `duration_ms`) | Already the config default. |
 | Easing | `ease_out_cubic` | Existing default curve. |
 | Placeholder timeout | 1500 ms, then drop the placeholder | Windows default: show the real window when it arrives. |
+| Placeholder card waits (`cover::CoverConfig::for_refresh_us`) | Minimum hold 2 frames and settle 3 frames after the window lands, never above 40 and 48 ms nor below 16 and 24 ms (60 Hz: 34 and 48 ms; 120 Hz: 17 and 25 ms); hard cap 320 ms; spinner after 120 ms | The card shows until the window has landed on its tile and repainted: a slow window keeps it. Two frames at least so the card is never a one-frame flash. `COVER_END` traces how long it really showed (Win+W 2026-12-11 #8, #9, N-047). |
 | Bulk-open limit | 3 concurrent open animations, rest snap | Bound snapshot memory and GPU work. |
 | Render-stall limit | 2 missed frames at refresh rate, then snap to end | Never leave windows mid-animation. |
 | Snapshot memory cap | 256 MB of GPU textures total | Drop oldest first. |

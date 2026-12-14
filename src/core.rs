@@ -1794,6 +1794,27 @@ pub mod cover {
         }
     }
 
+    impl CoverConfig {
+        /// The default timings with the two waits counted in display frames: the minimum hold is two frames (so the
+        /// card is never a one-frame flash) and the settle time after landing is three (an app repaints after a
+        /// move), each never longer than the fixed 40 and 48 ms they used to be and never shorter than 16 and 24 ms.
+        /// A 60 Hz display gets 34 and 48 ms, a 120 Hz one 17 and 25 ms. The spinner and the hard cap for a window
+        /// that never lands are unchanged. A refresh period that is not a number or outside 1-100 ms counts as 60 Hz.
+        pub fn for_refresh_us(refresh_us: f64) -> Self {
+            let us = if refresh_us.is_finite() && (1_000.0..=100_000.0).contains(&refresh_us) {
+                refresh_us.round() as u64
+            } else {
+                16_667
+            };
+            let base = Self::default();
+            Self {
+                min_hold_ms: (2 * us).div_ceil(1000).clamp(16, base.min_hold_ms),
+                settle_ms: (3 * us).div_ceil(1000).clamp(24, base.settle_ms),
+                ..base
+            }
+        }
+    }
+
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub struct CoverVisual {
         pub active: bool,

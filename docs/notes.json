@@ -365,6 +365,14 @@
       "status": "fixed",
       "note": "new rules pixel_tile_blank (visible window, settled tile 85 %+ desktop colour) and pixel_black_flash (sudden black block); capture rate at full effort is 30-60 Hz; replayed over the recording: frames 94, 95, 174 and 176 flagged and none of the other 507. NOT caught: the blue block inside the opening Explorer tile (frames 101-103) and the closing one (169-172), because a window sliding in legitimately leaves part of its slot bare; the cause of any of these flashes is not established",
       "test": "src/flagger.rs::a_visible_tile_that_shows_only_the_desktop_colour_is_flagged"
+    },
+    {
+      "id": "N-047",
+      "time_utc": "18:07:03",
+      "text": "new windows are hidden behind a dark placeholder card when the open animation is off (Windows reduced motion): every open in the 2026-12-11 session had animate_ms=0 cover=1 (Win+W 2026-12-11 #8, #9, the owner called it a flash)",
+      "status": "fixed",
+      "note": "owner chose to keep reduced motion on and shorten the card: its waits are now counted in frames (2 frames hold, 3 frames settle, capped at the old 40 and 48 ms, floored at 16 and 24 ms), 60 Hz: hold 40 -> 34 ms, settle 48 ms unchanged; 120 Hz: 17 and 25 ms. A window that has not landed keeps the card (spinner after 120 ms, hard cap 320 ms). Small gain at 60 Hz because the card ends when the window has landed and settled, and landing time is set by the app; the real duration was never recorded, so COVER_END now traces elapsed, landed, size match and refresh. Not proven that the card was the flash",
+      "test": "tests/core.rs::cover_waits_are_frames_with_a_two_frame_floor_and_the_old_values_as_a_cap"
     }
   ]
 }

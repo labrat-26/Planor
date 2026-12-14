@@ -3185,7 +3185,6 @@ struct RenderState {
     open_landed: Option<u64>,
     open_timed_out: bool,
     anim_done: bool,
-    cover_cfg: planor::cover::CoverConfig,
     cover_landed: HashMap<(isize, Instant), Instant>,
     cover_done: HashMap<isize, Instant>,
     cover_sent: HashSet<(u64, isize)>,
@@ -3252,7 +3251,6 @@ impl RenderState {
             open_landed: None,
             open_timed_out: false,
             anim_done: false,
-            cover_cfg: planor::cover::CoverConfig::default(),
             cover_landed: HashMap::new(),
             cover_done: HashMap::new(),
             cover_sent: HashSet::new(),
@@ -4294,7 +4292,7 @@ impl RenderState {
                                         && (src.size.Height - tile.rect.h).abs() <= 24
                                 });
                             let vis = planor::cover::eval_cover(
-                                self.cover_cfg,
+                                planor::cover::CoverConfig::for_refresh_us(self.live_refresh_us),
                                 started.elapsed().as_millis() as u64,
                                 landed_for_ms,
                                 source_size_matches,
@@ -4363,6 +4361,18 @@ impl RenderState {
                                     });
                                 }
                             } else {
+                                if s.diagnostics {
+                                    // How long the card really showed, and why it went: the numbers to tune its waits by.
+                                    diag::trace(format!(
+                                        "COVER_END {} elapsed_ms={} landed_ms={} size_match={} timed_out={} refresh_us={:.0}",
+                                        tile.id,
+                                        started.elapsed().as_millis(),
+                                        landed_for_ms.map_or("none".into(), |l| l.to_string()),
+                                        source_size_matches,
+                                        vis.timed_out,
+                                        self.live_refresh_us,
+                                    ));
+                                }
                                 self.cover_done.insert(tile.id, started);
                                 self.cover_landed.remove(&(tile.id, started));
                                 skip_cover_motion = true;

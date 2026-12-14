@@ -1779,6 +1779,62 @@ fn cover_slow_window_fades_spinner_and_rotates_rate_independently() {
     assert!((a - want).abs() < 1e-5);
 }
 
+/// The card hides a window until it has landed on its tile and had a moment to repaint. The two waits are counted in
+/// frames, not fixed milliseconds, so a fast display does not wait longer than it must; at least two frames, so the card
+/// itself is never a one-frame flash, and never longer than the old fixed 40 and 48 ms.
+#[test]
+fn cover_waits_are_frames_with_a_two_frame_floor_and_the_old_values_as_a_cap() {
+    let at = |hz: f64| cover::CoverConfig::for_refresh_us(1_000_000.0 / hz);
+    // 60 Hz: two frames hold (33.3 ms rounded up), settle stays at the old 48 ms cap.
+    let c60 = at(60.0);
+    assert_eq!((c60.min_hold_ms, c60.settle_ms), (34, 48));
+    // 120 Hz and 144 Hz wait less.
+    let c120 = at(120.0);
+    assert_eq!((c120.min_hold_ms, c120.settle_ms), (17, 25));
+    assert!(at(144.0).settle_ms < c60.settle_ms);
+    // A very fast display keeps a floor: the card still shows for 16 ms (one 60 Hz frame) and settles for 24 ms.
+    let c360 = at(360.0);
+    assert_eq!((c360.min_hold_ms, c360.settle_ms), (16, 24));
+    // A slow display (30 Hz, a VRR panel idling) is capped at the old fixed values.
+    let c30 = at(30.0);
+    assert_eq!((c30.min_hold_ms, c30.settle_ms), (40, 48));
+    // Nothing else changes: the spinner and the hard cap for a window that never lands.
+    let d = cover::CoverConfig::default();
+    for c in [c30, c60, c120, c360] {
+        assert_eq!(
+            (c.spinner_delay_ms, c.spinner_fade_ms, c.max_ms),
+            (d.spinner_delay_ms, d.spinner_fade_ms, d.max_ms)
+        );
+    }
+    // Garbage input falls back to the 60 Hz values.
+    assert_eq!(
+        cover::CoverConfig::for_refresh_us(0.0).min_hold_ms,
+        c60.min_hold_ms
+    );
+}
+
+/// A window that landed and settled is revealed as soon as the waits are over, not later; one that has not landed (a
+/// genuinely slow window) keeps the card, with the spinner, up to the hard cap. The card is never gone before the
+/// minimum hold, even when the window landed at once.
+#[test]
+fn cover_at_120_hz_reveals_a_settled_window_sooner_but_keeps_a_slow_window_covered() {
+    let c = cover::CoverConfig::for_refresh_us(1_000_000.0 / 120.0);
+    let old = cover::CoverConfig::default();
+    // Landed and size matches: gone at the minimum hold, which is shorter than the old 40 ms.
+    assert!(!cover::eval_cover(c, c.min_hold_ms, Some(0), true).active);
+    assert!(cover::eval_cover(old, c.min_hold_ms, Some(0), true).active);
+    // Never gone before the minimum hold.
+    assert!(cover::eval_cover(c, c.min_hold_ms - 1, Some(0), true).active);
+    // Landed but the picture size is not known: wait the settle time, not less.
+    assert!(cover::eval_cover(c, 60, Some(c.settle_ms - 1), false).active);
+    assert!(!cover::eval_cover(c, 60, Some(c.settle_ms), false).active);
+    // Not landed: covered, spinner fading in after 120 ms, until the hard cap.
+    let slow = cover::eval_cover(c, 250, None, false);
+    assert!(slow.active && slow.spinner_alpha > 0.9);
+    let cap = cover::eval_cover(c, c.max_ms, None, false);
+    assert!(!cap.active && cap.timed_out);
+}
+
 #[test]
 fn cover_hard_cap_always_reveals() {
     let cfg = cover::CoverConfig::default();
