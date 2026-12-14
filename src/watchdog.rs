@@ -179,6 +179,9 @@ mod tests {
         let _guard = perf::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         perf::init(false);
         perf::reset();
+        // The flag is a process global that a simulated `Command::Stop` in an earlier test leaves set (the watchdog then
+        // allows a stop 5 s instead of 300 ms): this test is about a running daemon.
+        perf::SHUTTING_DOWN.store(false, std::sync::atomic::Ordering::Relaxed);
         let now = perf::qpc_us();
         // Normal healthy 16 ms cadence produces zero stall lines.
         for delta_ms in [0, 16, 32, 100, 250] {

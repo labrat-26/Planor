@@ -4,7 +4,7 @@
 //! - `off`:      Disabled (0% CPU).
 //! - `light`:    In-memory geometry & window-rule invariants on settle + every 2s.
 //! - `standard`: `light` + Win32 OS rect drift, Z-order border-clip-through-unmanaged-app,
-//!               and ghost-border checks on settle + every 1s.
+//!   and ghost-border checks on settle + every 1s.
 //! - `deep`:     `standard` + pixel-level border-clip & taskbar scan on sampled DXGI frames (~4 Hz).
 //! - `full`:     `deep` + pixel scan on every captured DXGI frame (30-60 Hz) + automatic incident evidence pinning.
 //!
@@ -97,11 +97,15 @@ pub struct FlagCandidate {
 }
 
 static SCENE: OnceLock<RwLock<Option<Arc<SceneSnapshot>>>> = OnceLock::new();
+/// The last settled scene with the time it was published.
+type SettledScene = (Instant, Arc<SceneSnapshot>);
+/// Dedup key of an emitted finding: rule code and the window it was reported for.
+type EmitKey = (String, Option<isize>);
 /// The last scene the daemon published while nothing was moving, with the time it was taken: the layout to judge
 /// a captured frame against when the live scene is already mid-animation.
-static SETTLED_SCENE: OnceLock<RwLock<Option<(Instant, Arc<SceneSnapshot>)>>> = OnceLock::new();
+static SETTLED_SCENE: OnceLock<RwLock<Option<SettledScene>>> = OnceLock::new();
 static TOTAL_FLAGS: AtomicU64 = AtomicU64::new(0);
-static LAST_EMIT: OnceLock<Mutex<HashMap<(String, Option<isize>), Instant>>> = OnceLock::new();
+static LAST_EMIT: OnceLock<Mutex<HashMap<EmitKey, Instant>>> = OnceLock::new();
 static LAST_PIN: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
 static LAST_DIAG: OnceLock<RwLock<DiagnosticsConfig>> = OnceLock::new();
 
@@ -109,7 +113,7 @@ fn scene_lock() -> &'static RwLock<Option<Arc<SceneSnapshot>>> {
     SCENE.get_or_init(|| RwLock::new(None))
 }
 
-fn emit_cooldown_lock() -> &'static Mutex<HashMap<(String, Option<isize>), Instant>> {
+fn emit_cooldown_lock() -> &'static Mutex<HashMap<EmitKey, Instant>> {
     LAST_EMIT.get_or_init(|| Mutex::new(HashMap::new()))
 }
 

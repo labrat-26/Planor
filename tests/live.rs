@@ -128,8 +128,10 @@ fn compute_visual() {
                     missing += 1
                 }
             }
-            if p.time > start && p.edge.is_some() {
-                frames.push((p.time, p.edge.unwrap()));
+            if p.time > start
+                && let Some(edge) = p.edge
+            {
+                frames.push((p.time, edge));
             }
         }
     }
@@ -144,7 +146,7 @@ fn compute_visual() {
                     let src = (y * 240 + x) * 3;
                     let dst = (((i / 4) * 120 + y) * 960 + (i % 4) * 240 + x) * 3;
                     bytes[dst..dst + 3].copy_from_slice(
-                        if *anomaly && (x < 2 || x >= 238 || y < 2 || y >= 118) {
+                        if *anomaly && (!(2..238).contains(&x) || !(2..118).contains(&y)) {
                             &[255, 0, 0]
                         } else {
                             &mask[src..src + 3]

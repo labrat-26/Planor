@@ -577,11 +577,11 @@ fn fullscreen_covers_taskbar_and_is_scrollable_out() {
         rect_s(&mon),
         rect_s(&v0)
     );
-    for i in 1..3 {
+    for (i, w) in ws.iter().enumerate().skip(1).take(2) {
         assert!(
-            !reachable(&ws[i]),
+            !reachable(w),
             "window {i} while window 0 is fullscreen: expected it scrolled out of view (window 0 sits at the strip end), observed still reachable at {}",
-            rect_s(&ws[i].visible())
+            rect_s(&w.visible())
         );
     }
 

@@ -248,11 +248,10 @@ fn set_active_daemon(inst: &str, dir: &Path, test_mode: bool, animated: bool) {
     }
 }
 fn clear_active_daemon(inst: &str) {
-    if let Ok(mut g) = ACTIVE_DAEMON.lock() {
-        if g.as_ref().is_some_and(|a| a.inst == inst) {
+    if let Ok(mut g) = ACTIVE_DAEMON.lock()
+        && g.as_ref().is_some_and(|a| a.inst == inst) {
             *g = None;
         }
-    }
 }
 fn active_daemon() -> Option<ActiveDaemon> {
     ACTIVE_DAEMON.lock().ok().and_then(|g| g.clone())
@@ -564,19 +563,17 @@ impl Daemon {
 impl Drop for Daemon {
     fn drop(&mut self) {
         clear_active_daemon(&self.inst);
-        if let Some(p) = self.p.as_mut() {
-            if p.try_wait().unwrap().is_none() {
+        if let Some(p) = self.p.as_mut()
+            && p.try_wait().unwrap().is_none() {
                 recording_mark_global("daemon-stopped");
                 let _ = self.call("stop");
                 let _ = self.p.as_mut().unwrap().wait();
             }
-        }
         // PLANOR_KEEP_ARTIFACTS_ALWAYS=1 keeps the evidence of passing tests too, to look for glitches and lag spikes.
-        if std::thread::panicking() || std::env::var_os("PLANOR_KEEP_ARTIFACTS_ALWAYS").is_some() {
-            if let Some(dest) = artifacts_dir_for(&self.label) {
+        if (std::thread::panicking() || std::env::var_os("PLANOR_KEEP_ARTIFACTS_ALWAYS").is_some())
+            && let Some(dest) = artifacts_dir_for(&self.label) {
                 copy_daemon_evidence(&self.dir.join("planor"), &dest);
             }
-        }
         if journal_rows_at(&self.dir) == 0 {
             let _ = fs::remove_dir_all(&self.dir);
         }
@@ -1133,9 +1130,9 @@ fn planor_action_for_chord(mods: &[u8], vk: u8) -> Option<&'static str> {
 /// Send a chord immediately without post-action settle. Routes Planor hotkeys via IPC in test mode.
 /// Returns `Some(animated)` when a managed test daemon handled it.
 fn send_chord_raw(mods: &[u8], vk: u8) -> Option<bool> {
-    if let Some(active) = active_daemon() {
-        if active.test_mode {
-            if let Some(action) = planor_action_for_chord(mods, vk) {
+    if let Some(active) = active_daemon()
+        && active.test_mode
+            && let Some(action) = planor_action_for_chord(mods, vk) {
                 let _ = Command::new(EXE)
                     .env("PLANOR_INSTANCE", &active.inst)
                     .env("APPDATA", &active.dir)
@@ -1146,8 +1143,6 @@ fn send_chord_raw(mods: &[u8], vk: u8) -> Option<bool> {
                     .status();
                 return Some(active.animated);
             }
-        }
-    }
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
     unsafe {
         for m in mods {
@@ -1545,6 +1540,10 @@ fn config_for_test(base: &str, animated: bool) -> String {
     }
     if !animated {
         cfg = replace_section_flag(&cfg, "animation", "enabled = true", "enabled = false");
+    } else {
+        // An animated scenario measures the animation itself: it must not depend on the machine's Windows "Animation
+        // effects" setting (reduced motion would suppress every slide and give a different test per machine).
+        cfg = cfg.replace("follow_reduced_motion = true", "follow_reduced_motion = false");
     }
     cfg
 }
@@ -1831,8 +1830,8 @@ impl Recording {
 
     /// Add a marker (a step name) to the recording's timeline. Best effort.
     fn mark(&self, text: &str) {
-        if let Some(r) = self.inner.borrow().as_ref() {
-            if r.child.is_some() {
+        if let Some(r) = self.inner.borrow().as_ref()
+            && r.child.is_some() {
                 let text: String = text
                     .chars()
                     .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
@@ -1843,7 +1842,6 @@ impl Recording {
                     .stderr(Stdio::null())
                     .status();
             }
-        }
     }
 
     /// Strict mode: open a live contract segment (desktop coordinates) on `planor-rec watch`. Panics when the
@@ -1916,16 +1914,13 @@ impl Recording {
         let r = guard.as_mut()?;
         if r.summary.is_none() {
             let result = Self::stop_and_analyze(r);
-            if std::thread::panicking()
+            if (std::thread::panicking()
                 || result.as_ref().is_ok_and(|s| s.fail > 0)
-                || result.is_err()
-            {
-                if std::thread::panicking() || result.as_ref().is_ok_and(|s| s.fail > 0) {
-                    if let Some(dest) = artifacts_dir_for(&r.name) {
+                || result.is_err())
+                && (std::thread::panicking() || result.as_ref().is_ok_and(|s| s.fail > 0))
+                    && let Some(dest) = artifacts_dir_for(&r.name) {
                         copy_recording_evidence(&r.dir, &dest);
                     }
-                }
-            }
             r.summary = Some(result);
             match r.summary.as_ref().unwrap() {
                 Ok(s) => {

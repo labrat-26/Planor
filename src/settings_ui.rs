@@ -3039,6 +3039,21 @@ mod tests {
         std::fs::write(&p, text).unwrap();
         p
     }
+    /// Clear the read-only attribute of `p` so the test can write the file again.
+    fn make_writable(p: &Path) {
+        use std::os::windows::ffi::OsStrExt;
+        let wide: Vec<u16> = p
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            windows_sys::Win32::Storage::FileSystem::SetFileAttributesW(
+                wide.as_ptr(),
+                windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL,
+            );
+        }
+    }
     fn idx(m: &Model, s: &str, k: &str) -> usize {
         m.entries
             .iter()
@@ -3329,8 +3344,7 @@ mod tests {
             !m.dirty,
             "the unsaved edit is dropped, not kept to overwrite the file later"
         );
-        perms.set_readonly(false);
-        std::fs::set_permissions(&p, perms).unwrap();
+        make_writable(&p);
         std::fs::write(&p, "[layout]\ngap_px = 6\n[borders]\nwidth_px = 3\n").unwrap(); // edited in Notepad meanwhile
         let peek = idx(&m, "layout", "peek_width_px");
         apply_change(&mut m, peek, toml::Value::Integer(50)).unwrap();

@@ -731,27 +731,44 @@ pub fn rotate_with_threads(
             // above), and each thread handles different source rows, so no two threads write the same bytes.
             scope.spawn(move || {
                 crate::util::raise_current_thread_priority();
-                unsafe { rotate_rows(src, pitch, w, h, rotation, shared.0, y0, y1) }
+                let band = RotateBand {
+                    src,
+                    pitch,
+                    w,
+                    h,
+                    rotation,
+                    out: shared.0,
+                };
+                unsafe { rotate_rows(band, y0, y1) }
             });
         }
     });
+}
+
+/// Source rows `y0..y1` to rotate: the source frame, its geometry, the output buffer.
+struct RotateBand<'a> {
+    src: &'a [u8],
+    pitch: usize,
+    w: usize,
+    h: usize,
+    rotation: i32,
+    out: *mut u8,
 }
 
 /// Rotate the source rows `y0..y1` in 32x32 tiles, without bounds checks in the inner loop.
 ///
 /// # Safety
 /// `out` must have room for `w * h * 4` bytes, `src` for `pitch * (h - 1) + w * 4`, `y1 <= h`.
-unsafe fn rotate_rows(
-    src: &[u8],
-    pitch: usize,
-    w: usize,
-    h: usize,
-    rotation: i32,
-    out: *mut u8,
-    y0: usize,
-    y1: usize,
-) {
+unsafe fn rotate_rows(band: RotateBand<'_>, y0: usize, y1: usize) {
     const T: usize = 32;
+    let RotateBand {
+        src,
+        pitch,
+        w,
+        h,
+        rotation,
+        out,
+    } = band;
     let src = src.as_ptr();
     for ty in (y0..y1).step_by(T) {
         for tx in (0..w).step_by(T) {
@@ -918,7 +935,7 @@ mod rotation_tests {
         let (w, h) = (40usize, 70usize); // desktop size; native frames are h x w
         for rotation in [2, 4] {
             let mut native = vec![0u8; w * h * 4];
-            for (i, px) in native.chunks_exact_mut(4).enumerate() {
+            for (i, px) in native.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 px.copy_from_slice(&[(i % 251) as u8, (i % 241) as u8, (i % 239) as u8, 255]);
             }
             let mut desktop = vec![0u8; w * h * 4];

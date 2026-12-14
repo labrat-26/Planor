@@ -274,6 +274,7 @@ fn planor_live_like(w: &crate::backend::sim::SimWindow, desk: u128) -> bool {
 /// 2. no two visible (unparked) tiles overlap;
 /// 3. every visible tile lies inside its monitor work area (the full bounds when fullscreen);
 /// 4. the OS foreground is a managed window, and the active strip's focused window is revealed.
+///
 /// Returns one plain-text message per violation, each naming `case`.
 fn layout_problems(h: &SimHarness, case: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -717,7 +718,10 @@ fn a_burst_of_opens_closes_minimizes_restores_and_a_maximize_over_three_monitors
 /// was dropped on, the other monitors in their original order, and the same rects for every window.
 #[test]
 fn cross_monitor_drag_landscape_to_portrait_and_back_ends_in_the_same_layout_at_both_speeds() {
-    fn run(speed: Speed) -> (Vec<(String, Vec<Vec<isize>>)>, Vec<(isize, Rect)>) {
+    // Strip columns of every monitor, and the rect of every window.
+    type StripColumns = Vec<(String, Vec<Vec<isize>>)>;
+    type WindowRects = Vec<(isize, Rect)>;
+    fn run(speed: Speed) -> (StripColumns, WindowRects) {
         let case = format!("round trip at {} speed", speed.name());
         let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
         to_start(&mut h, "MON2");
@@ -1283,7 +1287,8 @@ fn focus_after_minimizing_the_focused_window_is_visible_and_the_strip_reveals_it
 /// work area (not covering the taskbar and not left parked).
 #[test]
 fn focus_after_a_fullscreen_window_exits_is_a_managed_visible_tile_inside_the_work_area() {
-    for (mon, id) in [("MON0", 103)] {
+    let (mon, id) = ("MON0", 103);
+    {
         let case = format!("fullscreen exit: {mon} window {id}");
         let mut h = SimHarness::with_setup(three_monitor_rig(), test_cfg(), five_per_monitor);
         let key = strip_key(mon);

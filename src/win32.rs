@@ -1388,8 +1388,10 @@ static PARKED: std::sync::Mutex<Vec<(isize, ParkedWin)>> = std::sync::Mutex::new
 /// insets measured before it was parked.
 /// When the monitor layout last changed: windows park far away (not on a monitor) for a while after it.
 static TOPO_CHANGED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
-static DELTAS: std::sync::Mutex<Vec<(isize, (i32, i32, i32, i32), bool, u32)>> =
-    std::sync::Mutex::new(Vec::new());
+/// Measured invisible-border insets of a window: id, `full - actual` (left, top, width, height), parked since,
+/// and the DPI they were measured at.
+type DeltaRecord = (isize, (i32, i32, i32, i32), bool, u32);
+static DELTAS: std::sync::Mutex<Vec<DeltaRecord>> = std::sync::Mutex::new(Vec::new());
 static MONITOR_CACHE: std::sync::Mutex<Option<(std::time::Instant, Vec<Rect>)>> =
     std::sync::Mutex::new(None);
 fn monitor_bounds_cached() -> Vec<Rect> {

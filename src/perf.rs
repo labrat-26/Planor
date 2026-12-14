@@ -1779,7 +1779,7 @@ pub fn report_from_obs(path: &std::path::Path) -> std::io::Result<PerfReport> {
             arg: r.arg,
         })
         .collect();
-    slowest_spans.sort_by(|a, b| b.dur_us.cmp(&a.dur_us));
+    slowest_spans.sort_by_key(|s| std::cmp::Reverse(s.dur_us));
     slowest_spans.truncate(20);
 
     let warm_scene_samples: Vec<u64> = all_spans

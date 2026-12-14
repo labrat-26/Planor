@@ -10,6 +10,7 @@
 //! - counter pixel of an open window: counter min..max (min != max: torn);
 //! - wallpaper RGB(0,0,90): expected;
 //! - anything else (including pattern colours of windows that are not open): unexpected, with a bounding box.
+//!
 //! Each GPU thread classifies an 8x8 block and keeps private totals, so shared-memory atomics happen once per
 //! block, not per pixel (the per-pixel version cost 16-27 ms a frame; see docs/FEASIBILITY.md).
 //! After the run, each frame is judged against Planor's plan from its observation stream (`obs.jsonl`).
@@ -506,8 +507,8 @@ fn mark_plan_changes(p: &mut Params, prev: &Params) {
             let r = p.pc[q];
             mark_desk(p, PAD, r);
         }
-        for q in 0..m {
-            mark_desk(p, PAD, prev.pc[q]);
+        for r in prev.pc.iter().take(m) {
+            mark_desk(p, PAD, *r);
         }
     }
     if p.cur != prev.cur {
@@ -546,8 +547,8 @@ fn mark_plan_changes(p: &mut Params, prev: &Params) {
             let r = p.br[q];
             mark_desk(p, PAD, r);
         }
-        for q in 0..bm {
-            mark_desk(p, PAD, prev.br[q]);
+        for r in prev.br.iter().take(bm) {
+            mark_desk(p, PAD, *r);
         }
         // If borders changed, unfocused window rings may also change stray-border classification.
         for w in 0..8 {
@@ -567,21 +568,36 @@ fn count_dirty(p: &Params) -> u32 {
         .sum()
 }
 
-/// Fill `p.gd` from DXGI's dirty/move rects (everything that changed since the previous acquired frame).
-/// Falls back to marking every group when the rects overflow, on error, or when `full` is set. The cursor
-/// mask box is always marked so a region the cursor left is re-checked even if DWM under-reports.
-/// Returns (dirty groups, all groups).
-unsafe fn collect_dirty(
-    dupl: &IDXGIOutputDuplication,
-    p: &mut Params,
+/// Inputs for one dirty-region pass: the duplication, the frame params, the native geometry, the cursor
+/// box, the rect buffers and whether every group must be marked.
+struct DirtyPass<'a> {
+    dupl: &'a IDXGIOutputDuplication,
+    p: &'a mut Params,
     rot: u32,
     w: u32,
     h: u32,
     cur: Option<[i32; 4]>,
-    drects: &mut [windows::Win32::Foundation::RECT],
-    mrects: &mut [DXGI_OUTDUPL_MOVE_RECT],
+    drects: &'a mut [windows::Win32::Foundation::RECT],
+    mrects: &'a mut [DXGI_OUTDUPL_MOVE_RECT],
     full: bool,
-) -> (u32, u32) {
+}
+
+/// Fill `p.gd` from DXGI's dirty/move rects (everything that changed since the previous acquired frame).
+/// Falls back to marking every group when the rects overflow, on error, or when `full` is set. The cursor
+/// mask box is always marked so a region the cursor left is re-checked even if DWM under-reports.
+/// Returns (dirty groups, all groups).
+unsafe fn collect_dirty(pass: DirtyPass<'_>) -> (u32, u32) {
+    let DirtyPass {
+        dupl,
+        p,
+        rot,
+        w,
+        h,
+        cur,
+        drects,
+        mrects,
+        full,
+    } = pass;
     unsafe {
         let ngx = w.div_ceil(64);
         let ngy = h.div_ceil(64);
@@ -2379,17 +2395,17 @@ fn monitor_thread(
             let cur = (!sh.include_pointer).then(|| cursor_box(cursor, prev_cursor));
             prev_cursor = cursor;
             let (mut p, rects) = params(&sh, &info, rot, desc.Width, desc.Height, cur);
-            let (dirty_groups, total_groups) = collect_dirty(
-                &dupl,
-                &mut p,
+            let (dirty_groups, total_groups) = collect_dirty(DirtyPass {
+                dupl: &dupl,
+                p: &mut p,
                 rot,
-                desc.Width,
-                desc.Height,
+                w: desc.Width,
+                h: desc.Height,
                 cur,
-                &mut drects,
-                &mut mrects,
+                drects: &mut drects,
+                mrects: &mut mrects,
                 full,
-            );
+            });
             full = false;
             let (st, _) = texs[k].as_ref().unwrap();
             ctx.CopyResource(st, &tex);
@@ -3632,7 +3648,7 @@ mod tests {
     /// A synthetic monitor image: wallpaper with pattern windows painted at their rects (BGRA).
     fn image(wins: &[(u32, [i32; 4], u32)]) -> Vec<u8> {
         let mut img = vec![0u8; (W * H * 4) as usize];
-        for p in img.chunks_exact_mut(4) {
+        for p in img.as_chunks_mut::<4>().0 {
             p.copy_from_slice(&[WALLPAPER[2], WALLPAPER[1], WALLPAPER[0], 255]);
         }
         for &(id, r, c) in wins {

@@ -552,6 +552,8 @@ pub(crate) struct PadDrag {
     pub col_axis: Option<bool>,
     pub col_accum: (f64, f64),
 }
+/// One tile's placement as last sent to the renderer: id, rect, monitor, pinned, fullscreen, preview, hidden, bound.
+pub(crate) type TileGeom = (isize, Rect, String, bool, bool, bool, bool, Rect);
 pub(crate) struct Engine<B: WindowBackend> {
     pub backend: B,
     pub pad: Option<PadDrag>,
@@ -590,7 +592,7 @@ pub(crate) struct Engine<B: WindowBackend> {
     pub quick: bool,
     pub last_holes: Vec<Rect>,
     pub last_holes_arc: Arc<[Rect]>,
-    pub last_tile_geometry: Vec<(isize, Rect, String, bool, bool, bool, bool, Rect)>,
+    pub last_tile_geometry: Vec<TileGeom>,
     pub last_cue: Option<crate::cue::GestureCue>,
     last_drag_border: Option<(Rect, u32)>,
     pub drag_gen: u64,
@@ -3352,7 +3354,7 @@ impl<B: WindowBackend> Engine<B> {
         // neutral action (`"idle"`, zero duration) instead of re-running `"open_close"` handoffs.
         let action = std::mem::replace(&mut self.action, "idle");
         let force_place = std::mem::take(&mut self.force_place);
-        let geom: Vec<(isize, Rect, String, bool, bool, bool, bool, Rect)> = tiles
+        let geom: Vec<TileGeom> = tiles
             .iter()
             .map(|t| {
                 (

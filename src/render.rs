@@ -2080,6 +2080,8 @@ pub(crate) enum OpenStage {
 /// by the `t = 0` opaque stand-ins of moving neighbour tiles on `tile_monitor` and touches no
 /// overlay hole. Prefers `tile_rect` itself, falling back to aligning inside any covering stand-in
 /// so layouts with inter-tile gaps still hide the staged window completely.
+// Per-frame renderer helper with 10 call sites (9 of them tests): a plain signature stays clearer than a struct.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn open_staging_rect(
     tile_id: isize,
     tile_rect: Rect,
@@ -3114,6 +3116,24 @@ struct PresentInfo {
     did_place: bool,
 }
 
+/// Underneath sprite awaiting anchor clip resolution: sprite, underneath rule, rect, border, owning tile and rect.
+type PendingSprite = (
+    SpriteDraw,
+    planor::anim::Underneath,
+    Rect,
+    Option<(Rect, u32)>,
+    (isize, Rect),
+);
+/// Underneath card awaiting anchor clip resolution: card, underneath rule, rect, border.
+type PendingCard = (
+    CardDraw,
+    planor::anim::Underneath,
+    Rect,
+    Option<(Rect, u32)>,
+);
+/// Border drawn this frame for obs frame records: desktop rect, desktop clip, RGB color, solid width, radius.
+type ObsBorder = (i32, i32, i32, i32, i32, i32, i32, i32, u32, u8, u8);
+
 #[derive(Default)]
 struct FrameScratch {
     placements: Vec<Placement>,
@@ -3141,19 +3161,8 @@ struct FrameScratch {
     /// Live visual rects (desktop coords) of tiles on the current monitor, used to clip underneath sprites.
     tile_visual_rects: HashMap<isize, Rect>,
     /// Underneath sprites awaiting anchor clip resolution once all tiles on the monitor are laid out.
-    pending_underneath_sprites: Vec<(
-        SpriteDraw,
-        planor::anim::Underneath,
-        Rect,
-        Option<(Rect, u32)>,
-        (isize, Rect),
-    )>,
-    pending_underneath_cards: Vec<(
-        CardDraw,
-        planor::anim::Underneath,
-        Rect,
-        Option<(Rect, u32)>,
-    )>,
+    pending_underneath_sprites: Vec<PendingSprite>,
+    pending_underneath_cards: Vec<PendingCard>,
     keep: HashSet<isize>,
     /// Resizing tiles moved directly to `final_rect` behind their frozen overlay bitmap during `t < 1.`.
     async_pre_resize: HashSet<isize>,
@@ -3169,7 +3178,7 @@ struct FrameScratch {
     /// Stand-ins drawn this frame (obs frame records): (hwnd, screen dst, source rect, kind 0 = DWM thumbnail, 1 = picture).
     proxies: Vec<(isize, Rect, Rect, u8)>,
     /// Borders drawn this frame (obs frame records): desktop rect, desktop clip, RGB color, solid stroke width, radius.
-    obs_borders: Vec<(i32, i32, i32, i32, i32, i32, i32, i32, u32, u8, u8)>,
+    obs_borders: Vec<ObsBorder>,
 }
 
 struct RenderState {
@@ -8837,6 +8846,9 @@ mod drag_border_monitor_tests {
 mod sprite_layer_and_staging_tests {
     use super::*;
 
+    /// Sprite blit case: label, animation from and to rects, full source rect, and the sprite origin.
+    type SpriteBlitCase = (&'static str, Rect, Rect, Rect, (i32, i32));
+
     fn test_tile(id: isize, rect: Rect, bound: Rect) -> Tile {
         Tile {
             pinned: false,
@@ -9759,7 +9771,7 @@ mod sprite_layer_and_staging_tests {
 
     #[test]
     fn sprite_blit_keeps_strict_one_to_one_across_transitions_and_negative_monitors() {
-        let cases: &[(&str, Rect, Rect, Rect, (i32, i32))] = &[
+        let cases: &[SpriteBlitCase] = &[
             (
                 "negative-x landscape grow",
                 Rect {

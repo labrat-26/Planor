@@ -437,7 +437,7 @@ fn monitor_roundtrip(mon: usize, vertical: bool, label: &str, rec: Option<&Recor
     );
     thread::sleep(Duration::from_millis(120));
 
-    let res: [(usize, &Sentinel); 2] = [(0, &res_a), (1, &res_b)];
+    let res: [(usize, &Sentinel); 2] = [(0, res_a), (1, res_b)];
     check_layout(
         &res,
         wr,
@@ -446,17 +446,17 @@ fn monitor_roundtrip(mon: usize, vertical: bool, label: &str, rec: Option<&Recor
     );
     assert_all_reachable(&res, &format!("{kind} pre-drag residents on monitor {mon}"));
     check_layout(
-        &[(2, &mover), (3, &other)],
+        &[(2, mover), (3, other)],
         pw,
         false,
         "primary pre-drag (horizontal)",
     );
 
     // Drag window 2 from the primary onto the target monitor (drop at its outer edge => Before, no stacking).
-    let from = grab_raised(&mover).unwrap_or_else(|| {
+    let from = grab_raised(mover).unwrap_or_else(|| {
         panic!(
             "{kind}: window 2 has no on-screen caption on the primary (visible rect {:?})",
-            vis(&mover)
+            vis(mover)
         )
     });
     let to = if vertical {
@@ -470,14 +470,14 @@ fn monitor_roundtrip(mon: usize, vertical: bool, label: &str, rec: Option<&Recor
     );
     m.drag(from, to);
     thread::sleep(SETTLE);
-    let landed = eventually(4, || monitor_of(&mover) == Some(mon));
+    let landed = eventually(4, || monitor_of(mover) == Some(mon));
     assert!(
         landed,
         "drag window 2 from primary to {kind} monitor {mon}: expected window 2 on monitor {mon}, observed monitor {:?} (visible rect {:?})",
-        monitor_of(&mover),
-        vis(&mover)
+        monitor_of(mover),
+        vis(mover)
     );
-    let all: [(usize, &Sentinel); 3] = [(0, &res_a), (1, &res_b), (2, &mover)];
+    let all: [(usize, &Sentinel); 3] = [(0, res_a), (1, res_b), (2, mover)];
     check_layout(
         &all,
         wr,
@@ -485,39 +485,39 @@ fn monitor_roundtrip(mon: usize, vertical: bool, label: &str, rec: Option<&Recor
         &format!("after drop of window 2 onto {kind} monitor {mon}"),
     );
     assert!(
-        reachable(&mover),
+        reachable(mover),
         "after drop onto {kind} monitor {mon}: window 2 expected reachable (revealed), observed {:.2} on screen (visible rect {:?})",
-        on_screen_fraction(&mover),
-        vis(&mover)
+        on_screen_fraction(mover),
+        vis(mover)
     );
     if let Some(r) = rec {
         r.checkpoint("moved", &ws, false);
     }
 
     // Drag it back to the primary: the primary now holds only window 3, so drop on its left edge.
-    let from = grab_raised(&mover).unwrap_or_else(|| {
+    let from = grab_raised(mover).unwrap_or_else(|| {
         panic!(
             "{kind}: window 2 has no on-screen caption on monitor {mon} before the return drag (visible rect {:?})",
-            vis(&mover)
+            vis(mover)
         )
     });
     // The zone is the first 3/4 of the target on the side the window enters from. The landscape monitor sits to the
     // right (enters from the right: tile beside in the left quarter); the portrait one sits to the left (enters from
     // the left: tile beside in the right quarter).
-    let ov = vis(&other);
+    let ov = vis(other);
     let frac = if vertical { 5 } else { 3 };
     let to = (ov[0] + (ov[2] - ov[0]) * frac / 8, (pw.top + pw.bottom) / 2);
     m.drag(from, to);
     thread::sleep(SETTLE);
-    let back = eventually(4, || monitor_of(&mover) == Some(0));
+    let back = eventually(4, || monitor_of(mover) == Some(0));
     assert!(
         back,
         "drag window 2 from {kind} monitor {mon} back to primary: expected monitor 0, observed {:?} (visible rect {:?})",
-        monitor_of(&mover),
-        vis(&mover)
+        monitor_of(mover),
+        vis(mover)
     );
     check_layout(
-        &[(2, &mover), (3, &other)],
+        &[(2, mover), (3, other)],
         pw,
         false,
         "after drag back to primary (horizontal again)",
@@ -529,7 +529,7 @@ fn monitor_roundtrip(mon: usize, vertical: bool, label: &str, rec: Option<&Recor
         &format!("residents of {kind} monitor {mon} after window 2 left"),
     );
     assert_all_reachable(
-        &[(0, &res_a), (1, &res_b), (2, &mover), (3, &other)],
+        &[(0, res_a), (1, res_b), (2, mover), (3, other)],
         "after drag back to primary",
     );
     if let Some(r) = rec {
@@ -1555,9 +1555,9 @@ fn drop_over_the_strip_pairs_without_a_modifier() {
     let root =
         unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetAncestor(top as _, 2) } as isize;
     assert!(
-        top == ws[1].hwnd as isize || root == ws[1].hwnd as isize,
+        top == ws[1].hwnd || root == ws[1].hwnd,
         "the dragged window must stay on top while hovering the strip (hit {top:#x}, expected {:#x}); {}",
-        ws[1].hwnd as isize,
+        ws[1].hwnd,
         describe(&ws)
     );
     m.up();
@@ -2054,5 +2054,59 @@ fn a_drag_on_one_screen_leaves_the_other_screen_alone() {
     assert_eq!(other_before, other_during, "other screen layout unchanged");
     assert_eq!(pos_before, pos_during, "other screen window did not move");
     assert_eq!(pos_before, vis(&ws[2]), "and is still there after the drop");
+    d.stop();
+}
+
+/// A browser tab torn into a new window appears under the held mouse button. Planor must leave the window alone while
+/// the button is down (no parking, no relayout of the neighbour) and tile it after the release. Win+W 2026-12-10 #4
+/// and 2026-12-11 #6; the daemon-side rule is `Engine::birth_held_by_user`.
+#[test]
+#[ignore]
+fn a_window_that_appears_under_the_held_mouse_button_is_tiled_only_after_the_release() {
+    aware();
+    cursor_to_primary();
+    let first = Sentinel::new(0, 0);
+    let mut d = Daemon::new("tearoff-held");
+    d.start();
+    assert!(
+        wait_settled(&d, 1, Duration::from_millis(2500)),
+        "daemon did not settle with one window"
+    );
+    thread::sleep(Duration::from_millis(400));
+    let before = expected_rect_of(&d, first.hwnd).expect("the first window is a tile");
+    let work = primary_work();
+    let p = ((work.left + work.right) / 2, (work.top + work.bottom) / 2);
+    let mut mouse = Mouse::begin();
+    mouse.down(p);
+    // The torn-off window appears with the cursor inside it.
+    let torn = Sentinel::at(1, 0, p.0 - 100, p.1 - 30);
+    let torn_start = torn.rect();
+    thread::sleep(Duration::from_millis(800));
+    assert!(
+        expected_rect_of(&d, torn.hwnd).is_none(),
+        "the window born under the held button must not be a tile while the button is down"
+    );
+    assert_eq!(
+        torn.rect(),
+        torn_start,
+        "the carried window must not be moved or parked by Planor while the button is down"
+    );
+    assert_eq!(
+        expected_rect_of(&d, first.hwnd),
+        Some(before),
+        "the neighbour must not reflow for a window that is still carried"
+    );
+    mouse.up();
+    let tiled = eventually(4, || expected_rect_of(&d, torn.hwnd).is_some());
+    assert!(
+        tiled,
+        "the window must be tiled after the button is released"
+    );
+    assert_ne!(
+        expected_rect_of(&d, first.hwnd),
+        Some(before),
+        "after the release the first window shares the strip with the new one"
+    );
+    drop(mouse);
     d.stop();
 }

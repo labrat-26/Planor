@@ -1921,9 +1921,7 @@ fn start_offset(
     let mut crossed = None;
     for (i, f) in frames.iter().enumerate().skip(first + 1) {
         if f.len() != 4 {
-            if crossed.is_none() {
-                return None;
-            }
+            crossed?;
             if f.len() < 3 {
                 // The first segment is over: a later four-finger touch is a different gesture.
                 return if frames[i..].iter().any(|g| g.len() == 4) {
@@ -9149,11 +9147,9 @@ fn axis_lock_drag(lock: Option<bool>, focus_id: isize, step: (f64, f64)) -> (boo
             500. + step.0 * i as f64,
             500. + step.1 * i as f64,
         )));
-        if let Some(p) = h.engine.pad.as_ref() {
-            if !picked {
-                picked = true;
-                start = Some(p.cursor);
-            }
+        if !picked && let Some(p) = h.engine.pad.as_ref() {
+            picked = true;
+            start = Some(p.cursor);
         }
     }
     let travel = match (start, h.engine.pad.as_ref()) {
@@ -9252,7 +9248,7 @@ fn axis_lock_still_lets_a_sideways_throw_leave_the_portrait_monitor() {
     focus(&mut h, 301);
     let mut steps = vec![(0., 5.); 4];
     steps.extend(vec![(10., 0.); 6]);
-    feed_steps(&mut h, &mut steps);
+    feed_steps(&mut h, &steps);
     let samples_x: f64 = h
         .engine
         .pad
@@ -11412,20 +11408,18 @@ fn stack_exit_toward_the_leading_side_places_the_member_before_the_stack() {
 #[test]
 fn new_drag_settings_are_validated_with_documented_bounds() {
     let int = toml::Value::Integer;
-    for (k, ok, bad) in [("drag_edge_scroll_percent", 40, 41)] {
-        assert!(crate::valid_value(k, &int(1), &int(0)), "{k}: 0 is valid");
-        assert!(crate::valid_value(k, &int(1), &int(ok)), "{k}: max valid");
-        assert!(!crate::valid_value(k, &int(1), &int(bad)), "{k}: over max");
-        assert!(!crate::valid_value(k, &int(1), &int(-1)), "{k}: negative");
-    }
+    let (k, ok, bad) = ("drag_edge_scroll_percent", 40, 41);
+    assert!(crate::valid_value(k, &int(1), &int(0)), "{k}: 0 is valid");
+    assert!(crate::valid_value(k, &int(1), &int(ok)), "{k}: max valid");
+    assert!(!crate::valid_value(k, &int(1), &int(bad)), "{k}: over max");
+    assert!(!crate::valid_value(k, &int(1), &int(-1)), "{k}: negative");
     let m = crate::settings_model::Model::from_text(std::path::Path::new("p.toml"), crate::EXAMPLE)
         .unwrap();
-    for k in ["drag_edge_scroll_percent"] {
-        assert!(
-            m.entries.iter().any(|e| e.key == k),
-            "{k} appears in the settings window"
-        );
-    }
+    let k = "drag_edge_scroll_percent";
+    assert!(
+        m.entries.iter().any(|e| e.key == k),
+        "{k} appears in the settings window"
+    );
     // Removed keys never warn and never become entries.
     assert!(crate::REMOVED_KEYS.contains(&"stack_zone_percent"));
     assert!(!m.entries.iter().any(|e| e.key == "stack_zone_percent"));
@@ -11562,9 +11556,8 @@ fn mouse_group_across_monitors_transfers_and_stacks_only_with_the_modifier() {
         h.desktop.0.lock().unwrap().keys_down.clear();
         let s1 = &h.engine.strips[&(1, "MON1".to_string())];
         let (i, _) = s1.locate(101).expect("transferred to MON1");
-        assert_eq!(
+        assert!(
             s1.columns[i].members.contains(&201),
-            true,
             "modifier={with_modifier}: the middle band pairs either way"
         );
         assert!(
@@ -11697,7 +11690,7 @@ fn the_dragged_or_resized_window_gets_an_overlay_hole() {
     h.settle_quiet();
     let frame = h.desktop.0.lock().unwrap().windows[&102].rect;
     assert!(
-        h.engine.last_holes.iter().any(|hole| *hole == frame),
+        h.engine.last_holes.contains(&frame),
         "dragged window frame {frame:?} is a hole in {:?}",
         h.engine.last_holes
     );
@@ -11706,7 +11699,7 @@ fn the_dragged_or_resized_window_gets_an_overlay_hole() {
     h.settle_quiet();
     assert!(h.engine.drag.is_none());
     assert!(
-        !h.engine.last_holes.iter().any(|hole| *hole == frame),
+        !h.engine.last_holes.contains(&frame),
         "the hole goes away with the drag"
     );
     h.stop_clean();
@@ -11791,7 +11784,7 @@ fn fling_release_onto_another_monitor_commits_immediately_even_before_async_move
     let orig = h.rect(301);
     let mut steps = vec![(0., 5.); 4];
     steps.extend(vec![(10., 0.); 6]);
-    feed_steps(&mut h, &mut steps);
+    feed_steps(&mut h, &steps);
     assert!(h.engine.pad.is_some(), "carrying");
     // A slow cross-DPI app: its OS frame has not left the original rect yet.
     h.desktop
@@ -12139,8 +12132,6 @@ fn drop_box_shows_only_in_the_middle_range_and_clears_on_drop() {
     assert!(zones(&h).is_empty(), "no drop box after the drop");
     h.stop_clean();
 }
-
-/// Owner request: when the window crosses to another monitor the box leaves the first one and appears on the other.
 
 /// Owner request: while hovering the middle, the window underneath slides by the stack-peek amount toward the
 /// side the pointer is on (no other movement).
@@ -12984,7 +12975,7 @@ fn border_wheel_zone_is_the_resize_arrow_area_and_respects_minimum_and_maximum()
         zone.0.x + zone.0.w > vis.x + vis.w,
         "zone reaches outside the visible edge"
     );
-    assert!(zone.0.x <= vis.x + vis.w - 1, "and a little inside it");
+    assert!(zone.0.x < vis.x + vis.w, "and a little inside it");
     let c = (zone.0.x + zone.0.w - 1, zone.0.y + zone.0.h / 2);
     h.desktop.0.lock().unwrap().cursor = c;
     let col = zone.2;

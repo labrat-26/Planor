@@ -558,7 +558,7 @@ fn stale_journal_entry() {
         "rect": before.0,
         "topmost": false
     });
-    seed_journal(&d, &[(dead_id, dead), (w.hwnd as isize, live)]);
+    seed_journal(&d, &[(dead_id, dead), (w.hwnd, live)]);
 
     d.start();
     assert!(

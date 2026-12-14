@@ -125,7 +125,7 @@ fn assert_clean_layout(h: &SimHarness, live: &[isize], case: &str) {
     let peek = h.engine.cfg["layout"]["stack_peek_px"]
         .as_integer()
         .map(|v| v as i32)
-        .unwrap_or(crate::daemon::DEFAULT_STACK_PEEK as i32);
+        .unwrap_or(crate::daemon::DEFAULT_STACK_PEEK);
     for (key, s) in &h.engine.strips {
         if Some(key.0) != h.engine.desktop {
             continue;
@@ -1429,7 +1429,7 @@ fn tearoff_with_the_open_animation_on_off_and_reduced_motion_reaches_the_same_la
         results.push((label, h.rect(101), h.rect(201)));
         h.stop_clean();
     }
-    let (base, r101, r201) = results[0].clone();
+    let (base, r101, r201) = results[0];
     for (label, a, b) in &results[1..] {
         assert_eq!(
             *a, r101,

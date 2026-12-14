@@ -5,7 +5,6 @@ use crate::util::Rect;
 use std::collections::HashMap;
 
 /// Compare decoded RGB pixels with a test-authored expected frame. Alpha is not a screen pixel.
-
 pub fn exact_rgb_mismatch(
     expected: &Image,
     actual: &Image,
@@ -33,7 +32,7 @@ pub fn exact_rgb_mismatch_tol(
         .as_chunks::<4>()
         .0
         .iter()
-        .zip(actual.bgra.chunks_exact(4))
+        .zip(actual.bgra.as_chunks::<4>().0)
         .enumerate()
     {
         match want[3] {

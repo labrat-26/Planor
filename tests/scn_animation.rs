@@ -101,6 +101,16 @@ fn timed_widths(cap: &Capture, ms: u64, window: usize) -> Vec<(i64, i32)> {
 
 /// Two settled windows; returns them with the daemon and a capture of the primary output.
 fn two_settled(label: &str) -> (Vec<Sentinel>, Daemon, Capture) {
+    two_settled_with(animated_daemon(label))
+}
+
+/// The same with every animation lasting `ms` milliseconds instead of the default.
+fn two_settled_ms(label: &str, ms: &str) -> (Vec<Sentinel>, Daemon, Capture) {
+    two_settled_with(animated_daemon_ms(label, ms))
+}
+
+/// Start an already configured animated daemon with two sentinels and open the primary capture.
+fn two_settled_with(mut d: Daemon) -> (Vec<Sentinel>, Daemon, Capture) {
     aware();
     // Whatever screens are left, the test finds the primary one itself and keeps the cursor on it.
     cursor_to_primary();
@@ -113,7 +123,6 @@ fn two_settled(label: &str) -> (Vec<Sentinel>, Daemon, Capture) {
         mon.top
     );
     let ws: Vec<Sentinel> = (0..2).map(|i| Sentinel::new(i, 0)).collect();
-    let mut d = animated_daemon(label);
     d.start();
     assert!(
         wait_settled(&d, 1, Duration::from_millis(2500)),
@@ -1144,12 +1153,14 @@ fn assert_interior_intact(
     native_flashes: usize,
     known_full: (i32, i32),
 ) -> usize {
+    /// One run of identical frames: (window w, h, marker w, h), first seen at ms, frame count.
+    type TimelineRun = ((i32, i32, i32, i32), u64, usize);
     let seen: Vec<Boxes> = timed.iter().map(|t| t.1).collect();
     let seen = &seen[..];
     let (full_w, full_h) = known_full;
     let limit = INTERIOR_MARKER_PX + 2 * INTERIOR_STEP as i32;
     // The run-length timeline (window w x h, marker w x h) of the capture, for the log of a failure.
-    let mut timeline: Vec<((i32, i32, i32, i32), u64, usize)> = Vec::new();
+    let mut timeline: Vec<TimelineRun> = Vec::new();
     for (ms, f) in timed {
         let key = (bw(f[1]), bh(f[1]), bw(f[0]), bh(f[0]));
         match timeline.last_mut() {
@@ -1593,4 +1604,213 @@ fn closing_two_windows_at_once_never_leaves_a_blank_frame() {
         "the screen went blank (no tile visible) in frames {blank:?} of {} while two windows closed at once",
         seen.len()
     );
+}
+
+// ---- the same animations at 180 ms (the default) and 1000 ms, and a fast burst --------------------------------------------
+// The tests above run at 400 ms. These check, at the shipped duration and a slow one, that a window that only moves
+// never goes blank, that the subject slides without changing size, and that the end state is exact.
+
+fn open_and_close_never_blank_at(ms: &str) {
+    let (mut ws, mut d, cap) = two_settled_ms(&format!("anim-oc-{ms}"), ms);
+    let full_w = bw(frames_area(&cap, 150).last().unwrap()[1]);
+    assert!(
+        full_w > 100,
+        "{ms} ms: precondition: window 1 in view, observed {full_w}"
+    );
+    let maker = thread::spawn(|| {
+        thread::sleep(Duration::from_millis(80));
+        Sentinel::new(2, 0)
+    });
+    let seen = frames_area(&cap, 800 + ms.parse::<u64>().unwrap());
+    ws.push(maker.join().unwrap());
+    assert_never_blank(&seen, 1, full_w, &format!("open at {ms} ms"));
+    let end = bh(seen.last().unwrap()[2]);
+    assert!(
+        end > 100,
+        "open at {ms} ms: expected window 2 in view when settled, observed height {end}"
+    );
+    drop(ws.pop().unwrap());
+    let seen = frames_area(&cap, 800 + ms.parse::<u64>().unwrap());
+    assert_never_blank(&seen, 1, full_w, &format!("close at {ms} ms"));
+    assert_eq!(
+        bh(seen.last().unwrap()[2]),
+        0,
+        "close at {ms} ms: expected the closed window gone when settled"
+    );
+    d.stop();
+}
+
+#[test]
+#[ignore]
+fn open_and_close_never_blank_the_neighbour_at_180_ms() {
+    open_and_close_never_blank_at("180");
+}
+
+#[test]
+#[ignore]
+fn open_and_close_never_blank_the_neighbour_at_1000_ms() {
+    open_and_close_never_blank_at("1000");
+}
+
+fn minimize_and_restore_at(ms: &str) {
+    let (mut ws, mut d, cap) = two_settled_ms(&format!("anim-mr-{ms}"), ms);
+    ws.push(Sentinel::new(2, 0));
+    thread::sleep(Duration::from_millis(1800));
+    let settled = frames_area(&cap, 150);
+    let (full_w, full_h) = (
+        bw(settled.last().unwrap()[2]),
+        bh(settled.last().unwrap()[2]),
+    );
+    let neighbour_w = bw(settled.last().unwrap()[1]);
+    assert!(
+        full_w > 100 && full_h > 100 && neighbour_w > 100,
+        "{ms} ms: precondition: windows 1 and 2 in view, observed {:?}",
+        settled.last()
+    );
+    let w2 = ws.pop().unwrap();
+    show(&w2, SW_MINIMIZE);
+    let span = 800 + ms.parse::<u64>().unwrap();
+    let seen = frames_area(&cap, span);
+    assert_pure_slide(
+        &partial_h(&seen, 2, full_h),
+        full_w,
+        &format!("minimize at {ms} ms"),
+    );
+    assert_eq!(
+        bh(seen.last().unwrap()[2]),
+        0,
+        "minimize at {ms} ms: expected the window gone when settled"
+    );
+    // The neighbour takes the freed space or stays: it is never blank.
+    assert!(
+        !widths_of(&seen, 1).contains(&0),
+        "minimize at {ms} ms: the neighbour went blank: {:?}",
+        widths_of(&seen, 1)
+    );
+    show(&w2, SW_RESTORE);
+    let seen = frames_area(&cap, span);
+    assert_pure_slide(
+        &partial_h(&seen, 2, full_h),
+        full_w,
+        &format!("unminimize at {ms} ms"),
+    );
+    let end = bh(seen.last().unwrap()[2]);
+    assert!(
+        end > full_h * 9 / 10,
+        "unminimize at {ms} ms: expected the window back in view (~{full_h}), observed {end}"
+    );
+    assert!(
+        !widths_of(&seen, 1).contains(&0),
+        "unminimize at {ms} ms: the neighbour went blank: {:?}",
+        widths_of(&seen, 1)
+    );
+    ws.push(w2);
+    d.stop();
+}
+
+#[test]
+#[ignore]
+fn minimize_and_restore_slide_without_blanking_the_neighbour_at_180_ms() {
+    minimize_and_restore_at("180");
+}
+
+#[test]
+#[ignore]
+fn minimize_and_restore_slide_without_blanking_the_neighbour_at_1000_ms() {
+    minimize_and_restore_at("1000");
+}
+
+fn maximize_and_back_at(ms: &str) {
+    let (ws, mut d, cap) = two_settled_ms(&format!("anim-max-{ms}"), ms);
+    let w1 = &ws[1];
+    unsafe {
+        keybd_event_tap();
+        SetForegroundWindow(w1.hwnd as _);
+    }
+    thread::sleep(Duration::from_millis(500));
+    let tile = bw(frames_area(&cap, 150).last().unwrap()[1]);
+    let work = primary_work();
+    let work_w = work.right - work.left;
+    assert!(
+        tile > 100 && tile < work_w * 3 / 4,
+        "{ms} ms: precondition: window 1 is a half-screen tile, observed {tile}"
+    );
+    show(w1, SW_MAXIMIZE);
+    let span = 1500 + ms.parse::<u64>().unwrap();
+    let seen = frames_area(&cap, span);
+    assert!(
+        !widths_of(&seen, 1).contains(&0),
+        "maximize at {ms} ms: the window went blank: {:?}",
+        widths_of(&seen, 1)
+    );
+    let vis = w1.visible();
+    assert!(
+        (vis.left - work.left).abs() <= 1
+            && (vis.right - work.right).abs() <= 1
+            && (vis.top - work.top).abs() <= 1
+            && (vis.bottom - work.bottom).abs() <= 1,
+        "maximize at {ms} ms: the landed frame {:?} is not the work area {:?}",
+        (vis.left, vis.top, vis.right, vis.bottom),
+        (work.left, work.top, work.right, work.bottom)
+    );
+    show(w1, SW_MAXIMIZE);
+    let seen = frames_area(&cap, span);
+    let end = bw(seen.last().unwrap()[1]);
+    assert!(
+        (end - tile).abs() <= 24,
+        "unmaximize at {ms} ms: expected the previous size ({tile}) back, observed {end}"
+    );
+    assert!(
+        !widths_of(&seen, 1).contains(&0),
+        "unmaximize at {ms} ms: the window went blank: {:?}",
+        widths_of(&seen, 1)
+    );
+    d.stop();
+}
+
+#[test]
+#[ignore]
+fn maximize_lands_on_the_work_area_and_comes_back_at_180_ms() {
+    maximize_and_back_at("180");
+}
+
+#[test]
+#[ignore]
+fn maximize_lands_on_the_work_area_and_comes_back_at_1000_ms() {
+    maximize_and_back_at("1000");
+}
+
+/// A fast burst at the shipped duration: the next window opens (and the next closes) before the previous animation has
+/// ended. Every window ends placed where the daemon expects it, and the window that was already there never goes blank.
+#[test]
+#[ignore]
+fn a_fast_open_and_close_burst_at_180_ms_ends_placed_and_never_blanks_the_first_window() {
+    let (mut ws, mut d, cap) = two_settled_ms("anim-burst-180", "180");
+    let full_w = bw(frames_area(&cap, 150).last().unwrap()[1]);
+    assert!(
+        full_w > 100,
+        "precondition: window 1 in view, observed {full_w}"
+    );
+    let maker = thread::spawn(|| {
+        // 40 ms between windows: far shorter than the 180 ms animation.
+        let mut v = Vec::new();
+        for i in 2..6 {
+            thread::sleep(Duration::from_millis(40));
+            v.push(Sentinel::new(i, 0));
+        }
+        v
+    });
+    let seen = frames_area(&cap, 2500);
+    ws.extend(maker.join().unwrap());
+    assert_eq!(ws.len(), 6);
+    assert_placed_as_expected(&d, &ws, "after a 4-window burst at 180 ms");
+    // Close three, 40 ms apart.
+    for _ in 0..3 {
+        drop(ws.pop().unwrap());
+        thread::sleep(Duration::from_millis(40));
+    }
+    frames(&cap, 2500);
+    assert_placed_as_expected(&d, &ws, "after a 3-window close burst at 180 ms");
+    let _ = seen;
+    d.stop();
 }

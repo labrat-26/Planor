@@ -815,7 +815,8 @@ fn parse_dump_request(rest: &str) -> Result<(PathBuf, String), String> {
     Ok((PathBuf::from(trimmed), "manual".to_string()))
 }
 
-fn run_ring_monitor(
+/// What one monitor's ring thread needs: its handle, the frame source and the encoder settings.
+struct RingMonitorJob {
     handle: Arc<MonitorRingHandle>,
     source_kind: RingSource,
     fps: u32,
@@ -825,7 +826,20 @@ fn run_ring_monitor(
     stop: Arc<AtomicBool>,
     writer: Arc<EventWriter>,
     epoch: Arc<AtomicU64>,
-) -> util::anyhow_lite::Result<()> {
+}
+
+fn run_ring_monitor(job: RingMonitorJob) -> util::anyhow_lite::Result<()> {
+    let RingMonitorJob {
+        handle,
+        source_kind,
+        fps,
+        wrap,
+        preset,
+        encoder_threads,
+        stop,
+        writer,
+        epoch,
+    } = job;
     let idx = handle.info.index;
     let size = (handle.info.rect.w as u32, handle.info.rect.h as u32);
     let ffmpeg_path = util::find_ffmpeg().ok_or_else(|| util::fmt_err("FFmpeg not found"))?;
@@ -1155,17 +1169,17 @@ pub fn run(args: RingArgs) -> util::anyhow_lite::Result<()> {
         let enc_threads = args.encoder_threads;
         let idx = mh.info.index;
         let jh = thread::spawn(move || {
-            run_ring_monitor(
-                mh,
+            run_ring_monitor(RingMonitorJob {
+                handle: mh,
                 source_kind,
                 fps,
                 wrap,
                 preset,
-                enc_threads,
-                stop_m,
-                writer_m,
-                epoch_m,
-            )
+                encoder_threads: enc_threads,
+                stop: stop_m,
+                writer: writer_m,
+                epoch: epoch_m,
+            })
         });
         mon_threads.push((idx, jh));
     }

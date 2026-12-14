@@ -18,7 +18,7 @@ fn iconic(w: &Sentinel) -> bool {
 /// True while the daemon child process is still running.
 fn is_alive(d: &mut Daemon) -> bool {
     d.p.as_mut()
-        .map_or(false, |p| p.try_wait().unwrap().is_none())
+        .is_some_and(|p| p.try_wait().unwrap().is_none())
 }
 
 /// One sentinel per monitor (physical coords inside each monitor rect) plus two extras on the primary.

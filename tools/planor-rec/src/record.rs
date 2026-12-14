@@ -405,11 +405,9 @@ impl WavInfo {
     pub fn duration_ms(&self) -> i64 {
         let bytes_per_second =
             self.sample_rate as u64 * self.channels as u64 * (self.bits as u64 / 8).max(1);
-        if bytes_per_second == 0 {
-            0
-        } else {
-            (self.data_bytes * 1000 / bytes_per_second) as i64
-        }
+        (self.data_bytes * 1000)
+            .checked_div(bytes_per_second)
+            .map_or(0, |ms| ms as i64)
     }
 }
 
@@ -601,7 +599,8 @@ fn encode_spool(
 
 // ---- One monitor -------------------------------------------------------------------------------
 
-fn record_monitor(
+/// What one monitor's recording thread needs: the monitor, the output directory and the encoder settings.
+struct MonitorJob {
     monitor: MonitorInfo,
     out: PathBuf,
     fps: u32,
@@ -611,7 +610,20 @@ fn record_monitor(
     stop: Arc<AtomicBool>,
     writer: Arc<EventWriter>,
     epoch: Arc<AtomicU64>,
-) -> util::anyhow_lite::Result<CaptureStats> {
+}
+
+fn record_monitor(job: MonitorJob) -> util::anyhow_lite::Result<CaptureStats> {
+    let MonitorJob {
+        monitor,
+        out,
+        fps,
+        preset,
+        encoder_threads,
+        lossless,
+        stop,
+        writer,
+        epoch,
+    } = job;
     let index = monitor.index;
     let size = (monitor.rect.w as u32, monitor.rect.h as u32);
     let ffmpeg_path = util::find_ffmpeg().ok_or_else(|| util::fmt_err("FFmpeg not found"))?;
@@ -1017,7 +1029,7 @@ pub fn run(args: RecordArgs) -> util::anyhow_lite::Result<()> {
         let encoder_threads = args.encoder_threads;
         let lossless = args.lossless;
         let handle = thread::spawn(move || {
-            record_monitor(
+            record_monitor(MonitorJob {
                 monitor,
                 out,
                 fps,
@@ -1027,7 +1039,7 @@ pub fn run(args: RecordArgs) -> util::anyhow_lite::Result<()> {
                 stop,
                 writer,
                 epoch,
-            )
+            })
         });
         threads.push((index, handle));
     }

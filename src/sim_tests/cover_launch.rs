@@ -880,8 +880,8 @@ fn cross_monitor_transfer_gets_the_cover_on_both_orientations() {
             !covered.contains(&dest_neighbour),
             "{case}: expected the card not to be drawn over {dest_neighbour}; observed covered {covered:?}"
         );
-        assert_no_window_lost(&h, &case);
-        assert_layout_sound(&h, &case);
+        assert_no_window_lost(&h, case);
+        assert_layout_sound(&h, case);
         h.stop_clean();
     }
 }

@@ -703,10 +703,10 @@ mod tests {
         fn push(&mut self, bytes: &[u8], row: Row) -> Push {
             self.rows.push(row);
             self.data.push(bytes[0]);
-            if self.rows.len() >= self.stop_after {
-                if let Some(stop) = &self.stop {
-                    stop.store(true, Ordering::SeqCst);
-                }
+            if self.rows.len() >= self.stop_after
+                && let Some(stop) = &self.stop
+            {
+                stop.store(true, Ordering::SeqCst);
             }
             Push::Written
         }

@@ -68,6 +68,11 @@ pub enum Record {
     Frame(FrameRecord),
 }
 
+/// A stand-in drawn for a window this frame: `(hwnd, screen x, y, w, h, source x, y, kind)`.
+pub type ProxyRecord = (isize, i32, i32, i32, i32, i32, i32, u8);
+/// An overlay border drawn this frame: `(x, y, w, h, clip_x, clip_y, clip_w, clip_h, color_rgb, solid_w_px, radius_px)`.
+pub type BorderRecord = (i32, i32, i32, i32, i32, i32, i32, i32, u32, u8, u8);
+
 #[derive(Serialize, Debug, Clone, PartialEq, Default)]
 pub struct FrameRecord {
     pub t: i64,
@@ -86,14 +91,14 @@ pub struct FrameRecord {
     pub placed: Vec<(isize, i32, i32, i32, i32)>,
     /// Stand-ins Planor drew for windows this frame: (hwnd, screen x, y, w, h, source x, y, kind) where kind 0 = DWM
     /// thumbnail, 1 = captured picture. The screen pixel (x + i, y + j) shows source pixel (sx + i, sy + j) of the window.
-    pub proxies: Vec<(isize, i32, i32, i32, i32, i32, i32, u8)>,
+    pub proxies: Vec<ProxyRecord>,
     /// Hole rects the overlay masked out this frame (screen coordinates), with their age in µs.
     pub holes: Vec<(i32, i32, i32, i32)>,
     pub holes_age_us: i64,
     pub retries: u32,
     /// Borders drawn on the overlay this frame (desktop coordinates):
     /// `(x, y, w, h, clip_x, clip_y, clip_w, clip_h, color_rgb, solid_w_px, radius_px)`.
-    pub borders: Vec<(i32, i32, i32, i32, i32, i32, i32, i32, u32, u8, u8)>,
+    pub borders: Vec<BorderRecord>,
 }
 
 #[inline]

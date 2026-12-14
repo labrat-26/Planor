@@ -1009,8 +1009,8 @@ fn rapid_close_three_focused_windows_back_to_back() {
             h.engine.owning(gone)
         );
     }
-    assert_healthy(&h, &live, &case);
-    assert_engine_idle(&h, &case);
+    assert_healthy(&h, &live, case);
+    assert_engine_idle(&h, case);
     h.stop_clean();
 }
 

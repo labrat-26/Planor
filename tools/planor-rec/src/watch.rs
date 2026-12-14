@@ -699,7 +699,7 @@ mod tests {
             },
         );
         assert_eq!(
-            build_report(&[s.clone()], &mons, &r, 0, vec![]).verdict,
+            build_report(std::slice::from_ref(&s), &mons, &r, 0, vec![]).verdict,
             "unverified"
         );
         r.insert(
@@ -711,7 +711,7 @@ mod tests {
             },
         );
         assert_eq!(
-            build_report(&[s.clone()], &mons, &r, 0, vec![]).verdict,
+            build_report(std::slice::from_ref(&s), &mons, &r, 0, vec![]).verdict,
             "fail"
         );
         r.insert(
