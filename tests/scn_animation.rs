@@ -784,6 +784,76 @@ fn entering_fullscreen_never_vanishes_on_landing() {
     );
 }
 
+/// Leaving fullscreen returns the window to the tile rect it had before, never vanishes on the
+/// landing and never lands in the wrong column: the strip had scrolled to show the fullscreen column
+/// at the end, and the exit must restore the view before the landing frame.
+#[test]
+#[ignore]
+fn leaving_fullscreen_returns_the_window_to_its_original_tile() {
+    let (ws, mut d, cap) = two_settled("anim-fs-exit-tile");
+    let (mon, _) = primary_monitor();
+    let screen_w = mon.right - mon.left;
+    let h = ws[1].hwnd as HWND;
+    unsafe {
+        keybd_event_tap();
+        SetForegroundWindow(h);
+    }
+    thread::sleep(Duration::from_millis(400));
+    let before = frames(&cap, 250);
+    let before_box = before
+        .last()
+        .and_then(|b| b[1])
+        .expect("window 1 must be visible before entering fullscreen");
+    let mut orig = RECT::default();
+    assert_ne!(unsafe { GetWindowRect(h, &mut orig) }, 0);
+    unsafe {
+        SetWindowLongPtrW(h, GWL_STYLE, (WS_POPUP | WS_VISIBLE) as isize);
+        SetWindowPos(
+            h,
+            null_mut(),
+            mon.left,
+            mon.top,
+            screen_w,
+            mon.bottom - mon.top,
+            SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOZORDER,
+        );
+    }
+    let entered = frames(&cap, 3000);
+    let entered_widths = widths_of(&entered, 1);
+    assert_never_vanishes(&entered_widths, "enter fullscreen");
+    assert!(
+        entered_widths.last().is_some_and(|w| *w >= screen_w - 6),
+        "enter fullscreen: the full-size window never landed: {entered_widths:?}"
+    );
+    unsafe {
+        SetWindowLongPtrW(h, GWL_STYLE, (WS_OVERLAPPEDWINDOW | WS_VISIBLE) as isize);
+        SetWindowPos(
+            h,
+            null_mut(),
+            orig.left,
+            orig.top,
+            orig.right - orig.left,
+            orig.bottom - orig.top,
+            SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOZORDER,
+        );
+    }
+    let left = frames(&cap, 4000);
+    let widths = widths_of(&left, 1);
+    assert_never_vanishes(&widths, "leave fullscreen");
+    let after_box = left
+        .last()
+        .and_then(|b| b[1])
+        .expect("window 1 must be visible after leaving fullscreen");
+    assert!(
+        (after_box.0 - before_box.0).abs() <= 8
+            && (after_box.1 - before_box.1).abs() <= 8
+            && (after_box.2 - before_box.2).abs() <= 8
+            && (after_box.3 - before_box.3).abs() <= 8,
+        "leaving fullscreen must return window 1 to its original tile {before_box:?}, observed {after_box:?} (widths {widths:?})"
+    );
+    d.stop();
+}
+
 /// Verify that a test worker uses the same physical monitor coordinates as the capture thread.
 fn assert_physical_monitor(expected: RECT) {
     aware();

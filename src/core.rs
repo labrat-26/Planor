@@ -115,7 +115,8 @@ pub struct Strip {
     pub columns: Vec<Column>,
     pub focus: usize,
     pub offset: i32,
-    fullscreen: Option<(WindowId, usize, i32)>,
+    /// `(window, column index, column length, strip offset)` of the full-screen column, restored on exit.
+    fullscreen: Option<(WindowId, usize, i32, i32)>,
 }
 impl Strip {
     pub fn new(area: Rect) -> Self {
@@ -186,7 +187,7 @@ impl Strip {
             if self
                 .fullscreen
                 .as_ref()
-                .is_some_and(|(fid, _, _)| *fid == id)
+                .is_some_and(|(fid, _, _, _)| *fid == id)
             {
                 self.fullscreen = None;
             }
@@ -480,7 +481,7 @@ impl Strip {
             if let Some(id) = self.active() {
                 let i = self.focus;
                 let mut c = self.columns.remove(i);
-                self.fullscreen = Some((id, i, c.length));
+                self.fullscreen = Some((id, i, c.length, self.offset));
                 c.length = if self.area.horizontal() {
                     bounds.w
                 } else {
@@ -489,13 +490,17 @@ impl Strip {
                 self.focus = self.columns.len();
                 self.columns.push(c)
             }
-        } else if !enter && let Some((id, i, length)) = self.fullscreen.take() {
+        } else if !enter && let Some((id, i, length, offset)) = self.fullscreen.take() {
             if let Some((j, _)) = self.locate(id) {
                 let mut c = self.columns.remove(j);
                 c.length = length;
                 self.focus = i.min(self.columns.len());
                 self.columns.insert(self.focus, c);
             }
+            // Going full screen reveals the full-screen column at the end of the strip and scrolls the
+            // strip to it. Leaving full screen puts the column back where it was: the view returns to
+            // the offset it had before, clamped in case a column was added or removed meanwhile.
+            self.offset = offset;
             self.scroll(0);
         }
     }

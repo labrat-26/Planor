@@ -910,10 +910,15 @@ impl<B: WindowBackend> Engine<B> {
         }
     }
     fn add(&mut self, id: isize) {
+        self.add_effect(id, planor::anim::Effect::Open);
+    }
+    /// Manage a window with the animation its appearance means: `Open` for a new window, `Restore` for a
+    /// window coming back from the taskbar (its own per-effect switch is `minimize`).
+    fn add_effect(&mut self, id: isize, effect: planor::anim::Effect) {
         if self.birth_held_by_user(id) {
             return;
         }
-        self.add_with_frame(id, None, true, false)
+        self.add_with_frame(id, None, true, false, effect);
     }
     /// Longest a new window stays unmanaged because the mouse button is held (a stuck button must not leave it
     /// untiled for good).
@@ -996,7 +1001,7 @@ impl<B: WindowBackend> Engine<B> {
             if !self.backend.is_window(id) {
                 self.held_births.remove(&id);
             } else if !self.birth_held_by_user(id) {
-                self.add_with_frame(id, None, true, false);
+                self.add_with_frame(id, None, true, false, planor::anim::Effect::Open);
             }
         }
     }
@@ -1008,6 +1013,7 @@ impl<B: WindowBackend> Engine<B> {
         precomputed_rect: Option<Rect>,
         cover_newborn: bool,
         prechecked: bool,
+        effect: planor::anim::Effect,
     ) {
         if self.blocked() || self.owning(id).is_some() || self.skipped.contains(&id) {
             return;
@@ -1056,11 +1062,15 @@ impl<B: WindowBackend> Engine<B> {
             return;
         }
         self.active = name.clone();
-        self.action = "open_close";
-        self.suppress_native_animation(planor::anim::Effect::Open, id);
+        self.action = if effect == planor::anim::Effect::Restore {
+            "minimize"
+        } else {
+            "open_close"
+        };
+        self.suppress_native_animation(effect, id);
         let mut origin = None;
-        let open_animated = self.anim_wanted(planor::anim::Effect::Open, id);
-        if open_animated {
+        let animated = self.anim_wanted(effect, id);
+        if animated {
             // Move the new window off screen at once, before the renderer stages it: until then the real window shows at
             // its native size and place for a compositor frame (#162). Same size, so the renderer still sees a newborn.
             let park = self
@@ -1080,19 +1090,19 @@ impl<B: WindowBackend> Engine<B> {
                     ),
                 );
             }
-            origin = self.anim_origin(&name);
-            self.anim.request(planor::anim::Request {
-                id,
-                effect: planor::anim::Effect::Open,
-                origin,
-            });
+            if effect == planor::anim::Effect::Open {
+                origin = self.anim_origin(&name);
+            }
+            self.anim
+                .request(planor::anim::Request { id, effect, origin });
         }
         let s = self
             .strips
             .entry((self.desktop.unwrap(), name))
             .or_insert_with(|| Strip::new(area));
         // The new window opens right of its origin: the tile under the mouse if the mouse moved within 2 s, else the
-        // focused one (which is where the strip inserts anyway).
+        // focused one (which is where the strip inserts anyway). A restored window always lands right of the focused
+        // window (owner decision 2026-12-14), never after the tile under the mouse.
         if let Some(o) = origin {
             s.select(o);
         }
@@ -1123,7 +1133,8 @@ impl<B: WindowBackend> Engine<B> {
             }
             // When the open sprite owns the window, it parks and slides the window in itself: arming
             // the legacy placeholder cover as well flashed a dark card and unparked the real window on screen.
-            if !open_animated {
+            // A restored window is never covered (owner decision 2026-12-14).
+            if effect == planor::anim::Effect::Open && !animated {
                 self.mark_cover(id);
             }
         }
@@ -1675,13 +1686,9 @@ impl<B: WindowBackend> Engine<B> {
                 };
                 let fullscreen = strip.fullscreen_id() == Some(id);
                 if fullscreen {
-                    if strip.area.horizontal() {
-                        rect.y = mon_bounds.y;
-                        rect.h = mon_bounds.h;
-                    } else {
-                        rect.x = mon_bounds.x;
-                        rect.w = mon_bounds.w;
-                    }
+                    // A full-screen tile is the whole monitor (taskbar included), on landscape and
+                    // portrait alike; the strip layout may have scrolled it by the taskbar offset.
+                    rect = mon_bounds;
                 }
                 let bound = if fullscreen { mon_bounds } else { strip.area };
                 let preview = strip.columns[ci].members[strip.columns[ci].active] != id;
@@ -2201,13 +2208,9 @@ impl<B: WindowBackend> Engine<B> {
                 };
                 let fullscreen = strip.fullscreen_id() == Some(id);
                 if fullscreen {
-                    if strip.area.horizontal() {
-                        rect.y = mon_bounds.y;
-                        rect.h = mon_bounds.h;
-                    } else {
-                        rect.x = mon_bounds.x;
-                        rect.w = mon_bounds.w;
-                    }
+                    // A full-screen tile is the whole monitor (taskbar included), on landscape and
+                    // portrait alike; the strip layout may have scrolled it by the taskbar offset.
+                    rect = mon_bounds;
                 }
                 let bound = if fullscreen { mon_bounds } else { strip.area };
                 let preview = strip.columns[ci].members[strip.columns[ci].active] != id;
@@ -2551,7 +2554,7 @@ impl<B: WindowBackend> Engine<B> {
             if self.birth_held_by_user(id) {
                 continue;
             }
-            self.add_with_frame(id, rect, false, true)
+            self.add_with_frame(id, rect, false, true, planor::anim::Effect::Open)
         }
         if self.journal.end_batch().is_err() {
             let unsaved: Vec<isize> = self
@@ -3249,13 +3252,9 @@ impl<B: WindowBackend> Engine<B> {
                     if fullscreen
                         && let Some((_, _, b)) = self.displays.iter().find(|m| &m.0 == name)
                     {
-                        if strip.area.horizontal() {
-                            rect.y = b.y;
-                            rect.h = b.h
-                        } else {
-                            rect.x = b.x;
-                            rect.w = b.w
-                        }
+                        // A full-screen tile is the whole monitor (taskbar included), on landscape and
+                        // portrait alike; the strip layout may have scrolled it by the taskbar offset.
+                        rect = *b;
                     }
                     let c = if fullscreen {
                         None
@@ -3806,7 +3805,7 @@ impl<B: WindowBackend> Engine<B> {
         let _ = self.clear();
         if self.pinned.remove(&id) {
             self.backend.set_topmost(id, false);
-            self.add_with_frame(id, None, false, false)
+            self.add_with_frame(id, None, false, false, planor::anim::Effect::Open)
         } else if let Some(k) = self.owning(id) {
             self.backend.set_topmost(id, true);
             self.pinned.insert(id);
@@ -5964,6 +5963,7 @@ impl<B: WindowBackend> Engine<B> {
         } else {
             planor::anim::Effect::FullscreenExit
         };
+        self.action = "fullscreen";
         if self.anim_wanted(effect, id) {
             self.suppress_native_animation(effect, id);
             self.anim.request(planor::anim::Request {
@@ -5971,7 +5971,10 @@ impl<B: WindowBackend> Engine<B> {
                 effect,
                 origin: None,
             });
-            self.action = "fullscreen";
+        } else {
+            // The switch is off (or reduced motion / per-app opt-out): place the column at once, as the
+            // observed full-screen switch does, instead of letting a stale action animate it live.
+            self.instant = true;
         }
         self.reveal();
     }
@@ -6171,20 +6174,17 @@ impl<B: WindowBackend> Engine<B> {
                         }
                         self.orphans.remove(&id);
                     }
-                    self.add(id);
+                    // A restore is not an open: it asks for the Restore effect (its own `minimize` switch),
+                    // never the Open effect, so turning `open_close` off keeps restore animated and turning
+                    // `minimize` off keeps Windows' native restore animation.
+                    let effect = if e == EVENT_SYSTEM_MINIMIZEEND {
+                        planor::anim::Effect::Restore
+                    } else {
+                        planor::anim::Effect::Open
+                    };
+                    self.add_effect(id, effect);
                     self.spawn_hint = None;
                     if e == EVENT_SYSTEM_MINIMIZEEND {
-                        // A restore is not an open: it grows from the taskbar side, not out of a neighbour.
-                        for mut r in self.anim.take_pending() {
-                            if r.id == id && r.effect == planor::anim::Effect::Open {
-                                r.effect = planor::anim::Effect::Restore;
-                                r.origin = None;
-                                if !self.anim_wanted(r.effect, id) {
-                                    continue;
-                                }
-                            }
-                            self.anim.request(r);
-                        }
                         // A restore is never covered, animated or not: with reduced motion on (no Restore sprite) the window
                         // appears directly instead of sitting under the dark placeholder card (owner decision 2026-12-14).
                         self.covering.remove(&id);
@@ -6393,7 +6393,11 @@ impl<B: WindowBackend> Engine<B> {
                                 self.backend.set_topmost(id, false);
                             }
                             self.placed.remove(&id);
-                            self.action = "open_close";
+                            self.action = if e == EVENT_SYSTEM_MINIMIZESTART {
+                                "minimize"
+                            } else {
+                                "open_close"
+                            };
                             self.reveal()
                         }
                         if e == EVENT_OBJECT_DESTROY {

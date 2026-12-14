@@ -16791,6 +16791,7 @@ fn a_drop_on_the_taskbar_strip_of_another_monitor_returns_the_window_to_its_slot
         );
     }
 }
+mod animation_matrix;
 mod cover_launch;
 mod hung_windows;
 mod multi_scenarios;

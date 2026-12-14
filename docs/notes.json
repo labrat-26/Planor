@@ -317,7 +317,7 @@
       "time_utc": "13:20:52",
       "text": "fullscreen enter: one wrong or blank frame at the landing (GitHub #164)",
       "status": "open",
-      "note": "OPEN, not reproduced since the fullscreen handoff fixes: tests/scn_animation.rs::entering_fullscreen_never_vanishes_on_landing passed 21 of 21 runs on 2026-12-14 (400 ms default, with and without planor.exe running and under CPU load) and the accelerated 20/35/50 ms test passed 6 of 6; earlier it failed 2-8 of 10 runs. Needs a render-thread trace (FULLSCREEN_LAND + obs render_frames) of the landing frame if it returns."
+      "note": "OPEN, not reproduced since the fullscreen handoff fixes: tests/scn_animation.rs::entering_fullscreen_never_vanishes_on_landing passed 21 of 21 runs on 2026-12-14 (400 ms default, with and without planor.exe running and under CPU load) and the accelerated 20/35/50 ms test passed 6 of 6; earlier it failed 2-8 of 10 runs. Needs a render-thread trace (FULLSCREEN_LAND + obs render_frames) of the landing frame if it returns. 2026-12-14 matrix pass: fullscreen tiles now use the exact monitor bounds on portrait/negative-X monitors and exiting fullscreen restores the strip offset from before entering, fixing a reproducible wrong-bounds/wrong-column landing frame (tests/scn_animation.rs::leaving_fullscreen_returns_the_window_to_its_original_tile, src/sim_tests/animation_matrix.rs::fullscreen_and_preempted_maximize_stay_inside_each_monitor_and_restore_exactly). The original intermittent blank/wrong landing frame on the single landscape monitor was still not reproduced in this pass; note stays OPEN for a render-thread trace (FULLSCREEN_LAND + obs render_frames) if it returns. See docs/ANIMATION_TEST_MATRIX.md."
     },
     {
       "id": "N-041",
@@ -348,7 +348,7 @@
       "time_utc": "13:20:54",
       "text": "scroll and focus reports (Win+W 2026-12-09 #32-#34, #38): windows move a split second after a scroll stops and it is not free scroll; focus works to the right but not to the left; a left or right swipe does nothing",
       "status": "open",
-      "note": "OPEN, not reproducible here. Needs on the owner's machine: a real three-finger touchpad, Win+W pressed within seconds of the fault with continuous_traces and video_recorder_enabled on (Settings > Diagnostics), so the incident holds the 60 s before; then node scripts/planor.mts q incident --incident <id>. The saved notes (ids 32-34, 38) have no incident, so there is no trace to read."
+      "note": "OPEN, not reproducible here. Needs on the owner's machine: a real three-finger touchpad, Win+W pressed within seconds of the fault with continuous_traces and video_recorder_enabled on (Settings > Diagnostics), so the incident holds the 60 s before; then node scripts/planor.mts q incident --incident <id>. The saved notes (ids 32-34, 38) have no incident, so there is no trace to read. 2026-12-14 matrix pass: testable protections added for free scroll with no post-lift/settle movement in either swipe direction, keyboard/wheel focus walking both directions on landscape and portrait, and three-finger vertical group roll both ways (src/sim_tests/animation_matrix.rs::free_scroll_does_not_move_tiles_after_the_fingers_lift_in_either_direction, keyboard_and_wheel_focus_walk_both_directions_on_both_orientations, three_finger_vertical_swipe_rolls_a_group_both_ways). Stays OPEN: real three-finger touchpad hardware evidence (Win+W incident with continuous_traces and video) is still missing; see docs/ANIMATION_TEST_MATRIX.md for limits."
     },
     {
       "id": "N-045",
