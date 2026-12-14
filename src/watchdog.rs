@@ -20,6 +20,18 @@ fn stall_threshold_us() -> i64 {
         * 1000
 }
 
+/// A `stop` restores every window before the process exits (hundreds of ms with many windows, always flagged as a
+/// 340 ms `daemon.ipc` stall in the field). During it only a hang of this length is a stall.
+const SHUTDOWN_STALL_US: i64 = 5_000_000;
+
+fn effective_threshold_us(base_us: i64, shutting_down: bool) -> i64 {
+    if shutting_down {
+        base_us.max(SHUTDOWN_STALL_US)
+    } else {
+        base_us
+    }
+}
+
 /// A heartbeat gap this long while no span is open is the machine asleep (suspend/resume, session lock),
 /// not a hung thread: the loops wake at least every 50 ms, so a busy loop would be inside a span.
 const SUSPEND_GAP_US: i64 = 5_000_000;
@@ -80,6 +92,10 @@ impl Watchdog {
                     continue;
                 }
                 let now = perf::qpc_us();
+                let threshold_us = effective_threshold_us(
+                    threshold_us,
+                    perf::SHUTTING_DOWN.load(Ordering::Relaxed),
+                );
                 let check = [
                     (
                         "daemon",
@@ -208,6 +224,21 @@ mod tests {
         );
         perf::DAEMON_HEARTBEAT_QPC_US.store(perf::qpc_us(), Ordering::Relaxed);
         perf::RENDER_HEARTBEAT_QPC_US.store(perf::qpc_us(), Ordering::Relaxed);
+    }
+
+    #[test]
+    fn a_stop_that_restores_windows_is_not_a_stall_but_a_hung_stop_still_is() {
+        assert_eq!(effective_threshold_us(300_000, false), 300_000);
+        assert_eq!(
+            effective_threshold_us(300_000, true),
+            SHUTDOWN_STALL_US,
+            "340 ms of restoring windows is normal work"
+        );
+        assert_eq!(
+            effective_threshold_us(9_000_000, true),
+            9_000_000,
+            "a configured longer threshold is kept"
+        );
     }
 
     #[test]

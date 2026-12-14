@@ -10,13 +10,26 @@ export interface RebuildResult {
   tiles: number;
 }
 
+/** Tests counted from the `test result:` lines of one or more cargo test runs. */
+export interface TestCounts {
+  passed: number;
+  failed: number;
+  ignored: number;
+  /** Names of the tests that printed `... FAILED`. */
+  failed_tests: string[];
+}
+
 export interface VerifyTestResult {
   name: string;
   tier: string;
   status: "PASS" | "FAIL";
   duration_ms: number;
+  /** Attempts used by the busiest job: 1 is a clean first pass, more means a retry was needed. */
   runs: number;
   log: string;
+  counts?: TestCounts;
+  /** Tests that failed once and passed on a retry (flaky). */
+  retried?: string[];
 }
 
 export interface VerifyRunReport {
@@ -27,6 +40,8 @@ export interface VerifyRunReport {
   failed: number;
   duration_ms: number;
   tests: VerifyTestResult[];
+  /** Sum of the individual tests behind the per-target PASS/FAIL rows. */
+  test_counts?: { passed: number; failed: number; ignored: number };
 }
 
 interface TestMapRule {
@@ -90,50 +105,33 @@ function killPids(pids: number[]): void {
   }
 }
 
-export function rebuildDaemon(root: string): RebuildResult {
-  const release = path.join(root, "target", "release", "planor.exe");
-
-  // Compile-check first so a build error never leaves the user without a running daemon.
-  const chk = spawnSync("cargo", ["check", "--release", "--bin", "planor"], {
-    cwd: root,
-    stdio: "inherit",
-    windowsHide: true,
-  });
-  if (chk.status !== 0) {
-    throw new Error("cargo check failed; the running daemon was left alone");
-  }
-
+/**
+ * Stops every running planor.exe. `planor stop` first, because it restores every managed window before the process
+ * exits and that can take several seconds (#133); a process still alive after `graceMs` is ended.
+ */
+function stopPlanor(root: string, graceMs = 15000): void {
   const existing = listPlanorPids();
-  if (existing.length > 0) {
-    console.log(`Stopping existing planor.exe pid(s): ${existing.join(", ")}`);
-    if (fs.existsSync(release)) {
-      spawnSync(release, ["stop"], { cwd: root, windowsHide: true, stdio: "ignore" });
-    }
-    const deadline = Date.now() + 6000;
-    while (Date.now() < deadline && listPlanorPids().length > 0) {
-      sleepMs(100);
-    }
-    const stuck = listPlanorPids();
-    if (stuck.length > 0) {
-      console.log(`Forcing remaining planor.exe exit: ${stuck.join(", ")}`);
-      killPids(stuck);
-      sleepMs(300);
-    }
+  if (existing.length === 0) return;
+  console.log(`Stopping existing planor.exe pid(s): ${existing.join(", ")}`);
+  const release = path.join(root, "target", "release", "planor.exe");
+  if (fs.existsSync(release)) {
+    spawnSync(release, ["stop"], { cwd: root, windowsHide: true, stdio: "ignore" });
   }
-
-  console.log("Building release target\\release\\planor.exe...");
-  const t0 = Date.now();
-  const bld = spawnSync("cargo", ["build", "--release", "--bin", "planor"], {
-    cwd: root,
-    stdio: "inherit",
-    windowsHide: true,
-  });
-  if (bld.status !== 0) {
-    throw new Error("cargo build --release --bin planor failed");
+  const deadline = Date.now() + graceMs;
+  while (Date.now() < deadline && listPlanorPids().length > 0) {
+    sleepMs(100);
   }
-  const buildSec = (Date.now() - t0) / 1000;
+  const stuck = listPlanorPids();
+  if (stuck.length > 0) {
+    console.log(`Forcing remaining planor.exe exit: ${stuck.join(", ")}`);
+    killPids(stuck);
+    sleepMs(500);
+  }
+}
 
-  console.log("Starting updated daemon...");
+/** Starts `target\release\planor.exe` hidden and waits (8 s) until it answers `state --json`. */
+function startPlanor(root: string): { pid: number; monitors: number; tiles: number } {
+  const release = path.join(root, "target", "release", "planor.exe");
   const child = spawn(release, ["start"], {
     cwd: root,
     detached: true,
@@ -171,36 +169,190 @@ export function rebuildDaemon(root: string): RebuildResult {
   if (!state) {
     throw new Error("updated daemon did not answer state --json within 8s");
   }
+  return {
+    pid: Number(state.pid ?? listPlanorPids()[0] ?? 0),
+    monitors: Array.isArray(state.monitors) ? state.monitors.length : 0,
+    tiles: Array.isArray(state.tiles) ? state.tiles.length : 0,
+  };
+}
 
-  const pid = Number(state.pid ?? listPlanorPids()[0] ?? 0);
-  const monitors = Array.isArray(state.monitors) ? state.monitors.length : 0;
-  const tiles = Array.isArray(state.tiles) ? state.tiles.length : 0;
+export function rebuildDaemon(root: string): RebuildResult {
+  // Compile-check first so a build error never leaves the user without a running daemon.
+  const chk = spawnSync("cargo", ["check", "--release", "--bin", "planor"], {
+    cwd: root,
+    stdio: "inherit",
+    windowsHide: true,
+  });
+  if (chk.status !== 0) {
+    throw new Error("cargo check failed; the running daemon was left alone");
+  }
+
+  stopPlanor(root);
+
+  console.log("Building release target\\release\\planor.exe...");
+  const t0 = Date.now();
+  const bld = spawnSync("cargo", ["build", "--release", "--bin", "planor"], {
+    cwd: root,
+    stdio: "inherit",
+    windowsHide: true,
+  });
+  if (bld.status !== 0) {
+    throw new Error("cargo build --release --bin planor failed");
+  }
+  const buildSec = (Date.now() - t0) / 1000;
+
+  console.log("Starting updated daemon...");
+  const { pid, monitors, tiles } = startPlanor(root);
   console.log(
     `Ready: pid=${pid} build=${buildSec.toFixed(2)}s monitors=${monitors} tiles=${tiles}`,
   );
   return { pid, buildSec, monitors, tiles };
 }
 
+/**
+ * Live tests that cannot share the desktop with a running planor.exe: they register real global hotkeys
+ * (`Daemon::new_with_hooks`), or launch a browser that the owner's daemon would tile too and drag back on screen.
+ * The retired verify.ps1 stopped the owner's daemon for this set and started it again afterwards. `verify` must do the
+ * same: without it these tests fail with "another planor.exe is running" (scn_video, build/verify/20261214-063435).
+ */
+export const EXCLUSIVE_LIVE_TESTS: Readonly<Record<string, readonly string[]>> = {
+  scn_taskbar: ["clicking_a_peek_reveals_that_window"],
+  scn_exit: ["panic_hotkey", "ctrl_break_restores_before_exit"],
+  scn_video: [
+    "chrome_keeps_painting_while_parked",
+    "edge_keeps_painting_while_parked",
+    "firefox_keeps_painting_while_parked",
+  ],
+};
+
+/** One `cargo test --test <file>` invocation: the whole file, its non-exclusive part, or only its exclusive part. */
+export interface LiveJob {
+  target: string;
+  file: string;
+  /** Test-name filter placed before `--` (one test), or empty. */
+  filter: string;
+  /** libtest arguments placed after `--ignored --test-threads=1`. */
+  extra: string[];
+  exclusive: boolean;
+}
+
+/**
+ * Splits a live target (`scn_video`, `scn_video::edge_keeps_painting_while_parked`, `live::stop_restores_exact_rect`)
+ * into jobs, so the tests that need the desktop to themselves run with no daemon and everything else runs beside it.
+ */
+export function planLiveJobs(target: string, file: string, filter: string): LiveJob[] {
+  const exclusive = EXCLUSIVE_LIVE_TESTS[file] ?? [];
+  if (filter) {
+    const hit = exclusive.some((name) => name.includes(filter));
+    return [{ target, file, filter, extra: [], exclusive: hit }];
+  }
+  if (exclusive.length === 0) {
+    return [{ target, file, filter: "", extra: [], exclusive: false }];
+  }
+  return [
+    {
+      target,
+      file,
+      filter: "",
+      extra: exclusive.flatMap((name) => ["--skip", name]),
+      exclusive: false,
+    },
+    { target, file, filter: "", extra: ["--exact", ...exclusive], exclusive: true },
+  ];
+}
+
+/**
+ * Counts the tests in cargo test output: the `test result:` lines (one per test binary) give the totals, the
+ * `test <name> ... FAILED` lines give the names.
+ */
+export function parseTestCounts(text: string): TestCounts {
+  const counts: TestCounts = { passed: 0, failed: 0, ignored: 0, failed_tests: [] };
+  for (const line of text.split(/\r?\n/)) {
+    const res = /^test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored;/.exec(line);
+    if (res) {
+      counts.passed += Number(res[1]);
+      counts.failed += Number(res[2]);
+      counts.ignored += Number(res[3]);
+      continue;
+    }
+    const bad = /^test (\S+) \.\.\. FAILED$/.exec(line);
+    if (bad) counts.failed_tests.push(bad[1]);
+  }
+  return counts;
+}
+
+function emptyCounts(): TestCounts {
+  return { passed: 0, failed: 0, ignored: 0, failed_tests: [] };
+}
+
+/** What the jobs of one live target add up to. */
+interface LiveAcc {
+  ms: number;
+  runs: number;
+  ok: boolean;
+  counts: TestCounts;
+  /** Tests that failed on an earlier attempt of a job that passed in the end. */
+  retried: string[];
+}
+
+/** Every test file that holds `#[ignore]` live tests (all of them, when `--tier live` has no filter). */
+function allLiveFiles(root: string): string[] {
+  const dir = path.join(root, "tests");
+  return fs
+    .readdirSync(dir)
+    .filter((f) => f.endsWith(".rs") && f !== "native_switch_probe.rs")
+    .filter((f) => /^#\[ignore/m.test(fs.readFileSync(path.join(dir, f), "utf8")))
+    .map((f) => f.slice(0, -3))
+    .sort();
+}
+
+function addCounts(a: TestCounts, b: TestCounts): TestCounts {
+  return {
+    passed: a.passed + b.passed,
+    failed: a.failed + b.failed,
+    ignored: a.ignored + b.ignored,
+    failed_tests: [...a.failed_tests, ...b.failed_tests],
+  };
+}
+
+function countsLabel(c: TestCounts): string {
+  return `${c.passed} passed, ${c.failed} failed${c.ignored > 0 ? `, ${c.ignored} ignored` : ""}`;
+}
+
+/**
+ * Runs `cargo <args>` and writes its output to `logPath` (appended when `append` is set, so one log can hold the
+ * phases of a target). The text is also returned, to count the tests in it.
+ */
 function runCargoAsync(
   root: string,
   args: string[],
   logPath: string,
   extraEnv?: Record<string, string>,
-): Promise<{ ok: boolean; durationMs: number }> {
+  append = false,
+): Promise<{ ok: boolean; durationMs: number; text: string }> {
   return new Promise((resolve) => {
     const t0 = Date.now();
-    const outStream = fs.createWriteStream(logPath, { encoding: "utf8" });
+    const outStream = fs.createWriteStream(logPath, { encoding: "utf8", flags: append ? "a" : "w" });
+    const chunks: Buffer[] = [];
     const child = spawn("cargo", args, {
       cwd: root,
       windowsHide: true,
       env: { ...process.env, ...(extraEnv ?? {}) },
       stdio: ["ignore", "pipe", "pipe"],
     });
-    child.stdout?.pipe(outStream);
-    child.stderr?.pipe(outStream);
+    const keep = (chunk: Buffer): void => {
+      chunks.push(chunk);
+      outStream.write(chunk);
+    };
+    child.stdout?.on("data", keep);
+    child.stderr?.on("data", keep);
     child.on("close", (code) => {
       outStream.end(() => {
-        resolve({ ok: code === 0, durationMs: Date.now() - t0 });
+        resolve({
+          ok: code === 0,
+          durationMs: Date.now() - t0,
+          text: Buffer.concat(chunks).toString("utf8"),
+        });
       });
     });
   });
@@ -297,7 +449,10 @@ export async function runVerify(
         const logPath = path.join(outDir, `unit_${slug}.log`);
         const r = await runCargoAsync(root, spec.args, logPath);
         const status = r.ok ? "PASS" : "FAIL";
-        console.log(`${status.padEnd(6)} unit :: ${spec.name} (${(r.durationMs / 1000).toFixed(2)}s)`);
+        const counts = parseTestCounts(r.text);
+        console.log(
+          `${status.padEnd(6)} unit :: ${spec.name} (${(r.durationMs / 1000).toFixed(2)}s, ${countsLabel(counts)})`,
+        );
         results.push({
           name: `unit :: ${spec.name}`,
           tier: "unit",
@@ -305,6 +460,7 @@ export async function runVerify(
           duration_ms: r.durationMs,
           runs: 1,
           log: logPath,
+          counts,
         });
       }
     };
@@ -317,40 +473,108 @@ export async function runVerify(
       liveList = onlyTokens;
     } else if (changedSet && changedSet.live.size > 0) {
       liveList = [...changedSet.live];
+    } else if (opts.tier === "live") {
+      liveList = allLiveFiles(root);
     }
     const maxRetries = Math.max(0, opts.retries ?? 1);
-    for (const target of liveList) {
-      const [filePart, fnPart] = target.includes("::")
+    const targets = liveList.map((target) => {
+      const [file, filter] = target.includes("::")
         ? target.split("::", 2)
         : fs.existsSync(path.join(root, "tests", target + ".rs"))
           ? [target, ""]
           : ["live", target];
-      const logPath = path.join(outDir, `live_${target.replace(/[^a-zA-Z0-9_-]+/g, "_")}.log`);
-      let passed = false;
-      let runs = 0;
-      let dur = 0;
+      const log = path.join(outDir, `live_${target.replace(/[^a-zA-Z0-9_-]+/g, "_")}.log`);
+      return { target, file, filter, log };
+    });
+    const acc = new Map<string, LiveAcc>(
+      targets.map((t) => [t.target, { ms: 0, runs: 0, ok: true, counts: emptyCounts(), retried: [] }]),
+    );
+    const jobs = targets.flatMap((t) => planLiveJobs(t.target, t.file, t.filter));
+    const logOf = (target: string): string => targets.find((t) => t.target === target)?.log ?? "";
+
+    // One job = one `cargo test` invocation, retried up to `maxRetries` times; a retry reruns the whole job.
+    const runJob = async (job: LiveJob): Promise<void> => {
+      const a = acc.get(job.target);
+      if (!a) return;
+      const logPath = logOf(job.target);
+      const args = [
+        "test",
+        "--test",
+        job.file,
+        ...(job.filter ? [job.filter] : []),
+        "--",
+        "--ignored",
+        "--test-threads=1",
+        ...job.extra,
+      ];
+      let attempts = 0;
+      let ok = false;
+      let counts = emptyCounts();
+      let jobMs = 0;
+      const failedBefore: string[] = [];
       for (let attempt = 0; attempt <= maxRetries; attempt++) {
-        runs++;
-        const r = await runCargoAsync(
-          root,
-          ["test", "--test", filePart, ...(fnPart ? [fnPart] : []), "--", "--ignored", "--test-threads=1"],
+        attempts++;
+        fs.appendFileSync(
           logPath,
+          `\n==== ${job.target}${job.exclusive ? " [exclusive: no planor.exe running]" : ""} attempt ${attempts}: cargo ${args.join(" ")}\n`,
         );
-        dur += r.durationMs;
-        if (r.ok) {
-          passed = true;
-          break;
+        const r = await runCargoAsync(root, args, logPath, undefined, true);
+        jobMs += r.durationMs;
+        counts = parseTestCounts(r.text);
+        // `cargo test` exits 0 when a filter matches nothing; that is a typo, not a pass.
+        ok = r.ok && counts.passed + counts.failed > 0;
+        if (ok) break;
+        failedBefore.push(...counts.failed_tests);
+      }
+      a.ms += jobMs;
+      a.runs = Math.max(a.runs, attempts);
+      a.ok = a.ok && ok;
+      a.counts = addCounts(a.counts, counts);
+      if (ok) a.retried.push(...failedBefore);
+      console.log(
+        `  ${ok ? "ok  " : "FAIL"} ${job.target}${job.exclusive ? " (exclusive)" : ""}: ${countsLabel(counts)} in ${(jobMs / 1000).toFixed(2)}s, ${attempts} run(s)`,
+      );
+    };
+
+    for (const job of jobs.filter((j) => !j.exclusive)) await runJob(job);
+    const exclusiveJobs = jobs.filter((j) => j.exclusive);
+    if (exclusiveJobs.length > 0) {
+      const wasRunning = listPlanorPids().length > 0;
+      console.log(
+        `== exclusive live tests (${exclusiveJobs.map((j) => j.target).join(", ")}): planor.exe is stopped for them${wasRunning ? " and started again afterwards" : ""}`,
+      );
+      stopPlanor(root);
+      try {
+        for (const job of exclusiveJobs) await runJob(job);
+      } finally {
+        if (wasRunning) {
+          try {
+            const { pid } = startPlanor(root);
+            console.log(`restarted planor.exe: pid ${pid}`);
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            console.error(`WARNING: planor.exe was stopped for the exclusive tests and did not start again: ${msg}`);
+          }
         }
       }
-      const status = passed ? "PASS" : "FAIL";
-      console.log(`${status.padEnd(6)} live :: ${target} (${(dur / 1000).toFixed(2)}s, ${runs} run(s))`);
+    }
+
+    for (const t of targets) {
+      const a = acc.get(t.target);
+      if (!a) continue;
+      const status = a.ok ? "PASS" : "FAIL";
+      console.log(
+        `${status.padEnd(6)} live :: ${t.target} (${(a.ms / 1000).toFixed(2)}s, ${countsLabel(a.counts)}, ${a.runs} run(s)${a.retried.length > 0 ? `, retried: ${a.retried.join(" ")}` : ""})`,
+      );
       results.push({
-        name: `live :: ${target}`,
+        name: `live :: ${t.target}`,
         tier: "live",
         status,
-        duration_ms: dur,
-        runs,
-        log: logPath,
+        duration_ms: a.ms,
+        runs: a.runs,
+        log: t.log,
+        counts: a.counts,
+        ...(a.retried.length > 0 ? { retried: a.retried } : {}),
       });
     }
   }
@@ -369,6 +593,7 @@ export async function runVerify(
   const passed = results.filter((r) => r.status === "PASS").length;
   const failed = results.filter((r) => r.status === "FAIL").length;
   const totalMs = Date.now() - runStart;
+  const sum = results.reduce((acc, r) => (r.counts ? addCounts(acc, r.counts) : acc), emptyCounts());
   const report: VerifyRunReport = {
     timestamp: stamp,
     commit,
@@ -377,17 +602,21 @@ export async function runVerify(
     failed,
     duration_ms: totalMs,
     tests: results,
+    test_counts: { passed: sum.passed, failed: sum.failed, ignored: sum.ignored },
   };
 
   fs.writeFileSync(path.join(outDir, "results.json"), `${JSON.stringify(report, null, 2)}\n`, "utf8");
   const mdLines = [
     `# Planor Verify (${stamp}, ${commit}, tier=${opts.tier})`,
     "",
-    `Summary: **${passed} pass, ${failed} fail** in ${(totalMs / 1000).toFixed(2)}s`,
+    `Summary: **${passed} pass, ${failed} fail** in ${(totalMs / 1000).toFixed(2)}s (${countsLabel(sum)} individual tests)`,
     "",
-    "| Test | Status | Duration | Runs |",
-    "|---|---|---|---|",
-    ...results.map((r) => `| ${r.name} | ${r.status} | ${(r.duration_ms / 1000).toFixed(2)}s | ${r.runs} |`),
+    "| Test | Status | Duration | Runs | Tests |",
+    "|---|---|---|---|---|",
+    ...results.map(
+      (r) =>
+        `| ${r.name} | ${r.status} | ${(r.duration_ms / 1000).toFixed(2)}s | ${r.runs} | ${r.counts ? `${r.counts.passed}p ${r.counts.failed}f` : ""}${r.counts && r.counts.failed_tests.length > 0 ? ` (${r.counts.failed_tests.join(", ")})` : ""} |`,
+    ),
     "",
   ];
   const mdText = mdLines.join("\n");
@@ -395,7 +624,7 @@ export async function runVerify(
   fs.writeFileSync(path.join(root, "build", "verify", "latest.md"), mdText, "utf8");
 
   console.log(
-    `\n${passed} pass, ${failed} fail in ${(totalMs / 1000).toFixed(2)}s. Report: ${path.join(outDir, "results.md")}`,
+    `\n${passed} pass, ${failed} fail in ${(totalMs / 1000).toFixed(2)}s (${countsLabel(sum)} individual tests). Report: ${path.join(outDir, "results.md")}`,
   );
   return report;
 }

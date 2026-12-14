@@ -4,6 +4,9 @@ Generated from [notes.json](notes.json) via `node scripts/planor.mts notes gener
 
 | ID | Time (UTC) | Note | State |
 |---|---|---|---|
+| N-039 | 13:20:52 | maximizing glitches: a maximize from outside (ShowWindow) shows the real window at full size beside the 1:1 snapshot for one captured frame at the start (Win+W 2026-12-08 #12, #15, #22) | open: OPEN. Measured: exactly 1 frame in 3/3 runs (tests/scn_animation.rs::a_windows_interior_keeps_its_pixels_through_open_maximize_and_close allows exactly 1). Needs the OS maximize pre-empted (a WM_SYSCOMMAND hook) before it can be 0; the landing itself is exact (frame == work area, the_maximize_button_resizes_the_window_smoothly_and_back); the old 1905-vs-1920 was the test's 8 px sampling grid. |
+| N-040 | 13:20:52 | fullscreen enter: one wrong or blank frame at the landing (GitHub #164) | open: OPEN, flaky: tests/scn_animation.rs::entering_fullscreen_never_vanishes_on_landing fails 2-8 of 10 runs at the default 400 ms (machine-load dependent) and 1 of 10 at 30 ms; the post-landing check runs 250 ms later so it is not the cause. Needs a render-thread trace of the landing frame (sprite dropped before DWM shows the real window). |
+| N-044 | 13:20:54 | scroll and focus reports (Win+W 2026-12-09 #32-#34, #38): windows move a split second after a scroll stops and it is not free scroll; focus works to the right but not to the left; a left or right swipe does nothing | open: OPEN, not reproducible here. Needs on the owner's machine: a real three-finger touchpad, Win+W pressed within seconds of the fault with continuous_traces and video_recorder_enabled on (Settings > Diagnostics), so the incident holds the 60 s before; then node scripts/planor.mts q incident --incident <id>. The saved notes (ids 32-34, 38) have no incident, so there is no trace to read. |
 
 ## Fixed (guarded by regression tests)
 
@@ -47,3 +50,6 @@ Generated from [notes.json](notes.json) via `node scripts/planor.mts notes gener
 | N-036 | 21:51:43.595 | video is also not working correctly when tiled | `tests/scn_video.rs::edge_keeps_painting_while_parked` |
 | N-037 | 21:53:34.273 | you should be able to group with a cideo | `tests/scn_video.rs::a_video_window_groups_with_its_neighbour_and_keeps_presenting` |
 | N-038 | 21:54:06.311 | deplay in scaling when video and some windows are moved screens | `tests/scn_video.rs::a_video_moved_to_another_screen_scales_without_a_long_delay` |
+| N-041 | 13:20:52 | fullscreen video forced back to the monitor height after Chromium made it h - 1 (scn_video flake, 3 of 6 runs failed since the fullscreen snapshot wait) | `src/render.rs::the_settle_check_keeps_a_fullscreen_window_that_shrank_itself_by_a_pixel` |
+| N-042 | 13:20:53 | title and icons inside a window stretch and flash while it opens, closes or resizes (Win+W 2026-12-08 #21) | `tests/scn_animation.rs::a_windows_interior_keeps_its_pixels_through_open_maximize_and_close` |
+| N-043 | 13:20:53 | watchdog reported a normal planor stop (340 ms of restoring windows) and every startup scan (300 ms) as a daemon stall, each opening a 2 minute incident | `src/watchdog.rs::a_stop_that_restores_windows_is_not_a_stall_but_a_hung_stop_still_is` |

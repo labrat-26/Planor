@@ -9,6 +9,7 @@ const N: usize = 3;
 const DEFAULT_TEST_ANIMATION_MS: &str = "400";
 
 type Boxes = [BBox; N];
+const INTERIOR_STEP: usize = 4;
 
 fn bw(b: BBox) -> i32 {
     b.map_or(0, |r| r.2 - r.0)
@@ -16,6 +17,15 @@ fn bw(b: BBox) -> i32 {
 
 /// A daemon with animations and the replacement switch on.
 fn animated_daemon(label: &str) -> Daemon {
+    // Use deterministic test-only acceleration: 400 ms is 3.75x faster than the old 1500 ms override,
+    // while still giving the ~25 ms CPU capture loop enough samples to observe each transition.
+    let ms =
+        std::env::var("PLANOR_ANIM_MS").unwrap_or_else(|_| DEFAULT_TEST_ANIMATION_MS.to_string());
+    animated_daemon_ms(label, &ms)
+}
+
+/// A daemon with animations and the replacement switch on, every animation lasting `ms` ms.
+fn animated_daemon_ms(label: &str, ms: &str) -> Daemon {
     let d = Daemon::new_animated(label);
     let path = d.dir.join("planor/planor.toml");
     let cfg = fs::read_to_string(&path).unwrap();
@@ -23,10 +33,6 @@ fn animated_daemon(label: &str) -> Daemon {
         cfg.contains("native_replacement = true"),
         "example config key missing"
     );
-    // Use deterministic test-only acceleration: 400 ms is 3.75x faster than the old 1500 ms override,
-    // while still giving the ~25 ms CPU capture loop enough samples to observe each transition.
-    let ms =
-        std::env::var("PLANOR_ANIM_MS").unwrap_or_else(|_| DEFAULT_TEST_ANIMATION_MS.to_string());
     eprintln!("scn_animation test duration_ms={ms} (override with PLANOR_ANIM_MS)");
     let cfg = cfg
         .replace(
@@ -125,7 +131,7 @@ fn fullscreen_grows_the_snapshot_to_the_monitor_and_back() {
     }
     // Enter: the snapshot stays 1:1 at the tile size while the neighbour slides away, then the real window lands.
     let seen = frames(&cap, 4000);
-    assert_one_to_one_then_land(&widths_of(&seen, 1), tile, screen_w, "enter fullscreen");
+    assert_one_to_one_then_land(&widths_of(&seen, 1), tile, screen_w, 2, "enter fullscreen");
 
     unsafe {
         SetWindowLongPtrW(h, GWL_STYLE, (WS_OVERLAPPEDWINDOW | WS_VISIBLE) as isize);
@@ -480,7 +486,20 @@ fn the_maximize_button_resizes_the_window_smoothly_and_back() {
     );
     show(w1, SW_MAXIMIZE);
     let seen = frames_area(&cap, 3500);
-    assert_one_to_one_then_land(&widths_of(&seen, 1), tile, work_w, "maximize");
+    assert_one_to_one_then_land(&widths_of(&seen, 1), tile, work_w, 8, "maximize");
+    // The measured box of a landed window is up to 2 * step + 2 px narrower than the work area (the sampling grid and
+    // the 1 px frame): 1905 of 1920 at step 8 is a landed window, not a short landing. Prove the real geometry too:
+    // the window's visible frame (DWM extended bounds) covers the work area exactly.
+    let (vis, work) = (w1.visible(), primary_work());
+    assert!(
+        (vis.left - work.left).abs() <= 1
+            && (vis.right - work.right).abs() <= 1
+            && (vis.top - work.top).abs() <= 1
+            && (vis.bottom - work.bottom).abs() <= 1,
+        "maximize: the landed frame {:?} is not the work area {:?}",
+        (vis.left, vis.top, vis.right, vis.bottom),
+        (work.left, work.top, work.right, work.bottom)
+    );
     // The neighbour slides out of the way smoothly meanwhile.
     let slide = widths_of(&seen, 0)
         .into_iter()
@@ -558,7 +577,7 @@ fn widths_of(seen: &[Boxes], i: usize) -> Vec<i32> {
 /// Maximize and fullscreen keep the window's snapshot at its own size (1:1, never scaled) until the real window lands.
 /// Before the landing every frame shows window `i` at the tile width (a couple of native-flash frames at the very start
 /// are tolerated, a blank frame is not); after it every frame shows the window at full width.
-fn assert_one_to_one_then_land(widths: &[i32], tile: i32, full: i32, what: &str) {
+fn assert_one_to_one_then_land(widths: &[i32], tile: i32, full: i32, step: i32, what: &str) {
     let last_tile = widths
         .iter()
         .rposition(|&w| (w - tile).abs() <= 24)
@@ -587,7 +606,7 @@ fn assert_one_to_one_then_land(widths: &[i32], tile: i32, full: i32, what: &str)
         .filter(|&w| w > 8)
         .collect();
     assert!(
-        !after.is_empty() && after.iter().all(|&w| w > full - 60),
+        !after.is_empty() && after.iter().all(|&w| w >= full - (2 * step + 2)),
         "{what}: expected the window at full width ({full}) once landed: {after:?}"
     );
 }
@@ -881,4 +900,359 @@ fn a_launching_app_that_moves_itself_never_shows_at_its_own_place_or_size() {
         &native[..native.len().min(8)]
     );
     d.stop();
+}
+
+/// Frames over the work area sampled every INTERIOR_STEP pixels: the debug-build scan is the slow part of a capture, and a
+/// finer step sees too few frames of a 400 ms animation. The 40 px interior marker is measured to +-INTERIOR_STEP px.
+fn frames_fine(cap: &Capture, ms: u64) -> Vec<(u64, Boxes)> {
+    let bottom = primary_work().bottom - primary_monitor().0.top;
+    let start = Instant::now();
+    let until = start + Duration::from_millis(ms);
+    let mut out = Vec::new();
+    while Instant::now() < until {
+        if let Ok((_t, _w, _h, boxes)) = cap.boxes_sampled(bottom, INTERIOR_STEP) {
+            out.push((start.elapsed().as_millis() as u64, boxes));
+        }
+    }
+    out
+}
+
+/// What is drawn inside a window (box 0 is its magenta marker, box 1 its background) must be shown 1:1 by every
+/// animation: never bigger than it is (a stretched snapshot), always inside the window box it is drawn in, and once the window is fully shown (within one sampling step of the
+/// largest box seen in this capture) the marker is there at the same place inside the window in every frame (no blank,
+/// unpainted or shifted interior at the landing). A maximize from outside (`ShowWindow`) reaches the screen before
+/// Planor can cover it: `native_flashes` frames may show the real window at its new size beside the snapshot; any
+/// more is a failure. Returns the number of fully shown frames checked.
+fn assert_interior_intact(timed: &[(u64, Boxes)], what: &str, native_flashes: usize) -> usize {
+    let seen: Vec<Boxes> = timed.iter().map(|t| t.1).collect();
+    let seen = &seen[..];
+    let (full_w, full_h) = seen
+        .iter()
+        .fold((0, 0), |(w, h), f| (w.max(bw(f[1])), h.max(bh(f[1]))));
+    let limit = INTERIOR_MARKER_PX + 2 * INTERIOR_STEP as i32;
+    // The run-length timeline (window w x h, marker w x h) of the capture, for the log of a failure.
+    let mut timeline: Vec<((i32, i32, i32, i32), u64, usize)> = Vec::new();
+    for (ms, f) in timed {
+        let key = (bw(f[1]), bh(f[1]), bw(f[0]), bh(f[0]));
+        match timeline.last_mut() {
+            Some((k, _, n)) if *k == key => *n += 1,
+            _ => timeline.push((key, *ms, 1)),
+        }
+    }
+    eprintln!(
+        "{what}: {} frames, (window w,h, marker w,h) first seen at ms, x frames: {timeline:?}",
+        seen.len()
+    );
+    let mut offset: Option<(i32, i32)> = None;
+    let mut shown = 0;
+    let mut flashes = 0;
+    for (n, f) in seen.iter().enumerate() {
+        if let Some(m) = f[0] {
+            let (mw, mh) = (m.2 - m.0, m.3 - m.1);
+            let outside = f[1].is_some_and(|w| m.0 < w.0 || m.1 < w.1 || m.2 > w.2 || m.3 > w.3);
+            if outside || mw > limit || mh > limit {
+                flashes += 1;
+                assert!(
+                    flashes <= native_flashes,
+                    "{what}: frame {n}: the interior is not 1:1, marker {m:?} ({mw}x{mh}) in window {:?}; {flashes} such frames, {native_flashes} allowed",
+                    f[1]
+                );
+                continue;
+            }
+        }
+        let Some(w) = f[1] else { continue };
+        let step = INTERIOR_STEP as i32;
+        if full_w < 100 || (w.2 - w.0) < full_w - step || (w.3 - w.1) < full_h - step {
+            continue;
+        }
+        let m = f[0].unwrap_or_else(|| {
+            panic!("{what}: frame {n}: the window is fully shown ({w:?}) but its interior is blank, no marker")
+        });
+        let (mw, mh) = (m.2 - m.0, m.3 - m.1);
+        assert!(
+            (mw - INTERIOR_MARKER_PX).abs() <= 2 * INTERIOR_STEP as i32
+                && (mh - INTERIOR_MARKER_PX).abs() <= 2 * INTERIOR_STEP as i32,
+            "{what}: frame {n}: the interior is not 1:1, its {INTERIOR_MARKER_PX} px marker is {mw}x{mh}"
+        );
+        let at = (m.0 - w.0, m.1 - w.1);
+        let base = *offset.get_or_insert(at);
+        assert!(
+            (at.0 - base.0).abs() <= 6 && (at.1 - base.1).abs() <= 6,
+            "{what}: frame {n}: the interior moved inside the window: marker at {at:?}, was {base:?}"
+        );
+        shown += 1;
+    }
+    eprintln!(
+        "{what}: {flashes} native flash frame(s) of {} allowed",
+        native_flashes
+    );
+    shown
+}
+
+/// "title and icons inside still stretch and flash inside" (Win+W notes 2026-12-08 #21, #16): a window with an
+/// interior is opened, maximized, restored and closed while the screen is captured; its interior is never stretched,
+/// shifted or blank.
+#[test]
+#[ignore]
+fn a_windows_interior_keeps_its_pixels_through_open_maximize_and_close() {
+    aware();
+    cursor_to_primary();
+    let neighbour = Sentinel::new(2, 0);
+    let mut d = animated_daemon("anim-interior");
+    d.start();
+    assert!(
+        wait_settled(&d, 1, Duration::from_millis(2500)),
+        "animation daemon did not settle within 2.5 s"
+    );
+    thread::sleep(Duration::from_millis(300));
+    let cap = Capture::open_primary_auto().expect("DXGI duplication of the primary monitor");
+
+    let maker = thread::spawn(|| {
+        thread::sleep(Duration::from_millis(100));
+        Sentinel::with_marker(1, 0)
+    });
+    let seen = frames_fine(&cap, 2200);
+    let subject = maker.join().unwrap();
+    assert!(
+        assert_interior_intact(&seen, "open", 0) >= 3,
+        "open: the window never settled in view with its interior"
+    );
+
+    unsafe {
+        keybd_event_tap();
+        SetForegroundWindow(subject.hwnd as _);
+    }
+    thread::sleep(Duration::from_millis(500));
+    show(&subject, SW_MAXIMIZE);
+    let seen = frames_fine(&cap, 3000);
+    assert!(
+        assert_interior_intact(&seen, "maximize", 1) >= 1,
+        "maximize: the window never settled maximized with its interior"
+    );
+    show(&subject, SW_MAXIMIZE);
+    let seen = frames_fine(&cap, 3000);
+    assert!(
+        assert_interior_intact(&seen, "unmaximize", 1) >= 1,
+        "unmaximize: the window never settled back with its interior"
+    );
+
+    let closer = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(100));
+        drop(subject);
+    });
+    let seen = frames_fine(&cap, 2200);
+    closer.join().unwrap();
+    assert_interior_intact(&seen, "close", 0);
+    drop(neighbour);
+    d.stop();
+}
+
+/// Review run for people, not a pass/fail check: 30 s of window manipulations (new, close, scroll, maximize, resize,
+/// quick churn) at the production animation timing while `planor-rec record` films the primary monitor losslessly at
+/// 60 fps; a marker names each action. `node scripts/planor.mts frames --rec <out>/rec` then writes every frame as a
+/// PNG named after the action it belongs to, to go through by eye.
+///   PLANOR_REVIEW_OUT=<folder> cargo test --test scn_animation record_window_manipulations_for_review -- --ignored --nocapture
+#[test]
+#[ignore]
+fn record_window_manipulations_for_review() {
+    let Some(out) = std::env::var_os("PLANOR_REVIEW_OUT").map(PathBuf::from) else {
+        eprintln!("SKIPPED: set PLANOR_REVIEW_OUT=<folder> to record the review run");
+        return;
+    };
+    let rec = planor_rec_exe().expect("planor-rec.exe: cargo build --release -p planor-rec");
+    aware();
+    cursor_to_primary();
+    let rec_dir = out.join("rec");
+    let _ = fs::remove_dir_all(&rec_dir);
+    fs::create_dir_all(&out).unwrap();
+
+    let mut d = animated_daemon_ms("anim-review", "180");
+    let _first = Sentinel::with_marker(1, 0);
+    let _second = Sentinel::new(2, 0);
+    d.start();
+    assert!(
+        wait_settled(&d, 2, Duration::from_millis(3000)),
+        "the review daemon did not settle"
+    );
+    thread::sleep(Duration::from_millis(500));
+
+    pipe_name_check();
+    let mut child = Command::new(&rec)
+        .arg("record")
+        .arg("--out")
+        .arg(&rec_dir)
+        .args(["--monitors", "0", "--fps", "60", "--pipe", REVIEW_PIPE])
+        .args(["--no-hotkeys", "--lossless", "--max-minutes", "1"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start planor-rec record");
+    let mark = |text: &str| -> bool {
+        Command::new(&rec)
+            .args(["mark", "--pipe", REVIEW_PIPE])
+            .arg(text)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    assert!(
+        wait_until(Duration::from_secs(20), || mark("recording starts")),
+        "planor-rec did not start recording"
+    );
+    let t0 = Instant::now();
+    let at = |secs: f64| {
+        if let Some(wait) = Duration::from_secs_f64(secs).checked_sub(t0.elapsed()) {
+            thread::sleep(wait);
+        }
+    };
+
+    at(1.5);
+    mark("new window A");
+    let a = Sentinel::with_marker(1, 0);
+    at(4.0);
+    mark("new window B");
+    let b = Sentinel::with_marker(2, 0);
+    at(6.5);
+    mark("close window B");
+    drop(b);
+    at(8.5);
+    mark("scroll left (Alt+Left)");
+    send_chord_raw(&[ALT], LEFT);
+    at(10.0);
+    mark("scroll left again");
+    send_chord_raw(&[ALT], LEFT);
+    at(11.5);
+    mark("scroll right (Alt+Right)");
+    send_chord_raw(&[ALT], RIGHT);
+    at(13.0);
+    mark("scroll right again");
+    send_chord_raw(&[ALT], RIGHT);
+    at(14.5);
+    mark("maximize window A");
+    unsafe {
+        keybd_event_tap();
+        SetForegroundWindow(a.hwnd as _);
+    }
+    show(&a, SW_MAXIMIZE);
+    at(17.5);
+    mark("un-maximize window A");
+    show(&a, SW_MAXIMIZE);
+    at(20.0);
+    mark("resize window A wider");
+    let resize = |dw: i32| unsafe {
+        let mut r = RECT::default();
+        GetWindowRect(a.hwnd as _, &mut r);
+        SetWindowPos(
+            a.hwnd as _,
+            null_mut(),
+            r.left,
+            r.top,
+            r.right - r.left + dw,
+            r.bottom - r.top,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    };
+    resize(300);
+    at(21.5);
+    mark("resize window A narrower");
+    resize(-300);
+    at(23.0);
+    mark("two new windows C and E in quick succession");
+    let c = Sentinel::with_marker(1, 0);
+    thread::sleep(Duration::from_millis(150));
+    let e = Sentinel::with_marker(2, 0);
+    at(25.5);
+    mark("close windows C and E together");
+    let closer = thread::spawn(move || drop(e));
+    drop(c);
+    closer.join().unwrap();
+    at(27.5);
+    mark("new window F, closed at once");
+    let f = Sentinel::with_marker(1, 0);
+    thread::sleep(Duration::from_millis(250));
+    drop(f);
+    at(30.0);
+    mark("recording ends");
+    let _ = Command::new(&rec)
+        .args(["stop", "--pipe", REVIEW_PIPE])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let status = child.wait().expect("planor-rec exit");
+    drop(a);
+    d.stop();
+    assert!(status.success(), "planor-rec record failed: {status:?}");
+    eprintln!("REVIEW_RECORDING {}", rec_dir.display());
+}
+
+/// Pipe name suffix of the review recorder.
+const REVIEW_PIPE: &str = "anim-review";
+
+/// A recorder left over from an earlier run answers on the same pipe: stop it first.
+fn pipe_name_check() {
+    if let Some(rec) = planor_rec_exe() {
+        let _ = Command::new(rec)
+            .args(["stop", "--pipe", REVIEW_PIPE])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+/// Two windows closed within one frame (Win+W review run 2026-12-14: the screen showed the desktop behind the tiles for
+/// a frame and put windows in each other's slots). The strip is [R1 cyan, R2 grey, G1 magenta, G2 yellow] viewed at
+/// G1/G2; closing both scrolls R1 and R2 in. Every captured frame from the close until the strip has settled shows a
+/// tile of some colour: the stand-ins of the closing and arriving windows hand over without a gap.
+#[test]
+#[ignore]
+fn closing_two_windows_at_once_never_leaves_a_blank_frame() {
+    aware();
+    cursor_to_primary();
+    let r1 = Sentinel::new(1, 0);
+    let r2 = Sentinel::plain(1, 0);
+    let g1 = Sentinel::new(0, 0);
+    let g2 = Sentinel::new(2, 0);
+    let mut d = animated_daemon("anim-close-two");
+    d.start();
+    assert!(
+        wait_settled(&d, 4, Duration::from_millis(3000)),
+        "the daemon did not settle with four windows"
+    );
+    thread::sleep(Duration::from_millis(800));
+    let cap = Capture::open_primary_auto().expect("DXGI duplication of the primary monitor");
+    // The glitch needs the render thread to be a frame late, as it is beside a video encoder or a busy browser.
+    let load = (std::env::var_os("PLANOR_NO_LOAD").is_none()).then(CpuLoad::start);
+    let started = Instant::now();
+    let closer = thread::spawn(move || drop(g2));
+    drop(g1);
+    closer.join().unwrap();
+    // Every presented frame: the coverage probe is cheap enough to see a flash of one or two refreshes.
+    let bottom = primary_work().bottom - primary_monitor().0.top;
+    let until = Instant::now() + Duration::from_millis(2500);
+    let mut seen: Vec<(u128, [u32; 3])> = Vec::new();
+    while Instant::now() < until {
+        if let Ok((_t, counts)) = cap.coverage(bottom, 16) {
+            seen.push((started.elapsed().as_millis(), counts));
+        }
+    }
+    let any = |c: &[u32; 3]| c.iter().any(|&n| n > 0);
+    let first_seen = seen.iter().position(|f| any(&f.1)).unwrap_or(0);
+    let last_seen = seen.iter().rposition(|f| any(&f.1)).unwrap_or(0);
+    let blank: Vec<(usize, u128)> = (first_seen..=last_seen)
+        .filter(|&i| !any(&seen[i].1))
+        .map(|i| (i, seen[i].0))
+        .collect();
+    eprintln!(
+        "{} frames; first tile at {first_seen}, last at {last_seen}; blank frames (index, ms after the close) {blank:?}",
+        seen.len()
+    );
+    drop(load);
+    drop((r1, r2));
+    d.stop();
+    assert!(
+        blank.is_empty(),
+        "the screen went blank (no tile visible) in frames {blank:?} of {} while two windows closed at once",
+        seen.len()
+    );
 }

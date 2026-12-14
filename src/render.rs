@@ -2200,6 +2200,17 @@ pub(crate) fn fullscreen_preserved_rect(
     tile_rect
 }
 
+/// What the settle check compares a window's current frame `got` with. A fullscreen window within 2 px of its nominal
+/// rect keeps its own size (Chromium's borderless fullscreen at `h - 1`): the check runs ~250 ms after the scene
+/// settled and the app may have resized itself since the scene was built, so the frame sampled then (`want`) is stale
+/// and forcing it back makes the app resize its swapchain (#77, #78). Any other window is judged by `want`.
+pub(crate) fn verify_want(want: Rect, fullscreen_nominal: Option<Rect>, got: Rect) -> Rect {
+    match fullscreen_nominal {
+        Some(nominal) => fullscreen_preserved_rect(nominal, Some(got), true),
+        None => want,
+    }
+}
+
 /// Only register settled parked proxies (thumbnails or WGC-backed peeks) for mouse-hook click
 /// interception: live-scrolling and open-handoff windows must not swallow clicks (#75), while
 /// settled WGC-backed peeks must remain clickable even if DWM thumbnail registration failed.
@@ -2953,6 +2964,9 @@ struct VerifyState {
     epoch: u64,
     at: Instant,
     items: Vec<Placement>,
+    /// Fullscreen tiles of the verified scene and their nominal rect: judged against the window's current frame (see
+    /// `verify_want`), not the one the scene was built with.
+    fullscreen: HashMap<isize, Rect>,
     prev_frames: HashMap<isize, Rect>,
     left: u8,
 }
@@ -3478,8 +3492,15 @@ impl RenderState {
                     let _vspan = crate::perf::SpanGuard::new(crate::perf::SpanKind::RenderVerify);
                     let mut constrained = Vec::new();
                     let mut drifted = false;
+                    let mut redo: Vec<Placement> = Vec::with_capacity(v.items.len());
                     for &(id, want) in &v.items {
-                        if let Some(got) = win32::frame(id)
+                        let got = win32::frame(id);
+                        let want = match got {
+                            Some(g) => verify_want(want, v.fullscreen.get(&id).copied(), g),
+                            None => want,
+                        };
+                        redo.push((id, want));
+                        if let Some(got) = got
                             && got != want
                         {
                             drifted = true;
@@ -3508,7 +3529,7 @@ impl RenderState {
                         }
                     }
                     if drifted {
-                        place_async_for_epoch(v.epoch, &v.items);
+                        place_async_for_epoch(v.epoch, &redo);
                         if !constrained.is_empty() {
                             // Only report a real, responsive, minimum-confirmed constraint tagged
                             // with the verified scene's own epoch.
@@ -5948,6 +5969,12 @@ impl RenderState {
                         epoch: s.epoch,
                         at: Instant::now() + Duration::from_millis(250),
                         items: std::mem::take(&mut self.scratch.verify_items),
+                        fullscreen: s
+                            .tiles
+                            .iter()
+                            .filter(|t| t.fullscreen)
+                            .map(|t| (t.id, t.rect))
+                            .collect(),
                         prev_frames: HashMap::new(),
                         left: 2,
                     });
@@ -8399,6 +8426,31 @@ mod tests {
             y >= -lim && y.saturating_add(far.h) <= lim,
             "far y {y} beyond limits"
         );
+    }
+
+    #[test]
+    fn the_settle_check_keeps_a_fullscreen_window_that_shrank_itself_by_a_pixel() {
+        // #77: the scene was built with the window at the monitor height; Chromium then went to h - 1 on its own.
+        let nominal = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1200,
+        };
+        let got = Rect { h: 1199, ..nominal };
+        assert_eq!(
+            super::verify_want(nominal, Some(nominal), got),
+            got,
+            "the app's own size stays"
+        );
+        // A real drift (more than 2 px) or a window that is not fullscreen is still corrected to the planned rect.
+        let far = Rect {
+            w: 1500,
+            h: 900,
+            ..nominal
+        };
+        assert_eq!(super::verify_want(nominal, Some(nominal), far), nominal);
+        assert_eq!(super::verify_want(nominal, None, got), nominal);
     }
 
     #[test]

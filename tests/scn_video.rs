@@ -975,6 +975,31 @@ fn presents_while(video: &VideoWindow, since: usize) -> usize {
     video.presents() - since
 }
 
+/// Waits until the fullscreen-enter animation is over: the real window covers `mon` exactly and stays so. The
+/// animation takes it off the monitor first (its snapshot plays meanwhile) and puts it back at the landing, so once the
+/// departure was seen 250 ms of stability proves the landing. With no departure (animations off, reduced motion) the
+/// window must hold still for 900 ms, longer than the daemon needs to start the animation.
+fn wait_fullscreen_landed(video: &VideoWindow, mon: RECT, timeout: Duration) -> bool {
+    let covers =
+        |r: RECT| (r.left, r.top, r.right, r.bottom) == (mon.left, mon.top, mon.right, mon.bottom);
+    let started = Instant::now();
+    let mut departed = false;
+    let mut since: Option<Instant> = None;
+    while started.elapsed() < timeout {
+        if covers(video.rect()) {
+            let held = since.get_or_insert_with(Instant::now).elapsed();
+            if held >= Duration::from_millis(if departed { 250 } else { 900 }) {
+                return true;
+            }
+        } else {
+            departed = true;
+            since = None;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    false
+}
+
 #[test]
 #[ignore]
 fn fullscreen_borderless_d3d11_video_window_scroll_preserves_frame() {
@@ -1012,7 +1037,14 @@ fn fullscreen_borderless_d3d11_video_window_scroll_preserves_frame() {
         entered,
         "the daemon did not recognise the monitor-sized borderless video as fullscreen"
     );
-    thread::sleep(Duration::from_millis(400));
+    // The enter animation takes the real window off the monitor while its snapshot plays and lands it back at the end
+    // (about 0.45 s: up to 250 ms waiting for a source-sized capture, then the slide; longer when the machine lags).
+    // The h - 1 below is applied to the landed window, like Chromium does: applying it earlier races the landing,
+    // which puts the window back at the monitor height and fails the setup assertion below on a slow frame.
+    assert!(
+        wait_fullscreen_landed(&video, mon, Duration::from_secs(6)),
+        "the fullscreen enter animation did not land the video on the monitor"
+    );
     // Chromium's borderless fullscreen often ends up at h - 1; Planor must keep that size, not force h (#77).
     unsafe {
         SetWindowPos(

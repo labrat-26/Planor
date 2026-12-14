@@ -27,6 +27,12 @@ struct Sentinel {
     hwnd: isize,
     join: Option<thread::JoinHandle<()>>,
 }
+/// Side of the magenta interior marker of `Sentinel::with_marker`.
+const INTERIOR_MARKER_PX: i32 = 40;
+/// The next `Sentinel::at` draws the interior marker from its very first paint (set by `with_marker`).
+static MARKER_NEXT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The next `Sentinel::at` is grey, a colour the pixel scans do not look for (set by `plain`).
+static PLAIN_NEXT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
     if m == WM_ERASEBKGND || m == WM_PAINT || m == WM_PRINTCLIENT {
         unsafe {
@@ -46,6 +52,23 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
                 GetClassLongPtrW(h, GCLP_HBRBACKGROUND) as HBRUSH
             };
             FillRect(dc, &rect, brush);
+            // A window with an interior: a magenta square (INTERIOR_MARKER_PX) at client (20, 20). Its size and place show whether
+            // what is drawn inside a window is shown 1:1 (never stretched, shifted or blank) while Planor animates it.
+            if GetPropW(h, wide("Planor.Test.Marker").as_ptr()) as usize != 0 {
+                let marker = CreateSolidBrush(0xff00ff);
+                let square = RECT {
+                    left: 20,
+                    top: 20,
+                    right: 20 + INTERIOR_MARKER_PX,
+                    bottom: 20 + INTERIOR_MARKER_PX,
+                };
+                FillRect(dc, &square, marker);
+                DeleteObject(marker as _);
+                // Text inside too: stretched, shifted or flashing glyphs are what a person notices first.
+                let text = wide("Planor interior: text stays 1:1");
+                SetBkMode(dc, 1);
+                TextOutW(dc, 20, 80, text.as_ptr(), (text.len() - 1) as i32);
+            }
             if m == WM_PAINT {
                 EndPaint(h, &ps);
             }
@@ -61,6 +84,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
         }
     }
     if m == WM_DESTROY {
+        unsafe { RemovePropW(h, wide("Planor.Test.Marker").as_ptr()) };
         let prop = wide("Planor.Test.Brush");
         let custom = unsafe { RemovePropW(h, prop.as_ptr()) } as HBRUSH;
         if !custom.is_null() {
@@ -75,14 +99,37 @@ impl Sentinel {
     fn new(index: usize, owner: isize) -> Self {
         Self::at(index, owner, 50 + index as i32 * 60, 70)
     }
+    /// A sentinel that also draws the magenta interior marker (`INTERIOR_MARKER_PX` square at client 20, 20) from its
+    /// first paint. Sentinel 0 is magenta too, so a scenario using markers must not use index 0 for any window.
+    fn with_marker(index: usize, owner: isize) -> Self {
+        assert_ne!(index % 3, 0, "the marker is magenta, as sentinel 0");
+        MARKER_NEXT.store(true, std::sync::atomic::Ordering::SeqCst);
+        let s = Self::new(index, owner);
+        MARKER_NEXT.store(false, std::sync::atomic::Ordering::SeqCst);
+        s
+    }
+    /// A grey sentinel: a real tiled window that the colour scans of `Capture` do not see, so a scenario can use more
+    /// than the three scannable colours (the plain ones are the windows it does not measure).
+    fn plain(index: usize, owner: isize) -> Self {
+        PLAIN_NEXT.store(true, std::sync::atomic::Ordering::SeqCst);
+        let s = Self::new(index, owner);
+        PLAIN_NEXT.store(false, std::sync::atomic::Ordering::SeqCst);
+        s
+    }
     /// Create a sentinel with its top-left at physical virtual-desktop coordinates (x, y).
     fn at(index: usize, owner: isize, x: i32, y: i32) -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
+        let marker = MARKER_NEXT.load(std::sync::atomic::Ordering::SeqCst);
+        let plain = PLAIN_NEXT.load(std::sync::atomic::Ordering::SeqCst);
         let join = thread::spawn(move || unsafe {
             SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             let name = wide(&format!("PlanorSentinel_p{}", std::process::id()));
             let inst = GetModuleHandleW(null());
-            let brush = CreateSolidBrush([0xff00ff, 0xffff00, 0x00ffff][index % 3]);
+            let brush = CreateSolidBrush(if plain {
+                0x808080
+            } else {
+                [0xff00ff, 0xffff00, 0x00ffff][index % 3]
+            });
             RegisterClassW(&WNDCLASSW {
                 lpfnWndProc: Some(proc),
                 hInstance: inst,
@@ -107,6 +154,9 @@ impl Sentinel {
             // Attach this sentinel's colour brush before showing so the very first paint (and WGC's
             // first capture) uses this window's colour rather than sentinel 0's class background.
             SetPropW(h, wide("Planor.Test.Brush").as_ptr(), brush as HANDLE);
+            if marker {
+                SetPropW(h, wide("Planor.Test.Marker").as_ptr(), 1 as HANDLE);
+            }
             ShowWindow(h, SW_SHOW);
             UpdateWindow(h);
             tx.send(h as isize).unwrap();
@@ -352,6 +402,8 @@ fn copy_daemon_evidence(planor_dir: &Path, dest_dir: &Path) {
         "frames.0.log",
         "recovery.json",
         "planor.toml",
+        // The daemon's own marks (JANK, STALL), spans and traces for the run.
+        "planor.db",
     ] {
         let src = planor_dir.join(name);
         if src.is_file() {
@@ -519,7 +571,8 @@ impl Drop for Daemon {
                 let _ = self.p.as_mut().unwrap().wait();
             }
         }
-        if std::thread::panicking() {
+        // PLANOR_KEEP_ARTIFACTS_ALWAYS=1 keeps the evidence of passing tests too, to look for glitches and lag spikes.
+        if std::thread::panicking() || std::env::var_os("PLANOR_KEEP_ARTIFACTS_ALWAYS").is_some() {
             if let Some(dest) = artifacts_dir_for(&self.label) {
                 copy_daemon_evidence(&self.dir.join("planor"), &dest);
             }
@@ -1296,6 +1349,53 @@ impl Capture {
     ) -> windows::core::Result<(i64, i32, i32, [BBox; 3])> {
         self.boxes_rows(0, max_y, step)
     }
+    /// Cheap coverage probe for catching one-frame flashes: counts the pixels of each sentinel colour on a coarse grid
+    /// (every `step`-th pixel of every `step`-th row above `max_y`). The debug-build `boxes` scans take ~100 ms a frame
+    /// and miss a flash that lasts one or two refreshes; this takes a few ms, so every presented frame is seen.
+    /// Returns (LastPresentTime, counts per sentinel colour); a frame with all counts 0 shows no tile at all.
+    fn coverage(&self, max_y: i32, step: usize) -> windows::core::Result<(i64, [u32; 3])> {
+        let step = step.max(1);
+        unsafe {
+            let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+            let mut res = None;
+            self.dupl.AcquireNextFrame(250, &mut info, &mut res)?;
+            let result = (|| {
+                let tex: ID3D11Texture2D = res.unwrap().cast()?;
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                tex.GetDesc(&mut desc);
+                desc.Usage = D3D11_USAGE_STAGING;
+                desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as _;
+                desc.BindFlags = 0;
+                desc.MiscFlags = 0;
+                let mut copy = None;
+                self.dev.CreateTexture2D(&desc, None, Some(&mut copy))?;
+                let copy = copy.unwrap();
+                self.ctx.CopyResource(&copy, &tex);
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                self.ctx
+                    .Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+                let mut counts = [0u32; 3];
+                for y in (0..(desc.Height as i32).min(max_y)).step_by(step) {
+                    let row = std::slice::from_raw_parts(
+                        (mapped.pData as *const u8)
+                            .add(y as usize * mapped.RowPitch as usize)
+                            .cast::<u32>(),
+                        desc.Width as usize,
+                    );
+                    for px in row.iter().step_by(step) {
+                        let c = px & 0xffffff;
+                        if let Some(k) = SENTINEL_RGB.iter().position(|&s| c == s) {
+                            counts[k] += 1;
+                        }
+                    }
+                }
+                self.ctx.Unmap(&copy, 0);
+                Ok((info.LastPresentTime, counts))
+            })();
+            let _ = self.dupl.ReleaseFrame();
+            result
+        }
+    }
     /// Like `boxes_sampled`, but only the pixel rows in `y0..y1`: a single row gives a window's width along that
     /// line, immune to stray same-coloured pixels elsewhere (a fading window blends into its neighbours).
     fn boxes_rows(
@@ -1371,6 +1471,41 @@ impl Capture {
             })();
             let _ = self.dupl.ReleaseFrame();
             result
+        }
+    }
+}
+
+/// Keeps every core busy while alive, like a video encoder or a busy browser does: the glitches people see happen
+/// when the render thread is a frame late, which an idle test machine never causes.
+struct CpuLoad {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    threads: Vec<thread::JoinHandle<()>>,
+}
+impl CpuLoad {
+    fn start() -> Self {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let n = thread::available_parallelism().map_or(4, |n| n.get());
+        let threads = (0..n)
+            .map(|_| {
+                let stop = stop.clone();
+                thread::spawn(move || {
+                    let mut x = 1u64;
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        for _ in 0..10_000 {
+                            x = std::hint::black_box(x.wrapping_mul(6364136223846793005).wrapping_add(1));
+                        }
+                    }
+                })
+            })
+            .collect();
+        Self { stop, threads }
+    }
+}
+impl Drop for CpuLoad {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for t in self.threads.drain(..) {
+            let _ = t.join();
         }
     }
 }

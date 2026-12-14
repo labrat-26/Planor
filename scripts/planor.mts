@@ -8,6 +8,7 @@ import {
   runPremadeQuery,
   runReadOnlySql,
 } from "./lib/db.mts";
+import { extractFrames } from "./lib/frames.mts";
 import { cleanSessions, compareRuns, rebuildDaemon, runVerify } from "./lib/verify.mts";
 import { installGitHooks, journalLog, journalShow, runDigest, runNotes } from "./lib/workflow.mts";
 
@@ -72,6 +73,8 @@ Build & Test:
   verify [--tier unit|fast|live]         Rebuild daemon (owner rule) and run tests
          [--only <tok1,tok2>] [--changed] [--parallel] [--max-jobs 4] [--no-restart] [--retries 1]
   compare [runA] [runB]                  Compare two build/verify/*/results.json runs
+  frames --rec <dir> [--out <dir>]       Extract every frame of a planor-rec record run as PNGs named after the action
+                                         (marker) they belong to; "_dup" frames are repeats of an unchanged screen
 
 Portable SQLite Tracing & Premade Agent Queries (reads planor.db directly via node:sqlite):
   doctor [--db <path>]                   One-shot health check: DB integrity, daemon, screens, crashes, stalls, spans
@@ -114,6 +117,12 @@ async function main(): Promise<void> {
         maxJobs: numFlag(flags, "max-jobs", 4),
       });
       if (report.failed > 0) process.exitCode = 1;
+      return;
+    }
+    case "frames": {
+      const rec = strFlag(flags, "rec");
+      if (!rec) throw new Error("Usage: node scripts/planor.mts frames --rec <planor-rec record dir> [--out <dir>]");
+      console.log(extractFrames({ rec, out: strFlag(flags, "out"), monitor: numFlag(flags, "monitor", 0) }));
       return;
     }
     case "compare": {

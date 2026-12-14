@@ -49,7 +49,7 @@ Run any preset via **Node TypeScript** (`node scripts/planor.mts q <preset>`) or
 | `stalls` | Watchdog `STALL`, `SLOW`, `JANK`, and `INVARIANT` marks |
 | `spans` | Min / avg / max profiler span latencies (`v_span_stats`) |
 | `counters` | Min / avg / max CPU %, RAM, GDI/USER/handles, VRAM, DWM compose FPS (`v_counter_stats`) |
-| `notes` | Win+W notes and incidents with 2-minute evidence counts (`v_incident_summary`) |
+| `notes` | Win+W notes and incidents with 2-minute evidence counts (`v_incident_summary`), the stall thread/span, and for an `interrupted` incident `interrupted_by`: how the session ended and how long after the trigger (a `planor stop` right after a stall is a clean exit, not a lost incident) |
 | `incident` | Relative-ms trace & mark timeline around `--incident <id>` |
 | `latency` | Worst render-flush to screen-present latencies (`v_frame_latency`) |
 | `settings` | Non-default settings (value vs default/min/max) and active `window_rules` |
@@ -118,6 +118,7 @@ Every script in `scripts/` is native Node.js TypeScript (`.mts`) — zero compil
 | `scripts/lib/verify.mts` | Daemon rebuild/restart, tiered parallel test runner, run comparison, session cleanup |
 | `scripts/lib/workflow.mts` | AI work journal, tracked notes generator/checker, compact digests, pre-commit hook installer |
 | `scripts/scan-frames.mts` | Frame anomaly scanner for recorded video captures |
+| `scripts/lib/frames.mts` | `planor.mts frames --rec <dir>`: every frame of a `planor-rec record` run as a PNG named after the marker (action) it belongs to, for going through by eye |
 | `scripts/test-map.json` | File-to-test map consumed by `node scripts/planor.mts verify --changed` |
 
 ---

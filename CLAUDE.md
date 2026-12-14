@@ -22,7 +22,10 @@ Crate root: `src/` (daemon, core layout, SQLite DB, embedded DXGI recorder, rend
 node scripts/planor.mts verify --tier unit --parallel   # seconds: core, prop_core, sim_tests, bin, lib, planor-rec
 node scripts/planor.mts verify --tier fast              # unit + 4 quick live smoke checks
 node scripts/planor.mts verify --changed --tier unit    # only tests mapped in scripts/test-map.json
-node scripts/planor.mts verify --tier live --only scn_drag
+node scripts/planor.mts verify --tier live --only scn_drag     # a whole file, or file::test; no --only = every live file
+                                                        # tests that need the desktop alone (browsers, hotkeys; see EXCLUSIVE_LIVE_TESTS) run
+                                                        # with planor.exe stopped, which is started again afterwards
+node scripts/planor.mts frames --rec <planor-rec record dir>   # every frame of a recording as PNGs named after the action (marker); _dup = unchanged screen
 node scripts/planor.mts rebuild                         # safe stop -> cargo build --release -> start hidden -> verify ready
 
 # Portable SQLite tracing & premade agent queries (works via Node node:sqlite OR planor.exe db)

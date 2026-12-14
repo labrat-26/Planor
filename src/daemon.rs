@@ -1265,6 +1265,7 @@ impl<B: WindowBackend> Engine<B> {
                 return Ok(format!("recording touchpad frames to {}", out.display()));
             }
             Command::Stop => {
+                perf::SHUTTING_DOWN.store(true, std::sync::atomic::Ordering::Relaxed);
                 self.clear_scroll_state();
                 self.paused = true;
                 // A failed renderer clear must not keep the daemon alive either (#133): restore regardless.
@@ -2393,6 +2394,9 @@ impl<B: WindowBackend> Engine<B> {
         self.journal.begin_batch();
         let _manage_phase = perf::SpanGuard::new(perf::SpanKind::DaemonScanManage);
         for (id, rect) in candidates {
+            // Each window is its own bounded step; a 40-window startup scan takes ~300 ms in total and was reported
+            // as a daemon stall on every start. One window blocking for the threshold still is one.
+            perf::heartbeat_daemon();
             self.add_with_frame(id, rect, false, true)
         }
         if self.journal.end_batch().is_err() {
@@ -2449,9 +2453,13 @@ impl<B: WindowBackend> Engine<B> {
     }
     pub(crate) fn topology(&mut self) {
         let _span = perf::SpanGuard::new(perf::SpanKind::DaemonTopology);
+        let started = Instant::now();
         self.monitors_checked = Instant::now();
         self.max_refresh_hz = self.backend.max_refresh_hz();
         let old = std::mem::replace(&mut self.displays, self.backend.monitors());
+        let orphans_before = self.orphans.len();
+        let homes_before = self.homes.len();
+        let mut drag_cancelled = false;
         if old != self.displays {
             crate::win32::set_taskbars(
                 self.displays
@@ -2462,6 +2470,7 @@ impl<B: WindowBackend> Engine<B> {
             self.topology_gen = self.topology_gen.wrapping_add(1);
             // #114, #116: a topology change cancels any in-flight drag and invalidates its timers.
             if self.drag.take().is_some() | self.pad.take().is_some() {
+                drag_cancelled = true;
                 self.flung = false;
                 self.gesture = Default::default();
             }
@@ -2549,6 +2558,24 @@ impl<B: WindowBackend> Engine<B> {
         self.last_tile_geometry.clear();
         self.force_place = true;
         self.dirty = true;
+        if old != self.displays {
+            // What the strips did with the change, for the next "why did my windows move when the screen changed"
+            // (a `TOPOLOGY` mark in `marks` and a trace line; no schema involved).
+            let line = topology_change_summary(&TopologyHandoff {
+                generation: self.topology_gen,
+                old: &old,
+                new: &self.displays,
+                orphaned: self.orphans.len().saturating_sub(orphans_before),
+                homes_before,
+                homes_after: self.homes.len(),
+                drag_cancelled,
+                took: started.elapsed(),
+            });
+            perf::record_instant("TOPOLOGY", "topology", line.clone());
+            if self.diag.enabled || crate::obs::active() {
+                diag::trace(format!("TOPOLOGY {line}"));
+            }
+        }
         // Building the overlay windows and their GPU surfaces takes ~100 ms each; start now, in parallel
         // with the window scan, so the first placement does not wait for it.
         let _ = self.renderer.send(render::Message::Warm(
@@ -6380,6 +6407,78 @@ pub(crate) fn is_edge_resize(original: Rect, current: Rect) -> bool {
 
 /// Subtract every rectangle in `blockers` from `r`, returning the remaining non-empty
 /// non-overlapping pieces. Used for Z-order-aware overlay hole occlusion.
+/// What `Engine::topology` did when the set of screens changed.
+pub(crate) struct TopologyHandoff<'a> {
+    pub generation: u64,
+    pub old: &'a [(String, Rect, Rect)],
+    pub new: &'a [(String, Rect, Rect)],
+    /// Windows minimized because their screen went away.
+    pub orphaned: usize,
+    /// Windows remembered for a detached screen before and after the change (waiting to go home).
+    pub homes_before: usize,
+    pub homes_after: usize,
+    pub drag_cancelled: bool,
+    pub took: Duration,
+}
+
+/// The device name of a monitor without the long `\\?\DISPLAY#...#{guid}` decoration: `LEN403A#5&2f1a02ef&0&UID256`.
+fn short_device(name: &str) -> &str {
+    let name = name.strip_prefix("\\\\?\\").unwrap_or(name);
+    name.split("#{").next().unwrap_or(name)
+}
+
+fn monitor_list(list: &[(String, Rect, Rect)]) -> String {
+    list.iter()
+        .map(|(name, work, bounds)| {
+            format!(
+                "{} {}x{}@{},{} work {}x{}@{},{}",
+                short_device(name),
+                bounds.w,
+                bounds.h,
+                bounds.x,
+                bounds.y,
+                work.w,
+                work.h,
+                work.x,
+                work.y
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// One line for the `TOPOLOGY` mark of a screen change: the screens before and after, the windows the strips
+/// orphaned or sent home, whether a drag was cancelled, and how long the daemon thread spent in the handoff.
+pub(crate) fn topology_change_summary(h: &TopologyHandoff) -> String {
+    let gone: Vec<&str> = h
+        .old
+        .iter()
+        .filter(|o| !h.new.iter().any(|n| n.0 == o.0))
+        .map(|o| short_device(&o.0))
+        .collect();
+    let added: Vec<&str> = h
+        .new
+        .iter()
+        .filter(|n| !h.old.iter().any(|o| o.0 == n.0))
+        .map(|n| short_device(&n.0))
+        .collect();
+    format!(
+        "gen={} monitors {}->{} gone=[{}] added=[{}] orphaned={} homes {}->{} drag_cancelled={} took_us={} before=[{}] after=[{}]",
+        h.generation,
+        h.old.len(),
+        h.new.len(),
+        gone.join(","),
+        added.join(","),
+        h.orphaned,
+        h.homes_before,
+        h.homes_after,
+        h.drag_cancelled,
+        h.took.as_micros(),
+        monitor_list(h.old),
+        monitor_list(h.new)
+    )
+}
+
 pub(crate) fn subtract_rects(r: Rect, blockers: &[Rect]) -> Vec<Rect> {
     if r.w <= 0 || r.h <= 0 {
         return Vec::new();
@@ -6777,6 +6876,47 @@ fn record_input() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_screen_change_is_summarised_for_the_topology_mark() {
+        let r = |x, y, w, h| Rect { x, y, w, h };
+        let main = (
+            "\\\\?\\DISPLAY#LEN403A#5&2f1a02ef&0&UID256#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}"
+                .to_string(),
+            r(0, 0, 1920, 1140),
+            r(0, 0, 1920, 1200),
+        );
+        let side = (
+            "\\\\?\\DISPLAY#DEL4123#4&1&0&UID1#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}".to_string(),
+            r(1920, 0, 2560, 1400),
+            r(1920, 0, 2560, 1440),
+        );
+        let both = [main.clone(), side.clone()];
+        let only_main = [main];
+        let line = topology_change_summary(&TopologyHandoff {
+            generation: 4,
+            old: &both,
+            new: &only_main,
+            orphaned: 2,
+            homes_before: 0,
+            homes_after: 2,
+            drag_cancelled: true,
+            took: Duration::from_micros(1500),
+        });
+        assert!(line.starts_with("gen=4 monitors 2->1 gone=[DISPLAY#DEL4123#4&1&0&UID1] added=[] orphaned=2 homes 0->2 drag_cancelled=true took_us=1500"), "{line}");
+        assert!(
+            line.contains(
+                "before=[DISPLAY#LEN403A#5&2f1a02ef&0&UID256 1920x1200@0,0 work 1920x1140@0,0; "
+            ),
+            "{line}"
+        );
+        assert!(
+            line.ends_with(
+                "after=[DISPLAY#LEN403A#5&2f1a02ef&0&UID256 1920x1200@0,0 work 1920x1140@0,0]"
+            ),
+            "{line}"
+        );
+    }
+
     #[test]
     fn stale_journal() {
         let path = std::env::temp_dir().join(format!("journal-{}.json", std::process::id()));

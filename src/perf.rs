@@ -457,6 +457,10 @@ pub fn is_enabled() -> bool {
     PERF_ENABLED.load(Ordering::Relaxed)
 }
 
+/// Set when the daemon starts handling `stop`: restoring every managed window is deliberate work that takes hundreds
+/// of ms with many windows, and the process exits right after it. The watchdog allows it longer (see `watchdog`).
+pub static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+
 #[inline]
 pub fn heartbeat_daemon() {
     DAEMON_HEARTBEAT_QPC_US.store(qpc_us(), Ordering::Relaxed);

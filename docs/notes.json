@@ -304,6 +304,51 @@
       "status": "fixed",
       "note": "frames.0 bundle 215406310-deplay-in-scaling-when-video-and-som",
       "test": "tests/scn_video.rs::a_video_moved_to_another_screen_scales_without_a_long_delay"
+    },
+    {
+      "id": "N-039",
+      "time_utc": "13:20:52",
+      "text": "maximizing glitches: a maximize from outside (ShowWindow) shows the real window at full size beside the 1:1 snapshot for one captured frame at the start (Win+W 2026-12-08 #12, #15, #22)",
+      "status": "open",
+      "note": "OPEN. Measured: exactly 1 frame in 3/3 runs (tests/scn_animation.rs::a_windows_interior_keeps_its_pixels_through_open_maximize_and_close allows exactly 1). Needs the OS maximize pre-empted (a WM_SYSCOMMAND hook) before it can be 0; the landing itself is exact (frame == work area, the_maximize_button_resizes_the_window_smoothly_and_back); the old 1905-vs-1920 was the test's 8 px sampling grid."
+    },
+    {
+      "id": "N-040",
+      "time_utc": "13:20:52",
+      "text": "fullscreen enter: one wrong or blank frame at the landing (GitHub #164)",
+      "status": "open",
+      "note": "OPEN, flaky: tests/scn_animation.rs::entering_fullscreen_never_vanishes_on_landing fails 2-8 of 10 runs at the default 400 ms (machine-load dependent) and 1 of 10 at 30 ms; the post-landing check runs 250 ms later so it is not the cause. Needs a render-thread trace of the landing frame (sprite dropped before DWM shows the real window)."
+    },
+    {
+      "id": "N-041",
+      "time_utc": "13:20:52",
+      "text": "fullscreen video forced back to the monitor height after Chromium made it h - 1 (scn_video flake, 3 of 6 runs failed since the fullscreen snapshot wait)",
+      "status": "fixed",
+      "note": "settle check now judges a fullscreen window by its current frame",
+      "test": "src/render.rs::the_settle_check_keeps_a_fullscreen_window_that_shrank_itself_by_a_pixel"
+    },
+    {
+      "id": "N-042",
+      "time_utc": "13:20:53",
+      "text": "title and icons inside a window stretch and flash while it opens, closes or resizes (Win+W 2026-12-08 #21)",
+      "status": "fixed",
+      "note": "no stretch, shift or blank interior in open, unmaximize and close frames; the one maximize flash frame is N-039",
+      "test": "tests/scn_animation.rs::a_windows_interior_keeps_its_pixels_through_open_maximize_and_close"
+    },
+    {
+      "id": "N-043",
+      "time_utc": "13:20:53",
+      "text": "watchdog reported a normal planor stop (340 ms of restoring windows) and every startup scan (300 ms) as a daemon stall, each opening a 2 minute incident",
+      "status": "fixed",
+      "note": "stop is allowed 5 s, scan beats per window; session 3 (clean stop) of the verify run recorded 0 stalls",
+      "test": "src/watchdog.rs::a_stop_that_restores_windows_is_not_a_stall_but_a_hung_stop_still_is"
+    },
+    {
+      "id": "N-044",
+      "time_utc": "13:20:54",
+      "text": "scroll and focus reports (Win+W 2026-12-09 #32-#34, #38): windows move a split second after a scroll stops and it is not free scroll; focus works to the right but not to the left; a left or right swipe does nothing",
+      "status": "open",
+      "note": "OPEN, not reproducible here. Needs on the owner's machine: a real three-finger touchpad, Win+W pressed within seconds of the fault with continuous_traces and video_recorder_enabled on (Settings > Diagnostics), so the incident holds the 60 s before; then node scripts/planor.mts q incident --incident <id>. The saved notes (ids 32-34, 38) have no incident, so there is no trace to read."
     }
   ]
 }

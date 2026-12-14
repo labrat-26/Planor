@@ -709,7 +709,16 @@ export function runPremadeQuery(
               FROM v_span_stats WHERE session_id = (SELECT MAX(id) FROM sessions)
               ORDER BY max_us DESC LIMIT ?`,
       counters: `SELECT * FROM v_counter_stats ORDER BY session_id DESC LIMIT ?`,
-      notes: `SELECT * FROM v_incident_summary ORDER BY created_at_ms DESC LIMIT ?`,
+      notes: `SELECT v.*, i.thread_name, i.stall_ms, i.stall_span, s.exit_reason AS session_exit_reason,
+                CASE WHEN v.status = 'interrupted' THEN
+                    CASE WHEN s.exit_reason IS NULL THEN 'the session ended without a recorded exit (crash or kill)'
+                         ELSE 'the session ended (' || s.exit_reason || ') ' ||
+                              ROUND((s.ended_at_ms - v.created_at_ms) / 1000.0, 1) || ' s after the trigger' END
+                END AS interrupted_by
+              FROM v_incident_summary v
+              JOIN incidents i ON i.id = v.id
+              LEFT JOIN sessions s ON s.id = v.session_id
+              ORDER BY v.created_at_ms DESC LIMIT ?`,
       latency: `SELECT video_frame_id, session_id, monitor_index, seq, render_frame_id, flush_to_present_us
                 FROM v_frame_latency WHERE flush_to_present_us IS NOT NULL
                 ORDER BY flush_to_present_us DESC LIMIT ?`,
