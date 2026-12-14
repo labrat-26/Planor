@@ -6134,7 +6134,6 @@ impl<B: WindowBackend> Engine<B> {
                     self.spawn_hint = None;
                     if e == EVENT_SYSTEM_MINIMIZEEND {
                         // A restore is not an open: it grows from the taskbar side, not out of a neighbour.
-                        let mut restore_animated = false;
                         for mut r in self.anim.take_pending() {
                             if r.id == id && r.effect == planor::anim::Effect::Open {
                                 r.effect = planor::anim::Effect::Restore;
@@ -6142,13 +6141,12 @@ impl<B: WindowBackend> Engine<B> {
                                 if !self.anim_wanted(r.effect, id) {
                                     continue;
                                 }
-                                restore_animated = true;
                             }
                             self.anim.request(r);
                         }
-                        if restore_animated {
-                            self.covering.remove(&id);
-                        }
+                        // A restore is never covered, animated or not: with reduced motion on (no Restore sprite) the window
+                        // appears directly instead of sitting under the dark placeholder card (owner decision 2026-12-14).
+                        self.covering.remove(&id);
                     }
                 }
                 // While a touchpad scroll or drag is in progress it owns the focus; the normal

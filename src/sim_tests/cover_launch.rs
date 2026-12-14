@@ -1173,7 +1173,7 @@ fn animated_open_never_creates_a_cover_entry() {
 }
 
 /// A window restored from the taskbar is not a launch: with animations on the restore plays its own Restore sprite
-/// and arms no card. (At reduced motion see the next-but-one test.)
+/// and arms no card. (At reduced motion see .)
 #[test]
 fn restoring_a_window_from_the_taskbar_is_not_covered_like_a_launch() {
     // Case 1: animations on, Windows animations on. Open -> sprite, minimize -> sprite, restore -> Restore sprite.
@@ -1240,13 +1240,12 @@ fn restoring_a_window_from_the_taskbar_is_not_covered_like_a_launch() {
     }
 }
 
-/// OPEN OWNER QUESTION, characterised as it behaves today: at reduced motion no Restore sprite plays, and the
-/// restored window gets the same dark card as a launch while Planor moves it into its slot (it hides the move). The
-/// independent audit asked whether a restore should be covered at all; until the owner decides, this test pins the
-/// current behaviour so a change is deliberate. (Win+W 2026-12-11 #7, a Chrome restore in a reduced-motion session,
-/// had cover=1 in its trace; the note is not proven to be this card.)
+/// Owner decision 2026-12-14: with reduced motion on, a window restored from the taskbar must NOT sit under the dark
+/// placeholder card while it moves into its slot; it appears directly. (New-window launches keep the shortened card.)
+/// Win+W 2026-12-11 #7 was a Chrome restore in a reduced-motion session whose trace had cover=1; the note is not proven
+/// to be this card.
 #[test]
-fn at_reduced_motion_a_restored_window_is_covered_while_it_moves_into_its_slot_today() {
+fn at_reduced_motion_a_restored_window_is_not_covered_but_appears_directly() {
     let case = "reduced-motion open/minimize/restore of 102";
     let mut h = anim_rig_with_motion(motion_cfg(true), false);
     open_window(&mut h, 102);
@@ -1273,11 +1272,16 @@ fn at_reduced_motion_a_restored_window_is_covered_while_it_moves_into_its_slot_t
     }
     h.engine.event(Event::Window(EVENT_SYSTEM_MINIMIZEEND, 102));
     assert!(
-        h.engine.covering.contains_key(&102),
-        "{case}: today a reduced-motion restore arms the card (see the doc comment); observed covering keys {:?}",
+        !h.engine.covering.contains_key(&102),
+        "{case}: a reduced-motion restore must not arm the card (owner decision); observed covering keys {:?}",
         h.engine.covering.keys().collect::<Vec<_>>()
     );
     h.settle();
+    assert!(
+        !covered_ids(&h).contains(&102),
+        "{case}: the restored window 102 must not be drawn under a card; observed covered {:?}",
+        covered_ids(&h)
+    );
     assert!(
         sprites_since(&h, before_restore).is_empty(),
         "{case}: no sprite under reduced motion"

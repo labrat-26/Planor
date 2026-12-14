@@ -344,3 +344,96 @@ fn a_stuck_button_releases_a_held_new_window_after_the_cap() {
     );
     h.stop_clean();
 }
+
+/// Win+W 2026-12-14 note 1 ("opened and goes behind the window, it is not tiled and focused, stay on top, why is it not
+/// tiled, where is the border"): Planor's own Settings window floated as an unmanaged dialog and its left part was
+/// overdrawn by a tile. Owner decision 2026-12-14: it is tiled like an app. It gets a slot next to the focused
+/// window, the focus, and the focus border; it is not an unmanaged occluder any more.
+#[test]
+fn win_w_2026_12_14_note_1_the_settings_window_is_tiled_focused_and_has_a_border() {
+    let mut h = rig3(note_cfg(), true);
+    let before: Vec<(isize, Rect)> = [101, 102, 103]
+        .iter()
+        .map(|&id| (id, tile(&h, id)))
+        .collect();
+    assert!(!before.is_empty());
+    let id = {
+        let mut w = SimWindow::new(
+            990,
+            Rect {
+                x: 300,
+                y: 200,
+                w: 800,
+                h: 500,
+            },
+        );
+        w.class = "PlanorSettings".into();
+        h.desktop.0.lock().unwrap().add_window(w)
+    };
+    h.desktop.0.lock().unwrap().foreground = id;
+    h.engine.event(Event::Window(EVENT_OBJECT_SHOW, id));
+    h.engine.event(Event::Window(EVENT_SYSTEM_FOREGROUND, id));
+    h.settle();
+    assert!(
+        h.engine.owning(id).is_some(),
+        "the Settings window must be managed (tiled) like any app"
+    );
+    assert_eq!(
+        h.engine.strips[&key()].active(),
+        Some(id),
+        "the Settings window must be the focused tile"
+    );
+    assert!(
+        tile_color(&h, id).is_some(),
+        "the focused Settings tile must get the focus border colour"
+    );
+    // A real slot: inside the work area, not overlapping any other tile.
+    let work = h.engine.displays.iter().find(|m| m.0 == "MON0").unwrap().1;
+    let r = tile(&h, id);
+    assert!(
+        r.x >= work.x && r.y >= work.y && r.y + r.h <= work.y + work.h && r.w > 0,
+        "the Settings tile {r:?} must be a real slot in the work area {work:?}"
+    );
+    for (other, _) in &before {
+        let o = tile(&h, *other);
+        assert!(
+            o.x + o.w <= r.x || r.x + r.w <= o.x,
+            "tile {other} {o:?} must not overlap the Settings tile {r:?}"
+        );
+    }
+    // It is not an unmanaged occluder any more: no overlay hole is cut for it.
+    assert!(
+        h.desktop
+            .0
+            .lock()
+            .unwrap()
+            .scenes
+            .last()
+            .unwrap()
+            .holes
+            .iter()
+            .all(|hole| *hole != r),
+        "a managed Settings window must not be punched out of the overlay as an unmanaged window"
+    );
+    // The control: Explorer's copy dialog still floats.
+    let copy = {
+        let mut w = SimWindow::new(
+            991,
+            Rect {
+                x: 500,
+                y: 400,
+                w: 600,
+                h: 300,
+            },
+        );
+        w.class = "OperationStatusWindow".into();
+        h.desktop.0.lock().unwrap().add_window(w)
+    };
+    h.engine.event(Event::Window(EVENT_OBJECT_SHOW, copy));
+    h.settle();
+    assert!(
+        h.engine.owning(copy).is_none(),
+        "Explorer's copy/move progress dialog must stay unmanaged"
+    );
+    h.stop_clean();
+}

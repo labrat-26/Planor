@@ -852,8 +852,8 @@ pub fn eligible(id: isize, cfg: &toml::Value) -> bool {
         let mut class = [0; 256];
         let n = GetClassNameW(h, class.as_mut_ptr(), 256);
         let class = String::from_utf16_lossy(&class[..n as usize]);
-        // Never let a user's real daemon hijack sentinel windows owned by isolated test runs, and never tile
-        // Planor's own settings window: it is a dialog and floats.
+        // Never let a user's real daemon hijack sentinel windows owned by isolated test runs, or tile Explorer's
+        // copy dialog. Planor's own settings window is tiled like any app.
         if never_tiled_class(&class, instance().is_empty()) {
             return false;
         }
@@ -1795,10 +1795,10 @@ pub fn dwm_refresh_period_us() -> Option<f64> {
 }
 
 /// Windows of these classes are never managed: sentinel windows of isolated test runs (when this is the user's
-/// real daemon), Planor's own settings window and Explorer's copy / move progress dialog, which float.
+/// real daemon) and Explorer's copy / move progress dialog, which floats. Planor's own settings window is tiled like
+/// any app (owner decision 2026-12-14, Win+W note #1).
 pub fn never_tiled_class(class: &str, real_daemon: bool) -> bool {
-    matches!(class, "PlanorSettings" | "OperationStatusWindow")
-        || (real_daemon && class.starts_with("PlanorSentinel"))
+    matches!(class, "OperationStatusWindow") || (real_daemon && class.starts_with("PlanorSentinel"))
 }
 
 #[cfg(test)]
@@ -1807,9 +1807,10 @@ mod class_tests {
     use planor::Rect;
 
     #[test]
-    fn settings_window_floats_and_sentinels_belong_to_their_test_daemon() {
-        assert!(never_tiled_class("PlanorSettings", true));
-        assert!(never_tiled_class("PlanorSettings", false));
+    fn settings_window_is_tiled_while_the_copy_dialog_floats_and_sentinels_belong_to_their_test_daemon()
+     {
+        assert!(!never_tiled_class("PlanorSettings", true));
+        assert!(!never_tiled_class("PlanorSettings", false));
         assert!(never_tiled_class("PlanorSentinel_p42", true));
         assert!(
             !never_tiled_class("PlanorSentinel_p42", false),

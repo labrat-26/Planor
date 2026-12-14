@@ -183,7 +183,7 @@
       "text": "the file transfer took space and broke the layout",
       "status": "fixed",
       "note": "OperationStatusWindow (copy progress) never tiled",
-      "test": "src/win32.rs::settings_window_floats_and_sentinels_belong_to_their_test_daemon"
+      "test": "src/win32.rs::settings_window_is_tiled_while_the_copy_dialog_floats_and_sentinels_belong_to_their_test_daemon"
     },
     {
       "id": "N-024",
@@ -402,8 +402,17 @@
       "id": "N-051",
       "time_utc": "18:33:31",
       "text": "Settings window opened, partly hidden by a tile, not tiled, no border (Win+W 2026-12-14 #1, incident 2, planor-export.db)",
-      "status": "open",
-      "note": "OPEN, root cause not proven. Proven: the Settings window (class PlanorSettings, hwnd 133374) is unmanaged by design (win32::never_tiled_class: it floats), so it is never tiled and gets no focus border; its real z-order is above the Keep tile (visible over it at x 1229+); the screenshot and video show its left part (x 858-1222) overdrawn by the overlay: the left Chrome tile is parked with a DWM thumbnail (render_proxies hwnd 591296, kind 0, rect 0,0,1223,1392) while render_holes for the same frames (78-81, age 1 ms) list the Settings rect 858,270,1086,753. So the hole did not cut the thumbnail. Not shown by the data: why (the applied window region is not recorded). Added: an RGN_NO_CUT trace when holes and thumbnails are present and no hole overlaps a thumbnail. Needs: repeat with traces on (the row says whether the region rule saw the overlap), or a live test with a clipped parked tile and an unmanaged window over it. Contract options for the owner: A keep Settings a floating dialog and fix the hole (recommended); B tile it like an app; C make it topmost"
+      "status": "fixed",
+      "note": "Owner decision 2026-12-14: the Settings window is tiled like an app. PlanorSettings is no longer in win32::never_tiled_class, so it gets a slot next to the focused window, the focus and the focus border, and is not an unmanaged occluder (no overlay hole is cut for a managed window), so a tile can no longer overdraw it. Evidence of the original defect (kept): the window was unmanaged by design; the left Chrome tile was parked with a DWM thumbnail (render_proxies hwnd 591296 kind 0, rect 0,0,1223,1392) drawn over it although render_holes (frames 78-81) listed its rect; why the hole did not cut the thumbnail is still unknown and still matters for OTHER unmanaged windows (Task Manager, popups): issue #169 stays open, with the RGN_NO_CUT trace.",
+      "test": "src/sim_tests/owner_decisions.rs::win_w_2026_12_14_note_1_the_settings_window_is_tiled_focused_and_has_a_border"
+    },
+    {
+      "id": "N-052",
+      "time_utc": "19:15:17",
+      "text": "with reduced motion on, a restored window must not show the dark placeholder card while it moves into place (owner decision 2026-12-14)",
+      "status": "fixed",
+      "note": "a restore (EVENT_SYSTEM_MINIMIZEEND) never arms the card, animated or not; new-window launches keep the shortened card (N-047). Win+W 2026-12-11 #7 was a Chrome restore with cover=1 in a reduced-motion session; not proven to be this card. The raw window may show at its own position for a moment before it is placed (issue #162 behaviour), which the owner accepted",
+      "test": "src/sim_tests/cover_launch.rs::at_reduced_motion_a_restored_window_is_not_covered_but_appears_directly"
     }
   ]
 }
