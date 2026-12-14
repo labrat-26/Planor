@@ -1811,6 +1811,13 @@ pub(crate) fn should_draw_backing(
 ) -> bool {
     moving || live_proxy || open_handoff || !thumb_ok
 }
+/// Whether a stand-in's DWM thumbnail may be shown for a clip: never when the clip overlaps an unmanaged-window
+/// hole. DWM composes thumbnails above the overlay and does not clip them to a partial overlay window region
+/// (GitHub #169: a parked tile's thumbnail painted over the Settings window listed as a hole); the captured picture
+/// is drawn instead, which Direct2D masks with the other holes.
+pub(crate) fn thumbnail_clear_of_holes(clip: Rect, holes: &[Rect]) -> bool {
+    !holes.iter().any(|h| intersect(*h, clip).is_some())
+}
 /// Whether a stand-in's DWM thumbnail is positioned hidden and shown only after the overlay's region holes are
 /// applied (#110). True exactly when `should_draw_backing` would replace it by the captured picture even with a
 /// working thumbnail: making it visible first composed it for a frame over topmost windows (a PiP player).
@@ -4931,12 +4938,22 @@ impl RenderState {
                         }
                     }
                     if !drew_resizing_backing && let Some(c) = clip {
+                        // A DWM thumbnail is composed by DWM above the overlay and is not clipped by the overlay's
+                        // window region when the hole is partial: a parked tile's thumbnail painted over an unmanaged
+                        // window that overlapped it although the scene listed its hole (Win+W 2026-12-14 #1, GitHub
+                        // #169). Where a hole overlaps the clip, use the captured picture instead: Direct2D masks the
+                        // holes over it, like the other holes.
+                        let overlaps_hole = !thumbnail_clear_of_holes(c, &scratch.region_holes);
+                        let proxy_thumb = proxy && !overlaps_hole;
+                        if overlaps_hole {
+                            host.hide_thumbnail(tile.id);
+                        }
                         // In motion the captured picture normally replaces the thumbnail, so position it hidden
                         // and show it only if no picture is drawn, after the region holes are applied (#110).
                         let defer_show = defer_thumbnail_show(moving, live_proxy, open_handoff);
                         // A thumbnail shown now (settled peek) or already visible (moved at scroll start) is
                         // composed as soon as it is positioned: cut the holes it overlaps first (#110 review R1/R2).
-                        if proxy
+                        if proxy_thumb
                             && (!defer_show || host.thumbs.get(&tile.id).is_some_and(|t| t.visible))
                             && let Some(cut) = holes_needed_before_showing(
                                 host.applied_holes.as_deref().unwrap_or(&[]),
@@ -4946,7 +4963,7 @@ impl RenderState {
                         {
                             host.apply_rgn_holes(&cut);
                         }
-                        let thumb_ok = proxy && host.thumbnail(tile.id, rs, c, !defer_show);
+                        let thumb_ok = proxy_thumb && host.thumbnail(tile.id, rs, c, !defer_show);
                         let mut drew_backing = false;
                         if proxy
                             && should_draw_backing(moving, live_proxy, open_handoff, thumb_ok)
@@ -6561,6 +6578,7 @@ pub fn start() -> crossbeam_channel::Sender<Message> {
 
 #[cfg(test)]
 mod tests {
+    use super::thumbnail_clear_of_holes;
     use super::{
         async_place_jitter_ms, choose_proxy_backing, is_capture_stale, open_landing_items,
         parked_target_rect, partition_landing_placements, proxy_blit_rects,
@@ -7120,6 +7138,53 @@ mod tests {
         assert!(should_draw_backing(false, true, false, true));
         assert!(should_draw_backing(false, false, true, true));
         assert!(should_draw_backing(false, false, false, false));
+    }
+
+    /// A parked/clipped tile's DWM thumbnail must not be used where an unmanaged window's hole overlaps its clip:
+    /// DWM does not clip the thumbnail to a partial overlay region (GitHub #169, live repro in `scn_overlay`).
+    #[test]
+    fn thumbnail_is_not_used_when_a_hole_overlaps_its_clip() {
+        // The incident's geometry: the clipped left tile's thumbnail clip 0..1223 and the Settings window's hole.
+        let left_clip = Rect {
+            x: 0,
+            y: 0,
+            w: 1223,
+            h: 1392,
+        };
+        let right_clip = Rect {
+            x: 2512,
+            y: 0,
+            w: 48,
+            h: 1392,
+        };
+        let settings = Rect {
+            x: 858,
+            y: 270,
+            w: 1086,
+            h: 753,
+        };
+        assert!(
+            thumbnail_clear_of_holes(left_clip, &[]),
+            "no holes: the thumbnail is used"
+        );
+        assert!(
+            !thumbnail_clear_of_holes(left_clip, &[settings]),
+            "a hole over the thumbnail's clip disables it"
+        );
+        assert!(
+            thumbnail_clear_of_holes(right_clip, &[settings]),
+            "a hole away from another clip leaves that thumbnail"
+        );
+        let peek_hole = Rect {
+            x: 2530,
+            y: 0,
+            w: 10,
+            h: 1392,
+        };
+        assert!(
+            !thumbnail_clear_of_holes(right_clip, &[peek_hole]),
+            "a hole at the edge of the clip disables the thumbnail too"
+        );
     }
 
     #[test]

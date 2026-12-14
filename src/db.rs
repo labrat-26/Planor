@@ -741,10 +741,12 @@ pub fn set_test_exception_db(path: Option<PathBuf>) {
     TEST_EXCEPTION_DB.with(|c| *c.borrow_mut() = path);
 }
 
-/// Offline path of `record_exception`: open `path` and insert one row.
+/// Offline path of `record_exception`: open `path` and insert one row. Offline rows carry no session id: while the
+/// live writer runs, `record_exception` queues the row to it instead, and a stale process-global session id must
+/// never be attached to a row in another database.
 fn record_exception_at(path: &Path, row: &ExceptionRow) {
     if let Ok(conn) = open_or_create(path) {
-        let _ = insert_exception_row(&conn, current_session_id(), row);
+        let _ = insert_exception_row(&conn, None, row);
     }
 }
 
