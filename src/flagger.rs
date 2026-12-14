@@ -748,6 +748,55 @@ fn color_matches_bgra(bgra: &[u8], idx: usize, rgb: [u8; 3], tol: i16) -> bool {
         && (b - rgb[2] as i16).abs() <= tol
 }
 
+/// Map a desktop rectangle into a possibly scaled monitor capture. Use floor for the leading edge
+/// and ceil for the trailing edge so any partially covered capture pixel remains in the scan.
+fn capture_rect_for_desktop(
+    region: Rect,
+    mon_origin: (i32, i32),
+    native_size: (u32, u32),
+    frame_size: (u32, u32),
+) -> Option<Rect> {
+    if region.w <= 0 || region.h <= 0 || native_size.0 == 0 || native_size.1 == 0 {
+        return None;
+    }
+    fn edge(value: i32, origin: i32, frame: u32, native: u32, ceil: bool) -> i32 {
+        let n = (value as i128 - origin as i128) * frame as i128;
+        let d = native as i128;
+        let q = if ceil {
+            -((-n).div_euclid(d))
+        } else {
+            n.div_euclid(d)
+        };
+        q.clamp(i32::MIN as i128, i32::MAX as i128) as i32
+    }
+    let x0 = edge(region.x, mon_origin.0, frame_size.0, native_size.0, false)
+        .clamp(0, frame_size.0.min(i32::MAX as u32) as i32);
+    let x1 = edge(
+        region.x.saturating_add(region.w),
+        mon_origin.0,
+        frame_size.0,
+        native_size.0,
+        true,
+    )
+    .clamp(0, frame_size.0.min(i32::MAX as u32) as i32);
+    let y0 = edge(region.y, mon_origin.1, frame_size.1, native_size.1, false)
+        .clamp(0, frame_size.1.min(i32::MAX as u32) as i32);
+    let y1 = edge(
+        region.y.saturating_add(region.h),
+        mon_origin.1,
+        frame_size.1,
+        native_size.1,
+        true,
+    )
+    .clamp(0, frame_size.1.min(i32::MAX as u32) as i32);
+    (x1 > x0 && y1 > y0).then_some(Rect {
+        x: x0,
+        y: y0,
+        w: x1 - x0,
+        h: y1 - y0,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn scan_rect_for_border_run(
     bgra: &[u8],
@@ -759,28 +808,19 @@ fn scan_rect_for_border_run(
     region: Rect,
     rgb: [u8; 3],
 ) -> (u32, u32, u32) {
-    if frame_w == 0
-        || frame_h == 0
-        || native_w == 0
-        || native_h == 0
-        || region.w <= 0
-        || region.h <= 0
-    {
+    let pixels = (frame_w as usize)
+        .checked_mul(frame_h as usize)
+        .and_then(|n| n.checked_mul(4));
+    if pixels.is_none_or(|n| bgra.len() < n) {
         return (0, 0, 0);
     }
-    let sx = |vx: i32| -> i32 {
-        (((vx - mon_origin.0) as i64 * frame_w as i64) / native_w as i64) as i32
-    };
-    let sy = |vy: i32| -> i32 {
-        (((vy - mon_origin.1) as i64 * frame_h as i64) / native_h as i64) as i32
-    };
-    let x0 = sx(region.x).clamp(0, frame_w as i32);
-    let x1 = sx(region.x + region.w).clamp(0, frame_w as i32);
-    let y0 = sy(region.y).clamp(0, frame_h as i32);
-    let y1 = sy(region.y + region.h).clamp(0, frame_h as i32);
-    if x1 <= x0 || y1 <= y0 {
+    let Some(mapped) =
+        capture_rect_for_desktop(region, mon_origin, (native_w, native_h), (frame_w, frame_h))
+    else {
         return (0, 0, 0);
-    }
+    };
+    let (x0, x1) = (mapped.x, mapped.x + mapped.w);
+    let (y0, y1) = (mapped.y, mapped.y + mapped.h);
     let horizontal = (x1 - x0) >= (y1 - y0);
     let mut best_run = 0u32;
     let mut matched = 0u32;
@@ -843,7 +883,13 @@ pub fn evaluate_pixels(
     native_h: u32,
 ) -> Vec<FlagCandidate> {
     let mut out = Vec::new();
-    if bgra.len() < (frame_w as usize) * (frame_h as usize) * 4 {
+    let Some(required_bytes) = (frame_w as usize)
+        .checked_mul(frame_h as usize)
+        .and_then(|n| n.checked_mul(4))
+    else {
+        return out;
+    };
+    if bgra.len() < required_bytes {
         return out;
     }
     let scale_ratio = (frame_w as f32 / native_w.max(1) as f32).clamp(0.25, 1.0);
@@ -877,12 +923,15 @@ pub fn evaluate_pixels(
                         expected_rect: Some(u.rect),
                         actual_rect: Some(ov),
                         detail: format!(
-                            "border pixels RGB({},{},{}) detected inside unmanaged hwnd {} ({}) along stroke ({best_run}px contiguous, {matched}/{total_axis}px)",
+                            "border pixels RGB({},{},{}) detected inside unmanaged hwnd {} ({}) along stroke ({best_run}px contiguous, {matched}/{total_axis}px axis coverage; desktop={},{},{},{} capture={} frame={}x{} native={}x{} origin={},{}; scaled frames use floor/ceil pixel coverage)",
                             b.rgb[0],
                             b.rgb[1],
                             b.rgb[2],
                             u.hwnd,
                             u.process_name.as_deref().unwrap_or("?"),
+                            ov.x, ov.y, ov.w, ov.h,
+                            capture_rect_for_desktop(ov, mon_origin, (native_w, native_h), (frame_w, frame_h)).map_or("empty".to_string(), |r| format!("{},{},{},{}", r.x, r.y, r.w, r.h)),
+                            frame_w, frame_h, native_w, native_h, mon_origin.0, mon_origin.1,
                         ),
                     });
                     break;
@@ -940,8 +989,11 @@ pub fn evaluate_pixels(
                         expected_rect: Some(mon.work),
                         actual_rect: Some(edge_band),
                         detail: format!(
-                            "border pixels RGB({},{},{}) detected on taskbar for hwnd {} ({best_run}px contiguous, {matched}/{total_axis}px)",
-                            b.rgb[0], b.rgb[1], b.rgb[2], b.hwnd
+                            "border pixels RGB({},{},{}) detected on taskbar for hwnd {} ({best_run}px contiguous, {matched}/{total_axis}px axis coverage; desktop={},{},{},{} capture={} frame={}x{} native={}x{} origin={},{}; scaled frames use floor/ceil pixel coverage)",
+                            b.rgb[0], b.rgb[1], b.rgb[2], b.hwnd,
+                            edge_band.x, edge_band.y, edge_band.w, edge_band.h,
+                            capture_rect_for_desktop(edge_band, mon_origin, (native_w, native_h), (frame_w, frame_h)).map_or("empty".to_string(), |r| format!("{},{},{},{}", r.x, r.y, r.w, r.h)),
+                            frame_w, frame_h, native_w, native_h, mon_origin.0, mon_origin.1
                         ),
                     });
                     break;
@@ -1350,6 +1402,21 @@ mod tests {
             }],
         };
 
+        // Sparse exact-color pixels inside the overlap are not proof of border bleed.
+        for y in [25, 32, 39, 46, 53] {
+            let idx = ((y * w + 98) * 4) as usize;
+            bgra[idx] = rgb[2];
+            bgra[idx + 1] = rgb[1];
+            bgra[idx + 2] = rgb[0];
+        }
+        let sparse = evaluate_pixels(&snap, 0, (0, 0), &bgra, w, h, w, h);
+        assert!(
+            sparse
+                .iter()
+                .all(|f| f.rule_code != "pixel_border_clip_app"),
+            "sparse color matches must not prove border bleed: {sparse:?}"
+        );
+
         for y in 30..60 {
             for x in 82..90 {
                 let idx = ((y * w + x) * 4) as usize;
@@ -1377,17 +1444,84 @@ mod tests {
             bgra[idx + 2] = rgb[0];
         }
         let flagged = evaluate_pixels(&snap, 0, (0, 0), &bgra, w, h, w, h);
+        let app_bleed = flagged
+            .iter()
+            .find(|f| f.rule_code == "pixel_border_clip_app")
+            .expect("expected pixel_border_clip_app");
         assert!(
-            flagged
-                .iter()
-                .any(|f| f.rule_code == "pixel_border_clip_app"),
-            "expected pixel_border_clip_app, got {flagged:?}"
+            app_bleed.detail.contains("capture=97,20,3,50")
+                && app_bleed
+                    .detail
+                    .contains("frame=200x120 native=200x120 origin=0,0"),
+            "finding must preserve mapped pixel evidence: {app_bleed:?}"
         );
         assert!(
             flagged
                 .iter()
                 .any(|f| f.rule_code == "pixel_border_on_taskbar"),
             "expected pixel_border_on_taskbar, got {flagged:?}"
+        );
+    }
+
+    #[test]
+    fn capture_mapping_handles_scaled_negative_origins_and_partial_clipping() {
+        let mapped = capture_rect_for_desktop(
+            Rect {
+                x: -99,
+                y: -49,
+                w: 2,
+                h: 2,
+            },
+            (-100, -50),
+            (100, 100),
+            (50, 50),
+        )
+        .unwrap();
+        assert_eq!(
+            mapped,
+            Rect {
+                x: 0,
+                y: 0,
+                w: 2,
+                h: 2
+            }
+        );
+
+        let clipped = capture_rect_for_desktop(
+            Rect {
+                x: -103,
+                y: -51,
+                w: 5,
+                h: 2,
+            },
+            (-100, -50),
+            (100, 100),
+            (50, 50),
+        )
+        .unwrap();
+        assert_eq!(
+            clipped,
+            Rect {
+                x: 0,
+                y: 0,
+                w: 1,
+                h: 1
+            }
+        );
+        assert_eq!(
+            capture_rect_for_desktop(
+                Rect {
+                    x: 10,
+                    y: 10,
+                    w: 4,
+                    h: 4
+                },
+                (-100, -50),
+                (100, 100),
+                (50, 50),
+            ),
+            None,
+            "fully out-of-frame regions must be rejected"
         );
     }
 
