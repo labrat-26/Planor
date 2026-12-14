@@ -6,7 +6,10 @@
 //! - `standard`: `light` + Win32 OS rect drift, Z-order border-clip-through-unmanaged-app,
 //!               and ghost-border checks on settle + every 1s.
 //! - `deep`:     `standard` + pixel-level border-clip & taskbar scan on sampled DXGI frames (~4 Hz).
-//! - `full`:     `deep` + pixel scan on every captured DXGI frame + automatic incident evidence pinning.
+//! - `full`:     `deep` + pixel scan on every captured DXGI frame (30-60 Hz) + automatic incident evidence pinning.
+//!
+//! Pixel rules on captured frames: `pixel_border_clip_app`, `pixel_border_on_taskbar`, `pixel_tile_blank` (a visible
+//! window whose whole tile shows only the desktop colour) and `pixel_black_flash` (a sudden black block).
 //!
 //! All findings are labeled with `rule_code`, `severity`, `layer`, `process_name`, `expected_rect`,
 //! and `actual_rect`, deduplicated into episodes, and persisted in `planor.db` (`verification_findings`).
@@ -94,6 +97,9 @@ pub struct FlagCandidate {
 }
 
 static SCENE: OnceLock<RwLock<Option<Arc<SceneSnapshot>>>> = OnceLock::new();
+/// The last scene the daemon published while nothing was moving, with the time it was taken: the layout to judge
+/// a captured frame against when the live scene is already mid-animation.
+static SETTLED_SCENE: OnceLock<RwLock<Option<(Instant, Arc<SceneSnapshot>)>>> = OnceLock::new();
 static TOTAL_FLAGS: AtomicU64 = AtomicU64::new(0);
 static LAST_EMIT: OnceLock<Mutex<HashMap<(String, Option<isize>), Instant>>> = OnceLock::new();
 static LAST_PIN: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
@@ -199,13 +205,28 @@ pub fn total_flags() -> u64 {
 
 /// Publish the latest daemon scene snapshot so the recorder thread can run pixel checks with 0 daemon stall.
 pub fn publish_scene(snap: Arc<SceneSnapshot>) {
+    if snap.settled
+        && let Ok(mut g) = SETTLED_SCENE.get_or_init(Default::default).write()
+    {
+        *g = Some((Instant::now(), Arc::clone(&snap)));
+    }
     if let Ok(mut g) = scene_lock().write() {
         *g = Some(snap);
     }
 }
 
+/// The last settled scene if it is at most `max_age` old.
+pub fn latest_settled_scene(max_age: Duration) -> Option<Arc<SceneSnapshot>> {
+    let g = SETTLED_SCENE.get_or_init(Default::default).read().ok()?;
+    let (at, snap) = g.as_ref()?;
+    (at.elapsed() <= max_age).then(|| Arc::clone(snap))
+}
+
 pub fn clear_scene() {
     if let Ok(mut g) = scene_lock().write() {
+        *g = None;
+    }
+    if let Ok(mut g) = SETTLED_SCENE.get_or_init(Default::default).write() {
         *g = None;
     }
 }
@@ -1003,6 +1024,224 @@ pub fn evaluate_pixels(
     }
 
     out
+}
+
+/// A live tile counts as missing when at least this share of its sampled pixels show the desktop colour.
+const BLANK_TILE_PCT: u32 = 85;
+/// A black flash: at least this many permille of a monitor's work area is pure black in one frame...
+const BLACK_FLASH_PERMILLE: u32 = 200;
+/// ...after at most this many permille in the previous frame less (a sudden jump, not a black window that was there).
+const BLACK_FLASH_JUMP_PERMILLE: u32 = 150;
+
+/// Where desktop point (`x`, `y`) lies in a captured frame (`None` outside it).
+fn frame_pixel(
+    x: i32,
+    y: i32,
+    mon_origin: (i32, i32),
+    native: (u32, u32),
+    frame: (u32, u32),
+) -> Option<usize> {
+    if native.0 == 0 || native.1 == 0 {
+        return None;
+    }
+    let fx = (x as i64 - mon_origin.0 as i64) * frame.0 as i64 / native.0 as i64;
+    let fy = (y as i64 - mon_origin.1 as i64) * frame.1 as i64 / native.1 as i64;
+    if fx < 0 || fy < 0 || fx >= frame.0 as i64 || fy >= frame.1 as i64 {
+        return None;
+    }
+    Some((fy as usize * frame.0 as usize + fx as usize) * 4)
+}
+
+fn point_in(r: Rect, x: i32, y: i32) -> bool {
+    x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
+}
+
+/// Pixel check on a captured frame: a window that is on screen (`shown`) and sits in a settled tile, but whose whole
+/// tile shows the bare desktop colour, is not being drawn. The window is there; its picture is not (a stand-in that
+/// was captured before the app painted, or an overlay frame that hid the window and drew nothing). `snap` must be a
+/// settled scene, so the tile rectangles are the layout the windows were at rest in; a window that was closed or
+/// minimised since (`shown` false) is a normal reveal of the desktop and is not flagged. The desktop colour is
+/// `COLOR_DESKTOP`; with a picture wallpaper no tile ever matches it, so the rule stays quiet.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_blank_tiles(
+    snap: &SceneSnapshot,
+    monitor_index: i64,
+    mon_origin: (i32, i32),
+    bgra: &[u8],
+    frame_w: u32,
+    frame_h: u32,
+    native_w: u32,
+    native_h: u32,
+    desktop_rgb: [u8; 3],
+    shown: &dyn Fn(isize) -> bool,
+) -> Vec<FlagCandidate> {
+    let mut out = Vec::new();
+    if !snap.settled
+        || bgra.len() < (frame_w as usize) * (frame_h as usize) * 4
+        || snap.monitors.iter().all(|m| m.index != monitor_index)
+    {
+        return out;
+    }
+    let Some(work) = snap
+        .monitors
+        .iter()
+        .find(|m| m.index == monitor_index)
+        .map(|m| m.work)
+    else {
+        return out;
+    };
+    for t in snap.tiles.iter().filter(|t| {
+        t.monitor_index == monitor_index
+            && !t.parked
+            && !t.hidden
+            && !t.fullscreen
+            && !t.is_minimized
+            && !t.is_cloaked
+            && t.is_alive
+            && t.is_on_current_desktop
+    }) {
+        let Some(vis) = intersect_gt(t.expected, work, 0) else {
+            continue;
+        };
+        if vis.w < 160 || vis.h < 160 || !shown(t.hwnd) {
+            continue;
+        }
+        let inset = 8;
+        let (x0, y0) = (vis.x + inset, vis.y + inset);
+        let (w, h) = (vis.w - 2 * inset, vis.h - 2 * inset);
+        let (mut considered, mut blank) = (0u32, 0u32);
+        for gy in 0..12 {
+            for gx in 0..16 {
+                let x = x0 + (w * (2 * gx + 1)) / 32;
+                let y = y0 + (h * (2 * gy + 1)) / 24;
+                if snap.holes.iter().any(|r| point_in(*r, x, y))
+                    || snap.unmanaged_above.iter().any(|u| point_in(u.rect, x, y))
+                {
+                    continue;
+                }
+                let Some(idx) =
+                    frame_pixel(x, y, mon_origin, (native_w, native_h), (frame_w, frame_h))
+                else {
+                    continue;
+                };
+                considered += 1;
+                if color_matches_bgra(bgra, idx, desktop_rgb, 4) {
+                    blank += 1;
+                }
+            }
+        }
+        if considered >= 60 && blank * 100 >= considered * BLANK_TILE_PCT {
+            out.push(FlagCandidate {
+                monitor_index,
+                rule_code: "pixel_tile_blank",
+                severity: "error",
+                layer: "pixel",
+                window_hwnd: Some(t.hwnd),
+                process_name: t.process_name.clone(),
+                expected_rect: Some(t.expected),
+                actual_rect: Some(vis),
+                detail: format!(
+                    "visible window hwnd {} ({}) shows only the desktop colour RGB({},{},{}) over its whole tile ({blank}/{considered} sampled pixels); the window is not being drawn",
+                    t.hwnd,
+                    t.process_name.as_deref().unwrap_or("?"),
+                    desktop_rgb[0],
+                    desktop_rgb[1],
+                    desktop_rgb[2],
+                ),
+            });
+        }
+    }
+    out
+}
+
+/// Remembers how much of each monitor's work area was pure black in the previous captured frame, so a sudden black
+/// block (an overlay frame or stand-in that drew nothing) is told from a black window that was already there.
+#[derive(Default)]
+pub struct BlackFlashWatch {
+    previous: HashMap<i64, (u32, Instant)>,
+}
+
+impl BlackFlashWatch {
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate(
+        &mut self,
+        snap: &SceneSnapshot,
+        monitor_index: i64,
+        mon_origin: (i32, i32),
+        bgra: &[u8],
+        frame_w: u32,
+        frame_h: u32,
+        native_w: u32,
+        native_h: u32,
+        now: Instant,
+    ) -> Vec<FlagCandidate> {
+        let mut out = Vec::new();
+        let Some(work) = snap
+            .monitors
+            .iter()
+            .find(|m| m.index == monitor_index)
+            .map(|m| m.work)
+        else {
+            return out;
+        };
+        if bgra.len() < (frame_w as usize) * (frame_h as usize) * 4 {
+            return out;
+        }
+        // A full-screen video or game is allowed to be black.
+        if snap
+            .tiles
+            .iter()
+            .any(|t| t.monitor_index == monitor_index && t.fullscreen)
+        {
+            self.previous.remove(&monitor_index);
+            return out;
+        }
+        let (mut total, mut black) = (0u32, 0u32);
+        for gy in 0..30 {
+            for gx in 0..48 {
+                let x = work.x + (work.w * (2 * gx + 1)) / 96;
+                let y = work.y + (work.h * (2 * gy + 1)) / 60;
+                if let Some(idx) =
+                    frame_pixel(x, y, mon_origin, (native_w, native_h), (frame_w, frame_h))
+                {
+                    total += 1;
+                    if color_matches_bgra(bgra, idx, [0, 0, 0], 3) {
+                        black += 1;
+                    }
+                }
+            }
+        }
+        if total == 0 {
+            return out;
+        }
+        let permille = black * 1000 / total;
+        let was = self
+            .previous
+            .insert(monitor_index, (permille, now))
+            .filter(|(_, at)| now.duration_since(*at) <= Duration::from_millis(300))
+            .map(|(p, _)| p);
+        if let Some(was) = was
+            && permille >= BLACK_FLASH_PERMILLE
+            && permille >= was + BLACK_FLASH_JUMP_PERMILLE
+        {
+            out.push(FlagCandidate {
+                monitor_index,
+                rule_code: "pixel_black_flash",
+                severity: "warning",
+                layer: "pixel",
+                window_hwnd: None,
+                process_name: None,
+                expected_rect: Some(work),
+                actual_rect: None,
+                detail: format!(
+                    "{}% of the work area turned pure black in one frame (was {}%), nothing full-screen is open",
+                    permille / 10,
+                    was / 10
+                ),
+            });
+        }
+        out
+    }
 }
 
 /// Evaluate all enabled daemon-side rules for `snap` and emit deduplicated findings into `planor.db`.
@@ -1833,6 +2072,252 @@ mod tests {
                 .any(|f| f.rule_code == "border_bleed_other_monitor")
         );
         assert!(flags.iter().any(|f| f.rule_code == "border_on_taskbar"));
+    }
+
+    const FW: u32 = 960;
+    const FH: u32 = 570;
+
+    /// A 1920x1140 desktop captured at half size: every pixel `fill`, BGRA.
+    fn solid_frame(fill: [u8; 3]) -> Vec<u8> {
+        let mut v = Vec::with_capacity((FW * FH * 4) as usize);
+        for _ in 0..FW * FH {
+            v.extend_from_slice(&[fill[2], fill[1], fill[0], 255]);
+        }
+        v
+    }
+
+    fn paint(frame: &mut [u8], r: Rect, rgb: [u8; 3]) {
+        for y in (r.y / 2)..((r.y + r.h) / 2).min(FH as i32) {
+            for x in (r.x / 2)..((r.x + r.w) / 2).min(FW as i32) {
+                let i = ((y as u32 * FW + x as u32) * 4) as usize;
+                frame[i..i + 4].copy_from_slice(&[rgb[2], rgb[1], rgb[0], 255]);
+            }
+        }
+    }
+
+    fn one_tile_scene(settled: bool) -> SceneSnapshot {
+        SceneSnapshot {
+            qpc_us: 1,
+            seq: 1,
+            settled,
+            monitors: vec![mon0()],
+            tiles: vec![base_tile(
+                7,
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: 1920,
+                    h: 1140,
+                },
+            )],
+            borders: vec![],
+            holes: vec![],
+            unmanaged_above: vec![],
+        }
+    }
+
+    fn blank_flags(snap: &SceneSnapshot, frame: &[u8], shown: bool) -> Vec<FlagCandidate> {
+        evaluate_blank_tiles(
+            snap,
+            0,
+            (0, 0),
+            frame,
+            FW,
+            FH,
+            1920,
+            1140,
+            [0, 0, 90],
+            &|_| shown,
+        )
+    }
+
+    /// The owner's recording (2026-12-14): opening File Explorer for two frames turned the whole Chrome tile into the
+    /// bare desktop colour. The checker had no rule that looks at what a tile shows, so only borders and rectangles
+    /// were ever judged.
+    #[test]
+    fn a_visible_tile_that_shows_only_the_desktop_colour_is_flagged() {
+        let frame = solid_frame([0, 0, 90]);
+        let flags = blank_flags(&one_tile_scene(true), &frame, true);
+        assert_eq!(flags.len(), 1, "got {flags:?}");
+        assert_eq!(flags[0].rule_code, "pixel_tile_blank");
+        assert_eq!(flags[0].severity, "error");
+        assert_eq!(flags[0].window_hwnd, Some(7));
+    }
+
+    #[test]
+    fn a_blank_tile_is_not_flagged_when_the_window_is_gone_or_the_scene_is_moving_or_the_picture_is_real()
+     {
+        let blank = solid_frame([0, 0, 90]);
+        // Closed or minimised since the scene was taken: the desktop showing is a normal reveal.
+        assert!(blank_flags(&one_tile_scene(true), &blank, false).is_empty());
+        // The layout was still moving: the tile rectangles are not where the windows rest.
+        assert!(blank_flags(&one_tile_scene(false), &blank, true).is_empty());
+        // A real picture (even a dark one) is not the desktop colour.
+        assert!(blank_flags(&one_tile_scene(true), &solid_frame([20, 20, 30]), true).is_empty());
+        // A tile that is mostly covered by an unmanaged window is judged on the rest only.
+        let mut snap = one_tile_scene(true);
+        snap.unmanaged_above.push(UnmanagedSnap {
+            hwnd: 99,
+            rect: Rect {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1140,
+            },
+            process_name: None,
+        });
+        assert!(blank_flags(&snap, &blank, true).is_empty());
+        // A parked or hidden tile is not on screen.
+        let mut snap = one_tile_scene(true);
+        snap.tiles[0].parked = true;
+        assert!(blank_flags(&snap, &blank, true).is_empty());
+    }
+
+    #[test]
+    fn a_tile_that_is_only_partly_the_desktop_colour_is_not_flagged() {
+        // The right 40 % of the tile has not been drawn yet (a window sliding in): not a missing window.
+        let mut frame = solid_frame([30, 30, 30]);
+        paint(
+            &mut frame,
+            Rect {
+                x: 1150,
+                y: 0,
+                w: 770,
+                h: 1140,
+            },
+            [0, 0, 90],
+        );
+        assert!(blank_flags(&one_tile_scene(true), &frame, true).is_empty());
+    }
+
+    #[test]
+    fn a_sudden_black_block_is_flagged_but_a_black_window_that_was_there_is_not() {
+        let snap = one_tile_scene(true);
+        let t0 = Instant::now();
+        let mut watch = BlackFlashWatch::default();
+        let grey = solid_frame([30, 30, 30]);
+        let mut half_black = solid_frame([30, 30, 30]);
+        paint(
+            &mut half_black,
+            Rect {
+                x: 960,
+                y: 0,
+                w: 960,
+                h: 1140,
+            },
+            [0, 0, 0],
+        );
+        let eval = |w: &mut BlackFlashWatch, f: &[u8], ms: u64| {
+            w.evaluate(
+                &snap,
+                0,
+                (0, 0),
+                f,
+                FW,
+                FH,
+                1920,
+                1140,
+                t0 + Duration::from_millis(ms),
+            )
+        };
+        assert!(eval(&mut watch, &grey, 0).is_empty());
+        let flags = eval(&mut watch, &half_black, 33);
+        assert_eq!(flags.len(), 1, "got {flags:?}");
+        assert_eq!(flags[0].rule_code, "pixel_black_flash");
+        // Still black on the next frame: not a new jump.
+        assert!(eval(&mut watch, &half_black, 66).is_empty());
+        // A black block that was already there when watching began is not a flash either.
+        let mut fresh = BlackFlashWatch::default();
+        assert!(eval(&mut fresh, &half_black, 0).is_empty());
+        // Nor is black on a monitor showing a full-screen window.
+        let mut fs_snap = one_tile_scene(true);
+        fs_snap.tiles[0].fullscreen = true;
+        let mut w = BlackFlashWatch::default();
+        assert!(
+            w.evaluate(&fs_snap, 0, (0, 0), &grey, FW, FH, 1920, 1140, t0)
+                .is_empty()
+        );
+        assert!(
+            w.evaluate(
+                &fs_snap,
+                0,
+                (0, 0),
+                &half_black,
+                FW,
+                FH,
+                1920,
+                1140,
+                t0 + Duration::from_millis(33)
+            )
+            .is_empty()
+        );
+    }
+
+    /// Replays a screen recording through the pixel rules: `PLANOR_REPLAY_BGRA` is the raw BGRA dump (ffmpeg
+    /// `-f rawvideo -pix_fmt bgra`), `PLANOR_REPLAY_SIZE` its `WxH`. Prints the frames each rule flags.
+    #[test]
+    #[ignore]
+    fn replay_a_recording_through_the_pixel_rules() {
+        let Ok(path) = std::env::var("PLANOR_REPLAY_BGRA") else {
+            return;
+        };
+        let size = std::env::var("PLANOR_REPLAY_SIZE").unwrap_or("960x600".into());
+        let (fw, fh) = size
+            .split_once('x')
+            .map(|(a, b)| (a.parse::<u32>().unwrap(), b.parse::<u32>().unwrap()))
+            .unwrap();
+        let data = std::fs::read(path).unwrap();
+        let frame_len = (fw * fh * 4) as usize;
+        let rect = |x, w| Rect {
+            x,
+            y: 0,
+            w,
+            h: 1140,
+        };
+        let scene = |tiles: Vec<TileSnap>| SceneSnapshot {
+            qpc_us: 1,
+            seq: 1,
+            settled: true,
+            monitors: vec![mon0()],
+            tiles,
+            borders: vec![],
+            holes: vec![],
+            unmanaged_above: vec![],
+        };
+        let mut watch = BlackFlashWatch::default();
+        let t0 = Instant::now();
+        let mut report: Vec<String> = Vec::new();
+        for (n, frame) in data.chunks_exact(frame_len).enumerate() {
+            // Layout the windows were at rest in: Chrome alone, then Chrome and Explorer side by side while the
+            // Explorer window existed (frames 101-173), then nothing once Chrome was killed (frame 236 on).
+            let (tiles, alive): (Vec<TileSnap>, Vec<isize>) = match n {
+                0..=100 | 174..=235 => (vec![base_tile(1, rect(0, 1920))], vec![1]),
+                101..=173 => (
+                    vec![base_tile(1, rect(0, 956)), base_tile(2, rect(964, 956))],
+                    vec![1, 2],
+                ),
+                _ => (vec![], vec![]),
+            };
+            let snap = scene(tiles);
+            let now = t0 + Duration::from_millis(n as u64 * 33);
+            let mut flags = evaluate_blank_tiles(
+                &snap,
+                0,
+                (0, 0),
+                frame,
+                fw,
+                fh,
+                1920,
+                1200,
+                [0, 0, 90],
+                &|h| alive.contains(&h),
+            );
+            flags.extend(watch.evaluate(&snap, 0, (0, 0), frame, fw, fh, 1920, 1200, now));
+            for f in flags {
+                report.push(format!("frame {n}: {} {}", f.rule_code, f.detail));
+            }
+        }
+        println!("{} frames\n{}", data.len() / frame_len, report.join("\n"));
     }
 
     #[test]

@@ -650,6 +650,17 @@ pub fn process_name(id: isize) -> String {
             .to_ascii_lowercase()
     }
 }
+/// The desktop background colour (`COLOR_DESKTOP`): what a solid-colour wallpaper shows wherever no window covers it.
+pub fn desktop_background_rgb() -> [u8; 3] {
+    let c = unsafe { GetSysColor(COLOR_DESKTOP) };
+    [c as u8, (c >> 8) as u8, (c >> 16) as u8]
+}
+/// A window that is on screen: it exists, is visible, not minimised and not cloaked.
+pub fn is_shown_window(id: isize) -> bool {
+    let h = id as HWND;
+    let visible = unsafe { IsWindow(h) != 0 && IsWindowVisible(h) != 0 && IsIconic(h) == 0 };
+    visible && !is_cloaked(id)
+}
 pub fn is_cloaked(id: isize) -> bool {
     unsafe {
         let mut cloaked = 0u32;

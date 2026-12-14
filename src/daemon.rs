@@ -630,6 +630,15 @@ pub(crate) struct Engine<B: WindowBackend> {
     /// Newly managed windows and how many times they were put back after moving themselves (apps restore
     /// their own saved position just after they appear).
     born: HashMap<isize, (Instant, u8)>,
+    /// Windows that appeared under a held mouse button (a browser tab torn off into a new window): they are not
+    /// managed until the button is released, so the neighbours do not reflow and the window does not park and slide
+    /// in while the user still carries it (2026-12-10 note #4).
+    held_births: HashMap<isize, Instant>,
+    /// When the left mouse button was last released (`Event::Button`), for the release grace in
+    /// `birth_held_by_user` (a torn-off tab window can appear a few ms after the button-up).
+    pub last_button_up: Option<Instant>,
+    /// The primary button as of the last `observe_button` (it is polled every event and every tick).
+    button_was_down: bool,
     unmanaged_fg_seen: HashMap<isize, (Instant, String)>,
     /// `planor gestures record`: every touchpad frame until the deadline, written to the file afterwards.
     pub gesture_rec: Option<GestureRec>,
@@ -748,6 +757,9 @@ impl<B: WindowBackend> Engine<B> {
             v_travel: 0.,
             hopped: false,
             born: HashMap::new(),
+            held_births: HashMap::new(),
+            last_button_up: None,
+            button_was_down: false,
             unmanaged_fg_seen: HashMap::new(),
             gesture_rec: None,
             gesture: Default::default(),
@@ -897,7 +909,95 @@ impl<B: WindowBackend> Engine<B> {
         }
     }
     fn add(&mut self, id: isize) {
+        if self.birth_held_by_user(id) {
+            return;
+        }
         self.add_with_frame(id, None, true, false)
+    }
+    /// Longest a new window stays unmanaged because the mouse button is held (a stuck button must not leave it
+    /// untiled for good).
+    const HELD_BIRTH_MAX: Duration = Duration::from_secs(15);
+    /// Grace after a left-button release in which a torn-off tab window is still held: Chrome can show the new
+    /// window a few milliseconds after the button-up, and its move loop starts a millisecond later (2026-12-11
+    /// export, incident 2: button up, 12 ms, new window, MOVESIZESTART 1 ms after it).
+    const HELD_BIRTH_RELEASE_GRACE: Duration = Duration::from_millis(150);
+    /// A window that appears while the user holds the primary button inside it (or while its thread is in the
+    /// move/size loop) is a torn-off browser tab being carried: managing it now would park it, reflow the neighbours
+    /// and slide a sprite in, then undo all of that when the drag starts a few milliseconds later. It is remembered
+    /// instead and managed once the button is up (`release_held_births`). Returns true while it is held.
+    ///
+    /// The button can also go up just before the torn-off window appears, so a window born under the cursor within
+    /// `HELD_BIRTH_RELEASE_GRACE` of the release is held as well, and an already held window stays held while its
+    /// move loop is still running. A window born with no button activity is unaffected.
+    fn birth_held_by_user(&mut self, id: isize) -> bool {
+        self.observe_button();
+        let button_down = self.backend.primary_button_down();
+        let released_recently = self
+            .last_button_up
+            .is_some_and(|up| up.elapsed() < Self::HELD_BIRTH_RELEASE_GRACE);
+        if let Some(since) = self.held_births.get(&id).copied() {
+            if since.elapsed() < Self::HELD_BIRTH_MAX
+                && self.backend.is_window(id)
+                && (button_down || released_recently || self.backend.in_movesize(id) == Some(true))
+            {
+                return true;
+            }
+            self.held_births.remove(&id);
+            return false;
+        }
+        if self.owning(id).is_some()
+            || self.skipped.contains(&id)
+            || self.pad.is_some()
+            || !(button_down || released_recently)
+        {
+            return false;
+        }
+        let Some(frame) = self.backend.frame(id) else {
+            return false;
+        };
+        if !contains(frame, self.backend.cursor_pos())
+            && (!button_down || self.backend.in_movesize(id) != Some(true))
+        {
+            // A window born in the release grace is recognised by the cursor only: the button is already up.
+            return false;
+        }
+        if !self.backend.eligible(id, &self.cfg) || !self.backend.on_current_desktop(id) {
+            return false;
+        }
+        if self.diag.enabled || crate::obs::active() {
+            diag::trace(format!(
+                "HELD {id} appeared under the held mouse button, managed on release"
+            ));
+        }
+        self.held_births.insert(id, Instant::now());
+        true
+    }
+    /// Note the primary button going up. The low-level hook only reports buttons while a gesture is recorded, so the
+    /// release is seen by polling: the drag that precedes it produces events and ticks all along, the first poll
+    /// after the release finds the button up. `birth_held_by_user` uses the time to hold a torn-off tab window that
+    /// appears a few milliseconds after the button-up.
+    fn observe_button(&mut self) {
+        let down = self.backend.primary_button_down();
+        if down {
+            self.last_button_up = None;
+        } else if self.button_was_down {
+            self.last_button_up = Some(Instant::now());
+        }
+        self.button_was_down = down;
+    }
+    /// Manage the windows `birth_held_by_user` kept back once the mouse button is up (or the window is gone).
+    fn release_held_births(&mut self) {
+        if self.held_births.is_empty() {
+            return;
+        }
+        let ids: Vec<isize> = self.held_births.keys().copied().collect();
+        for id in ids {
+            if !self.backend.is_window(id) {
+                self.held_births.remove(&id);
+            } else if !self.birth_held_by_user(id) {
+                self.add_with_frame(id, None, true, false);
+            }
+        }
     }
     /// `prechecked`: the caller (`scan`) already ran the ownership, eligibility and desktop filters this
     /// turn; repeating them costs an OpenProcess + class/rule lookup per window (daemon.scan stalls).
@@ -2327,9 +2427,11 @@ impl<B: WindowBackend> Engine<B> {
         }
     }
     fn refresh(&mut self) {
+        self.observe_button();
         if self.blocked() {
             return;
         }
+        self.release_held_births();
         if self.last_scan.elapsed() >= Duration::from_secs(1) {
             self.last_scan = Instant::now();
             for id in self.backend.windows() {
@@ -2370,6 +2472,7 @@ impl<B: WindowBackend> Engine<B> {
                     .filter(|&id| {
                         self.owning(id).is_none()
                             && !self.skipped.contains(&id)
+                            && !self.held_births.contains_key(&id)
                             && !self.pinned.contains(&id)
                             && self.backend.eligible(id, &self.cfg)
                             && self.backend.on_current_desktop(id)
@@ -5862,6 +5965,7 @@ impl<B: WindowBackend> Engine<B> {
         self.hold_newborn(id, r)
     }
     pub(crate) fn event(&mut self, e: Event) {
+        self.observe_button();
         match e {
             Event::Peek(id) if !self.blocked() => {
                 self.action = "scroll";
@@ -6142,6 +6246,7 @@ impl<B: WindowBackend> Engine<B> {
                     }
                     self.covering.remove(&id);
                     self.born.remove(&id);
+                    self.held_births.remove(&id);
                     if self.scroll_hold_fg == Some(id) {
                         self.scroll_hold_fg = None;
                     }
@@ -6699,6 +6804,9 @@ pub fn run() -> Result<()> {
         v_travel: 0.,
         hopped: false,
         born: HashMap::new(),
+        held_births: HashMap::new(),
+        last_button_up: None,
+        button_was_down: false,
         unmanaged_fg_seen: HashMap::new(),
         gesture_rec: None,
         gesture: Default::default(),

@@ -349,6 +349,22 @@
       "text": "scroll and focus reports (Win+W 2026-12-09 #32-#34, #38): windows move a split second after a scroll stops and it is not free scroll; focus works to the right but not to the left; a left or right swipe does nothing",
       "status": "open",
       "note": "OPEN, not reproducible here. Needs on the owner's machine: a real three-finger touchpad, Win+W pressed within seconds of the fault with continuous_traces and video_recorder_enabled on (Settings > Diagnostics), so the incident holds the 60 s before; then node scripts/planor.mts q incident --incident <id>. The saved notes (ids 32-34, 38) have no incident, so there is no trace to read."
+    },
+    {
+      "id": "N-045",
+      "time_utc": "17:23:57",
+      "text": "tearing a tab out of a browser window: the new window was tiled (180 ms slide-in, neighbour reflow) and the drag started 1 ms later and undid it, so the neighbour jumped 1277 -> 2560 -> 1277 px within 80 ms; in Win+W 2026-12-11 #6 the left button was held for 9.4 s (IN down -35641, IN up -26242 ms) and six new Chrome windows each caused this cycle (incident 11); also incident 4 (2026-12-10 #4); incident 2 (2026-12-10 #2 timeline): the button went up 12 ms before the torn window appeared (IN up -15610, FG -15598, MOVESIZESTART -15597 ms) and the layout flipped four times in 69 ms",
+      "status": "fixed",
+      "note": "a window that appears under the held mouse button is left alone until the button is up (Engine::birth_held_by_user). Proven: the trace order, the held button and the layout flips. Not proven: that the flips are the visible flash or \"freak out\" the notes name; note #6 names a corner and no pointer or drag row shows a corner. Also held for 150 ms after a button release (the release is found by polling the button each event and tick) and while the window is in its move loop",
+      "test": "src/sim_tests.rs::a_window_born_under_the_held_mouse_button_is_managed_only_after_the_release"
+    },
+    {
+      "id": "N-046",
+      "time_utc": "17:37:10",
+      "text": "the automatic checker (auto_flagger_level full) did not flag a recorded flash: opening File Explorer turned the whole Chrome tile into the desktop colour for 2 frames (frames 94-95 of the owner recording gzLPEJ1LYd.mp4) and a black block covered the freed area for 3 frames after Explorer closed (frames 174-176). Its pixel rules only judged border colours, and it captured at 15 Hz at most when not recording video",
+      "status": "fixed",
+      "note": "new rules pixel_tile_blank (visible window, settled tile 85 %+ desktop colour) and pixel_black_flash (sudden black block); capture rate at full effort is 30-60 Hz; replayed over the recording: frames 94, 95, 174 and 176 flagged and none of the other 507. NOT caught: the blue block inside the opening Explorer tile (frames 101-103) and the closing one (169-172), because a window sliding in legitimately leaves part of its slot bare; the cause of any of these flashes is not established",
+      "test": "src/flagger.rs::a_visible_tile_that_shows_only_the_desktop_colour_is_flagged"
     }
   ]
 }

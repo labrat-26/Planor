@@ -6699,6 +6699,265 @@ fn issue_17_dpi_change_drag_restore_pad_drag_fling_and_corner_resizes() {
     }
 }
 
+/// 2026-12-10 note #4 (Win+W): tearing a tab out of a browser window showed the new
+/// window, and Planor managed it at once (park, open slide, neighbour reflow) only to undo it when the drag began a
+/// few milliseconds later. A window that appears under the held mouse button is left alone until the button is up.
+#[test]
+fn a_window_born_under_the_held_mouse_button_is_managed_only_after_the_release() {
+    let mut h = SimHarness::with_setup(primary_only_rig(), note_cfg(), |sim| {
+        sim.add_window(SimWindow::new(
+            101,
+            Rect {
+                x: 0,
+                y: 0,
+                w: 1900,
+                h: 1000,
+            },
+        ));
+        sim.foreground = 101;
+    });
+    let key = (1u128, String::from("MON0"));
+    let before = h.rect(101);
+    // The user drags a tab out: button down, the torn-off window appears under the cursor.
+    let torn = Rect {
+        x: 38,
+        y: 58,
+        w: 1200,
+        h: 800,
+    };
+    {
+        let mut g = h.desktop.0.lock().unwrap();
+        g.keys_down.insert(0x01);
+        g.cursor = (torn.x + 300, torn.y + 20);
+    }
+    let id = h
+        .desktop
+        .0
+        .lock()
+        .unwrap()
+        .add_window(SimWindow::new(201, torn));
+    h.engine.event(Event::Window(EVENT_OBJECT_SHOW, id));
+    h.engine.event(Event::Window(EVENT_SYSTEM_FOREGROUND, id));
+    h.engine
+        .event(Event::Window(EVENT_SYSTEM_MOVESIZESTART, id));
+    h.settle_quiet();
+    assert!(
+        h.engine.strips[&key].locate(id).is_none(),
+        "a window carried under the held button must not be tiled yet"
+    );
+    assert_eq!(
+        h.rect(101),
+        before,
+        "the neighbour must not reflow for a window that is still carried"
+    );
+    assert_eq!(
+        h.rect(id),
+        torn,
+        "the carried window must not be parked or moved by Planor"
+    );
+    // A poll while the button is still down keeps it unmanaged.
+    h.engine.expire_timers_for_test();
+    h.engine.tick().unwrap();
+    h.settle_quiet();
+    assert!(h.engine.strips[&key].locate(id).is_none());
+    // Release: the window is held for the short release grace, then managed on the next tick.
+    h.desktop.0.lock().unwrap().keys_down.remove(&0x01);
+    h.engine.event(Event::Window(EVENT_SYSTEM_MOVESIZEEND, id));
+    h.engine.last_button_up = Some(Instant::now() - Duration::from_millis(500));
+    h.engine.expire_timers_for_test();
+    h.engine.tick().unwrap();
+    h.settle();
+    assert!(
+        h.engine.strips[&key].locate(id).is_some(),
+        "the window must be tiled once the button is released"
+    );
+    h.stop_clean();
+}
+
+/// The same window appearing with the button up (a new window from a menu) is managed at once, as before.
+#[test]
+fn a_window_born_with_the_mouse_button_up_is_managed_at_once() {
+    let mut h = SimHarness::with_setup(primary_only_rig(), note_cfg(), |sim| {
+        sim.add_window(SimWindow::new(
+            101,
+            Rect {
+                x: 0,
+                y: 0,
+                w: 1900,
+                h: 1000,
+            },
+        ));
+        sim.foreground = 101;
+    });
+    h.desktop.0.lock().unwrap().cursor = (100, 100);
+    let id = h.desktop.0.lock().unwrap().add_window(SimWindow::new(
+        201,
+        Rect {
+            x: 38,
+            y: 58,
+            w: 1200,
+            h: 800,
+        },
+    ));
+    h.engine.event(Event::Window(EVENT_OBJECT_SHOW, id));
+    h.settle();
+    assert!(h.engine.strips[&(1, "MON0".into())].locate(id).is_some());
+    h.stop_clean();
+}
+
+/// 2026-12-11 export, incident 2: the user let go of the left button 12 ms before Chrome showed the window of
+/// a torn-off tab, and its move loop started 1 ms after the window appeared (`-15610 IN up mouse-left`,
+/// `-15598 FG 198226`, `-15597 EV window 0xa 198226`). The held-button check missed it (the button was
+/// already up), so the window was tiled and the layout flipped four times in 69 ms. A window born inside the
+/// release grace under the cursor, and a held window whose move loop is still running, must stay untiled.
+#[test]
+fn a_window_born_just_after_the_mouse_button_was_released_is_still_held_while_its_move_loop_runs() {
+    let mut h = SimHarness::with_setup(primary_only_rig(), note_cfg(), |sim| {
+        sim.add_window(SimWindow::new(
+            101,
+            Rect {
+                x: 0,
+                y: 0,
+                w: 1900,
+                h: 1000,
+            },
+        ));
+        sim.foreground = 101;
+    });
+    let key = (1u128, String::from("MON0"));
+    let before = h.rect(101);
+    let torn = Rect {
+        x: 38,
+        y: 58,
+        w: 1200,
+        h: 800,
+    };
+    {
+        let mut g = h.desktop.0.lock().unwrap();
+        g.keys_down.insert(0x01);
+        g.cursor = (torn.x + 300, torn.y + 20);
+    }
+    // The daemon sees the button held during the drag (every pass polls it), then released; 12 ms later the
+    // torn-off tab window appears under the cursor.
+    h.engine.tick().unwrap();
+    h.desktop.0.lock().unwrap().keys_down.remove(&0x01);
+    thread::sleep(Duration::from_millis(12));
+    let id = h
+        .desktop
+        .0
+        .lock()
+        .unwrap()
+        .add_window(SimWindow::new(201, torn));
+    h.engine.event(Event::Window(EVENT_OBJECT_SHOW, id));
+    h.engine.event(Event::Window(EVENT_SYSTEM_FOREGROUND, id));
+    h.settle_quiet();
+    assert!(
+        h.engine.strips[&key].locate(id).is_none(),
+        "a window born just after the button-up must not be tiled yet"
+    );
+    assert_eq!(
+        h.rect(101),
+        before,
+        "the neighbour must not reflow for a window born just after the button-up"
+    );
+    assert_eq!(
+        h.rect(id),
+        torn,
+        "the newborn must not be parked or moved by Planor"
+    );
+    // Its move loop starts (MOVESIZESTART, in_movesize): it stays held, even once the grace has run out.
+    h.desktop
+        .0
+        .lock()
+        .unwrap()
+        .windows
+        .get_mut(&id)
+        .unwrap()
+        .in_movesize = Some(true);
+    h.engine
+        .event(Event::Window(EVENT_SYSTEM_MOVESIZESTART, id));
+    h.settle_quiet();
+    assert!(
+        h.engine.strips[&key].locate(id).is_none(),
+        "a window in its move loop must stay untiled"
+    );
+    assert_eq!(h.rect(101), before);
+    h.engine.last_button_up = Some(Instant::now() - Duration::from_millis(500));
+    h.engine.expire_timers_for_test();
+    h.engine.tick().unwrap();
+    h.settle_quiet();
+    assert!(
+        h.engine.strips[&key].locate(id).is_none(),
+        "a held window whose move loop is still running must stay untiled after the grace"
+    );
+    assert_eq!(h.rect(101), before);
+    // The loop ends: MOVESIZEEND, and the window is tiled on the next tick.
+    h.desktop
+        .0
+        .lock()
+        .unwrap()
+        .windows
+        .get_mut(&id)
+        .unwrap()
+        .in_movesize = Some(false);
+    h.engine.event(Event::Window(EVENT_SYSTEM_MOVESIZEEND, id));
+    h.engine.expire_timers_for_test();
+    h.engine.tick().unwrap();
+    h.settle();
+    assert!(
+        h.engine.strips[&key].locate(id).is_some(),
+        "the window must be tiled once its move loop has ended"
+    );
+    h.stop_clean();
+}
+
+/// The release grace is short: a window that appears 500 ms after the button-up, with no move loop, is tiled at
+/// once, exactly as a window born with the button up.
+#[test]
+fn a_window_born_500_ms_after_a_button_release_is_tiled_at_once() {
+    let mut h = SimHarness::with_setup(primary_only_rig(), note_cfg(), |sim| {
+        sim.add_window(SimWindow::new(
+            101,
+            Rect {
+                x: 0,
+                y: 0,
+                w: 1900,
+                h: 1000,
+            },
+        ));
+        sim.foreground = 101;
+    });
+    let key = (1u128, String::from("MON0"));
+    let before = h.rect(101);
+    let torn = Rect {
+        x: 38,
+        y: 58,
+        w: 1200,
+        h: 800,
+    };
+    h.desktop.0.lock().unwrap().cursor = (torn.x + 300, torn.y + 20);
+    // The last button-up was 500 ms ago (no sleep: the stored instant is moved into the past).
+    h.engine.last_button_up = Some(Instant::now() - Duration::from_millis(500));
+    let id = h
+        .desktop
+        .0
+        .lock()
+        .unwrap()
+        .add_window(SimWindow::new(201, torn));
+    h.engine.event(Event::Window(EVENT_OBJECT_SHOW, id));
+    h.settle();
+    assert!(
+        h.engine.strips[&key].locate(id).is_some(),
+        "a window born after the grace must be tiled at once"
+    );
+    assert_ne!(
+        h.rect(101),
+        before,
+        "the neighbour must reflow for a window born after the grace"
+    );
+    h.stop_clean();
+}
+
 #[test]
 fn issue_17_tab_tearoff_and_unended_drag_clear_drag_session() {
     // 1. Tab tear-off: MOVESIZESTART on source window 101, MOVESIZEEND on new window 201.

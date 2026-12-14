@@ -44,13 +44,7 @@ pub fn sync_with_config(diag: &DiagnosticsConfig, test_mode: bool) {
         stop();
         return;
     }
-    let effective_fps = if record_video {
-        diag.video_fps.clamp(1, 60)
-    } else if flagger_level == FlaggerLevel::Full {
-        diag.video_fps.clamp(5, 15)
-    } else {
-        8
-    };
+    let effective_fps = capture_fps(record_video, flagger_level, diag.video_fps);
     let desired = ActiveCfg {
         record_video,
         flagger_level,
@@ -148,6 +142,19 @@ pub fn is_pixel_flagger_running() -> bool {
         .unwrap_or(false)
 }
 
+/// Capture rate: the recorder's own rate when recording; otherwise what the pixel flagger needs. At `full` a flash
+/// lasts two or three frames at 30 Hz, so sampling slower than 30 Hz can step over it (the checker missed the owner's
+/// 67 ms blank frames sampling at 15 Hz at most).
+fn capture_fps(record_video: bool, level: FlaggerLevel, video_fps: u32) -> u32 {
+    if record_video {
+        video_fps.clamp(1, 60)
+    } else if level == FlaggerLevel::Full {
+        video_fps.clamp(30, 60)
+    } else {
+        8
+    }
+}
+
 fn capture_monitor_loop(mon: MonitorInfo, cfg: ActiveCfg, stop: Arc<AtomicBool>) {
     let interval = Duration::from_micros(1_000_000 / cfg.fps.max(1) as u64);
     let keyframe_every = (cfg.fps.max(1) * 2) as i64; // keyframe at least every 2 seconds
@@ -159,6 +166,7 @@ fn capture_monitor_loop(mon: MonitorInfo, cfg: ActiveCfg, stop: Arc<AtomicBool>)
     let mut prev_dims: (u32, u32) = (0, 0);
     let mut keyframe_seq: Option<i64> = None;
     let mut seq: i64 = 0;
+    let mut black_watch = crate::flagger::BlackFlashWatch::default();
 
     while !stop.load(Ordering::Acquire) {
         let tick_start = Instant::now();
@@ -191,18 +199,49 @@ fn capture_monitor_loop(mon: MonitorInfo, cfg: ActiveCfg, stop: Arc<AtomicBool>)
                 seq += 1;
                 if let Some(stride) = crate::flagger::pixel_frame_stride(cfg.flagger_level)
                     && seq % stride == 0
-                    && let Some(scene) = crate::flagger::latest_scene()
                 {
-                    let findings = crate::flagger::evaluate_pixels(
-                        &scene,
-                        mon.index as i64,
-                        d.origin,
-                        &raw_buf,
-                        d.width,
-                        d.height,
-                        d.width,
-                        d.height,
-                    );
+                    let mut findings = Vec::new();
+                    if let Some(scene) = crate::flagger::latest_scene() {
+                        findings = crate::flagger::evaluate_pixels(
+                            &scene,
+                            mon.index as i64,
+                            d.origin,
+                            &raw_buf,
+                            d.width,
+                            d.height,
+                            d.width,
+                            d.height,
+                        );
+                        findings.extend(black_watch.evaluate(
+                            &scene,
+                            mon.index as i64,
+                            d.origin,
+                            &raw_buf,
+                            d.width,
+                            d.height,
+                            d.width,
+                            d.height,
+                            Instant::now(),
+                        ));
+                    }
+                    // The tiles to judge are the last layout the windows were at rest in: the live scene is
+                    // often already mid-animation when the frame to judge is captured.
+                    if let Some(settled) =
+                        crate::flagger::latest_settled_scene(Duration::from_secs(3))
+                    {
+                        findings.extend(crate::flagger::evaluate_blank_tiles(
+                            &settled,
+                            mon.index as i64,
+                            d.origin,
+                            &raw_buf,
+                            d.width,
+                            d.height,
+                            d.width,
+                            d.height,
+                            crate::win32::desktop_background_rgb(),
+                            &crate::win32::is_shown_window,
+                        ));
+                    }
                     if !findings.is_empty() {
                         let diag = crate::db::current_diag();
                         crate::flagger::emit_candidates(findings, present_qpc_us, seq, &diag);
@@ -432,5 +471,13 @@ mod tests {
         let d2 = lz4_flex::block::decompress(&p2, frame2.len()).unwrap();
         let reconstructed: Vec<u8> = d1.iter().zip(&d2).map(|(a, b)| a ^ b).collect();
         assert_eq!(reconstructed, frame2);
+    }
+
+    #[test]
+    fn the_flagger_alone_captures_at_30_hz_or_more_at_full_effort() {
+        assert_eq!(capture_fps(false, FlaggerLevel::Full, 15), 30);
+        assert_eq!(capture_fps(false, FlaggerLevel::Full, 60), 60);
+        assert_eq!(capture_fps(false, FlaggerLevel::Deep, 15), 8);
+        assert_eq!(capture_fps(true, FlaggerLevel::Full, 15), 15);
     }
 }
