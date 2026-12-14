@@ -219,6 +219,16 @@ export function rebuildDaemon(root: string): RebuildResult {
  * same: without it these tests fail with "another planor.exe is running" (scn_video, build/verify/20261214-063435).
  */
 export const EXCLUSIVE_LIVE_TESTS: Readonly<Record<string, readonly string[]>> = {
+  scn_multiscreen: [
+    "every_monitor_tiles_and_animates_its_own_windows",
+    "hotplug_removal_and_readd_restores_every_monitor_and_window",
+    "hotplug_while_an_open_animation_is_in_flight_loses_no_window",
+  ],
+  scn_apps: [
+    "android_emulator_window_matches_its_tile_and_survives_hotplug",
+    "browser_disposable_windows_are_tiled_animated_and_closed_cleanly",
+    "native_explorer_window_opens_tiled_and_closes_cleanly",
+  ],
   scn_taskbar: ["clicking_a_peek_reveals_that_window"],
   scn_exit: ["panic_hotkey", "ctrl_break_restores_before_exit"],
   scn_video: [

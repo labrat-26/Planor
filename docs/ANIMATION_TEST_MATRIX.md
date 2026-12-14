@@ -54,6 +54,31 @@ GPU/render handoff and frame checks: `src/render.rs` unit tests and live `tests/
   `keyboard_and_wheel_focus_walk_both_directions_on_both_orientations`. N-044 stays open because real
   three-finger touchpad hardware is not available to the automated runs.
 
+- **Android emulator aspect lock (live 3-screen pass, 2026-12-14):** the emulator's phone window
+  accepted the requested tile width for about 300 ms and then snapped back to its aspect-ratio
+  width (asked for 957x1140 on the 1920x1200 primary, it kept 497x1139), so the tile stayed 957 wide
+  and half the monitor was empty. The renderer's post-settle verify now watches the settled scene
+  over five polls (250/400/700/1000/1300 ms), does not re-place a frame with the one-axis-smaller
+  shape, and reports a frame that stays identical across two polls; the daemon then adopts that
+  frame as the column length (`Event::Rejected` shrink branch, trace `ADOPT`). The freed length goes
+  to the neighbour when the columns fill the monitor. Guarded by
+  `animation_matrix::aspect_locked_window_shrinks_its_column_to_the_real_frame_and_the_neighbour_fills_the_strip`,
+  `render::tests::verify_shrink_accepts_one_axis_pinned_with_the_other_axis_matching` and the live
+  `scn_apps::android_emulator_window_matches_its_tile_and_survives_hotplug`. Limit: on a portrait
+  monitor the strip axis is the height, so a phone-aspect window pinned narrower than the full
+  work-area width still leaves space beside its tile (documented residual gap).
+- **Live three-screen pass (2026-12-14, Windows desktop with three physical displays: primary
+  1920x1200 at 125% DPI, 2560x1440 landscape above it, 1440x2560 portrait at negative X):**
+  `scn_display` (5 tests: offline 15 s, 3 s blip, stop while offline, kill + recover, topology
+  change while dragging), `scn_multiscreen` (every monitor tiles and animates its own window with
+  exact fullscreen bounds on all orientations; hotplug removal + re-add restores layout and
+  windows while an open animation is in flight), `scn_animation` fullscreen enter/exit, accelerated
+  20/35/50 ms handoffs, open, close, minimize/restore and maximize tests, `scn_drag` cross-monitor
+  drags (portrait, second landscape, group transfer, other screen untouched), `scn_focus` monitor
+  hotkeys / focus walk / stack cycle / system focus reveal, and the `scn_video` cross-screen move
+  test all passed. The display topology was restored to three extended screens after every
+  `DisplayGuard` round trip.
+
 ## Hardware and environment limits
 
 - This worktree ran on a **single 1920x1200 60 Hz 125% landscape monitor**. Portrait and multi-monitor

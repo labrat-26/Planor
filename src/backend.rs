@@ -557,6 +557,11 @@ pub(crate) mod sim {
         /// When set (> min_w/min_h), simulates an application refusing smaller sizes on `place`.
         pub min_enforced_w: i32,
         pub min_enforced_h: i32,
+        /// When > 0, simulates an aspect-ratio-locked application (the Android emulator phone window):
+        /// `place` keeps the requested height but pins the width to `height * aspect_w_per_h` when that
+        /// is narrower, or keeps the width and pins the height when the requested width is too narrow for
+        /// the ratio. The app then reports its real frame as a rejected placement.
+        pub aspect_w_per_h: f64,
         pub visible: bool,
         pub iconic: bool,
         pub zoomed: bool,
@@ -595,6 +600,7 @@ pub(crate) mod sim {
                 max_h: 0,
                 min_enforced_w: 0,
                 min_enforced_h: 0,
+                aspect_w_per_h: 0.0,
                 visible: true,
                 iconic: false,
                 zoomed: false,
@@ -764,6 +770,24 @@ pub(crate) mod sim {
                     if want.x != park && w.min_enforced_h > actual.h {
                         actual.h = w.min_enforced_h;
                         constrained = true;
+                    }
+                    if want.x != park && w.aspect_w_per_h > 0.0 {
+                        let want_ratio = actual.w as f64 / actual.h.max(1) as f64;
+                        if want_ratio > w.aspect_w_per_h + 1e-6 {
+                            let pinned =
+                                ((actual.h as f64 * w.aspect_w_per_h).round() as i32).max(1);
+                            if pinned < actual.w {
+                                actual.w = pinned;
+                                constrained = true;
+                            }
+                        } else if want_ratio < w.aspect_w_per_h - 1e-6 {
+                            let pinned =
+                                ((actual.w as f64 / w.aspect_w_per_h).round() as i32).max(1);
+                            if pinned < actual.h {
+                                actual.h = pinned;
+                                constrained = true;
+                            }
+                        }
                     }
                     if constrained {
                         rejected.push((id, actual));

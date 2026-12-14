@@ -566,6 +566,10 @@ pub(crate) struct Engine<B: WindowBackend> {
     /// Monitor each orphan lived on before its monitor was detached. `pull-orphans` may move the window onto
     /// another monitor; when its own monitor is attached again it goes back there.
     pub homes: HashMap<isize, String>,
+    /// Monitor a window was minimized on. Windows reports an off-screen iconic frame until the restore has
+    /// finished, so a window restored from the taskbar would otherwise be matched to no monitor and follow
+    /// the active monitor instead of returning to the one it was minimized on.
+    pub min_home: HashMap<isize, String>,
     pub skipped: HashSet<isize>,
     pub paused: bool,
     pub locked: bool,
@@ -709,6 +713,7 @@ impl<B: WindowBackend> Engine<B> {
             pinned: Default::default(),
             orphans: Default::default(),
             homes: Default::default(),
+            min_home: Default::default(),
             skipped: Default::default(),
             paused: false,
             locked: false,
@@ -1037,6 +1042,13 @@ impl<B: WindowBackend> Engine<B> {
         };
         let Some((name, area, _)) = hint
             .and_then(|n| self.displays.iter().find(|m| m.0 == n).cloned())
+            .or_else(|| {
+                // A window restored from minimize (or a restore that arrives before Windows has put the window
+                // back) returns to the monitor it was minimized on, not to whichever monitor is active.
+                self.min_home
+                    .remove(&id)
+                    .and_then(|n| self.displays.iter().find(|m| m.0 == n).cloned())
+            })
             .or_else(|| {
                 let best = self
                     .displays
@@ -6091,6 +6103,20 @@ impl<B: WindowBackend> Engine<B> {
                             self.force_place = true;
                             self.dirty = true;
                             grown = true;
+                        } else if length < s.columns[i].length {
+                            // The app stably accepted only a smaller frame (aspect-ratio lock or a
+                            // maximum size, e.g. the Android emulator phone window): give the freed
+                            // strip length to the neighbour instead of leaving an empty tile. A
+                            // single column simply becomes as long as the window really is.
+                            let before = s.columns[i].length;
+                            s.resize(i, length, false);
+                            if self.diag.enabled || crate::obs::active() {
+                                diag::trace(format!(
+                                    "ADOPT {id} column {before} -> {length} (app kept its real frame)"
+                                ));
+                            }
+                            self.force_place = true;
+                            self.dirty = true;
                         }
                     }
                 }
@@ -6338,6 +6364,11 @@ impl<B: WindowBackend> Engine<B> {
                     }
                     if !self.orphans.contains(&id) {
                         if let Some(k) = self.owning(id) {
+                            if e == EVENT_SYSTEM_MINIMIZESTART {
+                                self.min_home.insert(id, k.1.clone());
+                            } else {
+                                self.min_home.remove(&id);
+                            }
                             let effect = if e == EVENT_SYSTEM_MINIMIZESTART {
                                 planor::anim::Effect::Minimize
                             } else {
@@ -6403,6 +6434,7 @@ impl<B: WindowBackend> Engine<B> {
                         if e == EVENT_OBJECT_DESTROY {
                             self.skipped.remove(&id);
                             self.pinned.remove(&id);
+                            self.min_home.remove(&id);
                         }
                     }
                 }
@@ -6855,6 +6887,7 @@ pub fn run() -> Result<()> {
         pinned: Default::default(),
         orphans: Default::default(),
         homes: Default::default(),
+        min_home: Default::default(),
         skipped: Default::default(),
         paused: false,
         locked: false,

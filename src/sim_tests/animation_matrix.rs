@@ -1045,6 +1045,172 @@ fn animations_on_the_right_monitor_never_move_other_monitors() {
     h.stop_clean();
 }
 
+// ---- restore placement on the monitor the window was minimized on (live 3-screen pass, 2026-12-14) ----
+
+#[test]
+fn a_window_restored_from_minimize_returns_to_the_monitor_it_was_minimized_on() {
+    let mut h = SimHarness::with_setup(three_monitor_rig(), anim_cfg(), three_per_monitor);
+    // The focus sits on the portrait monitor (MON2), so the active monitor is not the minimized window's.
+    focus(&mut h, 302);
+    h.settle();
+    assert_eq!(
+        h.engine.active, "MON2",
+        "precondition: MON2 is the active monitor"
+    );
+    assert!(
+        h.engine.strips[&key_of(&h, "MON1")].locate(202).is_some(),
+        "precondition: 202 lives on MON1"
+    );
+
+    // Minimize 202: Windows parks an iconic window at an off-screen rectangle until the restore finishes.
+    {
+        let mut g = h.desktop.0.lock().unwrap();
+        let w = g.windows.get_mut(&202).unwrap();
+        w.iconic = true;
+        w.rect = Rect {
+            x: 3584,
+            y: -32768,
+            w: 160,
+            h: 28,
+        };
+        g.foreground = 302;
+    }
+    h.engine
+        .event(Event::Window(EVENT_SYSTEM_MINIMIZESTART, 202));
+    h.settle();
+
+    // Restore it while its frame is still the off-screen iconic rectangle.
+    {
+        let mut g = h.desktop.0.lock().unwrap();
+        g.windows.get_mut(&202).unwrap().iconic = false;
+    }
+    h.engine.event(Event::Window(EVENT_SYSTEM_MINIMIZEEND, 202));
+    h.settle();
+
+    assert!(
+        h.engine.strips[&key_of(&h, "MON1")].locate(202).is_some(),
+        "restored window 202 must return to the monitor it was minimized on (MON1), not to active MON2: strips {:?}",
+        h.engine
+            .strips
+            .iter()
+            .map(|(k, s)| (
+                k.1.clone(),
+                s.columns
+                    .iter()
+                    .map(|c| c.members.clone())
+                    .collect::<Vec<_>>()
+            ))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        h.engine.strips[&key_of(&h, "MON2")].locate(202).is_none(),
+        "restored window 202 must not be added to the active portrait strip"
+    );
+    let r = h.rect(202);
+    assert!(
+        r.x >= 1920 && r.x < 4480 && r.y >= 0 && r.y < 1440,
+        "restored window 202 must be placed inside MON1, observed {r:?}"
+    );
+    h.stop_clean();
+}
+
+// ---- aspect-ratio-locked app (Android emulator phone window): the column adopts the real frame ----
+
+#[test]
+fn aspect_locked_window_shrinks_its_column_to_the_real_frame_and_the_neighbour_fills_the_strip() {
+    // The Android emulator pins its width to the phone aspect ratio for the requested height: asked for
+    // 957x1140 it kept 497x1139 and the tile stayed 957 wide, leaving half the primary monitor empty.
+    // Ratio 0.5 keeps the sim arithmetic exact (570 px wide in a 1140 px tall work area).
+    for mon in ["MON0", "MON1"] {
+        let base = if mon == "MON0" { 100 } else { 2000 };
+        let (plain, phone_id) = if mon == "MON0" {
+            (101isize, 102isize)
+        } else {
+            (201, 202)
+        };
+        let mut h = SimHarness::with_setup(three_monitor_rig(), anim_cfg(), move |sim| {
+            sim.add_window(SimWindow::new(
+                plain,
+                Rect {
+                    x: base,
+                    y: 100,
+                    w: 600,
+                    h: 400,
+                },
+            ));
+            let mut phone = SimWindow::new(
+                phone_id,
+                Rect {
+                    x: base + 700,
+                    y: 100,
+                    w: 513,
+                    h: 1147,
+                },
+            );
+            phone.aspect_w_per_h = 0.5;
+            sim.add_window(phone);
+            sim.foreground = plain;
+        });
+        h.settle();
+        let key = key_of(&h, mon);
+        let s = &h.engine.strips[&key];
+        let area = s.area;
+        let cols: Vec<(isize, Rect)> = s.rects(96);
+        let phone = cols.iter().find(|(id, _)| *id == phone_id).unwrap().1;
+        // The tile is the phone's real frame: full work height, width pinned by the aspect ratio.
+        assert_eq!(
+            phone.h, area.h,
+            "{mon}: phone tile height must be the work area height"
+        );
+        assert_eq!(
+            phone.w,
+            (area.h as f64 * 0.5).round() as i32,
+            "{mon}: the column must adopt the app's real width, not the requested half"
+        );
+        // The neighbour took the freed length, and the pair fills the work area exactly.
+        let other = cols.iter().find(|(id, _)| *id == plain).unwrap().1;
+        assert_eq!(
+            other.w,
+            area.w - s.gap - phone.w,
+            "{mon}: the neighbour must fill the space the phone refused"
+        );
+        assert_eq!(
+            other.w + s.gap + phone.w,
+            area.w,
+            "{mon}: the strip must fill the work area with no dead space"
+        );
+        assert_eq!(
+            h.rect(phone_id).w,
+            phone.w,
+            "{mon}: the real window matches its adopted tile"
+        );
+        assert_eq!(
+            h.rect(plain),
+            other,
+            "{mon}: the neighbour is placed at its enlarged tile"
+        );
+        // It settles: repeated ticks emit no further scene (no tug of war between the app and Planor).
+        let scenes = scene_count(&h);
+        for _ in 0..4 {
+            h.engine.tick().unwrap();
+            h.settle();
+        }
+        assert_eq!(
+            scene_count(&h),
+            scenes,
+            "{mon}: the adopted layout must stay settled"
+        );
+        // Focus and navigation still work on the adopted layout.
+        focus(&mut h, phone_id);
+        h.settle();
+        assert_eq!(h.engine.strips[&key].active(), Some(phone_id));
+        focus(&mut h, plain);
+        h.settle();
+        assert_eq!(h.engine.strips[&key].active(), Some(plain));
+        h.stop_clean();
+    }
+}
+
 // ---- N-044: scroll/focus/swipe symmetry and free scroll (no movement after the fingers lift) ----
 
 fn three_h(x: f64, y: f64) -> Vec<(f64, f64)> {

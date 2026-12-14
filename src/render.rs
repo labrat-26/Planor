@@ -2960,6 +2960,16 @@ pub(crate) fn should_verify_reject(
     (w_over && min_track.0 > want.w + 1 && got.w <= min_track.0 + 2)
         || (h_over && min_track.1 > want.h + 1 && got.h <= min_track.1 + 2)
 }
+/// True when a responsive window keeps a smaller frame than the one requested on one axis while
+/// matching the requested size on the other axis (within 2 px). That is an aspect-ratio-locked or
+/// maximum-size-capped app (the Android emulator phone window): it applied the placement and only
+/// one dimension is constrained. A slow app that has not resized yet still sits at its old size on
+/// both axes and is not reported.
+pub(crate) fn should_verify_shrink(want: Rect, got: Rect) -> bool {
+    let narrower = got.w < want.w - 1 && (got.h - want.h).abs() <= 2;
+    let shorter = got.h < want.h - 1 && (got.w - want.w).abs() <= 2;
+    narrower || shorter
+}
 /// True if an `open_landing` item has arrived: either within 2 px of target position and at least
 /// `want - 2` in size, OR positioned within 2 px with a size that has *changed from `origin`* and
 /// stayed stable for 3 consecutive polls (handles character-grid terminals without prematurely
@@ -3077,13 +3087,21 @@ struct OpenLanding {
 struct VerifyState {
     epoch: u64,
     at: Instant,
+    /// When the settled scene's verify schedule started.
+    started: Instant,
+    /// Index into `VERIFY_POLL_MS` of the poll due at `at`.
+    poll: usize,
     items: Vec<Placement>,
     /// Fullscreen tiles of the verified scene and their nominal rect: judged against the window's current frame (see
     /// `verify_want`), not the one the scene was built with.
     fullscreen: HashMap<isize, Rect>,
     prev_frames: HashMap<isize, Rect>,
-    left: u8,
 }
+/// Delay of each post-settle verify poll after the settled scene was observed, in milliseconds. The first two polls
+/// are the original 250/400 ms checks. The later polls catch an app that accepts the requested frame first and only
+/// snaps back to its own size a few hundred milliseconds later (the Android emulator does this about 300 ms after a
+/// placement): only a frame that stays identical across two polls is adopted, and nothing is re-placed by then.
+const VERIFY_POLL_MS: [u64; 5] = [250, 400, 700, 1000, 1300];
 type SourceKey = (isize, usize);
 type SourceJob = (String, u64, SourceKey, SendDevice);
 type SourceDone = (
@@ -3632,8 +3650,11 @@ impl RenderState {
                     // Scene was superseded: drop stale verify state without placing or rejecting.
                 } else if Instant::now() < v.at {
                     self.verify = Some(v);
-                } else if v.left > 0 {
+                } else {
                     let _vspan = crate::perf::SpanGuard::new(crate::perf::SpanKind::RenderVerify);
+                    // The first two polls may re-place a window that has not arrived yet; the later polls only
+                    // observe (re-placing would restart a delayed snap-back such as the emulator's).
+                    let early = v.poll <= 1;
                     let mut constrained = Vec::new();
                     let mut drifted = false;
                     let mut redo: Vec<Placement> = Vec::with_capacity(v.items.len());
@@ -3643,47 +3664,64 @@ impl RenderState {
                             Some(g) => verify_want(want, v.fullscreen.get(&id).copied(), g),
                             None => want,
                         };
-                        redo.push((id, want));
-                        if let Some(got) = got
-                            && got != want
-                        {
-                            drifted = true;
-                            let prev = v.prev_frames.insert(id, got);
-                            if v.left == 1
-                                && (got.w > want.w + 1 || got.h > want.h + 1)
-                                && !win32::is_hung(id)
-                                && prev.is_some_and(|p| {
+                        match got {
+                            Some(got) if got != want => {
+                                drifted = true;
+                                // A frame that matches on one axis and is smaller on the other is the
+                                // aspect-lock / max-size shape: re-placing it would only restart the
+                                // app's snap-back (the emulator accepts the full width for ~300 ms
+                                // and then returns to its real width). Observe it instead.
+                                let shrink_shape = should_verify_shrink(want, got);
+                                if !shrink_shape {
+                                    redo.push((id, want));
+                                }
+                                let prev = v.prev_frames.insert(id, got);
+                                let stable = prev.is_some_and(|p| {
                                     (p.w - got.w).abs() <= 1 && (p.h - got.h).abs() <= 1
-                                })
-                            {
-                                let min_track =
-                                    (win32::minimum(id, true), win32::minimum(id, false));
-                                if should_verify_reject(
-                                    v.epoch,
-                                    current_epoch,
-                                    want,
-                                    prev,
-                                    got,
-                                    false,
-                                    min_track,
-                                ) {
-                                    constrained.push((id, got));
+                                });
+                                if v.poll >= 1 && stable && !win32::is_hung(id) {
+                                    let grew = got.w > want.w + 1 || got.h > want.h + 1;
+                                    if grew {
+                                        let min_track =
+                                            (win32::minimum(id, true), win32::minimum(id, false));
+                                        if should_verify_reject(
+                                            v.epoch,
+                                            current_epoch,
+                                            want,
+                                            prev,
+                                            got,
+                                            false,
+                                            min_track,
+                                        ) {
+                                            constrained.push((id, got));
+                                        }
+                                    } else if shrink_shape {
+                                        // The app stably accepts only a smaller frame (aspect lock or a
+                                        // maximum size): report it so the column adopts the real width
+                                        // instead of leaving an empty tile.
+                                        constrained.push((id, got));
+                                    }
                                 }
                             }
+                            Some(_) => {
+                                // The frame matches again: a later drift is not stable by itself.
+                                v.prev_frames.remove(&id);
+                            }
+                            None => {}
                         }
                     }
-                    if drifted {
+                    if early && drifted && !redo.is_empty() {
                         place_async_for_epoch(v.epoch, &redo);
-                        if !constrained.is_empty() {
-                            // Only report a real, responsive, minimum-confirmed constraint tagged
-                            // with the verified scene's own epoch.
-                            win32::emit(win32::Event::Rejected(v.epoch, constrained));
-                        }
-                        if v.left > 1 {
-                            v.at = Instant::now() + Duration::from_millis(150);
-                            v.left -= 1;
-                            self.verify = Some(v);
-                        }
+                    }
+                    if !constrained.is_empty() {
+                        // Only report a real, responsive, stable constraint tagged with the verified
+                        // scene's own epoch.
+                        win32::emit(win32::Event::Rejected(v.epoch, constrained));
+                    }
+                    if v.poll + 1 < VERIFY_POLL_MS.len() {
+                        v.poll += 1;
+                        v.at = v.started + Duration::from_millis(VERIFY_POLL_MS[v.poll]);
+                        self.verify = Some(v);
                     }
                 }
             }
@@ -6213,7 +6251,9 @@ impl RenderState {
                         .extend_from_slice(&self.scratch.cover_placements);
                     self.verify = Some(VerifyState {
                         epoch: s.epoch,
-                        at: Instant::now() + Duration::from_millis(250),
+                        at: Instant::now() + Duration::from_millis(VERIFY_POLL_MS[0]),
+                        started: Instant::now(),
+                        poll: 0,
                         items: std::mem::take(&mut self.scratch.verify_items),
                         fullscreen: s
                             .tiles
@@ -6222,7 +6262,6 @@ impl RenderState {
                             .map(|t| (t.id, t.rect))
                             .collect(),
                         prev_frames: HashMap::new(),
-                        left: 2,
                     });
                 }
                 // Keep the settled scene so future `Message::OverlayUpdate` patches can repaint
@@ -8121,6 +8160,58 @@ mod tests {
             false,
             (800, 120)
         ));
+    }
+
+    #[test]
+    fn verify_shrink_accepts_one_axis_pinned_with_the_other_axis_matching() {
+        let want = Rect {
+            x: 963,
+            y: 0,
+            w: 957,
+            h: 1140,
+        };
+        // Android emulator phone window: kept the height, kept its aspect-pinned width.
+        assert!(should_verify_shrink(
+            want,
+            Rect {
+                x: 963,
+                y: 0,
+                w: 497,
+                h: 1139,
+            }
+        ));
+        // Portrait strip: the height is pinned shorter while the width matches.
+        assert!(should_verify_shrink(
+            want,
+            Rect {
+                x: 963,
+                y: 0,
+                w: 957,
+                h: 620,
+            }
+        ));
+        // A slow app still at its old size on both axes is not a constraint.
+        assert!(!should_verify_shrink(
+            want,
+            Rect {
+                x: 963,
+                y: 0,
+                w: 497,
+                h: 500,
+            }
+        ));
+        // A larger frame is the minimum-size rejection path, not a shrink.
+        assert!(!should_verify_shrink(
+            want,
+            Rect {
+                x: 963,
+                y: 0,
+                w: 1100,
+                h: 1140,
+            }
+        ));
+        // The requested frame itself is not a shrink.
+        assert!(!should_verify_shrink(want, want));
     }
 
     #[test]
