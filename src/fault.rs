@@ -11,6 +11,7 @@
 //! - `drop_handoff`: scroll landings drop their stand-ins in the frame of the placement (the #121 bug).
 //! - `no_holes`: the overlay never cuts holes (privileged windows get painted over).
 //! - `no_park_wait`: a keyboard scroll opens its gaps before the parked windows left the screen (the #123 bug).
+//! - `async_place_jitter`: async placement waits a stable 20–50 ms before dispatch; stale epochs are discarded.
 //! - `wrong_border`: borders are painted red instead of the planned colour (the #124 border check).
 
 use std::sync::OnceLock;
@@ -24,6 +25,7 @@ pub enum Fault {
     DropHandoff,
     NoHoles,
     NoParkWait,
+    AsyncPlaceJitter,
     WrongBorder,
 }
 
@@ -35,6 +37,7 @@ pub fn parse(v: &str) -> Fault {
         "drop_handoff" => Fault::DropHandoff,
         "no_holes" => Fault::NoHoles,
         "no_park_wait" => Fault::NoParkWait,
+        "async_place_jitter" => Fault::AsyncPlaceJitter,
         "wrong_border" => Fault::WrongBorder,
         _ => Fault::None,
     }
@@ -70,6 +73,7 @@ mod tests {
         assert_eq!(parse("drop_handoff"), Fault::DropHandoff);
         assert_eq!(parse("no_holes"), Fault::NoHoles);
         assert_eq!(parse("no_park_wait"), Fault::NoParkWait);
+        assert_eq!(parse("async_place_jitter"), Fault::AsyncPlaceJitter);
         assert_eq!(parse("wrong_border"), Fault::WrongBorder);
         assert_eq!(parse(""), Fault::None);
         assert_eq!(parse("rm -rf"), Fault::None);

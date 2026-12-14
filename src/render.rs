@@ -39,6 +39,33 @@ pub struct Tile {
     pub cookie: usize,
     pub cover: Option<Instant>,
 }
+/// Apply asynchronous window placement only while its scene is current. Test mode can add a
+/// deterministic 20–50 ms delay to expose stale placement and handoff races without changing
+/// production timing.
+fn rescue_retry_due(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_millis(150))
+}
+
+fn async_place_jitter_ms(epoch: u64, items: &[(isize, Rect)]) -> u64 {
+    let key = items.iter().fold(epoch, |acc, (id, rect)| {
+        acc.wrapping_mul(31)
+            .wrapping_add(*id as u64)
+            .wrapping_add(rect.x as u64)
+            .wrapping_add(rect.y as u64)
+    });
+    20 + key % 31
+}
+
+fn place_async_for_epoch(epoch: u64, items: &[(isize, Rect)]) {
+    use std::sync::atomic::Ordering;
+    if crate::fault::is(crate::fault::Fault::AsyncPlaceJitter) {
+        std::thread::sleep(Duration::from_millis(async_place_jitter_ms(epoch, items)));
+    }
+    if EPOCH.load(Ordering::Acquire) == epoch {
+        win32::place_async(items);
+    }
+}
+
 pub struct Scene {
     pub epoch: u64,
     pub input: Option<Instant>,
@@ -2902,6 +2929,8 @@ struct OpenLanding {
     /// DWM composition count when every item was first seen arrived: the landed windows are only on screen a
     /// composition or two later, so the stand-ins stay until then (#121).
     arrived_frame: Option<u64>,
+    /// Last failed timeout rescue attempt. Keep the stand-in over a parked window and retry at a bounded rate.
+    last_rescue: Option<Instant>,
 }
 struct VerifyState {
     epoch: u64,
@@ -3427,7 +3456,7 @@ impl RenderState {
                         }
                     }
                     if drifted {
-                        win32::place_async(&v.items);
+                        place_async_for_epoch(v.epoch, &v.items);
                         if !constrained.is_empty() {
                             // Only report a real, responsive, minimum-confirmed constraint tagged
                             // with the verified scene's own epoch.
@@ -3461,7 +3490,8 @@ impl RenderState {
                         ok
                     })
                 });
-                let timed_out = ol.started.elapsed() >= Duration::from_millis(350);
+                let timed_out = ol.started.elapsed() >= Duration::from_millis(350)
+                    && rescue_retry_due(ol.last_rescue, Instant::now());
                 let composed = arrived && {
                     let now = win32::dwm_frame_counters().map(|c| c.0);
                     let first = *ol.arrived_frame.get_or_insert(now.unwrap_or(0));
@@ -3503,13 +3533,27 @@ impl RenderState {
                             );
                         }
                     }
-                    if !stuck.is_empty() {
-                        let _ = win32::place(&stuck);
+                    let rescue_failed = if stuck.is_empty() {
+                        false
+                    } else {
+                        if let Some(ol) = self.open_landing.as_mut() {
+                            ol.last_rescue = Some(Instant::now());
+                        }
+                        win32::place(&stuck).is_err()
+                    };
+                    if rescue_failed {
+                        // Keep the opaque stand-in in place. A failed synchronous rescue must not expose
+                        // the still-parked real window; retry after a short backoff.
+                    } else {
+                        self.open_landed = Some(epoch);
+                        self.open_timed_out = timed_out;
+                        self.open_landing = None;
                     }
+                } else {
+                    self.open_landed = Some(epoch);
+                    self.open_timed_out = timed_out;
+                    self.open_landing = None;
                 }
-                self.open_landed = Some(epoch);
-                self.open_timed_out = timed_out;
-                self.open_landing = None;
             }
             while let Ok((mon, generation, key, made, ms)) = self.source_done.try_recv() {
                 let Some(host) = self
@@ -5363,7 +5407,7 @@ impl RenderState {
                     }
                 }
                 if !scratch.unsent_covers.is_empty() {
-                    win32::place_async(&scratch.unsent_covers);
+                    place_async_for_epoch(s.epoch, &scratch.unsent_covers);
                 }
             }
             partition_landing_placements(
@@ -5486,13 +5530,14 @@ impl RenderState {
                         .iter()
                         .map(|&(id, _, want)| (id, want))
                         .collect();
-                    win32::place_async(&to_place);
+                    place_async_for_epoch(s.epoch, &to_place);
                     self.open_landing = Some(OpenLanding {
                         epoch: s.epoch,
                         started: Instant::now(),
                         items: moved_landing,
                         stable: HashMap::new(),
                         arrived_frame: None,
+                        last_rescue: None,
                     });
                     placed_async_landing = true;
                 } else if open_handoff
@@ -5534,7 +5579,7 @@ impl RenderState {
                         async_retry,
                     );
                     if !to_send.is_empty() {
-                        win32::place_async(&to_send);
+                        place_async_for_epoch(s.epoch, &to_send);
                     }
                     if !placed_async_landing && !scratch.async_landing.is_empty() {
                         let to_send = filter_unsent_async_placements(
@@ -5545,7 +5590,7 @@ impl RenderState {
                             async_retry,
                         );
                         if !to_send.is_empty() {
-                            win32::place_async(&to_send);
+                            place_async_for_epoch(s.epoch, &to_send);
                         }
                     }
                 } else if retries == 0 {
@@ -5555,9 +5600,10 @@ impl RenderState {
                         // Injected fault `no_park_wait` (test mode only): the parked windows leave 40 ms late, so
                         // the scroll's gaps open over them every time (the #123 bug, made deterministic).
                         let late = scratch.parking.clone();
+                        let epoch = s.epoch;
                         std::thread::spawn(move || {
                             std::thread::sleep(Duration::from_millis(40));
-                            win32::place_async(&late);
+                            place_async_for_epoch(epoch, &late);
                         });
                     } else if !scratch.parking.is_empty() {
                         let to_send = filter_unsent_async_placements(
@@ -5568,7 +5614,7 @@ impl RenderState {
                             async_retry,
                         );
                         if !to_send.is_empty() {
-                            win32::place_async(&to_send);
+                            place_async_for_epoch(s.epoch, &to_send);
                         }
                     }
                     if !placed_async_landing && !scratch.async_landing.is_empty() {
@@ -5580,7 +5626,7 @@ impl RenderState {
                             async_retry,
                         );
                         if !to_send.is_empty() {
-                            win32::place_async(&to_send);
+                            place_async_for_epoch(s.epoch, &to_send);
                         }
                     }
                 }
@@ -6160,13 +6206,46 @@ pub fn start() -> crossbeam_channel::Sender<Message> {
 #[cfg(test)]
 mod tests {
     use super::{
-        choose_proxy_backing, is_capture_stale, open_landing_items, parked_target_rect,
-        partition_landing_placements, proxy_blit_rects, refresh_thumb_props_if_resized,
-        should_draw_backing, wgc_capture_insets,
+        async_place_jitter_ms, choose_proxy_backing, is_capture_stale, open_landing_items,
+        parked_target_rect, partition_landing_placements, proxy_blit_rects,
+        refresh_thumb_props_if_resized, rescue_retry_due, should_draw_backing, wgc_capture_insets,
     };
     use super::{holes_intersecting_rects, holes_needed_before_showing};
     use planor::Rect;
-    use std::collections::HashSet;
+    use std::{
+        collections::HashSet,
+        time::{Duration, Instant},
+    };
+
+    #[test]
+    fn failed_timeout_rescue_retries_after_backoff() {
+        let last = Instant::now();
+        assert!(!rescue_retry_due(
+            Some(last),
+            last + Duration::from_millis(149)
+        ));
+        assert!(rescue_retry_due(
+            Some(last),
+            last + Duration::from_millis(150)
+        ));
+        assert!(rescue_retry_due(None, last));
+    }
+
+    #[test]
+    fn async_place_jitter_is_stable_and_within_test_window() {
+        let items = [(
+            17,
+            Rect {
+                x: 40,
+                y: 80,
+                w: 300,
+                h: 200,
+            },
+        )];
+        let first = async_place_jitter_ms(12, &items);
+        assert!((20..=50).contains(&first));
+        assert_eq!(first, async_place_jitter_ms(12, &items));
+    }
 
     #[test]
     fn wgc_vs_dwm_origins_are_distinguished() {
