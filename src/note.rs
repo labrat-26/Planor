@@ -492,6 +492,7 @@ pub fn capture_desktop_rgb() -> Option<(u32, u32, Vec<u8>)> {
     }
 }
 
+#[cfg(test)]
 fn encode_png_rgba(path: &std::path::Path, w: u32, h: u32, rgba: &[u8]) -> io::Result<()> {
     let file = File::create(path)?;
     let mut encoder = png::Encoder::new(io::BufWriter::new(file), w, h);
@@ -504,6 +505,7 @@ fn encode_png_rgba(path: &std::path::Path, w: u32, h: u32, rgba: &[u8]) -> io::R
 
 /// Write a self-contained diagnostic bundle (`note.txt`, `state.json`, `perf.json`,
 /// `perf.trace.json`, `obs.jsonl`, and optional `screenshot.png`) under `base_dir/bundles/`.
+#[cfg(test)]
 pub fn write_bundle(
     base_dir: &std::path::Path,
     text: &str,

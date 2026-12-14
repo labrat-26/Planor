@@ -100,6 +100,7 @@ pub(crate) fn choices(key: &str) -> Option<&'static [&'static str]> {
     }
 }
 /// Keys removed in Milestone 4.8 (#111, #112): an old config that still sets them loads without a warning.
+#[cfg(test)]
 pub(crate) const REMOVED_KEYS: &[&str] = &[
     "stack_zone_percent",
     "swipe_drag_cross_monitors",
@@ -139,6 +140,7 @@ pub(crate) fn valid_value(k: &str, old: &toml::Value, v: &toml::Value) -> bool {
     };
     typed && known
 }
+#[cfg(test)]
 fn parse(s: &str) -> Result<toml::Value> {
     let mut cfg = toml::from_str::<toml::Value>(EXAMPLE)?;
     let incoming = toml::from_str::<toml::Table>(s)?;

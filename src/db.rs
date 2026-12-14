@@ -339,7 +339,6 @@ pub enum DbEvent {
     VideoMonitor(VideoMonitorRow),
     VideoFrame(VideoFrameRow),
     WindowSeen(WindowSeenRow),
-    Exception(ExceptionRow),
     Screen(ScreenRow),
     Finding(FindingRow),
 }
@@ -634,36 +633,6 @@ fn setting_bounds(key: &str, v: &toml::Value) -> (Option<String>, Option<String>
     }
 }
 
-/// Record a panic, Win32/D3D error, or UIPI denial into `exceptions` (live or direct).
-pub fn record_exception(row: ExceptionRow) {
-    if WRITER_ACTIVE.load(Ordering::Relaxed) {
-        emit(DbEvent::Exception(row));
-        return;
-    }
-    if let Ok(path) = resolve_db_path()
-        && let Ok(conn) = open_or_create(&path)
-    {
-        let _ = conn.execute(
-            "INSERT INTO exceptions
-             (session_id, qpc_us, created_at_ms, kind, thread_name, location, error_code, hwnd, exe_path, message, backtrace, pinned)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1)",
-            params![
-                current_session_id(),
-                row.qpc_us,
-                row.created_at_ms,
-                row.kind,
-                row.thread_name,
-                row.location,
-                row.error_code,
-                row.hwnd.map(|h| h as i64),
-                row.exe_path,
-                row.message,
-                row.backtrace
-            ],
-        );
-    }
-}
-
 /// Install a panic hook that persists panics + backtraces directly into SQLite `exceptions`.
 pub fn install_panic_hook() {
     let prev = std::panic::take_hook();
@@ -750,6 +719,7 @@ enum ControlMsg {
         reply: Sender<std::result::Result<DeleteNotesStats, String>>,
     },
     ReplaceRecovery(Vec<RecoveryRow>),
+    #[cfg(test)]
     Flush {
         reply: Sender<()>,
     },
@@ -1285,30 +1255,6 @@ fn recovery_replace_all_conn(conn: &mut Connection, entries: &[RecoveryRow]) -> 
     Ok(())
 }
 
-pub fn recovery_replace_all(
-    path: &Path,
-    entries: &[(isize, i32, i32, i32, i32, i32, bool, Option<&str>, String)],
-) -> Result<()> {
-    let mut conn = open_or_create(path)?;
-    let owned: Vec<RecoveryRow> = entries
-        .iter()
-        .map(|(h, l, t, r, b, s, m, d, raw)| {
-            (
-                *h,
-                *l,
-                *t,
-                *r,
-                *b,
-                *s,
-                *m,
-                d.map(str::to_string),
-                raw.clone(),
-            )
-        })
-        .collect();
-    recovery_replace_all_conn(&mut conn, &owned)
-}
-
 /// Non-blocking recovery persistence: when the live async DB writer owns `path`, queue the
 /// replacement on its open SQLite connection (avoiding a 20-35 ms open/DDL/fsync stall on the
 /// daemon event loop whenever a window opens). Falls back to synchronous write when offline.
@@ -1354,49 +1300,6 @@ pub fn system_backup_delete(path: &Path, key: &str) -> Result<()> {
     let conn = open_or_create(path)?;
     conn.execute("DELETE FROM system_backup WHERE key = ?1", params![key])?;
     Ok(())
-}
-
-// -----------------------------------------------------------------------------
-// Recorded Gestures (replaces %LOCALAPPDATA%\planor\gestures\*.jsonl)
-// -----------------------------------------------------------------------------
-
-pub fn save_gesture_recording(
-    path: &Path,
-    name: &str,
-    duration_ms: i64,
-    passive: bool,
-    source: &str,
-    meta_json: &str,
-    events: &[(i64, &str, String)],
-) -> Result<i64> {
-    let mut conn = open_or_create(path)?;
-    let session_id = current_session_id();
-    let tx = conn.transaction()?;
-    tx.execute(
-        "INSERT INTO gesture_recordings(session_id, name, created_at_ms, duration_ms, passive, source, meta_json)
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![
-            session_id,
-            name,
-            now_unix_ms(),
-            duration_ms,
-            if passive { 1 } else { 0 },
-            source,
-            meta_json
-        ],
-    )?;
-    let rec_id = tx.last_insert_rowid();
-    {
-        let mut ins = tx.prepare(
-            "INSERT INTO gesture_events(recording_id, seq, qpc_us, kind, payload_json)
-             VALUES(?1, ?2, ?3, ?4, ?5)",
-        )?;
-        for (seq, (qpc_us, kind, payload)) in events.iter().enumerate() {
-            ins.execute(params![rec_id, seq as i64, qpc_us, kind, payload])?;
-        }
-    }
-    tx.commit()?;
-    Ok(rec_id)
 }
 
 // -----------------------------------------------------------------------------
@@ -1790,6 +1693,7 @@ pub fn delete_all_notes_live() -> std::result::Result<DeleteNotesStats, String> 
     delete_all_notes_offline(&path)
 }
 
+#[cfg(test)]
 pub fn flush_live() {
     let tx = LIVE_HANDLE
         .lock()
@@ -2057,6 +1961,7 @@ fn writer_loop(
             Ok(ControlMsg::ReplaceRecovery(entries)) => {
                 let _ = recovery_replace_all_conn(&mut conn, &entries);
             }
+            #[cfg(test)]
             Ok(ControlMsg::Flush { reply }) => {
                 drain_batch(&mut batch);
                 if !batch.is_empty() {
@@ -2496,27 +2401,6 @@ fn flush_batch(
                         sc.taskbar_edge,
                         sc.taskbar_px,
                         sc.park_edge,
-                    ])?;
-                }
-                DbEvent::Exception(ex) => {
-                    let mut st_ex = tx.prepare_cached(
-                        "INSERT INTO exceptions
-                         (session_id, qpc_us, created_at_ms, kind, thread_name, location, error_code,
-                          hwnd, exe_path, message, backtrace, pinned)
-                         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1)",
-                    )?;
-                    st_ex.execute(params![
-                        session_id,
-                        ex.qpc_us,
-                        ex.created_at_ms,
-                        ex.kind,
-                        ex.thread_name,
-                        ex.location,
-                        ex.error_code,
-                        ex.hwnd.map(|h| h as i64),
-                        ex.exe_path,
-                        ex.message,
-                        ex.backtrace,
                     ])?;
                 }
                 DbEvent::Finding(f) => {
@@ -3547,66 +3431,6 @@ pub fn query_readonly_json(path: &Path, sql: &str, max_rows: usize) -> Result<St
         "truncated": truncated,
     });
     Ok(serde_json::to_string_pretty(&payload)?)
-}
-
-/// Build an `obs.jsonl`-formatted snapshot from the active session's recent SQLite traces/marks/spans
-/// so existing tools/commands expecting `obs.jsonl` keep working cleanly.
-pub fn export_recent_obs_jsonl(path: &Path, seconds: u64) -> String {
-    let Ok(conn) = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
-        return String::new();
-    };
-    let Some(sid) = current_session_id().or_else(|| {
-        conn.query_row("SELECT MAX(id) FROM sessions", [], |r| {
-            r.get::<_, Option<i64>>(0)
-        })
-        .ok()
-        .flatten()
-    }) else {
-        return String::new();
-    };
-    let now = crate::perf::qpc_us();
-    let cutoff = now.saturating_sub((seconds as i64) * 1_000_000);
-    let mut out = String::new();
-    out.push_str(&format!(
-        "{{\"k\":\"obs.start\",\"t\":{now},\"qpc_frequency\":{},\"pid\":{},\"source\":\"sqlite\"}}\n",
-        crate::perf::qpc_frequency(),
-        std::process::id()
-    ));
-    if let Ok(mut st) = conn.prepare(
-        "SELECT qpc_us, tid, message FROM traces WHERE session_id = ?1 AND qpc_us >= ?2 ORDER BY qpc_us ASC",
-    ) && let Ok(rows) = st.query_map(params![sid, cutoff], |r| {
-        Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))
-    }) {
-        for (t, tid, line) in rows.flatten() {
-            if let Ok(s) = serde_json::to_string(&serde_json::json!({"k":"trace","t":t,"tid":tid,"line":line})) {
-                out.push_str(&s);
-                out.push('\n');
-            }
-        }
-    }
-    if let Ok(mut st) = conn.prepare(
-        "SELECT qpc_us, name, cat, tid, detail FROM marks WHERE session_id = ?1 AND qpc_us >= ?2 ORDER BY qpc_us ASC",
-    ) && let Ok(rows) = st.query_map(params![sid, cutoff], |r| {
-        Ok((
-            r.get::<_, i64>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, i64>(3)?,
-            r.get::<_, String>(4)?,
-        ))
-    }) {
-        for (t, name, cat, tid, detail) in rows.flatten() {
-            if let Ok(s) = serde_json::to_string(&serde_json::json!({"k":"mark","t":t,"name":name,"cat":cat,"tid":tid,"detail":detail})) {
-                out.push_str(&s);
-                out.push('\n');
-            }
-        }
-    }
-    out.push_str(&format!(
-        "{{\"k\":\"obs.end\",\"t\":{}}}\n",
-        crate::perf::qpc_us()
-    ));
-    out
 }
 
 /// Catalog of built-in agent diagnostic queries (`planor db q <preset>`).

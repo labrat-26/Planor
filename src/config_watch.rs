@@ -1,10 +1,15 @@
 //! Hot reload of hand edits: watches the folder holding `planor.toml` and, once the file has been quiet for
 //! 300 ms and really changed, tells the daemon to reload. Runs on its own thread and only ever talks to the
 //! daemon through its pipe, so it can never stall tiling.
+use std::time::{Duration, Instant};
+// The file watcher itself (`spawn`, `stamp`) is only exercised by tests now that the configuration lives in planor.db;
+// `Debounce` is used by the settings window.
+#[cfg(test)]
 use std::{
     path::{Path, PathBuf},
-    time::{Duration, Instant, SystemTime},
+    time::SystemTime,
 };
+#[cfg(test)]
 use windows_sys::Win32::{
     Foundation::WAIT_OBJECT_0,
     Storage::FileSystem::{
@@ -41,12 +46,14 @@ impl Debounce {
     }
 }
 
+#[cfg(test)]
 fn stamp(path: &Path) -> Option<(SystemTime, u64)> {
     let m = std::fs::metadata(path).ok()?;
     Some((m.modified().ok()?, m.len()))
 }
 
 /// Watch `path`'s folder on a background thread; `on_change` runs after each settled change of the file.
+#[cfg(test)]
 pub fn spawn(path: PathBuf, on_change: impl Fn() + Send + 'static) {
     let Some(dir) = path.parent().map(Path::to_path_buf) else {
         return;

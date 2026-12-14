@@ -19,6 +19,7 @@ pub struct Frame {
 }
 /// Split one frame into build / placement / flush / rest (µs), from the frame start, placement start and end instants
 /// plus the measured placement and flush durations. `rest` is everything else (bookkeeping, obs records).
+#[cfg(test)]
 pub fn frame_split(
     frame_us: u64,
     build_us: u64,

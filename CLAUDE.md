@@ -66,7 +66,7 @@ The Rust binary exposes the exact same portable DB interface without Node:
 - **Test isolation**: Test daemons default to `PLANOR_TEST_MODE=1` and PID-scoped `PlanorSentinel_p<pid>` rules, with DB isolated inside the test temp dir (`PLANOR_INSTANCE`). Live tests (`--ignored --test-threads=1`) use the real desktop: do not touch mouse/keyboard while they run.
 - **No weakening tests**: Never weaken or delete a test to make it pass. Change an assertion only when provably stale vs intended behaviour, and explain why.
 - **Report only what you ran**: "Not verified" is valid and required. Give exact pass/fail counts.
-- **Headless daemon logging**: Put debugging output behind `diag::trace` (flows into SQLite `traces`) and fatal/Win32 errors into `db::record_exception`; never add `println!` to daemon/runtime modules (enforced by pre-commit hook).
+- **Headless daemon logging**: Put debugging output behind `diag::trace` (flows into SQLite `traces`) and panics are persisted into the `exceptions` table by `db::install_panic_hook`; never add `println!` to daemon/runtime modules (enforced by pre-commit hook).
 - **No LLM in visual verifier**: `tools/planor-rec` must never call an LLM. Wallpaper stays `RGB(0,0,90)`.
 - **Pre-commit hook** (`node scripts/planor.mts hooks install`): enforces `cargo fmt --all -- --check`, blocks `.ps1` additions, blocks `println!` in runtime modules, runs `core`, `prop_core`, `anim`, `sim_tests`, and runs `node scripts/planor.mts notes check`.
 
