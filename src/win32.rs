@@ -17,6 +17,7 @@ impl Event {
             Event::Key(_) => "key",
             Event::Contacts(_) => "contacts",
             Event::Wheel { .. } => "wheel",
+            Event::Maximize(_) => "maximize",
             Event::MiddleClicks(_) => "middle_clicks",
             Event::Button { .. } => "button",
             Event::Suspend(_) => "suspend",
@@ -41,6 +42,9 @@ pub enum Event {
         x: i32,
         y: i32,
     },
+    /// The user asked to maximize (or unmaximize) a managed tile through a trigger the hooks intercepted before
+    /// Windows did it natively: maximize button, title-bar double-click, Win+Up. Planor animates it itself (N-039).
+    Maximize(isize),
     /// The wheel button was pressed 2 (three-finger wheel mode) or 3+ times (four-finger mode) in quick succession.
     MiddleClicks(u32),
     /// A mouse button went down or up (only reported while a gesture recording runs). `button`: left, right, middle.
@@ -74,6 +78,18 @@ pub fn set_edge_zones(zones: Vec<Rect>) {
     if let Ok(mut z) = EDGE_ZONES.lock() {
         *z = zones
     }
+}
+/// Top-level windows Planor manages as tiles, published by the daemon on every layout. The low-level mouse and
+/// keyboard hooks only pre-empt a user maximize (maximize button click, title-bar double-click, Win+Up) on these:
+/// an unmanaged window keeps Windows' own maximize.
+static MANAGED: std::sync::Mutex<Vec<isize>> = std::sync::Mutex::new(Vec::new());
+pub fn set_managed(ids: Vec<isize>) {
+    if let Ok(mut m) = MANAGED.lock() {
+        *m = ids
+    }
+}
+fn managed_contains(id: isize) -> bool {
+    MANAGED.try_lock().is_ok_and(|m| m.contains(&id))
 }
 /// While a double / triple wheel click mode is active every wheel event is the daemon's, wherever it is.
 pub static WHEEL_CAPTURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -125,6 +141,106 @@ fn record_release(p: (i32, i32)) {
 pub fn last_release() -> (u64, (i32, i32)) {
     RELEASE.lock().map(|r| *r).unwrap_or((0, (0, 0)))
 }
+/// What the low-level mouse hook does with a left-button down on a Planor-managed tile window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ManagedClick {
+    /// Not a maximize trigger: the click goes to the app as usual.
+    Pass,
+    /// Maximize button or title-bar double-click: swallow the click and animate the maximize ourselves, before
+    /// Windows maximizes the window natively (N-039).
+    Maximize,
+}
+/// Non-client hit test code of a window's maximize button.
+pub(crate) const HTMAXBUTTON: i32 = 9;
+/// Non-client hit test code of a window's caption (title bar).
+pub(crate) const HTCAPTION: i32 = 2;
+/// Last left click on a managed window's caption: `(time ms, x, y, hwnd)` for the double-click test.
+static LAST_CAPTION_CLICK: std::sync::Mutex<Option<(u32, i32, i32, isize)>> =
+    std::sync::Mutex::new(None);
+
+/// Action for a left-button down on a managed window, from the window's own non-client hit test at the point:
+/// `HTMAXBUTTON` maximizes at once; a second caption click inside the system double-click time and box on the same
+/// window maximizes too. The first caption click passes through so the app selects/activates the window as usual.
+/// Returns the action and the caption click to remember for the next one.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn managed_click_action(
+    hit: i32,
+    id: isize,
+    x: i32,
+    y: i32,
+    now_ms: u32,
+    last_caption: Option<(u32, i32, i32, isize)>,
+    double_click_ms: u32,
+    double_click_w: i32,
+    double_click_h: i32,
+) -> (ManagedClick, Option<(u32, i32, i32, isize)>) {
+    if hit == HTMAXBUTTON {
+        return (ManagedClick::Maximize, None);
+    }
+    if hit != HTCAPTION {
+        return (ManagedClick::Pass, None);
+    }
+    if let Some((t, lx, ly, lid)) = last_caption
+        && lid == id
+        && now_ms.wrapping_sub(t) <= double_click_ms
+        && (x - lx).abs() <= double_click_w / 2 + 1
+        && (y - ly).abs() <= double_click_h / 2 + 1
+    {
+        return (ManagedClick::Maximize, None);
+    }
+    (ManagedClick::Pass, Some((now_ms, x, y, id)))
+}
+
+/// The Planor-managed tile window under the screen point `(x, y)`, if any.
+fn managed_window_at(x: i32, y: i32) -> Option<isize> {
+    unsafe {
+        let h = WindowFromPoint(POINT { x, y });
+        if h.is_null() {
+            return None;
+        }
+        let root = GetAncestor(h, GA_ROOT);
+        let id = if root.is_null() {
+            h as isize
+        } else {
+            root as isize
+        };
+        managed_contains(id).then_some(id)
+    }
+}
+/// The managed tile window in the foreground (the window a Win+Up shortcut applies to), if any.
+fn managed_foreground() -> Option<isize> {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_null() {
+            return None;
+        }
+        let root = GetAncestor(fg, GA_ROOT);
+        let id = if root.is_null() {
+            fg as isize
+        } else {
+            root as isize
+        };
+        managed_contains(id).then_some(id)
+    }
+}
+/// The window's own non-client hit test code for screen point `(x, y)` (`HTMAXBUTTON`, `HTCAPTION`, ...), or 0 when
+/// it does not answer in time (a hung app: the click then passes through untouched).
+fn nc_hit_test(id: isize, x: i32, y: i32) -> i32 {
+    unsafe {
+        let mut result = 0usize;
+        let lparam = (((y as u32 & 0xffff) << 16) | (x as u32 & 0xffff)) as isize;
+        let ok = SendMessageTimeoutW(
+            id as _,
+            WM_NCHITTEST,
+            0,
+            lparam,
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            15,
+            &mut result,
+        );
+        if ok == 0 { 0 } else { result as i32 }
+    }
+}
 /// The overlay is click-through, so a click on a peek never reaches it. This hook sees every left
 /// click first; one that lands on a peek is consumed and turned into a Peek event.
 unsafe extern "system" fn mouse(code: i32, w: usize, l: isize) -> isize {
@@ -172,7 +288,8 @@ unsafe extern "system" fn mouse(code: i32, w: usize, l: isize) -> isize {
             return 1;
         }
         if w == WM_LBUTTONDOWN as usize {
-            let p = unsafe { (*(l as *const MSLLHOOKSTRUCT)).pt };
+            let info = unsafe { &*(l as *const MSLLHOOKSTRUCT) };
+            let p = info.pt;
             let hit = PEEKS.try_lock().ok().and_then(|v| {
                 v.iter()
                     .find(|(r, _)| p.x >= r.x && p.y >= r.y && p.x < r.x + r.w && p.y < r.y + r.h)
@@ -182,6 +299,26 @@ unsafe extern "system" fn mouse(code: i32, w: usize, l: isize) -> isize {
                 SWALLOW_UP.store(true, Release);
                 emit(Event::Peek(id));
                 return 1;
+            }
+            // Maximize button or title-bar double-click on a managed tile: swallow the click and animate the
+            // maximize ourselves, before Windows maximizes the window natively (N-039).
+            if let Some(id) = managed_window_at(p.x, p.y) {
+                let hit = nc_hit_test(id, p.x, p.y);
+                let dbl_ms = unsafe { KeyboardAndMouse::GetDoubleClickTime() };
+                let dbl_w = unsafe { GetSystemMetrics(SM_CXDOUBLECLK) };
+                let dbl_h = unsafe { GetSystemMetrics(SM_CYDOUBLECLK) };
+                if let Ok(mut last) = LAST_CAPTION_CLICK.try_lock() {
+                    let (action, next) = managed_click_action(
+                        hit, id, p.x, p.y, info.time, *last, dbl_ms, dbl_w, dbl_h,
+                    );
+                    *last = next;
+                    drop(last);
+                    if action == ManagedClick::Maximize {
+                        SWALLOW_UP.store(true, Release);
+                        emit(Event::Maximize(id));
+                        return 1;
+                    }
+                }
             }
         } else if w == WM_LBUTTONUP as usize && SWALLOW_UP.swap(false, AcqRel) {
             return 1;
@@ -241,6 +378,8 @@ mod injected_key_tests {
 }
 /// Win+W (diagnostics builds only): open the note box instead of the Widgets panel. Runs in a low-level
 /// hook, so it only spawns a thread and returns.
+/// Whether the Win+W note hotkey is enabled (`diagnostics.enabled`): the keyboard hook is always installed for Win+Up and move-capture, the note hotkey only with diagnostics on.
+static NOTE_HOTKEY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 unsafe extern "system" fn keyboard(code: i32, w: usize, l: isize) -> isize {
     let _span = crate::perf::SpanGuard::new(crate::perf::SpanKind::HookKeyboard);
     if code >= 0 && (w == WM_KEYDOWN as usize || w == WM_SYSKEYDOWN as usize) {
@@ -264,7 +403,15 @@ unsafe extern "system" fn keyboard(code: i32, w: usize, l: isize) -> isize {
             KeyboardAndMouse::GetAsyncKeyState(0x5B) < 0
                 || KeyboardAndMouse::GetAsyncKeyState(0x5C) < 0
         };
-        if k.vkCode == 0x57 && win {
+        // Win+Up: maximize the managed tile in the foreground, animated by Planor instead of Windows (N-039).
+        if k.vkCode == 0x26
+            && win
+            && let Some(id) = managed_foreground()
+        {
+            emit(Event::Maximize(id));
+            return 1;
+        }
+        if k.vkCode == 0x57 && win && NOTE_HOTKEY.load(std::sync::atomic::Ordering::Relaxed) {
             diag::trace("Win+W seen by the keyboard hook");
             crate::note::open();
             // Pressing Win and releasing it with nothing in between opens the Start menu; a keystroke
@@ -327,6 +474,7 @@ pub fn events(
 ) {
     let _ = BUS.set(tx);
     let note_hotkey = cfg["diagnostics"]["enabled"].as_bool() == Some(true);
+    NOTE_HOTKEY.store(note_hotkey, std::sync::atomic::Ordering::Relaxed);
     let test_mode = crate::test_mode();
     std::thread::spawn(move || unsafe {
         crate::perf::register_thread("events");
@@ -406,16 +554,13 @@ pub fn events(
                 let install = || {
                     let hook =
                         SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), GetModuleHandleW(null()), 0);
-                    let keys = if note_hotkey {
-                        SetWindowsHookExW(
-                            WH_KEYBOARD_LL,
-                            Some(keyboard),
-                            GetModuleHandleW(null()),
-                            0,
-                        )
-                    } else {
-                        null_mut()
-                    };
+                    // Always installed: Win+Up pre-emption and move-capture swallowing need it; the note hotkey itself is gated by NOTE_HOTKEY.
+                    let keys = SetWindowsHookExW(
+                        WH_KEYBOARD_LL,
+                        Some(keyboard),
+                        GetModuleHandleW(null()),
+                        0,
+                    );
                     (hook, keys)
                 };
                 let (mut hook, mut keys) = install();
@@ -811,8 +956,17 @@ pub fn external(id: isize) -> bool {
                 | "XamlExplorerHostIslandWindow"
                 | "Windows.UI.Core.CoreWindow"
                 | "TopLevelWindowForOverflowXamlIsland"
-        ) && !class.starts_with("Planor")
+        ) && !planor_ui_class(&class)
     }
+}
+/// Whether a window class is Planor's own overlay host or floating UI (which is never an overlay occluder). A live
+/// test run's sentinel or video window carries a Planor name but is an ordinary foreign window to the user's real
+/// daemon (the same rule that keeps it out of the strip in `never_tiled_class`), so the daemon cuts an overlay hole
+/// for it and its pixels stay visible while the tests run beside it.
+pub(crate) fn planor_ui_class(class: &str) -> bool {
+    class.starts_with("Planor")
+        && !class.starts_with("PlanorSentinel")
+        && class != "PlanorVideoTest"
 }
 pub fn eligible(id: isize, cfg: &toml::Value) -> bool {
     unsafe {
@@ -879,9 +1033,74 @@ pub fn minimum(id: isize, horizontal: bool) -> i32 {
     let (w, h) = minimum_size(id);
     if horizontal { w } else { h }
 }
-/// Query both minimum width and minimum height in a single `WM_GETMINMAXINFO` round-trip.
+/// Learned minimum window sizes per app: key → `(min_w, min_h)`.
+type LearnedMin = std::collections::HashMap<MinSizeKey, (i32, i32)>;
+static LEARNED_MIN: OnceLock<std::sync::Mutex<LearnedMin>> = OnceLock::new();
+fn learned_min_lock() -> &'static std::sync::Mutex<LearnedMin> {
+    LEARNED_MIN.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+/// Seed the learned minimum-size cache from `app_min_sizes` rows `(process_name, window_class, min_w, min_h)`.
+pub fn load_learned_min_sizes(rows: Vec<(String, String, i32, i32)>) {
+    let mut g = learned_min_lock().lock().unwrap_or_else(|e| e.into_inner());
+    g.clear();
+    for (process, class, w, h) in rows {
+        g.insert((process, class), (w, h));
+    }
+}
+/// Key of an app window in the learned minimum-size table: lowercase process (exe file) name and window class.
+pub(crate) type MinSizeKey = (String, String);
+pub(crate) fn min_size_key(process_name: &str, class: &str) -> MinSizeKey {
+    (process_name.to_ascii_lowercase(), class.to_string())
+}
+/// Update the in-memory learned minimum for an app; true when the value is new or changed. A 1 px answer means the
+/// app reported no real minimum and is ignored.
+pub(crate) fn remember_min_size(process_name: &str, class: &str, min_w: i32, min_h: i32) -> bool {
+    if min_w <= 1 && min_h <= 1 {
+        return false;
+    }
+    let key = min_size_key(process_name, class);
+    let mut g = learned_min_lock().lock().unwrap_or_else(|e| e.into_inner());
+    if g.get(&key) == Some(&(min_w, min_h)) {
+        false
+    } else {
+        g.insert(key, (min_w, min_h));
+        true
+    }
+}
+/// Learn an app's minimum window size from a `WM_GETMINMAXINFO` answer: update the in-memory cache and, when the
+/// value is new or changed, persist it into `planor.db`.
+pub(crate) fn learn_min_size(process_name: &str, class: &str, min_w: i32, min_h: i32) {
+    if remember_min_size(process_name, class, min_w, min_h)
+        && let Ok(path) = crate::db::resolve_db_path()
+    {
+        let key = min_size_key(process_name, class);
+        crate::db::save_app_min_size(&path, &key.0, &key.1, min_w, min_h);
+    }
+}
+/// The learned minimum window size for an app window key, when one was learned.
+pub(crate) fn learned_min_size(process_name: &str, class: &str) -> Option<(i32, i32)> {
+    let key = min_size_key(process_name, class);
+    learned_min_lock()
+        .lock()
+        .ok()
+        .and_then(|g| g.get(&key).copied())
+}
+/// What `minimum_size` answers: the queried size when the app answered (`Some`); otherwise the size learned for its
+/// app from an earlier answer; otherwise the 1 px fallback.
+pub(crate) fn min_size_or_learned(
+    queried: Option<(i32, i32)>,
+    learned: Option<(i32, i32)>,
+) -> (i32, i32) {
+    match queried {
+        Some(v) => v,
+        None => learned.unwrap_or((1, 1)),
+    }
+}
+/// Query both minimum width and minimum height in a single `WM_GETMINMAXINFO` round-trip. An app that does not
+/// answer (hung or still starting) falls back to the minimum learned for it earlier, so its column keeps a real
+/// minimum instead of collapsing to 1 px; an answer is learned and persisted per app and window class.
 pub fn minimum_size(id: isize) -> (i32, i32) {
-    unsafe {
+    let queried = unsafe {
         let mut info = MINMAXINFO::default();
         let mut result = 0;
         let ok = SendMessageTimeoutW(
@@ -894,17 +1113,24 @@ pub fn minimum_size(id: isize) -> (i32, i32) {
             &mut result,
         );
         if ok == 0 {
-            return (1, 1);
+            None
+        } else {
+            let mut r = RECT::default();
+            GetWindowRect(id as _, &mut r);
+            let outer = rect(r);
+            let visible = frame(id).unwrap_or(outer);
+            Some((
+                (info.ptMinTrackSize.x - outer.w + visible.w).max(1),
+                (info.ptMinTrackSize.y - outer.h + visible.h).max(1),
+            ))
         }
-        let mut r = RECT::default();
-        GetWindowRect(id as _, &mut r);
-        let outer = rect(r);
-        let visible = frame(id).unwrap_or(outer);
-        (
-            (info.ptMinTrackSize.x - outer.w + visible.w).max(1),
-            (info.ptMinTrackSize.y - outer.h + visible.h).max(1),
-        )
+    };
+    let key = min_size_key(&process_name(id), &class_of(id));
+    if let Some((w, h)) = queried {
+        learn_min_size(&key.0, &key.1, w, h);
     }
+    let learned = learned_min_size(&key.0, &key.1);
+    min_size_or_learned(queried, learned)
 }
 /// The window's maximum width / height from `WM_GETMINMAXINFO` (`ptMaxTrackSize`), in visible-frame pixels;
 /// `i32::MAX` when the app reports no real limit or does not answer.
@@ -2252,5 +2478,154 @@ mod user_motion_tests {
             "daemon switched it off, the user had it on"
         );
         assert!(!user_motion(true, Some(off)), "the user had it off already");
+    }
+}
+
+#[cfg(test)]
+mod maximize_intercept_tests {
+    use super::*;
+
+    const HTCLIENT: i32 = 1;
+
+    #[test]
+    fn managed_click_action_maximizes_on_the_button_or_a_caption_double_click() {
+        let id = 4242isize;
+        // The maximize button: maximize at once.
+        assert_eq!(
+            managed_click_action(HTMAXBUTTON, id, 100, 20, 1_000, None, 500, 4, 4),
+            (ManagedClick::Maximize, None)
+        );
+        // Client area (not the caption, not the button): passes through and remembers nothing.
+        assert_eq!(
+            managed_click_action(HTCLIENT, id, 100, 200, 1_000, None, 500, 4, 4),
+            (ManagedClick::Pass, None)
+        );
+        // The first caption click passes through (it selects the window) and is remembered.
+        let first = managed_click_action(HTCAPTION, id, 500, 30, 1_000, None, 500, 4, 4);
+        assert_eq!(first.0, ManagedClick::Pass);
+        let rec = first.1.expect("first caption click remembered");
+        // Second click inside the double-click time and box on the same window: maximize.
+        assert_eq!(
+            managed_click_action(HTCAPTION, id, 501, 31, 1_300, Some(rec), 500, 4, 4),
+            (ManagedClick::Maximize, None)
+        );
+        // Too late: a new first click.
+        let late = managed_click_action(HTCAPTION, id, 501, 31, 1_600, Some(rec), 500, 4, 4);
+        assert_eq!(late.0, ManagedClick::Pass);
+        assert!(late.1.is_some());
+        // Another window's caption click is not a double-click on the first one.
+        let other = managed_click_action(HTCAPTION, 77, 501, 31, 1_300, Some(rec), 500, 4, 4);
+        assert_eq!(other.0, ManagedClick::Pass);
+        // Same window but outside the double-click box: a new click.
+        let far = managed_click_action(HTCAPTION, id, 900, 30, 1_300, Some(rec), 500, 4, 4);
+        assert_eq!(far.0, ManagedClick::Pass);
+        // The close and minimize buttons keep Windows' own behaviour.
+        assert_eq!(
+            managed_click_action(20, id, 300, 20, 1_000, None, 500, 4, 4),
+            (ManagedClick::Pass, None)
+        );
+    }
+}
+
+#[cfg(test)]
+mod min_size_tests {
+    use super::*;
+
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn min_size_answers_the_query_or_the_learned_value_or_the_fallback() {
+        assert_eq!(
+            min_size_or_learned(Some((300, 200)), Some((900, 900))),
+            (300, 200),
+            "the app's own answer wins"
+        );
+        assert_eq!(
+            min_size_or_learned(None, Some((640, 480))),
+            (640, 480),
+            "an app that does not answer keeps its learned minimum"
+        );
+        assert_eq!(
+            min_size_or_learned(None, None),
+            (1, 1),
+            "nothing learned: the 1 px fallback"
+        );
+    }
+
+    #[test]
+    fn learning_remembers_an_apps_minimum_and_ignores_the_1_px_fallback() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let key = ("planor-test-learn.exe", "PlanorTestLearnClass");
+        assert!(
+            !remember_min_size(key.0, key.1, 1, 1),
+            "the 1 px fallback is not a learned minimum"
+        );
+        assert_eq!(learned_min_size(key.0, key.1), None);
+        assert!(
+            remember_min_size(key.0, key.1, 640, 480),
+            "a real answer is new"
+        );
+        assert_eq!(
+            learned_min_size("PLANOR-TEST-LEARN.EXE", key.1),
+            Some((640, 480)),
+            "the process name matches case-insensitively"
+        );
+        assert!(
+            !remember_min_size(key.0, key.1, 640, 480),
+            "the same value again is not new"
+        );
+        assert!(
+            remember_min_size(key.0, key.1, 800, 600),
+            "a changed minimum is learned again"
+        );
+        assert_eq!(
+            min_size_or_learned(None, learned_min_size(key.0, key.1)),
+            (800, 600),
+            "a hung window of the app then answers the learned minimum"
+        );
+    }
+
+    #[test]
+    fn loading_learned_sizes_seeds_the_cache() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        load_learned_min_sizes(vec![(
+            "load-test.exe".into(),
+            "LoadTestClass".into(),
+            512,
+            384,
+        )]);
+        assert_eq!(
+            learned_min_size("load-test.exe", "LoadTestClass"),
+            Some((512, 384))
+        );
+        assert_eq!(learned_min_size("other.exe", "LoadTestClass"), None);
+    }
+}
+
+#[cfg(test)]
+mod planor_class_tests {
+    use super::planor_ui_class;
+
+    #[test]
+    fn planor_ui_classes_are_not_occluders_but_test_windows_are_foreign() {
+        for ui in [
+            "Planor.Composition",
+            "Planor.Note",
+            "PlanorSettings",
+            "Planor.Guide",
+        ] {
+            assert!(planor_ui_class(ui), "{ui} is Planor own UI");
+        }
+        for foreign in [
+            "PlanorSentinel_p42",
+            "PlanorVideoTest",
+            "Notepad",
+            "Chrome_WidgetWin_1",
+        ] {
+            assert!(
+                !planor_ui_class(foreign),
+                "{foreign} is an ordinary window to the real daemon"
+            );
+        }
     }
 }

@@ -310,7 +310,7 @@
       "time_utc": "13:20:52",
       "text": "maximizing glitches: a maximize from outside (ShowWindow) shows the real window at full size beside the 1:1 snapshot for one captured frame at the start (Win+W 2026-12-08 #12, #15, #22)",
       "status": "open",
-      "note": "OPEN. Measured: exactly 1 frame in 3/3 runs (tests/scn_animation.rs::a_windows_interior_keeps_its_pixels_through_open_maximize_and_close allows exactly 1). Needs the OS maximize pre-empted (a WM_SYSCOMMAND hook) before it can be 0; the landing itself is exact (frame == work area, the_maximize_button_resizes_the_window_smoothly_and_back); the old 1905-vs-1920 was the test's 8 px sampling grid."
+      "note": "PARTIAL (owner chose option B, 2026-12-14): user maximize triggers on a managed tile with a standard title bar - maximize button click, title-bar double-click, Win+Up - are now swallowed by the input hooks and animated by Planor (Event::Maximize -> Engine::toggle_zoom_with_animation), so Windows does not maximize the window natively for those. Still one native frame: a programmatic ShowWindow(SW_MAXIMIZE) from outside (what tests/scn_animation.rs::a_windows_interior_keeps_its_pixels_through_open_maximize_and_close uses and still allows exactly 1), apps that draw their own caption buttons and maximize themselves (Chrome, VS Code), the system menu Maximize, and drag-to-top Aero Snap. Option C (hiding the real window at all times to cover those too) was not taken."
     },
     {
       "id": "N-040",

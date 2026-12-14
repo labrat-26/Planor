@@ -589,6 +589,23 @@ CREATE INDEX IF NOT EXISTS idx_exceptions_session_t ON exceptions(session_id, qp
 CREATE INDEX IF NOT EXISTS idx_exceptions_kind ON exceptions(kind, created_at_ms DESC);
 
 -- -----------------------------------------------------------------------------
+-- Learned Application Limits
+-- -----------------------------------------------------------------------------
+-- Minimum window size an app reported through WM_GETMINMAXINFO, per process name (lowercase exe file name) and
+-- window class. Used when a window of that app does not answer the query (hung or still starting), so its column
+-- keeps its real minimum instead of collapsing to the 1 px fallback. Updated when the app reports a new value.
+CREATE TABLE IF NOT EXISTS app_min_sizes (
+    process_name  TEXT NOT NULL,
+    window_class  TEXT NOT NULL,
+    min_w         INTEGER NOT NULL,
+    min_h         INTEGER NOT NULL,
+    first_learned_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    samples       INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (process_name, window_class)
+);
+
+-- -----------------------------------------------------------------------------
 -- Min / Avg / Max Aggregate Views (spans & OS/GPU counters per session)
 -- -----------------------------------------------------------------------------
 CREATE VIEW IF NOT EXISTS v_span_stats AS

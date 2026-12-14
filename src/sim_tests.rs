@@ -13907,6 +13907,80 @@ fn anim_close_sends_a_close_sprite_from_the_last_rect() {
     assert_eq!(sprites[0].from, last, "starts where the window was");
 }
 
+/// A user maximize trigger the hooks intercepted (maximize button, title-bar double-click, Win+Up) reaches the
+/// daemon as `Event::Maximize`: the tile's column fills the strip with Planor's own animation (so Windows never
+/// maximizes the window natively, N-039); a second trigger restores the column and its scroll offset. A window
+/// Planor does not manage is ignored.
+#[test]
+fn a_preempted_maximize_toggles_the_tile_with_its_animation() {
+    let mut h = anim_rig(anim_cfg());
+    open_window(&mut h, 102);
+    focus(&mut h, 102);
+    let key = (1u128, String::from("MON0"));
+    let area_len = h.engine.strips[&key].area.w;
+    let tile = last_tile_rect(&h, 102);
+    assert!(
+        tile.w < area_len,
+        "precondition: the tile is not full width: {tile:?} in {area_len}"
+    );
+    let offset_before = h.engine.strips[&key].offset;
+    let before = scene_count(&h);
+    h.engine.event(Event::Maximize(102));
+    h.settle();
+    let sprites = sprites_since(&h, before);
+    let enter = sprites
+        .iter()
+        .find(|s| s.id == 102 && s.effect == planor::anim::Effect::FullscreenEnter)
+        .unwrap_or_else(|| panic!("expected a FullscreenEnter sprite, observed {sprites:?}"));
+    assert_eq!(enter.from, tile, "grows from the tile");
+    assert_eq!(enter.to.w, area_len, "to the full strip");
+    assert_eq!(
+        last_tile_rect(&h, 102).w,
+        area_len,
+        "the maximized column fills the strip"
+    );
+    assert!(
+        h.engine.zoomed.contains(&102),
+        "the tile is tracked as maximized"
+    );
+    assert_eq!(
+        h.engine.strips[&key].active(),
+        Some(102),
+        "still the focused tile"
+    );
+    // The second trigger restores the column and the strip offset it had before the maximize.
+    let before = scene_count(&h);
+    h.engine.event(Event::Maximize(102));
+    h.settle();
+    let sprites = sprites_since(&h, before);
+    assert!(
+        sprites
+            .iter()
+            .any(|s| s.id == 102 && s.effect == planor::anim::Effect::FullscreenExit),
+        "expected a FullscreenExit sprite, observed {sprites:?}"
+    );
+    assert_eq!(
+        last_tile_rect(&h, 102),
+        tile,
+        "the tile is back at its old column"
+    );
+    assert_eq!(
+        h.engine.strips[&key].offset, offset_before,
+        "and the strip at its old offset"
+    );
+    assert!(!h.engine.zoomed.contains(&102));
+    // A window Planor does not manage: nothing happens.
+    let before = scene_count(&h);
+    h.engine.event(Event::Maximize(999));
+    h.settle();
+    assert!(
+        sprites_since(&h, before).iter().all(|s| s.id != 999),
+        "an unknown window must not animate"
+    );
+    assert_eq!(last_tile_rect(&h, 102), tile);
+    h.stop_clean();
+}
+
 #[test]
 fn anim_empty_screen_uses_edge_slide_and_non_empty_slides_underneath_neighbour() {
     // Start with an empty monitor: opening the 1st window uses the top-edge slide (underneath: None).

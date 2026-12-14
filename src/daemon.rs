@@ -851,6 +851,14 @@ impl<B: WindowBackend> Engine<B> {
             None
         }
     }
+    /// Top-level ids of every window Planor manages as a tile (every strip, every monitor): the input hooks may
+    /// pre-empt a user maximize on these only.
+    fn managed_tile_ids(&self) -> Vec<isize> {
+        self.strips
+            .values()
+            .flat_map(|s| s.columns.iter().flat_map(|c| c.members.iter().copied()))
+            .collect()
+    }
     fn activate_window(&mut self, id: isize) {
         self.self_activated = Some((id, Instant::now()));
         self.last_foreground = id;
@@ -3587,6 +3595,7 @@ impl<B: WindowBackend> Engine<B> {
         self.anim.remember(&rects);
         self.keep_unmanaged_in_front();
         crate::win32::set_edge_zones(self.edge_zones().into_iter().map(|z| z.0).collect());
+        crate::win32::set_managed(self.managed_tile_ids());
         let tiles_len = tiles.len();
         render::EPOCH.store(self.seq, std::sync::atomic::Ordering::Release);
         self.renderer.send(render::Message::Scene(render::Scene {
@@ -5935,23 +5944,22 @@ impl<B: WindowBackend> Engine<B> {
             }
         }
     }
-    fn window_state(&mut self, id: isize) {
-        if self.drag.is_some() {
-            return;
-        }
+    /// Toggle a tile's maximize: the strip column fills the monitor (neighbours pushed off the edges) and back,
+    /// animated by Planor. Used when Windows maximized the window itself (after restoring it) and when the input hooks
+    /// pre-empted a user maximize trigger (N-039).
+    fn toggle_zoom_with_animation(&mut self, id: isize) {
         let Some(key) = self.owning(id) else { return };
-        let Some((_, _, bounds)) = self.displays.iter().find(|m| m.0 == key.1) else {
-            return;
-        };
-        let s = self.strips.get_mut(&key).unwrap();
-        if self.backend.is_zoomed(id) {
-            self.backend.restore_window(id);
+        let entering;
+        {
+            let Some(s) = self.strips.get_mut(&key) else {
+                return;
+            };
             s.select(id);
             let len_before = s.locate(id).map(|(c, _)| s.columns[c].length).unwrap_or(0);
             let offset_before = s.offset;
             s.maximize();
             let len_after = s.locate(id).map(|(c, _)| s.columns[c].length).unwrap_or(0);
-            let entering = len_after > len_before;
+            entering = len_after > len_before;
             if entering {
                 self.zoomed.insert(id);
                 self.zoom_offset.insert(id, offset_before);
@@ -5962,25 +5970,39 @@ impl<B: WindowBackend> Engine<B> {
                     s.scroll(0);
                 }
             }
-            // The title-bar button resizes the window until the strip is filled (and back): animate the column
-            // growing, with the neighbours pushed off the edges, instead of snapping.
-            let effect = if entering {
-                planor::anim::Effect::FullscreenEnter
-            } else {
-                planor::anim::Effect::FullscreenExit
-            };
-            if self.anim_wanted(effect, id) {
-                self.suppress_native_animation(effect, id);
-                self.anim.request(planor::anim::Request {
-                    id,
-                    effect,
-                    origin: None,
-                });
-                self.action = "fullscreen";
-            }
-            self.reveal();
+        }
+        // The title-bar button resizes the window until the strip is filled (and back): animate the column
+        // growing, with the neighbours pushed off the edges, instead of snapping.
+        let effect = if entering {
+            planor::anim::Effect::FullscreenEnter
+        } else {
+            planor::anim::Effect::FullscreenExit
+        };
+        if self.anim_wanted(effect, id) {
+            self.suppress_native_animation(effect, id);
+            self.anim.request(planor::anim::Request {
+                id,
+                effect,
+                origin: None,
+            });
+            self.action = "fullscreen";
+        }
+        self.reveal();
+    }
+    fn window_state(&mut self, id: isize) {
+        if self.drag.is_some() {
             return;
         }
+        let Some(key) = self.owning(id) else { return };
+        let Some((_, _, bounds)) = self.displays.iter().find(|m| m.0 == key.1) else {
+            return;
+        };
+        if self.backend.is_zoomed(id) {
+            self.backend.restore_window(id);
+            self.toggle_zoom_with_animation(id);
+            return;
+        }
+        let s = self.strips.get_mut(&key).unwrap();
         let Some(r) = self.backend.frame(id) else {
             return;
         };
@@ -6043,6 +6065,15 @@ impl<B: WindowBackend> Engine<B> {
                 self.select(id);
                 self.reveal();
                 self.activate_window(id)
+            }
+            // A user maximize trigger the hooks intercepted (maximize button, title-bar double-click, Win+Up) on a
+            // managed tile: animate it here instead of letting Windows maximize the window natively (N-039).
+            Event::Maximize(id) if !self.blocked() => {
+                if self.drag.is_none() && self.owning(id).is_some() {
+                    self.select(id);
+                    self.activate_window(id);
+                    self.toggle_zoom_with_animation(id);
+                }
             }
             Event::Rejected(seq, entries) if seq == self.seq && !self.blocked() => {
                 let mut grown = false;
@@ -6795,6 +6826,8 @@ pub fn run() -> Result<()> {
     let cfg = config()?;
     let diag_cfg = crate::db::DiagnosticsConfig::from_toml(&cfg);
     crate::db::start_live_writer(db_path.clone(), diag_cfg.clone())?;
+    // Learned per-app minimum window sizes: used when an app does not answer WM_GETMINMAXINFO (hung or starting).
+    win32::load_learned_min_sizes(crate::db::load_app_min_sizes(&db_path));
     crate::recorder::sync_with_config(&diag_cfg, crate::test_mode());
     crate::tray::spawn();
     let diag = diag::Telemetry::new(diag_cfg.eff_spans());

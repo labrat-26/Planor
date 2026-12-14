@@ -840,6 +840,53 @@ pub fn record_error(
     true
 }
 
+/// Learned minimum window sizes per app: `(process_name, window_class, min_w, min_h)` from `app_min_sizes`.
+/// Empty when the database cannot be opened or has no rows yet.
+pub fn load_app_min_sizes(path: &Path) -> Vec<(String, String, i32, i32)> {
+    let Ok(conn) = open_or_create(path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Ok(mut st) = conn.prepare(
+        "SELECT process_name, window_class, min_w, min_h FROM app_min_sizes ORDER BY process_name, window_class",
+    ) && let Ok(rows) = st.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i32>(2)?,
+            r.get::<_, i32>(3)?,
+        ))
+    }) {
+        out.extend(rows.flatten());
+    }
+    out
+}
+
+/// Remember an app's minimum window size (`process_name` lowercase exe file name, `window_class`) in `app_min_sizes`,
+/// creating or updating its row. Called only when an app reports a value it has not reported before.
+pub fn save_app_min_size(
+    path: &Path,
+    process_name: &str,
+    window_class: &str,
+    min_w: i32,
+    min_h: i32,
+) {
+    let Ok(conn) = open_or_create(path) else {
+        return;
+    };
+    let _ = conn.busy_timeout(Duration::from_millis(1500));
+    let now = now_unix_ms();
+    let _ = conn.execute(
+        "INSERT INTO app_min_sizes
+         (process_name, window_class, min_w, min_h, first_learned_ms, updated_at_ms, samples)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?5, 1)
+         ON CONFLICT(process_name, window_class) DO UPDATE SET
+           min_w = excluded.min_w, min_h = excluded.min_h,
+           updated_at_ms = excluded.updated_at_ms, samples = app_min_sizes.samples + 1",
+        params![process_name, window_class, min_w, min_h, now],
+    );
+}
+
 /// Serialized recovery row for `recovery_windows`:
 /// (hwnd, left, top, right, bottom, show_cmd, was_maximized, desktop_id, raw_json).
 pub type RecoveryRow = (isize, i32, i32, i32, i32, i32, bool, Option<String>, String);
@@ -4720,6 +4767,44 @@ mod tests {
         assert_eq!(kind, "d3d_error");
         assert_eq!(code, Some(0x887A_0006));
         assert_eq!(message, "overlay GPU device generation 3 lost");
+        drop(conn);
+        let _ = fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn app_min_sizes_are_saved_updated_and_loaded() {
+        let p = temp_db("app_min_sizes");
+        drop(open_or_create(&p).unwrap());
+        assert!(load_app_min_sizes(&p).is_empty());
+        save_app_min_size(&p, "notepad.exe", "Notepad", 300, 200);
+        assert_eq!(
+            load_app_min_sizes(&p),
+            vec![("notepad.exe".to_string(), "Notepad".to_string(), 300, 200)]
+        );
+        // A new minimum for the same app window class updates the row and counts the sample.
+        save_app_min_size(&p, "notepad.exe", "Notepad", 320, 220);
+        save_app_min_size(&p, "code.exe", "Chrome_WidgetWin_1", 500, 300);
+        assert_eq!(
+            load_app_min_sizes(&p),
+            vec![
+                (
+                    "code.exe".to_string(),
+                    "Chrome_WidgetWin_1".to_string(),
+                    500,
+                    300
+                ),
+                ("notepad.exe".to_string(), "Notepad".to_string(), 320, 220),
+            ]
+        );
+        let conn = Connection::open(&p).unwrap();
+        let samples: i64 = conn
+            .query_row(
+                "SELECT samples FROM app_min_sizes WHERE process_name = 'notepad.exe'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(samples, 2, "one row per app window class, samples counted");
         drop(conn);
         let _ = fs::remove_dir_all(p.parent().unwrap());
     }
