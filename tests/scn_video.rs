@@ -1832,6 +1832,29 @@ fn process_in_tree(pid: u32, root: u32, parents: &std::collections::HashMap<u32,
     }
 }
 
+/// Top-level live children of `root`: processes whose parent id is `root`. The `Child` handle keeps the root pid
+/// from being reused, so such a process is a genuine child of the launched root even after the root exited.
+fn tree_children(root: u32) -> Vec<u32> {
+    let Ok(parents) = process_parents() else {
+        return Vec::new();
+    };
+    parents
+        .iter()
+        .filter(|&(&p, &parent)| p != root && parent == root)
+        .map(|(&p, _)| p)
+        .collect()
+}
+
+/// True while any process of the launched browser tree lives: the spawned root itself or a descendant. Firefox
+/// relaunches itself on Windows: the spawned root is a short-lived launcher whose child is the real browser.
+fn launch_tree_alive(child: &mut Child, root: u32) -> bool {
+    if matches!(child.try_wait(), Ok(None)) {
+        return true;
+    }
+    process_parents()
+        .is_ok_and(|parents| parents.keys().any(|&p| process_in_tree(p, root, &parents)))
+}
+
 fn window_process(hwnd: isize) -> Option<u32> {
     let mut pid = 0;
     unsafe { GetWindowThreadProcessId(hwnd as _, &mut pid) };
@@ -1937,6 +1960,11 @@ impl Browser {
                     page.display().to_string().replace('\\', "/")
                 ));
         }
+        // The browser's own output is not used; null handles also stop a leftover descendant from holding the
+        // test harness's output pipes open when a test fails.
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
         let child = cmd.spawn().ok()?;
         let mut browser = Self {
             hwnd: 0,
@@ -1946,11 +1974,19 @@ impl Browser {
             profile,
         };
         let until = Instant::now() + Duration::from_secs(15);
+        let mut empty_tree_polls = 0u32;
         while Instant::now() < until {
-            assert!(
-                matches!(browser.child.try_wait(), Ok(None)),
-                "{name}: the launched browser root exited before a test window appeared"
-            );
+            // Firefox relaunches itself: the spawned root exits and its child is the real browser. The launched
+            // tree must live; an unrelated browser window is still rejected by the ancestry check below.
+            if launch_tree_alive(&mut browser.child, browser.pid) {
+                empty_tree_polls = 0;
+            } else {
+                empty_tree_polls += 1;
+                assert!(
+                    empty_tree_polls < 10,
+                    "{name}: the launched browser tree disappeared before a test window appeared"
+                );
+            }
             let new_windows: Vec<isize> = browser_windows()
                 .into_iter()
                 .filter(|h| !before.contains(h))
@@ -1991,8 +2027,8 @@ impl Browser {
                     // closing any of them, and close only windows still owned by this verified PID.
                     thread::sleep(Duration::from_millis(1500));
                     assert!(
-                        matches!(browser.child.try_wait(), Ok(None)),
-                        "{name}: the launched browser root exited before window cleanup"
+                        launch_tree_alive(&mut browser.child, browser.pid),
+                        "{name}: the launched browser tree disappeared before window cleanup"
                     );
                     let parents = process_parents().expect("cannot recheck browser ancestry");
                     assert!(
@@ -2025,19 +2061,26 @@ impl Browser {
 
 impl Drop for Browser {
     fn drop(&mut self) {
-        // Only the retained launch root and its current descendants may be terminated. Never
-        // terminate a window owner separately, even if a browser delegated a window to it.
-        let terminated = match self.child.try_wait() {
-            Ok(None) => Command::new("taskkill")
-                .args(["/T", "/F", "/PID", &self.pid.to_string()])
-                .output()
-                .is_ok_and(|out| out.status.success()),
-            Ok(Some(_)) => false,
-            Err(_) => false,
+        // Only the retained launch root and its current descendants may be terminated. Never terminate a window
+        // owner separately, even if a browser delegated a window to it. Firefox relaunches itself: the spawned root
+        // is a short-lived launcher whose child is the real browser, so when the root has already exited its live
+        // children (their parent id is the root's pid, which the Child handle keeps from being reused) are killed.
+        let root_alive = matches!(self.child.try_wait(), Ok(None));
+        let targets: Vec<u32> = if root_alive {
+            vec![self.pid]
+        } else {
+            tree_children(self.pid)
         };
+        let kill = |pid: u32| -> bool {
+            Command::new("taskkill")
+                .args(["/T", "/F", "/PID", &pid.to_string()])
+                .output()
+                .is_ok_and(|out| out.status.success())
+        };
+        let terminated = targets.iter().all(|&pid| kill(pid));
         if !terminated {
             eprintln!(
-                "browser root {} was not safely terminated; any descendants and test profile {} were left alone",
+                "browser tree of root {} was not safely terminated; the test profile {} was left alone",
                 self.pid,
                 self.profile.display()
             );
