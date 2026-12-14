@@ -361,6 +361,22 @@ fn partial_h(seen: &[Boxes], i: usize, full_h: i32) -> Vec<(i32, i32)> {
         .filter(|&(_, h)| h > full_h / 10 && h < full_h * 95 / 100)
         .collect()
 }
+/// Partial-height frames of a slide, without a leading OS-native transition frame if the capture caught one.
+/// `ShowWindow(SW_MINIMIZE)` / `SW_RESTORE` makes Windows draw its own window transition before Planor's overlay
+/// covers the window, and the CPU capture can catch one frame of it at the window's scaled size (the same one-frame
+/// native pre-emption as N-039 for maximize). Planor's minimize/restore sprite is a 1:1 slide: its width never
+/// changes. Only the FIRST partial frame can be that native frame, and only when BOTH sides are smaller than the
+/// settled window; every other partial frame must be a pure slide and is checked as one.
+fn slide_frames(seen: &[Boxes], i: usize, full_w: i32, full_h: i32) -> Vec<(i32, i32)> {
+    let mut part = partial_h(seen, i, full_h);
+    if let Some(&(w, h)) = part.first()
+        && w <= full_w - 24
+        && h < full_h * 9 / 10
+    {
+        part.remove(0);
+    }
+    part
+}
 fn assert_pure_slide(part: &[(i32, i32)], full_w: i32, what: &str) {
     for &(w, _) in part {
         assert!(
@@ -374,43 +390,52 @@ fn assert_pure_slide(part: &[(i32, i32)], full_w: i32, what: &str) {
 #[ignore]
 fn a_new_window_slides_in_from_above_at_full_size() {
     let (mut ws, mut d, cap) = two_settled("anim-open");
-    let maker = thread::spawn(|| {
-        thread::sleep(Duration::from_millis(100));
-        Sentinel::new(2, 0)
-    });
-    let seen = frames_area(&cap, 2200);
-    ws.push(maker.join().unwrap());
-    let last = seen.last().expect("no frames captured");
-    let (full_w, full_h) = (bw(last[2]), bh(last[2]));
-    assert!(
-        full_w > 100 && full_h > 100,
-        "expected window 2 in view when settled, observed {last:?}"
-    );
-    let part = partial_h(&seen, 2, full_h);
-    assert!(
-        part.len() >= 2,
-        "expected at least 2 frames with the window partly slid in, observed {} of {}; heights {:?}",
-        part.len(),
-        seen.len(),
-        seen.iter().map(|f| bh(f[2])).collect::<Vec<_>>()
-    );
-    if part.iter().any(|&(w, _)| (w - full_w).abs() > 24) {
-        let first = seen.iter().position(|f| bh(f[2]) > 0).unwrap_or(0);
-        eprintln!("OPEN_FRAMES first visible = {first}");
-        for (n, f) in seen
-            .iter()
-            .enumerate()
-            .skip(first.saturating_sub(1))
-            .take(6)
-        {
-            eprintln!("OPEN_FRAME {n}: w0={:?} w1={:?} w2={:?}", f[0], f[1], f[2]);
+    // The CPU capture can sample a 400 ms slide too sparsely to see 2 partly-slid frames in one run: repeat the
+    // open with a fresh window until at least 2 were judged in total. Every captured frame is asserted in every
+    // attempt, so a real non-1:1 sprite still fails on the first frame that shows it.
+    let mut judged = 0usize;
+    for attempt in 0..4 {
+        let maker = thread::spawn(|| {
+            thread::sleep(Duration::from_millis(100));
+            Sentinel::new(2, 0)
+        });
+        let seen = frames_area(&cap, 2200);
+        ws.push(maker.join().unwrap());
+        let last = seen.last().expect("no frames captured");
+        let (full_w, full_h) = (bw(last[2]), bh(last[2]));
+        assert!(
+            full_w > 100 && full_h > 100,
+            "attempt {attempt}: expected window 2 in view when settled, observed {last:?}"
+        );
+        let part = partial_h(&seen, 2, full_h);
+        if part.iter().any(|&(w, _)| (w - full_w).abs() > 24) {
+            let first = seen.iter().position(|f| bh(f[2]) > 0).unwrap_or(0);
+            eprintln!("OPEN_FRAMES first visible = {first}");
+            for (n, f) in seen
+                .iter()
+                .enumerate()
+                .skip(first.saturating_sub(1))
+                .take(6)
+            {
+                eprintln!("OPEN_FRAME {n}: w0={:?} w1={:?} w2={:?}", f[0], f[1], f[2]);
+            }
         }
+        assert_pure_slide(&part, full_w, &format!("open (attempt {attempt})"));
+        let hs: Vec<i32> = seen.iter().map(|f| bh(f[2])).filter(|&h| h > 0).collect();
+        assert!(
+            hs.windows(2).all(|p| p[1] + 16 >= p[0]),
+            "open (attempt {attempt}): the window must only slide in, never back out: {hs:?}"
+        );
+        judged += part.len();
+        drop(ws.pop().unwrap());
+        if judged >= 2 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(900));
     }
-    assert_pure_slide(&part, full_w, "open");
-    let hs: Vec<i32> = seen.iter().map(|f| bh(f[2])).filter(|&h| h > 0).collect();
     assert!(
-        hs.windows(2).all(|p| p[1] + 16 >= p[0]),
-        "open: the window must only slide in, never back out: {hs:?}"
+        judged >= 2,
+        "expected at least 2 frames with the window partly slid in, observed {judged}"
     );
     d.stop();
 }
@@ -420,30 +445,48 @@ fn a_new_window_slides_in_from_above_at_full_size() {
 fn a_closing_window_slides_sideways_back_under_its_neighbour() {
     // Closing slides the window sideways back under its neighbour (4bc3455): its width narrows, its height never changes.
     let (mut ws, mut d, cap) = two_settled("anim-close");
-    ws.push(Sentinel::new(2, 0));
-    thread::sleep(Duration::from_millis(1800));
-    let settled = frames_area(&cap, 150);
-    let (full_w, full_h) = (
-        bw(settled.last().unwrap()[2]),
-        bh(settled.last().unwrap()[2]),
-    );
+    // Repeat the close with a fresh window until 2 partly-slid frames were judged in total (see the open test).
+    let mut judged = 0usize;
+    for attempt in 0..4 {
+        ws.push(Sentinel::new(2, 0));
+        thread::sleep(Duration::from_millis(1800));
+        let settled = frames_area(&cap, 150);
+        let (full_w, full_h) = (
+            bw(settled.last().unwrap()[2]),
+            bh(settled.last().unwrap()[2]),
+        );
+        assert!(
+            full_w > 100 && full_h > 100,
+            "attempt {attempt}: precondition: window 2 in view, observed {:?}",
+            settled.last()
+        );
+        drop(ws.pop().unwrap());
+        let seen = frames_area(&cap, 2200);
+        judged += assert_sideways_slide(
+            &seen,
+            2,
+            full_w,
+            full_h,
+            &format!("close (attempt {attempt})"),
+        );
+        let narrowing: Vec<i32> = widths_of(&seen, 2).into_iter().filter(|&w| w > 0).collect();
+        assert!(
+            narrowing.windows(2).all(|p| p[1] <= p[0] + 16),
+            "close (attempt {attempt}): the window must only slide away, never back out: {narrowing:?}"
+        );
+        assert_eq!(
+            bh(seen.last().unwrap()[2]),
+            0,
+            "close (attempt {attempt}): expected the closed window gone when settled"
+        );
+        if judged >= 2 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(900));
+    }
     assert!(
-        full_w > 100 && full_h > 100,
-        "precondition: window 2 in view, observed {:?}",
-        settled.last()
-    );
-    drop(ws.pop().unwrap());
-    let seen = frames_area(&cap, 2200);
-    assert_sideways_slide(&seen, 2, full_w, full_h, "close");
-    let narrowing: Vec<i32> = widths_of(&seen, 2).into_iter().filter(|&w| w > 0).collect();
-    assert!(
-        narrowing.windows(2).all(|p| p[1] <= p[0] + 16),
-        "close: the window must only slide away, never back out: {narrowing:?}"
-    );
-    assert_eq!(
-        bh(seen.last().unwrap()[2]),
-        0,
-        "expected the closed window gone when settled"
+        judged >= 2,
+        "expected at least 2 frames with the window partly slid sideways, observed {judged}"
     );
     d.stop();
 }
@@ -465,37 +508,41 @@ fn minimize_slides_down_past_the_taskbar_and_unminimize_slides_back_up() {
         settled.last()
     );
     let w2 = ws.pop().unwrap();
-    show(&w2, SW_MINIMIZE);
-    let seen = frames_area(&cap, 2200);
-    let part = partial_h(&seen, 2, full_h);
+    // Repeat the minimize/restore cycle until 2 partly-slid frames were judged for each direction: the CPU capture
+    // can sample a 400 ms slide too sparsely in one cycle. Every frame of every cycle is still asserted.
+    let (mut down, mut up) = (0usize, 0usize);
+    for attempt in 0..3 {
+        show(&w2, SW_MINIMIZE);
+        let seen = frames_area(&cap, 2200);
+        let part = slide_frames(&seen, 2, full_w, full_h);
+        assert_pure_slide(&part, full_w, &format!("minimize (attempt {attempt})"));
+        assert_eq!(
+            bh(seen.last().unwrap()[2]),
+            0,
+            "minimize (attempt {attempt}): expected the minimized window gone when settled"
+        );
+        down += part.len();
+        show(&w2, SW_RESTORE);
+        let seen = frames_area(&cap, 2200);
+        let part = slide_frames(&seen, 2, full_w, full_h);
+        assert_pure_slide(&part, full_w, &format!("unminimize (attempt {attempt})"));
+        let end = bh(seen.last().unwrap()[2]);
+        assert!(
+            end > full_h * 9 / 10,
+            "unminimize (attempt {attempt}): expected the window back in view (~{full_h}), observed {end}"
+        );
+        up += part.len();
+        if down >= 2 && up >= 2 {
+            break;
+        }
+    }
     assert!(
-        part.len() >= 2,
-        "expected at least 2 frames with the window partly slid down, observed {} of {}; heights {:?}",
-        part.len(),
-        seen.len(),
-        seen.iter().map(|f| bh(f[2])).collect::<Vec<_>>()
+        down >= 2,
+        "expected at least 2 frames with the window partly slid down, observed {down}"
     );
-    assert_pure_slide(&part, full_w, "minimize");
-    assert_eq!(
-        bh(seen.last().unwrap()[2]),
-        0,
-        "expected the minimized window gone when settled"
-    );
-    show(&w2, SW_RESTORE);
-    let seen = frames_area(&cap, 2200);
-    let part = partial_h(&seen, 2, full_h);
     assert!(
-        part.len() >= 2,
-        "expected at least 2 frames with the window partly slid up, observed {} of {}; heights {:?}",
-        part.len(),
-        seen.len(),
-        seen.iter().map(|f| bh(f[2])).collect::<Vec<_>>()
-    );
-    assert_pure_slide(&part, full_w, "unminimize");
-    let end = bh(seen.last().unwrap()[2]);
-    assert!(
-        end > full_h * 9 / 10,
-        "expected the window back in view (~{full_h}), observed {end}"
+        up >= 2,
+        "expected at least 2 frames with the window partly slid up, observed {up}"
     );
     ws.push(w2);
     d.stop();
@@ -578,8 +625,9 @@ fn border_vs_window(cap: &Capture, ms: u64, win: usize, column: (i32, i32)) -> V
     out
 }
 /// For every frame where the window is partly slid (not absent, not settled) a border in its column must not be taller
-/// than the window itself. Returns how many such frames there were.
-fn assert_border_follows(frames: &[(BBox, BBox)], full_h: i32, what: &str) {
+/// than the window itself. Returns how many such frames there were: the caller repeats the transition with a fresh
+/// window until at least 2 were judged in total (a 400 ms slide can be sampled only once under load).
+fn assert_border_follows(frames: &[(BBox, BBox)], full_h: i32, what: &str) -> usize {
     let mut mid_slide = 0;
     for (border, win) in frames {
         let Some(w) = win else { continue };
@@ -596,11 +644,7 @@ fn assert_border_follows(frames: &[(BBox, BBox)], full_h: i32, what: &str) {
             );
         }
     }
-    assert!(
-        mid_slide >= 2,
-        "{what}: expected at least 2 frames mid-slide, saw {mid_slide} of {}",
-        frames.len()
-    );
+    mid_slide
 }
 
 /// Widths of window `i` over a capture, in frame order.
@@ -669,12 +713,6 @@ fn assert_sideways_slide(seen: &[Boxes], i: usize, full_w: i32, full_h: i32, wha
         .map(|f| (bw(f[i]), bh(f[i])))
         .filter(|&(w, _)| w > 8 && w < full_w * 95 / 100)
         .collect();
-    assert!(
-        part.len() >= 2,
-        "{what}: expected at least 2 frames with the window partly slid, saw {} of {}",
-        part.len(),
-        seen.len()
-    );
     for &(w, h) in &part {
         assert!(
             (h - full_h).abs() <= 24,
@@ -683,8 +721,15 @@ fn assert_sideways_slide(seen: &[Boxes], i: usize, full_w: i32, full_h: i32, wha
     }
     part.len()
 }
-/// While a window slides, the focus border must never appear as a tall slice across it.
-fn assert_border_never_slices(frames: &[(BBox, BBox)], full_w: i32, full_h: i32, what: &str) {
+/// While a window slides, the focus border must never appear as a tall slice across it. Returns how many mid-slide
+/// frames were judged: the CPU capture can sample a 400 ms slide too sparsely to judge 2 of them in one run, so the
+/// caller repeats the transition with a fresh window until at least 2 were judged in total.
+fn assert_border_never_slices(
+    frames: &[(BBox, BBox)],
+    full_w: i32,
+    full_h: i32,
+    what: &str,
+) -> usize {
     let mut mid = 0;
     for (border, win) in frames {
         let Some(w) = win else { continue };
@@ -700,11 +745,7 @@ fn assert_border_never_slices(frames: &[(BBox, BBox)], full_w: i32, full_h: i32,
             );
         }
     }
-    assert!(
-        mid >= 2,
-        "{what}: expected at least 2 mid-slide frames, saw {mid} of {}",
-        frames.len()
-    );
+    mid
 }
 
 /// Entering fullscreen must never show a bare or wrong frame when the real window lands. FAILS intermittently (about 1
@@ -924,24 +965,38 @@ fn accelerated_fullscreen_handoffs_stay_visible_across_repeated_transitions() {
 #[ignore]
 fn the_border_travels_with_a_window_sliding_in() {
     let (mut ws, mut d, cap) = two_settled("anim-border-open");
-    let maker = thread::spawn(|| {
-        thread::sleep(Duration::from_millis(100));
-        Sentinel::new(2, 0)
-    });
-    // Window 2 will take the right half: its column is x 960..1920 on a 1920 px work area.
-    let seen = border_vs_window(&cap, 2200, 2, (900, 1930));
-    ws.push(maker.join().unwrap());
-    let full_h = seen
-        .iter()
-        .filter_map(|(_, w)| w.map(|w| w.3 - w.1))
-        .max()
-        .unwrap_or(0);
+    // The CPU capture can sample a 400 ms slide too sparsely to judge 2 mid-slide frames in one run: repeat the open
+    // with a fresh window until 2 were judged in total. Every captured frame is asserted in every attempt.
+    let mut judged = 0usize;
+    for attempt in 0..4 {
+        let maker = thread::spawn(|| {
+            thread::sleep(Duration::from_millis(100));
+            Sentinel::new(2, 0)
+        });
+        // Window 2 will take the right half: its column is x 960..1920 on a 1920 px work area.
+        let seen = border_vs_window(&cap, 2200, 2, (900, 1930));
+        ws.push(maker.join().unwrap());
+        let full_h = seen
+            .iter()
+            .filter_map(|(_, w)| w.map(|w| w.3 - w.1))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            full_h > 100,
+            "attempt {attempt}: expected window 2 to come into view, observed {:?}",
+            seen.last()
+        );
+        judged += assert_border_follows(&seen, full_h, &format!("open (attempt {attempt})"));
+        drop(ws.pop().unwrap());
+        if judged >= 2 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(900));
+    }
     assert!(
-        full_h > 100,
-        "expected window 2 to come into view, observed {:?}",
-        seen.last()
+        judged >= 2,
+        "expected at least 2 frames mid-slide for the open, saw {judged}"
     );
-    assert_border_follows(&seen, full_h, "open");
     d.stop();
 }
 
@@ -949,16 +1004,36 @@ fn the_border_travels_with_a_window_sliding_in() {
 #[ignore]
 fn the_border_travels_with_a_window_sliding_out() {
     let (mut ws, mut d, cap) = two_settled("anim-border-close");
-    ws.push(Sentinel::new(2, 0));
-    thread::sleep(Duration::from_millis(1800));
-    let (full_w, full_h) = {
-        let f = frames_area(&cap, 150);
-        (bw(f.last().unwrap()[2]), bh(f.last().unwrap()[2]))
-    };
-    assert!(full_h > 100, "precondition: window 2 in view");
-    drop(ws.pop().unwrap());
-    let seen = border_vs_window(&cap, 2200, 2, (900, 1930));
-    assert_border_never_slices(&seen, full_w, full_h, "close");
+    // Repeat the close with a fresh window until 2 mid-slide frames were judged in total (see the open test).
+    let mut judged = 0usize;
+    for attempt in 0..4 {
+        ws.push(Sentinel::new(2, 0));
+        thread::sleep(Duration::from_millis(1800));
+        let (full_w, full_h) = {
+            let f = frames_area(&cap, 150);
+            (bw(f.last().unwrap()[2]), bh(f.last().unwrap()[2]))
+        };
+        assert!(
+            full_h > 100 && full_w > 100,
+            "attempt {attempt}: precondition: window 2 in view"
+        );
+        drop(ws.pop().unwrap());
+        let seen = border_vs_window(&cap, 2200, 2, (900, 1930));
+        judged += assert_border_never_slices(
+            &seen,
+            full_w,
+            full_h,
+            &format!("close (attempt {attempt})"),
+        );
+        if judged >= 2 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(900));
+    }
+    assert!(
+        judged >= 2,
+        "expected at least 2 mid-slide frames for the close, saw {judged}"
+    );
     d.stop();
 }
 
@@ -1020,20 +1095,38 @@ fn a_window_that_only_moves_never_flashes_blank_when_a_neighbour_closes() {
 #[ignore]
 fn closing_sprite_is_never_sliced_by_neighbour_focus_border() {
     let (mut ws, mut d, cap) = two_settled("anim-border-layer-close");
-    ws.push(Sentinel::new(2, 0));
-    thread::sleep(Duration::from_millis(1800));
-    let (full_w, full_h) = {
-        let f = frames_area(&cap, 150);
-        (bw(f.last().unwrap()[2]), bh(f.last().unwrap()[2]))
-    };
+    // Repeat the close with a fresh window until 2 mid-slide frames were judged in total: the CPU capture can sample
+    // a 400 ms slide too sparsely to judge 2 of them in one run. Every captured frame is asserted in every attempt.
+    let mut judged = 0usize;
+    for attempt in 0..4 {
+        ws.push(Sentinel::new(2, 0));
+        thread::sleep(Duration::from_millis(1800));
+        let (full_w, full_h) = {
+            let f = frames_area(&cap, 150);
+            (bw(f.last().unwrap()[2]), bh(f.last().unwrap()[2]))
+        };
+        assert!(
+            full_h > 100,
+            "attempt {attempt}: precondition: window 2 settled in view, observed {full_h}"
+        );
+        drop(ws.pop().unwrap());
+        // Window 1 takes focus and slides underneath window 2: its blue focus border must render behind the closing sprite.
+        let seen = border_vs_window(&cap, 2200, 2, (980, 1900));
+        judged += assert_border_never_slices(
+            &seen,
+            full_w,
+            full_h,
+            &format!("close under focus border (attempt {attempt})"),
+        );
+        if judged >= 2 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(900));
+    }
     assert!(
-        full_h > 100,
-        "precondition: window 2 settled in view, observed {full_h}"
+        judged >= 2,
+        "expected at least 2 mid-slide frames for the close under focus border, saw {judged}"
     );
-    drop(ws.pop().unwrap());
-    // Window 1 takes focus and slides underneath window 2: its blue focus border must render behind the closing sprite.
-    let seen = border_vs_window(&cap, 2200, 2, (980, 1900));
-    assert_border_never_slices(&seen, full_w, full_h, "close under focus border");
     d.stop();
 }
 
@@ -1672,7 +1765,7 @@ fn minimize_and_restore_at(ms: &str) {
     let span = 800 + ms.parse::<u64>().unwrap();
     let seen = frames_area(&cap, span);
     assert_pure_slide(
-        &partial_h(&seen, 2, full_h),
+        &slide_frames(&seen, 2, full_w, full_h),
         full_w,
         &format!("minimize at {ms} ms"),
     );
@@ -1690,7 +1783,7 @@ fn minimize_and_restore_at(ms: &str) {
     show(&w2, SW_RESTORE);
     let seen = frames_area(&cap, span);
     assert_pure_slide(
-        &partial_h(&seen, 2, full_h),
+        &slide_frames(&seen, 2, full_w, full_h),
         full_w,
         &format!("unminimize at {ms} ms"),
     );

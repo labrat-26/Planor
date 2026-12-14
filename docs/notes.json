@@ -317,7 +317,7 @@
       "time_utc": "13:20:52",
       "text": "fullscreen enter: one wrong or blank frame at the landing (GitHub #164)",
       "status": "open",
-      "note": "OPEN, flaky: tests/scn_animation.rs::entering_fullscreen_never_vanishes_on_landing fails 2-8 of 10 runs at the default 400 ms (machine-load dependent) and 1 of 10 at 30 ms; the post-landing check runs 250 ms later so it is not the cause. Needs a render-thread trace of the landing frame (sprite dropped before DWM shows the real window)."
+      "note": "OPEN, not reproduced since the fullscreen handoff fixes: tests/scn_animation.rs::entering_fullscreen_never_vanishes_on_landing passed 21 of 21 runs on 2026-12-14 (400 ms default, with and without planor.exe running and under CPU load) and the accelerated 20/35/50 ms test passed 6 of 6; earlier it failed 2-8 of 10 runs. Needs a render-thread trace (FULLSCREEN_LAND + obs render_frames) of the landing frame if it returns."
     },
     {
       "id": "N-041",
