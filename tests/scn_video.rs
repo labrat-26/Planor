@@ -11,9 +11,12 @@ include!("common/helpers.rs");
 // it judges. The one recorded FAIL (verify 20261126-215337) was the intended negative control (PiP class not
 // named in PLANOR_HOLES), not a flake.
 
-use std::sync::{
-    Arc, Mutex, OnceLock,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+use std::{
+    os::windows::io::{FromRawHandle, OwnedHandle},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
 };
 use windows::Win32::{
     Foundation as WF,
@@ -30,6 +33,9 @@ use windows::Win32::{
             IDXGIFactory2, IDXGISwapChain1,
         },
     },
+};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 
 struct VideoStats {
@@ -1194,6 +1200,261 @@ fn fullscreen_borderless_d3d11_video_window_scroll_preserves_frame() {
     d.stop();
 }
 
+/// A fullscreen stand-in must rise above its real window without rising over an unrelated topmost
+/// PiP or taking focus. Force the real window above the overlay while the sprite is active to test
+/// the corrective Z-order path, then check fullscreen exit restores the real window's normal state.
+#[test]
+#[ignore]
+fn fullscreen_sprite_preserves_higher_topmost_window_and_focus() {
+    aware();
+    let ws: Vec<Sentinel> = (0..2).map(|i| Sentinel::new(i, 0)).collect();
+    let mut d = Daemon::new_animated("video-fs-pip-order");
+    let config_path = d.dir.join("planor/planor.toml");
+    let config = fs::read_to_string(&config_path).unwrap();
+    let duration = std::env::var("PLANOR_ANIM_MS").unwrap_or_else(|_| "600".into());
+    let duration_ms: u64 = duration.parse().expect("PLANOR_ANIM_MS must be an integer");
+    fs::write(
+        &config_path,
+        config
+            .replace("duration_ms = 180", &format!("duration_ms = {duration}"))
+            .replace(
+                "follow_reduced_motion = true",
+                "follow_reduced_motion = false",
+            )
+            .replace(
+                "render_frames_enabled = false",
+                "render_frames_enabled = true",
+            ),
+    )
+    .unwrap();
+    let holes = EnvGuard::set("PLANOR_HOLES", &pip_class());
+    d.start();
+    drop(holes);
+    assert!(wait_settled(&d, 2, Duration::from_secs(6)));
+    let target = ws[1].hwnd;
+    claim_fg(target);
+    let mon = primary_monitor().0;
+    let cap = Capture::open_primary_auto().expect("DXGI primary output duplication");
+    let pip = PipWindow::new(mon.left + 40, mon.top + 40, 280, 160);
+    thread::sleep(Duration::from_millis(300));
+    let host = *overlay_hosts(d.last_pid.expect("daemon pid"))
+        .iter()
+        .find(|&&h| {
+            let mut r = RECT::default();
+            unsafe { GetWindowRect(h as _, &mut r) };
+            r.left == mon.left && r.top == mon.top && r.right == mon.right && r.bottom == mon.bottom
+        })
+        .expect("no overlay host for the primary monitor");
+    assert_eq!(fg(), target, "the PiP window must not take focus");
+    unsafe {
+        SetWindowLongPtrW(target as _, GWL_STYLE, (WS_POPUP | WS_VISIBLE) as isize);
+        assert_ne!(
+            SetWindowPos(
+                target as _,
+                null_mut(),
+                mon.left,
+                mon.top,
+                mon.right - mon.left,
+                mon.bottom - mon.top,
+                SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOZORDER,
+            ),
+            0
+        );
+        // Target above host, then PiP above target: the renderer must insert the host between them.
+        for id in [target, pip.hwnd] {
+            assert_ne!(
+                SetWindowPos(
+                    id as _,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                ),
+                0
+            );
+        }
+    }
+    assert!(
+        wait_until(Duration::from_secs(4), || {
+            tile_of(&daemon_state(&d), target)
+                .is_some_and(|t| t["fullscreen"].as_bool() == Some(true))
+        }),
+        "fullscreen sprite did not start"
+    );
+    if duration_ms >= 200 {
+        // A longer run also forces repair after the scene starts. Short runs use the persisted
+        // landing records instead of requiring a CPU sample during 20-50 ms of animation.
+        unsafe {
+            for id in [target, pip.hwnd] {
+                assert_ne!(
+                    SetWindowPos(
+                        id as _,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                    ),
+                    0
+                );
+            }
+        }
+    }
+    let mut frequency = 0i64;
+    assert_ne!(
+        unsafe {
+            windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut frequency)
+        },
+        0
+    );
+    assert!(frequency > 0);
+    let mut order_history = Vec::new();
+    let ordered = wait_until(Duration::from_secs(2), || {
+        let state = (
+            z_below(target, host),
+            z_below(host, pip.hwnd),
+            z_below(target, pip.hwnd),
+            unsafe { IsWindowVisible(host as _) != 0 },
+        );
+        if order_history
+            .last()
+            .is_none_or(|&(_, previous)| previous != state)
+        {
+            let mut ticks = 0i64;
+            unsafe { windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut ticks) };
+            let qpc_us = (ticks as i128 * 1_000_000 / frequency as i128) as i64;
+            order_history.push((qpc_us, state));
+        }
+        state.0 && state.1
+    });
+    assert!(
+        ordered,
+        "fullscreen overlay did not return between PiP and real window: target={target}, host={host}, pip={}, history=(QPC us, target_below_host, host_below_pip, target_below_pip, host_visible) {order_history:?}",
+        pip.hwnd
+    );
+    assert_eq!(fg(), target, "repairing Z-order must not take focus");
+    assert!(pip.is_topmost(), "the PiP must stay topmost");
+    pip.repaint();
+    let visible = wait_until(Duration::from_secs(2), || {
+        pip.repaint();
+        count_in(&cap, pip.rect(), |px| px == PIP_RGB)
+            .is_some_and(|(matching, total)| matching * 100 >= total * 98)
+    });
+    assert!(
+        visible,
+        "the PiP pixels were covered during fullscreen handoff"
+    );
+    let db = rusqlite::Connection::open_with_flags(
+        db_path(&d),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let landing_records = || -> (i64, i64) {
+        db.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(message LIKE '%real_above=true%'), 0) \
+             FROM traces WHERE message LIKE 'FULLSCREEN_LAND %'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    };
+    let mut entry_stable = None;
+    let mut entry_rect = (0, 0, 0, 0);
+    let mut entry_landings = 0;
+    let entry_landed = wait_until(Duration::from_millis(duration_ms + 5000), || {
+        entry_landings = landing_records().0;
+        let r = ws[1].visible();
+        entry_rect = (r.left, r.top, r.right, r.bottom);
+        if entry_landings >= 1 && entry_rect == (mon.left, mon.top, mon.right, mon.bottom) {
+            entry_stable.get_or_insert_with(Instant::now).elapsed() >= Duration::from_millis(250)
+        } else {
+            entry_stable = None;
+            false
+        }
+    });
+    assert!(
+        entry_landed,
+        "fullscreen entry never landed and stayed stable: landings={entry_landings}, rect={entry_rect:?}"
+    );
+
+    unsafe {
+        SetWindowLongPtrW(
+            target as _,
+            GWL_STYLE,
+            (WS_OVERLAPPEDWINDOW | WS_VISIBLE) as isize,
+        );
+        assert_ne!(
+            SetWindowPos(
+                target as _,
+                null_mut(),
+                mon.left + (mon.right - mon.left) / 2,
+                mon.top,
+                (mon.right - mon.left) / 2,
+                mon.bottom - mon.top,
+                SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOZORDER,
+            ),
+            0
+        );
+    }
+    assert!(
+        wait_until(Duration::from_secs(4), || {
+            tile_of(&daemon_state(&d), target)
+                .is_some_and(|t| t["fullscreen"].as_bool() == Some(false))
+        }),
+        "the window did not leave fullscreen"
+    );
+    let state = daemon_state(&d);
+    let expected = &tile_of(&state, target).expect("restored tile")["expected_rect"];
+    let x = expected["x"].as_i64().unwrap() as i32;
+    let y = expected["y"].as_i64().unwrap() as i32;
+    let w = expected["w"].as_i64().unwrap() as i32;
+    let h = expected["h"].as_i64().unwrap() as i32;
+    let mut exit_stable = None;
+    let mut exit_rect = (0, 0, 0, 0);
+    let mut exit_landings = 0;
+    let exit_landed = wait_until(Duration::from_millis(duration_ms + 5000), || {
+        exit_landings = landing_records().0;
+        let r = ws[1].visible();
+        exit_rect = (r.left, r.top, r.right, r.bottom);
+        if exit_landings >= 2
+            && (r.left - x).abs() <= 2
+            && (r.top - y).abs() <= 2
+            && (r.right - r.left - w).abs() <= 2
+            && (r.bottom - r.top - h).abs() <= 2
+        {
+            exit_stable.get_or_insert_with(Instant::now).elapsed() >= Duration::from_millis(250)
+        } else {
+            exit_stable = None;
+            false
+        }
+    });
+    assert!(
+        exit_landed,
+        "fullscreen exit never landed and stayed stable: landings={exit_landings}, rect={exit_rect:?}, expected=({x},{y},{w},{h})"
+    );
+    assert_eq!(fg(), target, "leaving fullscreen must preserve focus");
+    assert!(pip.is_topmost(), "the PiP must remain topmost after exit");
+    assert_eq!(
+        unsafe { GetWindowLongPtrW(target as _, GWL_EXSTYLE) as u32 } & WS_EX_TOPMOST,
+        0,
+        "the real window must not remain topmost after fullscreen exit"
+    );
+    let (landings, uncovered) = landing_records();
+    assert!(
+        landings >= 2,
+        "expected enter and exit landing records, got {landings}"
+    );
+    assert_eq!(
+        uncovered, 0,
+        "a real window covered the fullscreen stand-in"
+    );
+    drop(db);
+    d.stop();
+}
+
 #[test]
 #[ignore]
 fn pip_topmost_toolwindow_stays_untiled_unparked_and_topmost_during_scroll() {
@@ -1520,11 +1781,70 @@ fn a_video_scrolled_out_of_view_keeps_playing_and_is_there_when_it_returns() {
 
 // ---- Real browsers ---------------------------------------------------------------------------------------------
 
-/// A real browser (Chrome, Edge or Firefox) window showing a page that counts its animation frames in its title
-/// (`n<frames>`), launched with a throwaway profile so it is a fresh browser process. Killed on drop.
+/// A current parent map. A failed snapshot must not authorize a window or a cleanup operation.
+fn process_parents() -> std::io::Result<std::collections::HashMap<u32, u32>> {
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut entry = PROCESSENTRY32W {
+            dwSize: size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Process32FirstW(snapshot, &mut entry) == 0 {
+            let err = std::io::Error::last_os_error();
+            CloseHandle(snapshot);
+            return Err(err);
+        }
+        let mut parents = std::collections::HashMap::new();
+        loop {
+            parents.insert(entry.th32ProcessID, entry.th32ParentProcessID);
+            if Process32NextW(snapshot, &mut entry) == 0 {
+                let err = GetLastError();
+                CloseHandle(snapshot);
+                if err != ERROR_NO_MORE_FILES {
+                    return Err(std::io::Error::from_raw_os_error(err as i32));
+                }
+                return Ok(parents);
+            }
+        }
+    }
+}
+
+fn process_in_tree(pid: u32, root: u32, parents: &std::collections::HashMap<u32, u32>) -> bool {
+    if pid == 0 || root == 0 {
+        return false;
+    }
+    let mut current = pid;
+    let mut seen = std::collections::HashSet::new();
+    loop {
+        if current == root {
+            return true;
+        }
+        if current == 0 || !seen.insert(current) {
+            return false;
+        }
+        let Some(&parent) = parents.get(&current) else {
+            return false;
+        };
+        current = parent;
+    }
+}
+
+fn window_process(hwnd: isize) -> Option<u32> {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(hwnd as _, &mut pid) };
+    (pid != 0).then_some(pid)
+}
+
+/// A real browser launched with a throwaway profile. Retain the root and verified window-owner
+/// process handles so neither PID can be reused while the test selects windows or cleans up.
 struct Browser {
     hwnd: isize,
     pid: u32,
+    child: Child,
+    window_owner: Option<OwnedHandle>,
     profile: PathBuf,
 }
 
@@ -1617,27 +1937,75 @@ impl Browser {
                     page.display().to_string().replace('\\', "/")
                 ));
         }
-        let pid = cmd.spawn().ok()?.id();
+        let child = cmd.spawn().ok()?;
+        let mut browser = Self {
+            hwnd: 0,
+            pid: child.id(),
+            child,
+            window_owner: None,
+            profile,
+        };
         let until = Instant::now() + Duration::from_secs(15);
         while Instant::now() < until {
-            if let Some(&h) = browser_windows().iter().find(|h| !before.contains(h)) {
-                // A fresh profile can open extra windows of its own (Edge's first-run page, a restore prompt):
-                // close every other top-level window of that process, so the strip holds only the test window.
-                thread::sleep(Duration::from_millis(1500));
-                close_other_windows_of(h);
-                return Some(Self {
-                    hwnd: h,
-                    pid,
-                    profile,
-                });
+            assert!(
+                matches!(browser.child.try_wait(), Ok(None)),
+                "{name}: the launched browser root exited before a test window appeared"
+            );
+            let new_windows: Vec<isize> = browser_windows()
+                .into_iter()
+                .filter(|h| !before.contains(h))
+                .collect();
+            if !new_windows.is_empty() {
+                let parents = process_parents().expect("cannot verify browser process ancestry");
+                for h in new_windows {
+                    let Some(owner) = window_process(h) else {
+                        continue;
+                    };
+                    assert!(
+                        process_in_tree(owner, browser.pid, &parents),
+                        "{name}: unrelated browser window {h:#x} from pid {owner} appeared; it was not touched"
+                    );
+                    let raw = unsafe {
+                        windows_sys::Win32::System::Threading::OpenProcess(
+                            windows_sys::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION,
+                            0,
+                            owner,
+                        )
+                    };
+                    assert!(
+                        !raw.is_null(),
+                        "{name}: cannot retain the verified browser owner pid {owner}"
+                    );
+                    let owner_handle = unsafe { OwnedHandle::from_raw_handle(raw as _) };
+                    if window_process(h) != Some(owner) {
+                        continue;
+                    }
+                    let parents = process_parents().expect("cannot recheck retained browser owner");
+                    assert!(
+                        process_in_tree(owner, browser.pid, &parents),
+                        "{name}: browser owner pid {owner} changed before it could be retained"
+                    );
+                    browser.hwnd = h;
+                    browser.window_owner = Some(owner_handle);
+                    // A fresh profile can open extra windows of its own. Check ancestry again before
+                    // closing any of them, and close only windows still owned by this verified PID.
+                    thread::sleep(Duration::from_millis(1500));
+                    assert!(
+                        matches!(browser.child.try_wait(), Ok(None)),
+                        "{name}: the launched browser root exited before window cleanup"
+                    );
+                    let parents = process_parents().expect("cannot recheck browser ancestry");
+                    assert!(
+                        process_in_tree(owner, browser.pid, &parents),
+                        "{name}: window owner pid {owner} is no longer in the launched tree"
+                    );
+                    close_other_windows_of(h, owner);
+                    return Some(browser);
+                }
             }
             thread::sleep(Duration::from_millis(200));
         }
-        Some(Self {
-            hwnd: 0,
-            pid,
-            profile,
-        })
+        Some(browser)
     }
 
     /// Frames the page reports so far, or None when the title does not start with `n<digits>`.
@@ -1657,21 +2025,25 @@ impl Browser {
 
 impl Drop for Browser {
     fn drop(&mut self) {
-        // End the launched process and the process that owns the window (Firefox and Chromium can hand the window to
-        // another process), each with its whole tree (GPU, renderers, content processes).
-        let mut pids = vec![self.pid];
-        if self.hwnd != 0 {
-            let mut p = 0u32;
-            unsafe { GetWindowThreadProcessId(self.hwnd as _, &mut p) };
-            if p != 0 && p != self.pid {
-                pids.push(p);
-            }
+        // Only the retained launch root and its current descendants may be terminated. Never
+        // terminate a window owner separately, even if a browser delegated a window to it.
+        let terminated = match self.child.try_wait() {
+            Ok(None) => Command::new("taskkill")
+                .args(["/T", "/F", "/PID", &self.pid.to_string()])
+                .output()
+                .is_ok_and(|out| out.status.success()),
+            Ok(Some(_)) => false,
+            Err(_) => false,
+        };
+        if !terminated {
+            eprintln!(
+                "browser root {} was not safely terminated; any descendants and test profile {} were left alone",
+                self.pid,
+                self.profile.display()
+            );
+            return;
         }
-        for p in pids {
-            let _ = Command::new("taskkill")
-                .args(["/T", "/F", "/PID", &p.to_string()])
-                .output();
-        }
+        let _ = self.child.wait();
         // The profile directory is removable once no process holds it open.
         for _ in 0..20 {
             if fs::remove_dir_all(&self.profile).is_ok() || !self.profile.exists() {
@@ -1716,13 +2088,26 @@ fn other_windows_of(keep: isize) -> Vec<isize> {
     q.out
 }
 
-/// Close (WM_CLOSE) every other tileable window of `keep`'s process and wait (5 s) until they are gone.
-fn close_other_windows_of(keep: isize) {
+/// Close only other windows still owned by the verified, handle-retained browser process.
+fn close_other_windows_of(keep: isize, owner: u32) {
+    assert_eq!(
+        window_process(keep),
+        Some(owner),
+        "browser window changed owner"
+    );
     for h in other_windows_of(keep) {
+        assert_eq!(
+            window_process(h),
+            Some(owner),
+            "extra browser window changed owner"
+        );
         unsafe { PostMessageW(h as _, WM_CLOSE, 0, 0) };
     }
     let until = Instant::now() + Duration::from_secs(5);
-    while !other_windows_of(keep).is_empty() && Instant::now() < until {
+    while window_process(keep) == Some(owner)
+        && !other_windows_of(keep).is_empty()
+        && Instant::now() < until
+    {
         thread::sleep(Duration::from_millis(100));
     }
 }
@@ -1749,6 +2134,30 @@ fn frame_count_reads_chromium_and_firefox_titles() {
     assert_eq!(frame_count("news"), None);
     assert_eq!(frame_count("n12x"), None);
     assert_eq!(frame_count("New Tab"), None);
+}
+
+#[test]
+#[ignore]
+fn browser_ownership_accepts_only_the_recorded_process_tree() {
+    let parents = std::collections::HashMap::from([
+        (10, 1),
+        (11, 10),
+        (12, 11),
+        (20, 2),
+        (21, 20),
+        (30, 31),
+        (31, 30),
+        (40, 99),
+    ]);
+    assert!(process_in_tree(10, 10, &parents));
+    assert!(process_in_tree(11, 10, &parents));
+    assert!(process_in_tree(12, 10, &parents));
+    assert!(!process_in_tree(20, 10, &parents));
+    assert!(!process_in_tree(21, 10, &parents));
+    assert!(!process_in_tree(30, 10, &parents));
+    assert!(!process_in_tree(40, 10, &parents));
+    assert!(!process_in_tree(0, 10, &parents));
+    assert!(!process_in_tree(0, 0, &parents));
 }
 
 /// Visible top-level browser windows (Chromium or Firefox) whose title is a frame count.

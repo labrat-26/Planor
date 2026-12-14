@@ -2269,6 +2269,84 @@ pub(crate) fn handoff_action(action: &str) -> bool {
     }
 }
 
+/// Whether a window is above an overlay in the current top-level Z order.
+unsafe fn window_above_overlay(window: isize, overlay: HWND) -> bool {
+    unsafe {
+        let mut above = GetWindow(overlay, GW_HWNDPREV);
+        for _ in 0..4096 {
+            if above.is_null() {
+                return false;
+            }
+            if above == window as HWND {
+                return true;
+            }
+            above = GetWindow(above, GW_HWNDPREV);
+        }
+        false
+    }
+}
+
+/// Put a drawn overlay immediately above its fullscreen window, without raising it above unrelated
+/// topmost windows or changing focus. A fullscreen window promoted to HWND_TOPMOST can otherwise
+/// cover its own stand-in while its resized content is not yet composed.
+unsafe fn keep_overlay_above_window(overlay: HWND, window: isize) -> bool {
+    unsafe {
+        if !window_above_overlay(window, overlay) {
+            return true;
+        }
+        let previous = GetWindow(window as HWND, GW_HWNDPREV);
+        if previous == overlay {
+            return true;
+        }
+        let insert_after = if previous.is_null() {
+            HWND_TOPMOST
+        } else {
+            previous
+        };
+        SetWindowPos(
+            overlay,
+            insert_after,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        ) != 0
+    }
+}
+
+/// Carry vanished windows into a newer scene from their last drawn position. The renderer can skip
+/// queued scenes, so a sprite in a skipped scene starts at its original position instead.
+fn carry_vanishing_sprites(
+    previous: &[planor::anim::Sprite],
+    next: &mut Vec<planor::anim::Sprite>,
+    next_tile_ids: &HashSet<isize>,
+    progress: f64,
+) {
+    if progress >= 0.95 {
+        return;
+    }
+    for sp in previous.iter().filter(|sp| sp.effect.vanishes()) {
+        if next.iter().any(|n| n.id == sp.id) || next_tile_ids.contains(&sp.id) {
+            continue;
+        }
+        let f = planor::anim::snap(
+            sp.from,
+            sp.to,
+            planor::anim::sample(sp.effect, sp.from, sp.to, progress).rect,
+        );
+        next.push(planor::anim::Sprite {
+            from: Rect {
+                x: f.x as i32,
+                y: f.y as i32,
+                w: f.w as i32,
+                h: f.h as i32,
+            },
+            ..*sp
+        });
+    }
+}
+
 /// Paint order layer for tiles on a monitor during animated transitions (#73):
 /// 0 = outgoing/off-screen tile (paints first / underneath),
 /// 1 = ordinary unfocused on-screen tile,
@@ -2357,10 +2435,6 @@ pub(crate) fn open_landing_items(
     Some(items)
 }
 
-/// True if a tile in `open_landing_items` still needs asynchronous landing handoff at `t >= 1.`.
-/// Tiles whose live OS frame already matches `want` (for example, a sprite landed synchronously
-/// at `t = 1.` or a shrinking tile that finished pre-resizing on-screen behind the overlay) do
-/// not need a redundant `OpenLanding` round-trip or DWM thumbnail stand-in.
 fn rect_matches(got: Rect, want: Rect) -> bool {
     (got.x - want.x).abs() <= 2
         && (got.y - want.y).abs() <= 2
@@ -2368,13 +2442,19 @@ fn rect_matches(got: Rect, want: Rect) -> bool {
         && (got.h - want.h).abs() <= 2
 }
 
+/// A freshly moved sprite still needs DWM compositions after its OS frame reaches `want`.
+/// Already-arrived windows that did not move in this frame need no additional handoff.
 pub(crate) fn needs_open_landing(
     id: isize,
     origin: Rect,
     want: Rect,
     async_landing: &[Placement],
     current_frame: Option<Rect>,
+    freshly_placed: bool,
 ) -> bool {
+    if freshly_placed {
+        return true;
+    }
     if current_frame.is_some_and(|got| rect_matches(got, want)) {
         return false;
     }
@@ -2395,6 +2475,22 @@ pub(crate) fn refresh_thumb_props_if_resized(
         return None;
     }
     proxy_blit_rects(tile, clip, new_source_size, insets, host_origin)
+}
+
+/// An off-monitor window cannot show through a moving overlay gap, even when its async park
+/// has not reached the logical park column. Check every monitor, not just the window's target.
+fn park_blocks_motion(
+    want: Rect,
+    actual: Option<Rect>,
+    park: i32,
+    monitors: &[(String, Rect, Rect)],
+) -> bool {
+    want.x == park
+        && actual.is_some_and(|r| {
+            monitors
+                .iter()
+                .any(|(_, _, bounds)| intersect(r, *bounds).is_some())
+        })
 }
 
 fn intersect(a: Rect, b: Rect) -> Option<Rect> {
@@ -3037,6 +3133,8 @@ struct FrameScratch {
     backing: Vec<(Rect, Rect, ID2D1Bitmap1)>,
     /// Animated window snapshots drawn this frame (GPU `DrawBitmap` with opacity), host-local.
     sprites: Vec<SpriteDraw>,
+    /// Windows whose fullscreen sprites were drawn on the current host.
+    fullscreen_sprite_ids: Vec<isize>,
     cards: Vec<CardDraw>,
     /// Host-local rects of stationary live (non-proxy) tiles cleared over underneath sprites/cards/borders.
     live_occluders: Vec<Rect>,
@@ -3113,6 +3211,8 @@ struct RenderState {
     begin: Instant,
     last: Instant,
     frame_of_scene: u32,
+    /// Eased progress of the last frame drawn for `scene`, not elapsed time during a render stall.
+    last_presented_t: f64,
     /// When the current scene started, and whether its parked windows have been confirmed off-screen (#123).
     scene_started: Instant,
     park_wait_started: Instant,
@@ -3177,6 +3277,7 @@ impl RenderState {
             begin,
             last: begin,
             frame_of_scene: 0,
+            last_presented_t: 0.,
             scene_started: begin,
             park_wait_started: begin,
             park_clear: false,
@@ -3677,32 +3778,13 @@ impl RenderState {
             && let Some(prev) = self.scene.as_ref()
             && prev.duration > 0
         {
-            let t_prev = planor::motion(
-                self.begin.elapsed().as_secs_f64() * 1000. / prev.duration as f64,
-                prev.spring,
+            let next_tile_ids = s.tiles.iter().map(|tile| tile.id).collect();
+            carry_vanishing_sprites(
+                &prev.sprites,
+                &mut s.sprites,
+                &next_tile_ids,
+                self.last_presented_t,
             );
-            if t_prev < 0.95 {
-                for sp in prev.sprites.iter().filter(|sp| sp.effect.vanishes()) {
-                    if !s.sprites.iter().any(|n| n.id == sp.id)
-                        && !s.tiles.iter().any(|t| t.id == sp.id)
-                    {
-                        let f = planor::anim::snap(
-                            sp.from,
-                            sp.to,
-                            planor::anim::sample(sp.effect, sp.from, sp.to, t_prev).rect,
-                        );
-                        s.sprites.push(planor::anim::Sprite {
-                            from: Rect {
-                                x: f.x as i32,
-                                y: f.y as i32,
-                                w: f.w as i32,
-                                h: f.h as i32,
-                            },
-                            ..*sp
-                        });
-                    }
-                }
-            }
         }
         self.origins.clear();
         for (&k, &v) in &self.current {
@@ -3862,6 +3944,7 @@ impl RenderState {
         self.begin = Instant::now();
         self.last = self.begin;
         self.frame_of_scene = 0;
+        self.last_presented_t = 0.;
         self.scene_started = self.begin;
         self.park_wait_started = self.begin;
         self.park_clear = false;
@@ -4097,6 +4180,7 @@ impl RenderState {
                 scratch.backdrops.clear();
                 scratch.backing.clear();
                 scratch.sprites.clear();
+                scratch.fullscreen_sprite_ids.clear();
                 scratch.cards.clear();
                 scratch.live_occluders.clear();
                 scratch.tile_visual_rects.clear();
@@ -4551,6 +4635,9 @@ impl RenderState {
                                         w: bound.w,
                                         h: bound.h,
                                     });
+                                }
+                                if fullscreen_effect && sp.underneath.is_none() {
+                                    scratch.fullscreen_sprite_ids.push(tile.id);
                                 }
                                 if let Some(u) = sp.underneath {
                                     scratch.pending_underneath_sprites.push((
@@ -5189,6 +5276,7 @@ impl RenderState {
                     || !scratch.sprites.is_empty()
                     || !scratch.backing.is_empty();
                 let want_visible = !full && (!scratch.keep.is_empty() || has_d2d);
+                let mut sprite_frame_committed = false;
                 if !want_visible {
                     clear_hidden_frame_state(
                         &mut host.last_draw,
@@ -5413,6 +5501,7 @@ impl RenderState {
                                     }
                                 }
                             } else {
+                                sprite_frame_committed = !scratch.sprites.is_empty();
                                 let was_outage = host.recovery.logged;
                                 host.recovery.reset();
                                 if was_outage {
@@ -5462,6 +5551,16 @@ impl RenderState {
                     } else if !can_show && host.visible {
                         ShowWindow(host.h, SW_HIDE);
                         host.visible = false;
+                    }
+                    if host.visible && sprite_frame_committed {
+                        for &id in &scratch.fullscreen_sprite_ids {
+                            if !keep_overlay_above_window(host.h, id) {
+                                diag::trace(format!(
+                                    "fullscreen overlay z-order failed for hwnd {id}: {}",
+                                    io::Error::last_os_error()
+                                ));
+                            }
+                        }
                     }
                 }
             }
@@ -5534,7 +5633,7 @@ impl RenderState {
             // A window Planor animated with a sprite lands the moment the sprite ends, with a synchronous move: it
             // has no stand-in to hold over an asynchronous landing, and a window just restored from the taskbar did
             // not honour the asynchronous move in time (the landing timed out and it stayed parked).
-            if t >= 1. && !s.sprites.is_empty() {
+            let sync_sprite_landings: Vec<Placement> = if t >= 1. && !s.sprites.is_empty() {
                 let to_land: Vec<Placement> = scratch
                     .landing
                     .iter()
@@ -5545,10 +5644,38 @@ impl RenderState {
                             && !win32::frame(p.0).is_some_and(|got| rect_matches(got, p.1))
                     })
                     .collect();
-                if !to_land.is_empty() {
+                if !to_land.is_empty()
+                    && s.epoch == EPOCH.load(std::sync::atomic::Ordering::Acquire)
+                {
+                    if s.diagnostics && s.action == "fullscreen" {
+                        for &(id, want) in &to_land {
+                            if let Some(host) = s
+                                .tiles
+                                .iter()
+                                .find(|tile| tile.id == id)
+                                .and_then(|tile| self.hosts.get(&tile.monitor))
+                            {
+                                diag::trace(format!(
+                                    "FULLSCREEN_LAND seq={} frame={} hwnd={} host={} host_visible={} real_above={} current={:?} target={:?} dwm={:?}",
+                                    s.epoch,
+                                    self.frame_of_scene,
+                                    id,
+                                    host.h as isize,
+                                    host.visible,
+                                    window_above_overlay(id, host.h),
+                                    win32::frame(id),
+                                    want,
+                                    win32::dwm_frame_counters().map(|c| c.0),
+                                ));
+                            }
+                        }
+                    }
                     let _ = win32::place(&to_land);
                 }
-            }
+                to_land
+            } else {
+                Vec::new()
+            };
             let start = Instant::now();
             // Hole-only and focus-only refreshes carry `action == "idle"` and `!force_place`:
             // skip OS window placement only when every target (including parked windows at `park`)
@@ -5608,6 +5735,7 @@ impl RenderState {
                                 rect,
                                 &scratch.async_landing,
                                 win32::frame(id),
+                                sync_sprite_landings.contains(&(id, rect)),
                             )
                             .then_some((id, origin, rect))
                         })
@@ -5946,6 +6074,7 @@ impl RenderState {
                 self.last_live_present = Some(Instant::now());
             }
             self.frame_of_scene += 1;
+            self.last_presented_t = t;
             self.last = Instant::now();
             let waiting_open_landing = self
                 .open_landing
@@ -6147,7 +6276,19 @@ pub fn start() -> crossbeam_channel::Sender<Message> {
                     let mut cleared = false;
                     while let Ok(next_msg) = rx.try_recv() {
                         match next_msg {
-                            Message::Scene(newer) => s = newer,
+                            Message::Scene(mut newer) => {
+                                if s.duration > 0 && !s.live && newer.duration > 0 && !newer.live {
+                                    let next_tile_ids =
+                                        newer.tiles.iter().map(|tile| tile.id).collect();
+                                    carry_vanishing_sprites(
+                                        &s.sprites,
+                                        &mut newer.sprites,
+                                        &next_tile_ids,
+                                        0.,
+                                    );
+                                }
+                                s = newer;
+                            }
                             Message::OverlayUpdate {
                                 seq,
                                 holes,
@@ -6217,6 +6358,9 @@ pub fn start() -> crossbeam_channel::Sender<Message> {
                 continue;
             };
             if s.epoch != EPOCH.load(std::sync::atomic::Ordering::Acquire) {
+                // The newer scene may not yet be queued after its epoch was published. Keep the
+                // last drawn sprites for its handoff, but never draw or place the stale scene.
+                state.scene = Some(s);
                 continue;
             }
             if state.refresh_checked.elapsed() >= Duration::from_millis(100) {
@@ -6259,7 +6403,7 @@ pub fn start() -> crossbeam_channel::Sender<Message> {
             } else if !s.live && s.duration > 0 && state.frame_of_scene > 0 && !state.park_clear {
                 let waiting = !crate::fault::is(crate::fault::Fault::NoParkWait)
                     && state.scratch.parking.iter().any(|&(id, want)| {
-                        want.x == park && win32::frame(id).is_some_and(|r| r.x < park - 2)
+                        park_blocks_motion(want, win32::frame(id), park, &s.monitors)
                     });
                 if waiting && state.park_wait_started.elapsed() < Duration::from_millis(100) {
                     state.begin = Instant::now();
@@ -9207,6 +9351,88 @@ mod sprite_layer_and_staging_tests {
     }
 
     #[test]
+    fn interrupted_or_coalesced_closes_keep_their_last_drawn_position() {
+        use planor::anim::{Effect, Sprite};
+
+        let from = Rect {
+            x: 0,
+            y: 0,
+            w: 100,
+            h: 80,
+        };
+        let close = Sprite {
+            id: 1,
+            effect: Effect::Close,
+            from,
+            to: Rect { x: 100, ..from },
+            underneath: None,
+        };
+        let later_close = Sprite { id: 2, ..close };
+        let mut next = vec![later_close];
+        super::carry_vanishing_sprites(&[close], &mut next, &HashSet::new(), 0.25);
+        assert_eq!(next.len(), 2);
+        assert_eq!(next[1].from, Rect { x: 25, ..from });
+        assert_eq!(next[1].to, close.to);
+
+        // A skipped scene has not drawn a frame: its close starts at its original position.
+        let mut skipped = vec![later_close];
+        super::carry_vanishing_sprites(&[close], &mut skipped, &HashSet::new(), 0.);
+        assert_eq!(skipped[1], close);
+        // Do not resurrect a restored tile, duplicate an existing sprite, or carry a finished close.
+        let mut restored = vec![later_close];
+        super::carry_vanishing_sprites(&[close], &mut restored, &HashSet::from([1]), 0.);
+        assert_eq!(restored.len(), 1);
+        super::carry_vanishing_sprites(&[later_close], &mut restored, &HashSet::new(), 0.);
+        assert_eq!(restored.len(), 1);
+        super::carry_vanishing_sprites(&[close], &mut restored, &HashSet::new(), 0.95);
+        assert_eq!(restored.len(), 1);
+    }
+
+    #[test]
+    fn park_wait_only_blocks_for_windows_on_any_monitor() {
+        let screen = Rect {
+            x: 0,
+            y: 0,
+            w: 100,
+            h: 100,
+        };
+        let second = Rect { x: 100, ..screen };
+        let monitors = vec![("a".into(), screen, screen), ("b".into(), second, second)];
+        let parked = Rect { x: 1224, ..screen };
+        let outside = Rect {
+            x: -30,
+            y: 0,
+            w: 20,
+            h: 20,
+        };
+        assert!(!super::park_blocks_motion(parked, None, 1224, &monitors));
+        assert!(!super::park_blocks_motion(
+            parked,
+            Some(outside),
+            1224,
+            &monitors
+        ));
+        assert!(super::park_blocks_motion(
+            parked,
+            Some(Rect { x: -19, ..outside }),
+            1224,
+            &monitors
+        ));
+        assert!(super::park_blocks_motion(
+            parked,
+            Some(second),
+            1224,
+            &monitors
+        ));
+        assert!(!super::park_blocks_motion(
+            screen,
+            Some(screen),
+            1224,
+            &monitors
+        ));
+    }
+
+    #[test]
     fn needs_open_landing_skips_already_arrived_windows_and_tracks_parked_ones() {
         let origin = Rect {
             x: 0,
@@ -9226,8 +9452,10 @@ mod sprite_layer_and_staging_tests {
             w: 957,
             h: 1140,
         };
-        // Already at want (e.g. synchronously landed sprite or on-screen pre-resized tile): skip handoff.
-        assert!(!needs_open_landing(1, origin, want, &[], Some(want)));
+        // A synchronously landed sprite still needs compositor time, even though its OS frame matches.
+        assert!(needs_open_landing(1, origin, want, &[], Some(want), true));
+        // A window that already matched before this frame needs no extra handoff.
+        assert!(!needs_open_landing(1, origin, want, &[], Some(want), false));
         assert!(!needs_open_landing(
             1,
             origin,
@@ -9237,14 +9465,29 @@ mod sprite_layer_and_staging_tests {
                 x: want.x + 1,
                 w: want.w - 1,
                 ..want
-            })
+            }),
+            false
         ));
         // Still at old size (not yet shrunk) or parked off-screen: still needs handoff.
-        assert!(needs_open_landing(1, origin, want, &[], Some(origin)));
-        assert!(needs_open_landing(1, origin, want, &[], Some(parked)));
-        assert!(needs_open_landing(1, origin, want, &[], None));
+        assert!(needs_open_landing(
+            1,
+            origin,
+            want,
+            &[],
+            Some(origin),
+            false
+        ));
+        assert!(needs_open_landing(
+            1,
+            origin,
+            want,
+            &[],
+            Some(parked),
+            false
+        ));
+        assert!(needs_open_landing(1, origin, want, &[], None, false));
         // Stationary window that did not move: skip handoff.
-        assert!(!needs_open_landing(1, want, want, &[], Some(origin)));
+        assert!(!needs_open_landing(1, want, want, &[], Some(origin), false));
     }
 
     #[test]

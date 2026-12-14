@@ -75,6 +75,30 @@ fn frames(cap: &Capture, ms: u64) -> Vec<Boxes> {
     out
 }
 
+/// Timestamp sampled desktop widths on the same QPC microsecond clock as `render_frames`.
+fn timed_widths(cap: &Capture, ms: u64, window: usize) -> Vec<(i64, i32)> {
+    let mut frequency = 0i64;
+    assert_ne!(
+        unsafe {
+            windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut frequency)
+        },
+        0
+    );
+    assert!(frequency > 0);
+    let work = primary_work();
+    let top = primary_monitor().0.top;
+    let mid = (work.top + work.bottom) / 2 - top;
+    let until = Instant::now() + Duration::from_millis(ms);
+    let mut out = Vec::new();
+    while Instant::now() < until {
+        if let Ok((t, _, _, boxes)) = cap.boxes_rows(mid, mid + 1, 2) {
+            let qpc_us = (t as i128 * 1_000_000 / frequency as i128) as i64;
+            out.push((qpc_us, bw(boxes[window])));
+        }
+    }
+    out
+}
+
 /// Two settled windows; returns them with the daemon and a capture of the primary output.
 fn two_settled(label: &str) -> (Vec<Sentinel>, Daemon, Capture) {
     aware();
@@ -612,19 +636,21 @@ fn assert_one_to_one_then_land(widths: &[i32], tile: i32, full: i32, step: i32, 
 }
 /// Once a window is on screen it must never vanish for a frame (a landing handoff that drops its overlay early).
 fn assert_never_vanishes(widths: &[i32], what: &str) {
-    if let Some(first) = widths.iter().position(|&w| w > 8) {
-        let blank: Vec<usize> = widths[first..]
-            .iter()
-            .enumerate()
-            .filter(|&(_, &w)| w <= 8)
-            .map(|(i, _)| i + first)
-            .collect();
-        assert!(
-            blank.is_empty(),
-            "{what}: the window vanished for a frame at {blank:?} (of {}): {widths:?}",
-            widths.len()
-        );
-    }
+    let first = widths
+        .iter()
+        .position(|&w| w > 8)
+        .unwrap_or_else(|| panic!("{what}: the window was never captured: {widths:?}"));
+    let blank: Vec<usize> = widths[first..]
+        .iter()
+        .enumerate()
+        .filter(|&(_, &w)| w <= 8)
+        .map(|(i, _)| i + first)
+        .collect();
+    assert!(
+        blank.is_empty(),
+        "{what}: the window vanished for a frame at {blank:?} (of {}): {widths:?}",
+        widths.len()
+    );
 }
 
 /// A window that slides sideways from or under its neighbour keeps its full height the whole time.
@@ -700,7 +726,189 @@ fn entering_fullscreen_never_vanishes_on_landing() {
     }
     let seen = frames(&cap, 4000);
     d.stop();
-    assert_never_vanishes(&widths_of(&seen, 1), "enter fullscreen");
+    let widths = widths_of(&seen, 1);
+    assert_never_vanishes(&widths, "enter fullscreen");
+    assert!(
+        widths.last().is_some_and(|w| *w >= screen_w - 6),
+        "enter fullscreen: the full-size window never landed: {widths:?}"
+    );
+}
+
+/// Verify that a test worker uses the same physical monitor coordinates as the capture thread.
+fn assert_physical_monitor(expected: RECT) {
+    aware();
+    let actual = primary_monitor().0;
+    assert_eq!(
+        (actual.left, actual.top, actual.right, actual.bottom),
+        (expected.left, expected.top, expected.right, expected.bottom),
+        "the stress worker must use physical monitor dimensions"
+    );
+}
+
+/// Short animations need not produce two CPU-sampled mid-motion frames. Repeat complete transitions
+/// instead, check every sampled desktop frame for a gap, and require independent render/placement
+/// evidence that each landing kept its sprite through successive DWM compositions.
+#[test]
+#[ignore]
+fn accelerated_fullscreen_handoffs_stay_visible_across_repeated_transitions() {
+    const CYCLES: i64 = 3;
+    for ms in ["20", "35", "50"] {
+        aware();
+        cursor_to_primary();
+        let ws: Vec<Sentinel> = (0..2).map(|i| Sentinel::new(i, 0)).collect();
+        let mut d = animated_daemon_ms("anim-fast-fs", ms);
+        let config_path = d.dir.join("planor/planor.toml");
+        let config = fs::read_to_string(&config_path).unwrap();
+        fs::write(
+            &config_path,
+            config.replace(
+                "render_frames_enabled = false",
+                "render_frames_enabled = true",
+            ),
+        )
+        .unwrap();
+        d.start();
+        assert!(wait_settled(&d, 2, Duration::from_millis(2500)));
+        thread::sleep(Duration::from_millis(300));
+        let cap = Capture::open_primary_auto().expect("DXGI duplication of the primary monitor");
+        let (mon, _) = primary_monitor();
+        let screen_w = mon.right - mon.left;
+        let hwnd = ws[1].hwnd;
+        unsafe {
+            keybd_event_tap();
+            SetForegroundWindow(hwnd as HWND);
+        }
+        thread::sleep(Duration::from_millis(300));
+        let tile = bw(frames(&cap, 150).last().expect("no initial desktop frame")[1]);
+        assert!(
+            tile > 100 && tile < screen_w * 3 / 4,
+            "invalid tile width: {tile}"
+        );
+        let state = d.call_output(&["state", "--json"]);
+        let state: serde_json::Value = serde_json::from_slice(&state.stdout).unwrap();
+        let initial_seq = state["seq"].as_i64().unwrap();
+        let park_x = state["park_x"].as_i64().unwrap();
+
+        for cycle in 0..CYCLES {
+            let switch = thread::spawn(move || unsafe {
+                assert_physical_monitor(mon);
+                thread::sleep(Duration::from_millis(100));
+                let h = hwnd as HWND;
+                SetWindowLongPtrW(h, GWL_STYLE, (WS_POPUP | WS_VISIBLE) as isize);
+                assert_ne!(
+                    SetWindowPos(
+                        h,
+                        null_mut(),
+                        mon.left,
+                        mon.top,
+                        screen_w,
+                        mon.bottom - mon.top,
+                        SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOZORDER,
+                    ),
+                    0
+                );
+            });
+            let timeline = timed_widths(&cap, 1400, 1);
+            let widths: Vec<i32> = timeline.iter().map(|&(_, width)| width).collect();
+            switch.join().unwrap();
+            let enter = format!("{ms} ms enter {cycle}");
+            eprintln!("{enter}: (QPC us, width) {timeline:?}");
+            assert_never_vanishes(&widths, &enter);
+            assert!(
+                widths.last().is_some_and(|w| *w >= screen_w - 6),
+                "{enter}: full-size landing missing: {widths:?}"
+            );
+            assert_eq!(fg(), hwnd, "{enter}: focus left the fullscreen window");
+
+            let switch = thread::spawn(move || unsafe {
+                assert_physical_monitor(mon);
+                thread::sleep(Duration::from_millis(100));
+                let h = hwnd as HWND;
+                SetWindowLongPtrW(h, GWL_STYLE, (WS_OVERLAPPEDWINDOW | WS_VISIBLE) as isize);
+                assert_ne!(
+                    SetWindowPos(
+                        h,
+                        null_mut(),
+                        mon.left + screen_w / 2,
+                        mon.top,
+                        screen_w / 2,
+                        mon.bottom - mon.top,
+                        SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOZORDER,
+                    ),
+                    0
+                );
+            });
+            let timeline = timed_widths(&cap, 1400, 1);
+            let widths: Vec<i32> = timeline.iter().map(|&(_, width)| width).collect();
+            switch.join().unwrap();
+            let exit = format!("{ms} ms exit {cycle}");
+            eprintln!("{exit}: (QPC us, width) {timeline:?}");
+            assert_never_vanishes(&widths, &exit);
+            assert!(
+                widths.last().is_some_and(|w| (*w - tile).abs() <= 24),
+                "{exit}: tiled landing missing: {widths:?}"
+            );
+            assert_eq!(fg(), hwnd, "{exit}: focus left the restored window");
+        }
+        d.stop();
+        let db = rusqlite::Connection::open_with_flags(
+            db_path(&d),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let configured: String = db
+            .query_row(
+                "SELECT value FROM settings WHERE section='animation' AND key='duration_ms'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(configured, ms);
+        let handoffs: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM (\
+                 SELECT f.scene_epoch FROM render_frames f \
+                 JOIN render_proxies p USING(session_id, frame_id) \
+                 JOIN render_placed q USING(session_id, frame_id) \
+                 WHERE f.scene_epoch > ?1 AND p.hwnd = ?2 AND p.kind = 1 \
+                 AND q.hwnd = ?2 AND q.x < ?3 \
+                 GROUP BY f.scene_epoch \
+                 HAVING COUNT(*) >= 2 AND MAX(f.dwm_frame) > MIN(f.dwm_frame))",
+                rusqlite::params![initial_seq, hwnd as i64, park_x],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            handoffs >= CYCLES * 2,
+            "{ms} ms: expected {} distinct composed sprite handoffs, observed {handoffs}",
+            CYCLES * 2
+        );
+        let (landings, uncovered): (i64, i64) = db
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(message LIKE '%real_above=true%'), 0) \
+                 FROM traces WHERE message LIKE 'FULLSCREEN_LAND %'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(
+            landings >= CYCLES * 2,
+            "{ms} ms: expected {} landing z-order records, observed {landings}",
+            CYCLES * 2
+        );
+        assert_eq!(
+            uncovered, 0,
+            "{ms} ms: a real window was above its stand-in at {uncovered} landings"
+        );
+        let dropped: i64 = db
+            .query_row(
+                "SELECT COALESCE(SUM(obs_dropped), 0) FROM sessions",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(dropped, 0, "{ms} ms: render evidence was dropped");
+    }
 }
 
 #[test]
@@ -821,6 +1029,8 @@ fn closing_sprite_is_never_sliced_by_neighbour_focus_border() {
 }
 
 /// Evidence: writes the frames of an open (and a close) to PLANOR_FRAMES_DIR as BMPs.
+/// A scrolling close can expose the strip vacated by the departing sprite until the remaining
+/// tiles reach their final slots. That moving edge is distinct from a one-frame handoff gap.
 #[test]
 #[ignore]
 fn dump_open_and_close_frames() {
@@ -917,18 +1127,26 @@ fn frames_fine(cap: &Capture, ms: u64) -> Vec<(u64, Boxes)> {
     out
 }
 
+fn interior_fully_shown(w: i32, h: i32, full: (i32, i32)) -> bool {
+    // `full` is already the Win32 client size, so no frame/title-bar inset is subtracted here.
+    // Each sampled edge can miss up to `step - 1` pixels on the fixed capture grid.
+    let grid_loss = 2 * (INTERIOR_STEP as i32 - 1);
+    full.0 >= 100 && w >= full.0 - grid_loss && h >= full.1 - grid_loss
+}
+
 /// What is drawn inside a window (box 0 is its magenta marker, box 1 its background) must be shown 1:1 by every
-/// animation: never bigger than it is (a stretched snapshot), always inside the window box it is drawn in, and once the window is fully shown (within one sampling step of the
-/// largest box seen in this capture) the marker is there at the same place inside the window in every frame (no blank,
-/// unpainted or shifted interior at the landing). A maximize from outside (`ShowWindow`) reaches the screen before
-/// Planor can cover it: `native_flashes` frames may show the real window at its new size beside the snapshot; any
-/// more is a failure. Returns the number of fully shown frames checked.
-fn assert_interior_intact(timed: &[(u64, Boxes)], what: &str, native_flashes: usize) -> usize {
+/// animation: never bigger than it is (a stretched snapshot), always inside the window box it is drawn in, and once
+/// the window is fully shown the marker is at the same place inside it in every frame. `known_full` is the stable
+/// Win32 client size, so neither a clipped close nor an allowed native flash can change the full-size baseline.
+fn assert_interior_intact(
+    timed: &[(u64, Boxes)],
+    what: &str,
+    native_flashes: usize,
+    known_full: (i32, i32),
+) -> usize {
     let seen: Vec<Boxes> = timed.iter().map(|t| t.1).collect();
     let seen = &seen[..];
-    let (full_w, full_h) = seen
-        .iter()
-        .fold((0, 0), |(w, h), f| (w.max(bw(f[1])), h.max(bh(f[1]))));
+    let (full_w, full_h) = known_full;
     let limit = INTERIOR_MARKER_PX + 2 * INTERIOR_STEP as i32;
     // The run-length timeline (window w x h, marker w x h) of the capture, for the log of a failure.
     let mut timeline: Vec<((i32, i32, i32, i32), u64, usize)> = Vec::new();
@@ -940,7 +1158,7 @@ fn assert_interior_intact(timed: &[(u64, Boxes)], what: &str, native_flashes: us
         }
     }
     eprintln!(
-        "{what}: {} frames, (window w,h, marker w,h) first seen at ms, x frames: {timeline:?}",
+        "{what}: {} frames, stable client size {known_full:?}, (window w,h, marker w,h) first seen at ms, x frames: {timeline:?}",
         seen.len()
     );
     let mut offset: Option<(i32, i32)> = None;
@@ -961,8 +1179,7 @@ fn assert_interior_intact(timed: &[(u64, Boxes)], what: &str, native_flashes: us
             }
         }
         let Some(w) = f[1] else { continue };
-        let step = INTERIOR_STEP as i32;
-        if full_w < 100 || (w.2 - w.0) < full_w - step || (w.3 - w.1) < full_h - step {
+        if !interior_fully_shown(w.2 - w.0, w.3 - w.1, (full_w, full_h)) {
             continue;
         }
         let m = f[0].unwrap_or_else(|| {
@@ -989,6 +1206,53 @@ fn assert_interior_intact(timed: &[(u64, Boxes)], what: &str, native_flashes: us
     shown
 }
 
+#[test]
+#[ignore]
+fn interior_visibility_uses_the_known_full_window_size() {
+    let settled = (949, 1097);
+    assert!(interior_fully_shown(949, 1097, settled));
+    assert!(interior_fully_shown(943, 1091, settled));
+    assert!(!interior_fully_shown(942, 1097, settled));
+    assert!(!interior_fully_shown(693, 1097, settled));
+    assert!(!interior_fully_shown(949, 900, settled));
+    // The allowed native flash is still counted, but it cannot enlarge the settled baseline.
+    let flash: Boxes = [Some((20, 20, 1021, 65)), Some((0, 0, 1917, 1105)), None];
+    let landed: Boxes = [Some((20, 20, 57, 57)), Some((0, 0, 1913, 1097)), None];
+    assert_eq!(
+        assert_interior_intact(&[(0, flash), (1, landed)], "native flash", 1, (1913, 1097)),
+        1
+    );
+}
+
+/// Return a stable physical frame and client size, independent of how many desktop frames the CPU sampled.
+fn stable_interior_geometry(subject: &Sentinel) -> ((i32, i32, i32, i32), (i32, i32)) {
+    let mut previous = None;
+    let mut since: Option<Instant> = None;
+    let stable = wait_until(Duration::from_secs(3), || {
+        let frame = subject.visible();
+        let mut client = RECT::default();
+        if unsafe { GetClientRect(subject.hwnd as _, &mut client) } == 0 {
+            since = None;
+            return false;
+        }
+        let geometry = (
+            (frame.left, frame.top, frame.right, frame.bottom),
+            (client.right - client.left, client.bottom - client.top),
+        );
+        if previous != Some(geometry) {
+            previous = Some(geometry);
+            since = Some(Instant::now());
+            return false;
+        }
+        since.is_some_and(|at| at.elapsed() >= Duration::from_millis(150))
+    });
+    assert!(
+        stable,
+        "window frame and client size did not stabilize: {previous:?}"
+    );
+    previous.unwrap()
+}
+
 /// "title and icons inside still stretch and flash inside" (Win+W notes 2026-12-08 #21, #16): a window with an
 /// interior is opened, maximized, restored and closed while the screen is captured; its interior is never stretched,
 /// shifted or blank.
@@ -1013,8 +1277,10 @@ fn a_windows_interior_keeps_its_pixels_through_open_maximize_and_close() {
     });
     let seen = frames_fine(&cap, 2200);
     let subject = maker.join().unwrap();
+    let (_, open_full) = stable_interior_geometry(&subject);
+    assert!(open_full.0 > 100 && open_full.1 > 100);
     assert!(
-        assert_interior_intact(&seen, "open", 0) >= 3,
+        assert_interior_intact(&seen, "open", 0, open_full) >= 3,
         "open: the window never settled in view with its interior"
     );
 
@@ -1025,14 +1291,31 @@ fn a_windows_interior_keeps_its_pixels_through_open_maximize_and_close() {
     thread::sleep(Duration::from_millis(500));
     show(&subject, SW_MAXIMIZE);
     let seen = frames_fine(&cap, 3000);
+    let (max_frame, max_full) = stable_interior_geometry(&subject);
+    let work = primary_work();
+    assert_eq!(
+        max_frame,
+        (work.left, work.top, work.right, work.bottom),
+        "maximize: the real window did not land on the work area"
+    );
     assert!(
-        assert_interior_intact(&seen, "maximize", 1) >= 1,
+        assert_interior_intact(&seen, "maximize", 1, max_full) >= 1,
         "maximize: the window never settled maximized with its interior"
     );
     show(&subject, SW_MAXIMIZE);
     let seen = frames_fine(&cap, 3000);
+    let (restored_frame, close_full) = stable_interior_geometry(&subject);
+    let mon = primary_monitor().0;
+    let restored_width = restored_frame.2 - restored_frame.0;
     assert!(
-        assert_interior_intact(&seen, "unmaximize", 1) >= 1,
+        restored_width > 100
+            && restored_width < (mon.right - mon.left) * 3 / 4
+            && close_full.0 > 100
+            && close_full.1 > 100,
+        "close: no restored tile-size baseline before closing: frame={restored_frame:?}, client={close_full:?}"
+    );
+    assert!(
+        assert_interior_intact(&seen, "unmaximize", 1, close_full) >= 1,
         "unmaximize: the window never settled back with its interior"
     );
 
@@ -1042,7 +1325,7 @@ fn a_windows_interior_keeps_its_pixels_through_open_maximize_and_close() {
     });
     let seen = frames_fine(&cap, 2200);
     closer.join().unwrap();
-    assert_interior_intact(&seen, "close", 0);
+    assert_interior_intact(&seen, "close", 0, close_full);
     drop(neighbour);
     d.stop();
 }
@@ -1221,25 +1504,47 @@ fn closing_two_windows_at_once_never_leaves_a_blank_frame() {
     );
     thread::sleep(Duration::from_millis(800));
     let cap = Capture::open_primary_auto().expect("DXGI duplication of the primary monitor");
+    let before = d.call_output(&["state", "--json"]);
+    let before: serde_json::Value = serde_json::from_slice(&before.stdout).unwrap();
+    let initial_seq = before["seq"].as_u64().unwrap();
     // The glitch needs the render thread to be a frame late, as it is beside a video encoder or a busy browser.
     let load = (std::env::var_os("PLANOR_NO_LOAD").is_none()).then(CpuLoad::start);
     let started = Instant::now();
-    let closer = thread::spawn(move || drop(g2));
-    drop(g1);
-    closer.join().unwrap();
+    let close_started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let closing = close_started.clone();
+    let closer = thread::spawn(move || {
+        // Start capture before either window is destroyed so the first close frames cannot be missed.
+        thread::sleep(Duration::from_millis(100));
+        closing.store(true, std::sync::atomic::Ordering::Release);
+        let other = thread::spawn(move || drop(g2));
+        drop(g1);
+        other.join().unwrap();
+    });
     // Every presented frame: the coverage probe is cheap enough to see a flash of one or two refreshes.
     let bottom = primary_work().bottom - primary_monitor().0.top;
     let until = Instant::now() + Duration::from_millis(2500);
-    let mut seen: Vec<(u128, [u32; 3])> = Vec::new();
+    let mut seen: Vec<(u128, [u32; 3], bool)> = Vec::new();
     while Instant::now() < until {
         if let Ok((_t, counts)) = cap.coverage(bottom, 16) {
-            seen.push((started.elapsed().as_millis(), counts));
+            seen.push((
+                started.elapsed().as_millis(),
+                counts,
+                close_started.load(std::sync::atomic::Ordering::Acquire),
+            ));
         }
     }
+    closer.join().unwrap();
     let any = |c: &[u32; 3]| c.iter().any(|&n| n > 0);
-    let first_seen = seen.iter().position(|f| any(&f.1)).unwrap_or(0);
-    let last_seen = seen.iter().rposition(|f| any(&f.1)).unwrap_or(0);
-    let blank: Vec<(usize, u128)> = (first_seen..=last_seen)
+    let first_seen = seen
+        .iter()
+        .position(|f| any(&f.1))
+        .expect("no tile was captured before or during the closes");
+    let last_seen = seen.iter().rposition(|f| any(&f.1)).unwrap();
+    assert!(
+        seen.iter().any(|f| f.2),
+        "no frame was captured after the closes started"
+    );
+    let blank: Vec<(usize, u128)> = (first_seen..seen.len())
         .filter(|&i| !any(&seen[i].1))
         .map(|i| (i, seen[i].0))
         .collect();
@@ -1248,7 +1553,40 @@ fn closing_two_windows_at_once_never_leaves_a_blank_frame() {
         seen.len()
     );
     drop(load);
-    drop((r1, r2));
+    // Saturating all cores can delay the second close scene by seconds. Do not mistake its first
+    // frame for a final slot: both windows must be gone, the scene epoch must advance, and the
+    // remaining windows must match their expected rectangles continuously for 250 ms.
+    let mut last_seq = initial_seq;
+    let mut last_tiles = 4usize;
+    let mut stable_epoch = 0;
+    let mut stable_since: Option<Instant> = None;
+    let settled = wait_until(Duration::from_secs(8), || {
+        let out = d.call_output(&["state", "--json"]);
+        let Ok(state) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+            stable_since = None;
+            return false;
+        };
+        last_seq = state["seq"].as_u64().unwrap_or(0);
+        last_tiles = state["tiles"].as_array().map_or(0, Vec::len);
+        if !out.status.success()
+            || last_seq <= initial_seq
+            || last_tiles != 2
+            || !wait_settled(&d, 2, Duration::from_millis(150))
+        {
+            stable_since = None;
+            return false;
+        }
+        if stable_epoch != last_seq {
+            stable_epoch = last_seq;
+            stable_since = None;
+        }
+        stable_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_millis(250)
+    });
+    assert!(
+        settled,
+        "the final close scene did not settle within 8 s: initial seq={initial_seq}, last seq={last_seq}, tiles={last_tiles}"
+    );
+    assert_placed_as_expected(&d, &[r1, r2], "after closing two windows at once");
     d.stop();
     assert!(
         blank.is_empty(),

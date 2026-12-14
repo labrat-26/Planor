@@ -28,3 +28,6 @@ toml_edit = "0.25.20"
 rusqlite = { version = "0.37", features = ["bundled", "backup"] }
 lz4_flex = { version = "0.14.2", default-features = false, features = ["std"] }
 planor-rec = { path = "tools/planor-rec" }
+
+[dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Diagnostics_ToolHelp"] }
