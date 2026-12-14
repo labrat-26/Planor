@@ -102,7 +102,7 @@ target\release\planor.exe db prune
 ### How Continuous Traces (1m Pre + 1m Post Win+W) Work
 
 - When `diagnostics.continuous_traces = true`, traces, spans, marks, counters, render frames, and embedded DXGI video frames write continuously to SQLite in WAL mode with `pinned = 0`.
-- Every 5 seconds, the writer deletes `pinned = 0` rows older than `pre_window_sec + 5s` (default 65s) and trims oldest unpinned `video_frames` if DB size exceeds `max_db_mb`.
+- The logs rotate: every 5 seconds the writer deletes `pinned = 0` rows older than the retention floor, which is always at least the last 10 minutes (in continuous mode at least `pre_window_sec + 5s`). While `planor.db` is over `max_db_mb` (default 2048 = 2 GB) the oldest unpinned rows older than that 10-minute floor are rotated out, biggest evidence first (embedded video frames, render frames, traces, spans, telemetry, counters, marks). The floor always wins: the last 10 minutes are never rotated out, and `pinned = 1` evidence (Win+W notes, watchdog STALL and auto-flagger flag incidents) is kept until its notes are removed.
 - Pressing **Win+W** (or a watchdog **STALL**) at QPC `T` inserts an `incidents` row spanning `[T - 60s, T + 60s]` with desktop `screenshot_png`, `state_json`, `perf_json`, and a linked `notes` row, immediately sets `pinned = 1` on `[T - 60s, T]` (+ referenced video keyframes), and keeps pinning incoming rows until `T + 60s`.
 
 ---

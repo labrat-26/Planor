@@ -259,8 +259,6 @@ pub(crate) struct HotCfg {
     pub swipe_fling_enabled: bool,
     pub swipe_fling_speed: f64,
     pub win_wheel_step_px: f64,
-    pub max_log_bytes: u64,
-    pub max_log_files: usize,
 }
 
 /// Fill and outline of the drop box: distinct from the focus (blue), stack (mauve) and pin (amber) borders.
@@ -285,7 +283,6 @@ impl HotCfg {
         let animation = cfg_get(cfg, "animation");
         let touchpad = cfg_get(cfg, "touchpad");
         let mouse = cfg_get(cfg, "mouse");
-        let diagnostics = cfg_get(cfg, "diagnostics");
         let borders_enabled = cfg_get(borders, "enabled").as_bool() == Some(true);
         let color = |k: &str| {
             if borders_enabled {
@@ -383,17 +380,6 @@ impl HotCfg {
             win_wheel_step_px: cfg_get(mouse, "win_wheel_step_px")
                 .as_integer()
                 .unwrap_or(240) as f64,
-            max_log_bytes: (diagnostics
-                .get("max_log_mb")
-                .or_else(|| diagnostics.get("max_db_mb"))
-                .and_then(|v| v.as_integer())
-                .unwrap_or(25) as u64)
-                * 1024
-                * 1024,
-            max_log_files: diagnostics
-                .get("max_log_files")
-                .and_then(|v| v.as_integer())
-                .unwrap_or(3) as usize,
         }
     }
 
@@ -6118,8 +6104,8 @@ impl<B: WindowBackend> Engine<B> {
                         let _ = diag::append(
                             &dir,
                             &serde_json::to_vec(&f).unwrap_or_default(),
-                            self.hot.max_log_bytes,
-                            self.hot.max_log_files,
+                            diag::FRAMES_LOG_BYTES,
+                            diag::FRAMES_LOG_FILES,
                         );
                     }
                 }

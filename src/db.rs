@@ -33,6 +33,11 @@ pub const SCHEMA_VERSION: i64 = 2;
 const EVENT_QUEUE_CAP: usize = 65_536;
 const BATCH_INTERVAL_MS: u64 = 50;
 const PRUNE_INTERVAL_SECS: u64 = 5;
+/// Default budget of the rolling diagnostic evidence in `planor.db`: 2 GB.
+pub const DEFAULT_MAX_DB_MB: u64 = 2048;
+/// Rolling-log retention floor: pruning (by age or by the size budget) never deletes unpinned rows newer than this
+/// (10 minutes), and never deletes pinned evidence (Win+W notes, stall and flag incidents) at all.
+pub const MIN_RETAIN_SECS: u64 = 600;
 
 pub fn now_unix_ms() -> i64 {
     SystemTime::now()
@@ -137,7 +142,7 @@ impl Default for DiagnosticsConfig {
             video_fps: 15,
             video_codec: "lz4_delta".to_string(),
             video_scale_percent: 50,
-            max_db_mb: 512,
+            max_db_mb: DEFAULT_MAX_DB_MB,
             auto_flagger_level: "off".to_string(),
             auto_flagger_pin_incidents: false,
         }
@@ -1155,6 +1160,40 @@ fn ensure_seeded(conn: &mut Connection, is_new: bool) -> Result<()> {
                 if let Some((ty, s)) = encode_toml_value(v) {
                     let (min_v, max_v) = setting_bounds(k, v);
                     ins.execute(params![section, k, ty, s, min_v, max_v, now])?;
+                }
+            }
+        }
+    }
+
+    // Refresh stored defaults when the embedded example changes a default (e.g. max_db_mb 512 -> 2048): a setting
+    // still holding the old default follows the new default; a setting the user changed keeps its value.
+    {
+        let mut refresh = tx.prepare(
+            "UPDATE settings
+             SET value = CASE WHEN value = default_value THEN ?3 ELSE value END,
+                 default_value = ?3,
+                 min_value = ?4,
+                 max_value = ?5,
+                 updated_at_ms = ?6
+             WHERE section = ?1 AND key = ?2
+               AND (default_value != ?3
+                    OR COALESCE(min_value, '') != COALESCE(?4, '')
+                    OR COALESCE(max_value, '') != COALESCE(?5, ''))",
+        )?;
+        for (section, val) in &example {
+            if section == "rules" {
+                continue;
+            }
+            let Some(tbl) = val.as_table() else {
+                continue;
+            };
+            for (k, v) in tbl {
+                if encode_toml_value(v).is_some() {
+                    let (min_v, max_v) = setting_bounds(k, v);
+                    let Some((_ty, text)) = encode_toml_value(v) else {
+                        continue;
+                    };
+                    refresh.execute(params![section, k, text, min_v, max_v, now])?;
                 }
             }
         }
@@ -2794,25 +2833,34 @@ fn pin_referenced_keyframes(conn: &Connection) -> rusqlite::Result<usize> {
     )
 }
 
+/// Delete unpinned rolling rows of \`table\` older than \`cutoff\` (QPC µs); returns the number of rows deleted.
+fn delete_unpinned_before(conn: &Connection, table: &str, cutoff: i64) -> usize {
+    conn.execute(
+        &format!("DELETE FROM {table} WHERE pinned = 0 AND qpc_us < ?1"),
+        params![cutoff],
+    )
+    .unwrap_or(0)
+}
+
 fn prune_unpinned(
     conn: &mut Connection,
-    path: &Path,
+    _path: &Path,
     now_qpc_us: i64,
     diag: &DiagnosticsConfig,
     force_all_unpinned: bool,
 ) -> std::result::Result<PruneStats, String> {
     let mut stats = PruneStats::default();
-    let keep_us = if force_all_unpinned {
+    // Rolling logs rotate, but the last MIN_RETAIN_SECS (10 minutes) always stay, whatever the size budget says. In
+    // continuous mode the Win+W pre-window also needs its 5-second cushion above pre_window_sec (the setting can be
+    // raised above 10 minutes).
+    let keep_secs = if force_all_unpinned {
         0
     } else if diag.eff_continuous() {
-        // Keep a 5-second safety cushion above `pre_window_sec` so a Win+W trigger never misses
-        // the leading edge of its 1-minute pre-window.
-        ((diag.pre_window_sec + 5) as i64) * 1_000_000
+        MIN_RETAIN_SECS.max(diag.pre_window_sec + 5)
     } else {
-        // Outside continuous mode, keep unpinned rolling traces/frames for 5 minutes unless capped.
-        300_i64 * 1_000_000
+        MIN_RETAIN_SECS
     };
-    let cutoff = now_qpc_us.saturating_sub(keep_us);
+    let cutoff = now_qpc_us.saturating_sub((keep_secs as i64) * 1_000_000);
 
     let tx = conn.transaction().map_err(|e| e.to_string())?;
     if force_all_unpinned {
@@ -2838,64 +2886,22 @@ fn prune_unpinned(
             .execute("DELETE FROM video_frames WHERE pinned = 0", [])
             .unwrap_or(0);
     } else {
-        stats.traces_deleted = tx
-            .execute(
-                "DELETE FROM traces WHERE pinned = 0 AND qpc_us < ?1",
-                params![cutoff],
-            )
-            .unwrap_or(0);
-        stats.spans_deleted = tx
-            .execute(
-                "DELETE FROM spans WHERE pinned = 0 AND qpc_us < ?1",
-                params![cutoff],
-            )
-            .unwrap_or(0);
-        stats.marks_deleted = tx
-            .execute(
-                "DELETE FROM marks WHERE pinned = 0 AND qpc_us < ?1",
-                params![cutoff],
-            )
-            .unwrap_or(0);
-        stats.counters_deleted = tx
-            .execute(
-                "DELETE FROM counters WHERE pinned = 0 AND qpc_us < ?1",
-                params![cutoff],
-            )
-            .unwrap_or(0);
-        stats.telemetry_deleted = tx
-            .execute(
-                "DELETE FROM frame_telemetry WHERE pinned = 0 AND qpc_us < ?1",
-                params![cutoff],
-            )
-            .unwrap_or(0);
-        stats.render_frames_deleted = tx
-            .execute(
-                "DELETE FROM render_frames WHERE pinned = 0 AND qpc_us < ?1",
-                params![cutoff],
-            )
-            .unwrap_or(0);
-        stats.video_frames_deleted = tx
-            .execute(
-                "DELETE FROM video_frames WHERE pinned = 0 AND qpc_us < ?1",
-                params![cutoff],
-            )
-            .unwrap_or(0);
+        stats.traces_deleted = delete_unpinned_before(&tx, "traces", cutoff);
+        stats.spans_deleted = delete_unpinned_before(&tx, "spans", cutoff);
+        stats.marks_deleted = delete_unpinned_before(&tx, "marks", cutoff);
+        stats.counters_deleted = delete_unpinned_before(&tx, "counters", cutoff);
+        stats.telemetry_deleted = delete_unpinned_before(&tx, "frame_telemetry", cutoff);
+        stats.render_frames_deleted = delete_unpinned_before(&tx, "render_frames", cutoff);
+        stats.video_frames_deleted = delete_unpinned_before(&tx, "video_frames", cutoff);
     }
     tx.commit().map_err(|e| e.to_string())?;
 
-    // Soft cap enforcement: if DB exceeds `max_db_mb`, trim oldest unpinned video frames first.
-    let cap_bytes = diag.max_db_mb.saturating_mul(1024 * 1024);
-    let size_bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    if size_bytes > cap_bytes {
-        let deleted = conn
-            .execute(
-                "DELETE FROM video_frames WHERE id IN (
-                   SELECT id FROM video_frames WHERE pinned = 0 ORDER BY qpc_us ASC LIMIT 128
-                 )",
-                [],
-            )
-            .unwrap_or(0);
-        stats.video_frames_deleted += deleted;
+    // Size rotation: when the database is over its budget (`max_db_mb`, 2 GB by default), delete the oldest
+    // unpinned evidence that is older than the 10-minute floor, largest evidence first, in batches, until the
+    // database is back under budget or nothing eligible is left. The floor always wins: recent logs are never
+    // rotated out to meet the budget, and pinned evidence (notes, stalls, flags) is never deleted here.
+    if !force_all_unpinned {
+        rotate_unpinned_to_budget(conn, now_qpc_us, diag.max_db_mb, &mut stats);
     }
 
     let total = stats.traces_deleted
@@ -2906,9 +2912,126 @@ fn prune_unpinned(
         + stats.render_frames_deleted
         + stats.video_frames_deleted;
     if total > 0 || force_all_unpinned {
-        let _ = conn.execute_batch("PRAGMA incremental_vacuum(256);");
+        let _ = reclaim_free_pages(conn, 1_024);
     }
     Ok(stats)
+}
+
+/// Logical size of the database (page count times page size): shrinks as incremental_vacuum releases free pages, so
+/// rotation makes progress without waiting for a full VACUUM or a checkpoint of the WAL.
+fn db_logical_bytes(conn: &Connection) -> u64 {
+    let pages: i64 = conn
+        .query_row("PRAGMA page_count", [], |r| r.get(0))
+        .unwrap_or(0);
+    let size: i64 = conn
+        .query_row("PRAGMA page_size", [], |r| r.get(0))
+        .unwrap_or(0);
+    (pages.max(0) as u64).saturating_mul(size.max(0) as u64)
+}
+
+/// Bytes of live data in the database: total page bytes minus the free (deleted) pages SQLite can reuse.
+fn db_live_bytes(conn: &Connection) -> u64 {
+    let pages: i64 = conn
+        .query_row("PRAGMA page_count", [], |r| r.get(0))
+        .unwrap_or(0);
+    let free: i64 = conn
+        .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+        .unwrap_or(0);
+    let size: i64 = conn
+        .query_row("PRAGMA page_size", [], |r| r.get(0))
+        .unwrap_or(0);
+    (pages.max(0) - free.max(0)).max(0) as u64 * size.max(0) as u64
+}
+
+/// Reclaim free pages so the database file shrinks. `PRAGMA incremental_vacuum(N)` yields one row per freed page,
+/// so every row must be stepped (a plain `execute` frees one page only). A database created before `auto_vacuum` was
+/// enabled in the schema is converted once with `VACUUM`, after which incremental vacuum works. Returns true when
+/// pages were reclaimed.
+fn reclaim_free_pages(conn: &Connection, limit: i64) -> bool {
+    let auto: i64 = conn
+        .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
+        .unwrap_or(0);
+    if auto != 2 {
+        return conn
+            .execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")
+            .is_ok();
+    }
+    let Ok(mut st) = conn.prepare(&format!("PRAGMA incremental_vacuum({limit})")) else {
+        return false;
+    };
+    let Ok(mut rows) = st.query([]) else {
+        return false;
+    };
+    let mut freed = 0usize;
+    while let Ok(Some(_)) = rows.next() {
+        freed += 1;
+    }
+    freed > 0
+}
+
+/// Rotate the rolling evidence of `planor.db` down to the `max_db_mb` budget: delete the oldest unpinned rows older
+/// than `MIN_RETAIN_SECS`, biggest evidence tables first (embedded video frames, render frames, traces, then the
+/// small telemetry tables), one batch per table per round, vacuuming freed pages after each round. Stops when the
+/// database is within budget or when no unpinned row older than the floor is left.
+fn rotate_unpinned_to_budget(
+    conn: &mut Connection,
+    now_qpc_us: i64,
+    max_db_mb: u64,
+    stats: &mut PruneStats,
+) {
+    let cap = max_db_mb.saturating_mul(1024 * 1024);
+    if cap == 0 {
+        return;
+    }
+    let floor = now_qpc_us.saturating_sub((MIN_RETAIN_SECS as i64) * 1_000_000);
+    // (table, rows per batch): video rows carry up to ~frames of pixels, the rest are small records.
+    const BATCHES: [(&str, i64); 7] = [
+        ("video_frames", 200),
+        ("render_frames", 2_000),
+        ("traces", 4_000),
+        ("spans", 4_000),
+        ("frame_telemetry", 4_000),
+        ("counters", 4_000),
+        ("marks", 2_000),
+    ];
+    for _round in 0..64 {
+        if db_live_bytes(conn) <= cap {
+            break;
+        }
+        let mut deleted_any = false;
+        for (table, batch) in BATCHES {
+            let sql = format!(
+                "DELETE FROM {table} WHERE rowid IN (
+                   SELECT rowid FROM {table}
+                   WHERE pinned = 0 AND qpc_us < ?1 ORDER BY qpc_us ASC LIMIT ?2)"
+            );
+            let n = conn.execute(&sql, params![floor, batch]).unwrap_or(0);
+            if n > 0 {
+                deleted_any = true;
+                match table {
+                    "video_frames" => stats.video_frames_deleted += n,
+                    "render_frames" => stats.render_frames_deleted += n,
+                    "traces" => stats.traces_deleted += n,
+                    "spans" => stats.spans_deleted += n,
+                    "frame_telemetry" => stats.telemetry_deleted += n,
+                    "counters" => stats.counters_deleted += n,
+                    "marks" => stats.marks_deleted += n,
+                    _ => {}
+                }
+            }
+            if db_live_bytes(conn) <= cap {
+                break;
+            }
+        }
+        let _ = reclaim_free_pages(conn, 65_536);
+        if !deleted_any {
+            break;
+        }
+    }
+    // Reclaim the freed pages so the file also shrinks towards the budget (and convert a legacy database once).
+    if db_logical_bytes(conn) > cap && db_live_bytes(conn) <= cap {
+        let _ = reclaim_free_pages(conn, 65_536);
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -3231,7 +3354,7 @@ fn delete_note_conn(
 
     tx.commit().map_err(|e| e.to_string())?;
     if stats.notes_deleted > 0 || stats.incidents_deleted > 0 {
-        let _ = conn.execute_batch("PRAGMA incremental_vacuum(256);");
+        let _ = reclaim_free_pages(conn, 256);
     }
     Ok((stats, deleted_incident_id))
 }
@@ -3273,7 +3396,7 @@ fn delete_all_notes_conn(
     }
     tx.commit().map_err(|e| e.to_string())?;
     if stats.notes_deleted > 0 || stats.incidents_deleted > 0 {
-        let _ = conn.execute_batch("PRAGMA incremental_vacuum(512);");
+        let _ = reclaim_free_pages(conn, 512);
     }
     Ok((stats, deleted_incidents))
 }
@@ -4805,6 +4928,325 @@ mod tests {
             )
             .unwrap();
         assert_eq!(samples, 2, "one row per app window class, samples counted");
+        drop(conn);
+        let _ = fs::remove_dir_all(p.parent().unwrap());
+    }
+    fn insert_trace_row(
+        conn: &Connection,
+        session_id: i64,
+        qpc_us: i64,
+        message: &str,
+        pinned: i64,
+    ) {
+        conn.execute(
+            "INSERT INTO traces(session_id, qpc_us, tid, level, category, message, pinned)
+             VALUES(?1, ?2, 1, 'info', 'diag', ?3, ?4)",
+            params![session_id, qpc_us, message, pinned],
+        )
+        .unwrap();
+    }
+
+    fn insert_video_row(conn: &Connection, session_id: i64, qpc_us: i64, bytes: usize) {
+        conn.execute(
+            "INSERT INTO video_frames
+             (session_id, monitor_index, seq, qpc_us, present_qpc_us, accumulated_frames, width, height, stride,
+              pixel_format, codec, is_keyframe, keyframe_id, dirty_rects_json, raw_size, payload, pinned)
+             VALUES(?1, 0, ?2, ?2, ?2, 1, 2, 2, 8, 'bgra8', 'raw_bgra', 1, NULL, NULL, ?3, ?4, 0)",
+            params![session_id, qpc_us, bytes as i64, vec![7u8; bytes]],
+        )
+        .unwrap();
+    }
+
+    fn trace_messages(conn: &Connection) -> Vec<String> {
+        let mut st = conn
+            .prepare("SELECT message FROM traces ORDER BY id")
+            .unwrap();
+        let rows = st.query_map([], |r| r.get::<_, String>(0)).unwrap();
+        rows.flatten().collect()
+    }
+
+    const TEN_MIN_US: i64 = (MIN_RETAIN_SECS as i64) * 1_000_000;
+
+    /// The logs always keep the last 10 minutes: unpinned rows newer than 10 minutes survive in both retention modes
+    /// (continuous mode used to keep only 65 s, plain mode 5 minutes), rows older than 10 minutes are rotated out.
+    #[test]
+    fn prune_keeps_the_last_ten_minutes_in_both_modes() {
+        for continuous in [false, true] {
+            let p = temp_db("prune_floor");
+            let mut conn = open_or_create(&p).unwrap();
+            let sid = insert_session(&conn).unwrap();
+            let now = 2_000_000_000_i64;
+            insert_trace_row(&conn, sid, now - 9 * 60_000_000, "recent", 0);
+            insert_trace_row(&conn, sid, now - 11 * 60_000_000, "old", 0);
+            let diag = DiagnosticsConfig {
+                continuous_traces: continuous,
+                pre_window_sec: 60,
+                ..Default::default()
+            };
+            prune_unpinned(&mut conn, &p, now, &diag, false).unwrap();
+            let left = trace_messages(&conn);
+            assert!(
+                left.contains(&"recent".to_string()),
+                "continuous={continuous}: the last 10 minutes must be kept, left {left:?}"
+            );
+            assert!(
+                !left.contains(&"old".to_string()),
+                "continuous={continuous}: rows older than 10 minutes rotate out, left {left:?}"
+            );
+            drop(conn);
+            let _ = fs::remove_dir_all(p.parent().unwrap());
+        }
+    }
+
+    /// The database budget (max_db_mb, 2 GB by default): over budget, the oldest unpinned rows older than the
+    /// 10-minute floor rotate out, biggest evidence tables first, until the database is back under budget. Rows
+    /// inside the 10-minute floor are never deleted to meet the budget.
+    #[test]
+    fn size_budget_rotates_oldest_unpinned_evidence_and_keeps_the_last_ten_minutes() {
+        assert_eq!(DEFAULT_MAX_DB_MB, 2048, "the default log budget is 2 GB");
+        let p = temp_db("prune_budget");
+        let mut conn = open_or_create(&p).unwrap();
+        let sid = insert_session(&conn).unwrap();
+        let now = 4_000_000_000_i64;
+        // Old unpinned evidence (older than the floor): 4 old video frames and 700 old traces of ~4 KB each.
+        for i in 0..4 {
+            insert_video_row(&conn, sid, now - 30 * 60_000_000 + i, 50_000);
+        }
+        let big = "x".repeat(4_000);
+        for i in 0..700 {
+            insert_trace_row(&conn, sid, now - 30 * 60_000_000 + i, &big, 0);
+        }
+        // Recent evidence (inside the 10-minute floor): must survive even though the budget is tiny.
+        insert_trace_row(&conn, sid, now - 2 * 60_000_000, "recent-trace", 0);
+        insert_video_row(&conn, sid, now - 2 * 60_000_000, 50_000);
+        let diag = DiagnosticsConfig {
+            max_db_mb: 2,
+            ..Default::default()
+        };
+        assert!(
+            db_logical_bytes(&conn) > 2 * 1024 * 1024,
+            "precondition: the test database is over its 2 MB budget"
+        );
+        let stats = prune_unpinned(&mut conn, &p, now, &diag, false).unwrap();
+        assert!(
+            db_logical_bytes(&conn) <= 2 * 1024 * 1024,
+            "the rotation must bring the database back under the budget: {} bytes",
+            db_logical_bytes(&conn)
+        );
+        assert_eq!(
+            stats.video_frames_deleted, 4,
+            "the old video frames rotate out first"
+        );
+        assert!(
+            stats.traces_deleted > 0,
+            "old traces rotate out once the video frames are gone"
+        );
+        let left = trace_messages(&conn);
+        assert!(
+            left.contains(&"recent-trace".to_string()),
+            "the last 10 minutes survive the rotation"
+        );
+        let recent_video: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM video_frames WHERE qpc_us > ?1",
+                params![now - TEN_MIN_US],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(recent_video, 1, "recent video frames survive the rotation");
+        drop(conn);
+        let _ = fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    /// Pinned evidence (a Win+W note, a watchdog STALL incident) survives age pruning and the size rotation; it is
+    /// released only when its note is deleted, and stall evidence stays after notes are cleared.
+    #[test]
+    fn pinned_evidence_survives_rotation_until_its_note_is_deleted() {
+        let p = temp_db("prune_pinned");
+        let mut conn = open_or_create(&p).unwrap();
+        let sid = insert_session(&conn).unwrap();
+        let now = 4_000_000_000_i64;
+        let diag = DiagnosticsConfig {
+            max_db_mb: 2,
+            ..Default::default()
+        };
+        // Old evidence, 30 minutes back, pinned by a Win+W note and by a watchdog STALL incident.
+        let note_trigger = now - 30 * 60_000_000;
+        insert_trace_row(&conn, sid, note_trigger, "note-evidence", 0);
+        insert_trace_row(&conn, sid, now - 31 * 60_000_000, "stall-evidence", 0);
+        let _ = insert_incident_and_pin(
+            &mut conn,
+            sid,
+            &diag,
+            &IncidentRequest {
+                kind: "note".into(),
+                slug: "note-pinned".into(),
+                note_text: Some("pinned note".into()),
+                trigger_qpc_us: note_trigger,
+                state_json: None,
+                perf_json: None,
+                screenshot_png: None,
+                screenshot_w: None,
+                screenshot_h: None,
+                thread_name: None,
+                stall_ms: None,
+                stall_span: None,
+            },
+        )
+        .unwrap();
+        let _ = insert_incident_and_pin(
+            &mut conn,
+            sid,
+            &diag,
+            &IncidentRequest {
+                kind: "stall".into(),
+                slug: "stall-daemon".into(),
+                note_text: None,
+                trigger_qpc_us: now - 31 * 60_000_000,
+                state_json: None,
+                perf_json: None,
+                screenshot_png: None,
+                screenshot_w: None,
+                screenshot_h: None,
+                thread_name: Some("daemon".into()),
+                stall_ms: Some(120),
+                stall_span: Some("layout".into()),
+            },
+        )
+        .unwrap();
+        // Old unpinned evidence over budget plus recent evidence inside the 10-minute floor.
+        insert_trace_row(&conn, sid, now - 40 * 60_000_000, "rotate-me", 0);
+        for i in 0..6 {
+            insert_video_row(&conn, sid, now - 40 * 60_000_000 + i, 100_000);
+        }
+        insert_trace_row(&conn, sid, now - 60_000_000, "recent", 0);
+        let stats = prune_unpinned(&mut conn, &p, now, &diag, false).unwrap();
+        assert!(stats.video_frames_deleted > 0 || stats.traces_deleted > 0);
+        let left = trace_messages(&conn);
+        assert!(
+            left.contains(&"note-evidence".to_string()),
+            "pinned by the note: {left:?}"
+        );
+        assert!(
+            left.contains(&"stall-evidence".to_string()),
+            "pinned by the STALL incident: {left:?}"
+        );
+        assert!(
+            !left.contains(&"rotate-me".to_string()),
+            "unpinned old evidence rotates out: {left:?}"
+        );
+        assert!(
+            left.contains(&"recent".to_string()),
+            "the last 10 minutes stay: {left:?}"
+        );
+
+        // Deleting the note unpins its evidence; the next prune rotates it out. Stall evidence stays.
+        let note_id: i64 = conn
+            .query_row("SELECT id FROM notes WHERE slug = 'note-pinned'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        delete_note_conn(&mut conn, note_id).unwrap();
+        prune_unpinned(&mut conn, &p, now, &diag, false).unwrap();
+        let left = trace_messages(&conn);
+        assert!(
+            !left.contains(&"note-evidence".to_string()),
+            "the note's evidence is released and pruned after the note is deleted: {left:?}"
+        );
+        assert!(left.contains(&"stall-evidence".to_string()));
+
+        // A second note, then delete-all-notes: its evidence is released too, stall evidence stays.
+        insert_trace_row(&conn, sid, now - 33 * 60_000_000, "note2-evidence", 0);
+        let _ = insert_incident_and_pin(
+            &mut conn,
+            sid,
+            &diag,
+            &IncidentRequest {
+                kind: "note".into(),
+                slug: "note-two".into(),
+                note_text: Some("second note".into()),
+                trigger_qpc_us: now - 33 * 60_000_000,
+                state_json: None,
+                perf_json: None,
+                screenshot_png: None,
+                screenshot_w: None,
+                screenshot_h: None,
+                thread_name: None,
+                stall_ms: None,
+                stall_span: None,
+            },
+        )
+        .unwrap();
+        delete_all_notes_conn(&mut conn).unwrap();
+        prune_unpinned(&mut conn, &p, now, &diag, false).unwrap();
+        let left = trace_messages(&conn);
+        assert!(
+            !left.contains(&"note2-evidence".to_string()),
+            "delete-all-notes releases the note evidence: {left:?}"
+        );
+        assert!(
+            left.contains(&"stall-evidence".to_string()),
+            "stall evidence stays after notes are cleared: {left:?}"
+        );
+        drop(conn);
+        let _ = fs::remove_dir_all(p.parent().unwrap());
+    }
+    /// When the embedded example changes a default (max_db_mb 512 -> 2048), an existing database follows it unless
+    /// the user changed the setting.
+    #[test]
+    fn changed_defaults_are_refreshed_on_open_without_overwriting_a_chosen_value() {
+        let p = temp_db("defaults_refresh");
+        drop(open_or_create(&p).unwrap());
+        {
+            let conn = Connection::open(&p).unwrap();
+            // Simulate a database seeded with the old default 512.
+            conn.execute(
+                "UPDATE settings SET value = '512', default_value = '512'
+                 WHERE section = 'diagnostics' AND key = 'max_db_mb'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE settings SET value = '512', default_value = '512'
+                 WHERE section = 'diagnostics' AND key = 'post_window_sec'",
+                [],
+            )
+            .unwrap();
+        }
+        let conn = open_or_create(&p).unwrap();
+        let (value, default): (String, String) = conn
+            .query_row(
+                "SELECT value, default_value FROM settings WHERE section = 'diagnostics' AND key = 'max_db_mb'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(default, "2048", "the stored default follows the example");
+        assert_eq!(
+            value, "2048",
+            "a setting still at the old default follows the new default"
+        );
+
+        // A value the user chose is kept; only the default is refreshed.
+        {
+            let conn = Connection::open(&p).unwrap();
+            conn.execute(
+                "UPDATE settings SET value = '900', default_value = '512'
+                 WHERE section = 'diagnostics' AND key = 'max_db_mb'",
+                [],
+            )
+            .unwrap();
+        }
+        let conn = open_or_create(&p).unwrap();
+        let (value, default): (String, String) = conn
+            .query_row(
+                "SELECT value, default_value FROM settings WHERE section = 'diagnostics' AND key = 'max_db_mb'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(default, "2048");
+        assert_eq!(value, "900", "a chosen value must not be overwritten");
         drop(conn);
         let _ = fs::remove_dir_all(p.parent().unwrap());
     }

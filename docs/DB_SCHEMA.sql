@@ -26,8 +26,10 @@
 --   - WAL mode + single dedicated DB writer thread batching inserts in transactions.
 --   - When `diagnostics.continuous_traces = true`, traces/logs/spans/marks/counters/
 --     render_frames/video_frames stream into SQLite with `pinned = 0`.
---   - A background pruner deletes unpinned rows older than `now - pre_window_sec`
---     (default 60s) and enforces `max_db_mb` on unpinned rows.
+--   - A background pruner rotates the logs: unpinned rows older than the retention floor (at least the last
+--     10 minutes, and at least `pre_window_sec + 5s` in continuous mode) are deleted, and while the database is
+--     over `max_db_mb` (default 2048 = 2 GB) the oldest unpinned rows older than that floor are rotated out,
+--     biggest evidence first. Nothing newer than the 10-minute floor and no `pinned = 1` row is ever deleted.
 --   - Invoking Win+W at QPC `T` creates a `notes` row + an `incidents` row covering
 --     `[T - pre_window_sec, T + post_window_sec]` (default `[T - 60s, T + 60s]`),
 --     immediately sets `pinned = 1` on existing rows in `[T - 60s, T]`, and keeps
@@ -40,10 +42,12 @@
 --     replaces `planor.db` (clearing stale `-wal`/`-shm`), reopens & hot-reloads daemon.
 -- =============================================================================
 
+-- auto_vacuum must be set before the journal mode and the first table: SQLite ignores it once the database
+-- file has a header, so every database used to be created with auto_vacuum = NONE (freed pages never shrank).
+PRAGMA auto_vacuum = INCREMENTAL;
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 PRAGMA foreign_keys = ON;
-PRAGMA auto_vacuum = INCREMENTAL;
 PRAGMA busy_timeout = 5000;
 PRAGMA temp_store = MEMORY;
 
@@ -90,7 +94,7 @@ CREATE TABLE IF NOT EXISTS settings (
 --   diagnostics.video_fps              (int)    = 15          -- embedded recorder FPS (1..=60)
 --   diagnostics.video_codec            (string) = 'lz4_delta' -- 'lz4_delta' | 'lz4_bgra' | 'png'
 --   diagnostics.video_scale_percent    (int)    = 50          -- downscale % for rolling video (25..=100)
---   diagnostics.max_db_mb              (int)    = 512         -- soft cap for unpinned rolling rows
+--   diagnostics.max_db_mb              (int)    = 2048        -- 2 GB budget for unpinned rolling rows (10-minute floor, pinned rows kept)
 
 CREATE TABLE IF NOT EXISTS window_rules (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,

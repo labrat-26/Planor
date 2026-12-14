@@ -102,6 +102,11 @@ impl Telemetry {
         Ok("ok".into())
     }
 }
+/// Loose render-frame log rotation: each \`frames.N.log\` file keeps up to this many bytes and up to this many
+/// files are kept (the newest in \`frames.0.log\`). 64 MB x 3 holds well over 10 minutes of frames even at a high
+/// refresh rate; the SQLite database is the larger rolling record (2 GB budget, 10-minute floor).
+pub const FRAMES_LOG_BYTES: u64 = 64 * 1024 * 1024;
+pub const FRAMES_LOG_FILES: usize = 3;
 pub fn append(dir: &Path, msg: &[u8], cap: u64, count: usize) -> Result<()> {
     if count == 0 || msg.len() as u64 + 1 > cap {
         return Ok(());

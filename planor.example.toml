@@ -127,8 +127,11 @@ video_fps = 15
 video_codec = "lz4_delta"
 # Downscale percentage for rolling video frames (25..=100).
 video_scale_percent = 50
-# Soft size limit in MB for unpinned rolling evidence in planor.db.
-max_db_mb = 512
+# Size budget in MB for the rolling diagnostic logs in planor.db (default 2048 = 2 GB). Over the budget the oldest
+# unpinned evidence rotates out, biggest evidence first (embedded video frames, render frames, traces, spans, ...).
+# The last 10 minutes of logs are always kept, and pinned evidence (Win+W notes, watchdog STALL incidents and
+# auto-flagger flag incidents) is kept until its notes are removed.
+max_db_mb = 2048
 # Live rule-violation auto-flagger CPU effort level:
 # "off" (0% CPU), "light" (in-memory geometry/rules on settle), "standard" (+ Win32 OS rects & Z-order border-clip),
 # "deep" (+ pixel-level border-clip scan ~4 Hz via DXGI), "full" (+ every DXGI frame & auto-pin incidents).
