@@ -1826,11 +1826,13 @@ pub fn dwm_refresh_period_us() -> Option<f64> {
     }
 }
 
-/// Windows of these classes are never managed: sentinel windows of isolated test runs (when this is the user's
-/// real daemon) and Explorer's copy / move progress dialog, which floats. Planor's own settings window is tiled like
-/// any app (owner decision 2026-12-14, Win+W note #1).
+/// Windows of these classes are never managed: sentinel and video test windows of isolated test runs (when this is
+/// the user's real daemon; a real daemon tiled the scn_video test video window into its own strip and the pixel
+/// checks failed) and Explorer's copy / move progress dialog, which floats. Planor's own settings window is tiled
+/// like any app (owner decision 2026-12-14, Win+W note #1).
 pub fn never_tiled_class(class: &str, real_daemon: bool) -> bool {
-    matches!(class, "OperationStatusWindow") || (real_daemon && class.starts_with("PlanorSentinel"))
+    matches!(class, "OperationStatusWindow")
+        || (real_daemon && (class.starts_with("PlanorSentinel") || class == "PlanorVideoTest"))
 }
 
 #[cfg(test)]
@@ -1847,6 +1849,14 @@ mod class_tests {
         assert!(
             !never_tiled_class("PlanorSentinel_p42", false),
             "an isolated test daemon manages its own sentinels"
+        );
+        assert!(
+            never_tiled_class("PlanorVideoTest", true),
+            "the user's real daemon must not tile a test run's video window"
+        );
+        assert!(
+            !never_tiled_class("PlanorVideoTest", false),
+            "an isolated test daemon manages its own video window (its tile rule matches the class)"
         );
         assert!(
             never_tiled_class("OperationStatusWindow", true),

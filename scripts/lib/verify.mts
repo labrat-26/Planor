@@ -212,7 +212,9 @@ export function rebuildDaemon(root: string): RebuildResult {
 
 /**
  * Live tests that cannot share the desktop with a running planor.exe: they register real global hotkeys
- * (`Daemon::new_with_hooks`), or launch a browser that the owner's daemon would tile too and drag back on screen.
+ * (`Daemon::new_with_hooks`), launch a browser that the owner's daemon would tile too and drag back on screen, or
+ * measure pixels of their own test video window on the real desktop (a running planor.exe competes for the desktop
+ * and its overlay/real windows cover a fullscreen video check).
  * The retired verify.ps1 stopped the owner's daemon for this set and started it again afterwards. `verify` must do the
  * same: without it these tests fail with "another planor.exe is running" (scn_video, build/verify/20261214-063435).
  */
@@ -223,6 +225,8 @@ export const EXCLUSIVE_LIVE_TESTS: Readonly<Record<string, readonly string[]>> =
     "chrome_keeps_painting_while_parked",
     "edge_keeps_painting_while_parked",
     "firefox_keeps_painting_while_parked",
+    "d3d11_flip_video_window_scroll_no_resize_or_cover",
+    "fullscreen_borderless_d3d11_video_window_scroll_preserves_frame",
   ],
 };
 
