@@ -1801,3 +1801,21 @@ mod slot_bar_tests {
         assert!(slot_bar_in_gap(gap, false, tiny).is_none());
     }
 }
+
+#[cfg(test)]
+mod cue_palette_tests {
+    use super::*;
+
+    /// DWM reports no accent colour as 0; the cue palette then uses the theme's own blue.
+    #[test]
+    fn cue_palette_falls_back_to_the_theme_accent_when_dwm_reports_none() {
+        let dark = CuePalette::from_system(true, 0);
+        let light = CuePalette::from_system(false, 0);
+        assert_eq!(dark.accent, 0x60A5FA);
+        assert_eq!(light.accent, 0x2563EB);
+        assert_ne!(dark.accent, light.accent);
+        // A real accent colour arrives as COLORREF 0x00BBGGRR and becomes 0xRRGGBB.
+        let accent = CuePalette::from_system(true, 0x00D47800);
+        assert_eq!(accent.accent, 0x0078D4);
+    }
+}
