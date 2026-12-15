@@ -1648,3 +1648,167 @@ fn black_flash_inside_overlay_holes_or_unmanaged_windows_is_not_flagged() {
         "control: a black block over a normal painted area must flag, got {flags:?}"
     );
 }
+
+/// The remembered previous frame is bound to its geometry (work area, desktop origin, capture size,
+/// native size). A black frame after a grey frame of another geometry is judged as a first frame,
+/// and the monitor keeps working from the new geometry on.
+#[test]
+fn black_flash_discards_a_previous_frame_from_another_geometry() {
+    let t0 = Instant::now();
+    let grey = solid_frame(PICTURE);
+    let m0 = mon0();
+    let moved_bounds = Rect {
+        x: -1920,
+        y: 0,
+        w: 1920,
+        h: 1200,
+    };
+    let moved_work = Rect {
+        x: -1920,
+        y: 0,
+        w: 1920,
+        h: 1140,
+    };
+    let moved = MonitorSnap {
+        index: 0,
+        name: "mon0".into(),
+        bounds: moved_bounds,
+        work: moved_work,
+        taskbar_rects: taskbar_rects_for_monitor(moved_bounds, moved_work),
+    };
+    let taller = MonitorSnap {
+        index: 0,
+        name: "mon0".into(),
+        bounds: Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1200,
+        },
+        work: Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1200,
+        },
+        taskbar_rects: Vec::new(),
+    };
+    // Each case: the first grey frame uses mon0's geometry; the black frame uses the other one.
+    let cases: Vec<(
+        &str,
+        SceneSnapshot,
+        (i32, i32),
+        (u32, u32),
+        (u32, u32),
+        Vec<u8>,
+    )> = vec![
+        (
+            "capture size changed",
+            scene(true, vec![m0.clone()], vec![tile_on(7, &m0, m0.work)]),
+            (0, 0),
+            (480, 300),
+            (NW, NH),
+            black_frame(m0.work, (0, 0), (NW, NH), (480, 300), PICTURE, 720),
+        ),
+        (
+            "work area changed",
+            scene(
+                true,
+                vec![taller.clone()],
+                vec![tile_on(7, &taller, taller.work)],
+            ),
+            (0, 0),
+            (FW, FH),
+            (NW, NH),
+            black_frame(taller.work, (0, 0), (NW, NH), (FW, FH), PICTURE, 720),
+        ),
+        (
+            "desktop origin changed",
+            scene(
+                true,
+                vec![moved.clone()],
+                vec![tile_on(7, &moved, moved.work)],
+            ),
+            (-1920, 0),
+            (FW, FH),
+            (NW, NH),
+            black_frame(moved.work, (-1920, 0), (NW, NH), (FW, FH), PICTURE, 720),
+        ),
+    ];
+    let base = scene(true, vec![m0.clone()], vec![tile_on(7, &m0, m0.work)]);
+    let base_black = black_frame(m0.work, (0, 0), (NW, NH), (FW, FH), PICTURE, 720);
+    for (label, snap, origin, frame_size, native, black) in cases {
+        // Control: 0 -> 500 permille on one unchanged geometry is flagged.
+        let mut control = BlackFlashWatch::default();
+        assert!(
+            flash_eval(
+                &mut control,
+                &base,
+                0,
+                (0, 0),
+                &grey,
+                (FW, FH),
+                (NW, NH),
+                t0,
+                0
+            )
+            .is_empty()
+        );
+        let flags = flash_eval(
+            &mut control,
+            &base,
+            0,
+            (0, 0),
+            &base_black,
+            (FW, FH),
+            (NW, NH),
+            t0,
+            33,
+        );
+        assert_eq!(
+            flags.len(),
+            1,
+            "{label}: control on unchanged geometry must flag, got {flags:?}"
+        );
+        // The changed geometry is not compared with the old frame.
+        let mut watch = BlackFlashWatch::default();
+        assert!(
+            flash_eval(
+                &mut watch,
+                &base,
+                0,
+                (0, 0),
+                &grey,
+                (FW, FH),
+                (NW, NH),
+                t0,
+                0
+            )
+            .is_empty()
+        );
+        let flags = flash_eval(
+            &mut watch, &snap, 0, origin, &black, frame_size, native, t0, 33,
+        );
+        assert!(
+            flags.is_empty(),
+            "{label}: a previous frame of the old geometry must not be compared, got {flags:?}"
+        );
+        // The watch now remembers the new geometry and flags the next jump there.
+        let grey_new = frame_of(frame_size.0, frame_size.1, PICTURE);
+        assert!(
+            flash_eval(
+                &mut watch, &snap, 0, origin, &grey_new, frame_size, native, t0, 66
+            )
+            .is_empty(),
+            "{label}: grey frame at the new geometry"
+        );
+        let flags = flash_eval(
+            &mut watch, &snap, 0, origin, &black, frame_size, native, t0, 99,
+        );
+        assert_eq!(
+            flags.len(),
+            1,
+            "{label}: a jump at the new geometry is still flagged, got {flags:?}"
+        );
+    }
+}
