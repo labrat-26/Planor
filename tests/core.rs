@@ -2680,3 +2680,156 @@ fn set_gap_rescales_fitting_and_half_width_columns_without_clipping() {
     assert_eq!(s3.columns[2].length, 956);
     assert_eq!(s3.columns[0].length + s3.gap + s3.columns[1].length, 1920);
 }
+
+/// An aspect-ratio-locked or maximum-size app accepts a column shorter than its tile. The column
+/// keeps that real frame (`adopt_length`) and `fill_gaps` must not stretch it back.
+#[test]
+fn adopted_single_column_keeps_its_real_frame_and_invariants_allow_the_tail() {
+    let area = Rect {
+        x: 0,
+        y: 0,
+        w: 1000,
+        h: 600,
+    };
+    let mut s = Strip::new(area);
+    s.insert(1, 200);
+    s.adopt_length(0, 420);
+    assert_eq!(s.columns[0].length, 420);
+    // The strip tail (580 px) is expected on an adopted column, not a layout violation.
+    s.fill_gaps();
+    assert_eq!(s.columns[0].length, 420, "fill_gaps must not undo adopt");
+    assert!(
+        check_strip_invariants(&s, 28).is_empty(),
+        "{:?}",
+        check_strip_invariants(&s, 28)
+    );
+    // Lengths are clamped to the work area and to the column minimum.
+    s.adopt_length(0, 5000);
+    assert_eq!(s.columns[0].length, 1000, "clamped to the work area");
+    s.adopt_length(0, 10);
+    assert_eq!(s.columns[0].length, 200, "clamped to the column minimum");
+    // A manual resize or a lone fill ends the adopted state: fill_gaps stretches again.
+    s.adopt_length(0, 420);
+    s.resize(0, 500, false);
+    assert_eq!(s.columns[0].length, 500);
+    s.columns[0].length = 420;
+    s.fill_gaps();
+    assert_eq!(
+        s.columns[0].length, 1000,
+        "a normal column still fills the gap"
+    );
+    s.adopt_length(0, 420);
+    s.fill();
+    assert_eq!(s.columns[0].length, 1000);
+    // Out-of-range index is a no-op.
+    s.adopt_length(9, 300);
+    assert_eq!(s.columns.len(), 1);
+}
+
+/// When a pair exactly fills the strip, length given up by one column goes to its neighbour so the
+/// gap stays filled and the invariants hold.
+#[test]
+fn adopted_column_in_a_filling_pair_gives_the_length_to_its_neighbour() {
+    let area = Rect {
+        x: 0,
+        y: 0,
+        w: 1000,
+        h: 600,
+    };
+    let mut s = Strip::new(area);
+    s.gap = 6;
+    s.insert(1, 1);
+    s.insert(2, 1);
+    assert_eq!(
+        (s.columns[0].length, s.columns[1].length),
+        (497, 497),
+        "the pair fills the 1000 px strip with a 6 px gap"
+    );
+    // Shrinking the first column grows the second one by the freed length.
+    s.adopt_length(0, 300);
+    assert_eq!((s.columns[0].length, s.columns[1].length), (300, 694));
+    s.fill_gaps();
+    assert_eq!((s.columns[0].length, s.columns[1].length), (300, 694));
+    assert!(
+        check_strip_invariants(&s, 28).is_empty(),
+        "{:?}",
+        check_strip_invariants(&s, 28)
+    );
+    // Adopting on the last column takes the length from the previous one.
+    s.adopt_length(1, 600);
+    assert_eq!((s.columns[0].length, s.columns[1].length), (394, 600));
+    // The neighbour never drops below its minimum: the adopted column shrinks instead.
+    let mut m = Strip::new(area);
+    m.gap = 6;
+    m.insert(1, 300);
+    m.insert(2, 300);
+    assert_eq!((m.columns[0].length, m.columns[1].length), (497, 497));
+    m.adopt_length(0, 700);
+    assert_eq!(
+        (m.columns[0].length, m.columns[1].length),
+        (694, 300),
+        "neighbour floor 300 leaves 694 px for the adopted column"
+    );
+    assert_eq!(
+        m.columns[0].length + m.gap + m.columns[1].length,
+        area.w,
+        "a filling pair keeps filling the strip"
+    );
+    assert!(check_strip_invariants(&m, 28).is_empty());
+}
+
+/// Leaving full screen returns the strip to the view offset it had when entering, clamped when the
+/// strip changed meanwhile.
+#[test]
+fn fullscreen_exit_restores_the_strip_offset_it_had_before_entering() {
+    let area = Rect {
+        x: 0,
+        y: 0,
+        w: 1000,
+        h: 600,
+    };
+    let mut s = Strip::new(area);
+    s.gap = 6;
+    for id in 1..=3 {
+        s.insert(id, 1);
+    }
+    s.scroll(300);
+    assert_eq!(s.offset, 300);
+    s.select(2);
+    s.fullscreen(true, area);
+    // The full-screen column sits at the end of the strip: scroll away from the saved offset.
+    s.scroll(i32::MAX);
+    assert!(
+        s.offset > 300,
+        "offset moved while full screen: {}",
+        s.offset
+    );
+    s.fullscreen(false, area);
+    assert_eq!(
+        s.offset, 300,
+        "the view returns to the pre-fullscreen offset"
+    );
+    assert!(
+        check_strip_invariants(&s, 28).is_empty(),
+        "{:?}",
+        check_strip_invariants(&s, 28)
+    );
+    // Columns closed while full screen: the restored offset is clamped into the new strip.
+    let mut gone = Strip::new(area);
+    gone.gap = 6;
+    for id in 1..=3 {
+        gone.insert(id, 1);
+    }
+    gone.scroll(400);
+    assert_eq!(gone.offset, 400);
+    gone.select(1);
+    gone.fullscreen(true, area);
+    gone.remove(2);
+    gone.remove(3);
+    gone.fullscreen(false, area);
+    assert_eq!(gone.offset, 0, "offset clamped to a single-column strip");
+    // The daemon heals the short lone column on its next layout pass.
+    gone.fill_gaps();
+    assert_eq!(gone.columns[0].length, 1000);
+    assert!(check_strip_invariants(&gone, 28).is_empty());
+}
