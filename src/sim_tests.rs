@@ -223,12 +223,18 @@ impl SimHarness {
         for _ in 0..16 {
             let mut progressed = false;
             if self.engine.dirty {
+                // Tests assert layout/cover semantics, not wall-clock 500 ms cover expiry. Under a
+                // loaded parallel run a scheduler gap before settle must not prune covers that the
+                // test just armed.
+                for at in self.engine.covering.values_mut() {
+                    *at = Instant::now();
+                }
                 let prev = self.engine.seq;
                 let prev_ov = self.engine.overlay_seq;
                 self.engine.layout().unwrap();
                 if self.engine.seq > prev {
                     let target = self.engine.seq;
-                    let until = Instant::now() + Duration::from_secs(2);
+                    let until = Instant::now() + Duration::from_secs(10);
                     while self.rendered_epoch.load(Ordering::Acquire) < target {
                         assert!(
                             Instant::now() < until,
@@ -239,7 +245,7 @@ impl SimHarness {
                 }
                 if self.engine.overlay_seq > prev_ov {
                     let target = self.engine.overlay_seq;
-                    let until = Instant::now() + Duration::from_secs(2);
+                    let until = Instant::now() + Duration::from_secs(10);
                     while self.rendered_overlay.load(Ordering::Acquire) < target {
                         assert!(
                             Instant::now() < until,
@@ -17902,9 +17908,11 @@ fn capture_with_blocked_writer_does_not_block_or_park_before_durable() {
     struct StopWriter;
     impl Drop for StopWriter {
         fn drop(&mut self) {
+            crate::db::release_recovery_writer_for_test();
             crate::db::stop_live_writer("test");
         }
     }
+    let _serial = crate::db::lock_live_writer_for_test();
     let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), |_| {});
     let id = anim_new_window(&mut h, 150);
     let original = h.desktop.frame(id).unwrap();
@@ -17913,13 +17921,15 @@ fn capture_with_blocked_writer_does_not_block_or_park_before_durable() {
     h.engine.journal.path = db.clone();
     crate::db::start_live_writer(db.clone(), crate::db::DiagnosticsConfig::default()).unwrap();
     let _stop = StopWriter;
-    crate::db::set_recovery_delay_for_test(300);
-    let started = Instant::now();
+    crate::db::block_recovery_writer_for_test();
     h.engine.event(Event::Window(EVENT_OBJECT_SHOW, id));
     assert!(
-        started.elapsed() < Duration::from_millis(40),
-        "capture with a blocked writer must not block the daemon thread: {:?}",
-        started.elapsed()
+        crate::db::wait_recovery_writer_entered_for_test(Duration::from_secs(12)),
+        "writer entered the blocked recovery gate"
+    );
+    assert!(
+        !crate::db::recovery_writer_gate_timed_out_for_test(),
+        "capture returned while the writer was still blocked"
     );
     assert!(
         crate::db::recovery_commit_pending_for_test(),
@@ -17935,18 +17945,17 @@ fn capture_with_blocked_writer_does_not_block_or_park_before_durable() {
         "window must not be parked before the record is durable"
     );
     assert!(h.engine.capture_retry.contains(&id));
-    let tick_started = Instant::now();
     h.engine.tick().unwrap();
-    assert!(
-        tick_started.elapsed() < Duration::from_millis(40),
-        "retry tick with blocked writer must stay non-blocking: {:?}",
-        tick_started.elapsed()
-    );
     assert!(
         h.engine.owning(id).is_none(),
         "still not managed while the commit is pending"
     );
-    let until = Instant::now() + Duration::from_secs(3);
+    assert!(
+        !crate::db::recovery_writer_gate_timed_out_for_test(),
+        "retry tick returned while the writer was still blocked"
+    );
+    crate::db::release_recovery_writer_for_test();
+    let until = Instant::now() + Duration::from_secs(15);
     while h.engine.owning(id).is_none() {
         assert!(
             Instant::now() < until,

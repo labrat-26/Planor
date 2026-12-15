@@ -5,7 +5,7 @@ use crate::{diag, perf};
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering},
     },
     thread,
     time::Duration,
@@ -65,11 +65,53 @@ pub struct Watchdog {
     join: Option<thread::JoinHandle<()>>,
 }
 
+#[derive(Clone, Copy)]
+struct HeartbeatSource {
+    daemon_hb: &'static AtomicI64,
+    render_hb: &'static AtomicI64,
+    daemon_span: &'static AtomicU8,
+    render_span: &'static AtomicU8,
+}
+
+impl HeartbeatSource {
+    fn global() -> Self {
+        Self {
+            daemon_hb: &perf::DAEMON_HEARTBEAT_QPC_US,
+            render_hb: &perf::RENDER_HEARTBEAT_QPC_US,
+            daemon_span: &perf::DAEMON_SPAN_ID,
+            render_span: &perf::RENDER_SPAN_ID,
+        }
+    }
+}
+
 impl Watchdog {
     pub fn start(diag_enabled: bool, test_mode: bool) -> Self {
+        Self::start_with(
+            diag_enabled,
+            test_mode,
+            stall_threshold_us(),
+            HeartbeatSource::global(),
+        )
+    }
+
+    #[cfg(test)]
+    fn start_with_test_source(
+        diag_enabled: bool,
+        test_mode: bool,
+        threshold_us: i64,
+        source: HeartbeatSource,
+    ) -> Self {
+        Self::start_with(diag_enabled, test_mode, threshold_us, source)
+    }
+
+    fn start_with(
+        diag_enabled: bool,
+        test_mode: bool,
+        threshold_us: i64,
+        source: HeartbeatSource,
+    ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = stop.clone();
-        let threshold_us = stall_threshold_us();
         let join = thread::spawn(move || {
             perf::register_thread("watchdog");
             let mut ticks = 0u64;
@@ -99,28 +141,27 @@ impl Watchdog {
                 let check = [
                     (
                         "daemon",
-                        perf::DAEMON_HEARTBEAT_QPC_US.load(Ordering::Relaxed),
-                        perf::DAEMON_SPAN_ID.load(Ordering::Relaxed),
+                        source.daemon_hb,
+                        source.daemon_span,
                         &mut last_daemon_warn_us,
                     ),
                     (
                         "render",
-                        perf::RENDER_HEARTBEAT_QPC_US.load(Ordering::Relaxed),
-                        perf::RENDER_SPAN_ID.load(Ordering::Relaxed),
+                        source.render_hb,
+                        source.render_span,
                         &mut last_render_warn_us,
                     ),
                 ];
-                for (name, hb, span_id, last_warn) in check {
+                for (name, hb_atomic, span_atomic, last_warn) in check {
+                    let hb = hb_atomic.load(Ordering::Relaxed);
                     if hb <= 0 {
                         continue;
                     }
+                    let span_id = span_atomic.load(Ordering::Relaxed);
                     let gap_us = now - hb;
                     if is_suspend_gap(gap_us, span_id) {
                         // Resume from sleep: re-arm the heartbeat instead of reporting a phantom stall.
-                        match name {
-                            "daemon" => perf::heartbeat_daemon(),
-                            _ => perf::heartbeat_render(),
-                        }
+                        hb_atomic.store(perf::qpc_us(), Ordering::Relaxed);
                         continue;
                     }
                     if gap_us >= threshold_us && now - *last_warn >= 1_000_000 {
@@ -164,6 +205,25 @@ impl Drop for Watchdog {
 mod tests {
     use super::*;
 
+    static TEST_DAEMON_HEARTBEAT: AtomicI64 = AtomicI64::new(0);
+    static TEST_RENDER_HEARTBEAT: AtomicI64 = AtomicI64::new(0);
+    static TEST_DAEMON_SPAN: AtomicU8 = AtomicU8::new(0);
+    static TEST_RENDER_SPAN: AtomicU8 = AtomicU8::new(0);
+    static TEST_HEARTBEATS: HeartbeatSource = HeartbeatSource {
+        daemon_hb: &TEST_DAEMON_HEARTBEAT,
+        render_hb: &TEST_RENDER_HEARTBEAT,
+        daemon_span: &TEST_DAEMON_SPAN,
+        render_span: &TEST_RENDER_SPAN,
+    };
+
+    fn test_heartbeat_daemon() {
+        TEST_DAEMON_HEARTBEAT.store(perf::qpc_us(), Ordering::Relaxed);
+    }
+
+    fn test_heartbeat_render() {
+        TEST_RENDER_HEARTBEAT.store(perf::qpc_us(), Ordering::Relaxed);
+    }
+
     fn eval_stall(now: i64, hb: i64, threshold_us: i64, span_id: u8) -> Option<String> {
         let gap = now - hb;
         if hb > 0 && gap >= threshold_us {
@@ -205,12 +265,18 @@ mod tests {
         .expect("420 ms stall must emit STALL line");
         assert!(stalled.starts_with("STALL daemon 420 ms span=daemon.layout"));
 
-        // Live thread smoke check: advancing heartbeats emit zero stalls; blocking for 350 ms emits one.
+        // Live thread smoke check uses isolated heartbeat atomics so concurrent tests touching the
+        // process-global perf heartbeats cannot keep the watchdog alive. Advancing heartbeats emit
+        // zero stalls; a stalled heartbeat emits one, woken with a bounded poll.
+        TEST_DAEMON_SPAN.store(0, Ordering::Relaxed);
+        TEST_RENDER_SPAN.store(0, Ordering::Relaxed);
+        test_heartbeat_daemon();
+        test_heartbeat_render();
         let before = perf::stall_count();
-        let _wd = Watchdog::start(false, true);
+        let _wd = Watchdog::start_with_test_source(false, true, 3_000_000, TEST_HEARTBEATS);
         for _ in 0..8 {
-            perf::heartbeat_daemon();
-            perf::heartbeat_render();
+            test_heartbeat_daemon();
+            test_heartbeat_render();
             thread::sleep(Duration::from_millis(25));
         }
         assert_eq!(
@@ -219,14 +285,19 @@ mod tests {
             "healthy heartbeats must never trigger a stall"
         );
 
-        perf::DAEMON_SPAN_ID.store(perf::SpanKind::DaemonTick as u8, Ordering::Relaxed);
-        thread::sleep(Duration::from_millis(400));
-        assert!(
-            perf::stall_count() > before,
-            "stalled daemon heartbeat for 400 ms must trigger watchdog stall detection"
-        );
-        perf::DAEMON_HEARTBEAT_QPC_US.store(perf::qpc_us(), Ordering::Relaxed);
-        perf::RENDER_HEARTBEAT_QPC_US.store(perf::qpc_us(), Ordering::Relaxed);
+        TEST_DAEMON_SPAN.store(perf::SpanKind::DaemonTick as u8, Ordering::Relaxed);
+        let until = std::time::Instant::now() + Duration::from_secs(15);
+        while perf::stall_count() <= before {
+            assert!(
+                std::time::Instant::now() < until,
+                "stalled daemon heartbeat must trigger watchdog stall detection"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        TEST_DAEMON_SPAN.store(0, Ordering::Relaxed);
+        TEST_RENDER_SPAN.store(0, Ordering::Relaxed);
+        test_heartbeat_daemon();
+        test_heartbeat_render();
     }
 
     #[test]

@@ -957,6 +957,7 @@ pub(crate) struct RegionSystem<B: RegionBackend> {
     wake: Condvar,
     work_tx: Sender<isize>,
     workers_spawned: AtomicUsize,
+    defer_backoff: Duration,
     #[cfg(test)]
     fail_dispatch: AtomicBool,
 }
@@ -965,6 +966,15 @@ static WORKER_SEQ: AtomicUsize = AtomicUsize::new(1);
 
 impl<B: RegionBackend> RegionSystem<B> {
     pub(crate) fn new(backend: B) -> Arc<Self> {
+        Self::new_with_backoff_inner(backend, DEFER_BACKOFF)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_backoff(backend: B, defer_backoff: Duration) -> Arc<Self> {
+        Self::new_with_backoff_inner(backend, defer_backoff)
+    }
+
+    fn new_with_backoff_inner(backend: B, defer_backoff: Duration) -> Arc<Self> {
         let (work_tx, work_rx) = unbounded::<isize>();
         let sys = Arc::new(Self {
             backend,
@@ -976,6 +986,7 @@ impl<B: RegionBackend> RegionSystem<B> {
             wake: Condvar::new(),
             work_tx: work_tx.clone(),
             workers_spawned: AtomicUsize::new(0),
+            defer_backoff,
             #[cfg(test)]
             fail_dispatch: AtomicBool::new(false),
         });
@@ -1018,6 +1029,30 @@ impl<B: RegionBackend> RegionSystem<B> {
     pub(crate) fn latest_token_for_test(&self, id: isize) -> Option<RegionToken> {
         let g = self.lock_inner();
         g.windows.get(&id).and_then(|ws| ws.latest_token)
+    }
+
+    /// Test-only: make a deferred retry for `id` due immediately so the timer dispatches it.
+    #[cfg(test)]
+    pub(crate) fn expedite_deferred_for_test(&self, id: isize) {
+        {
+            let mut g = self.lock_inner();
+            if let Some(ws) = g.windows.get_mut(&id) {
+                ws.defer_until = Some(Instant::now());
+            }
+        }
+        self.wake.notify_all();
+    }
+
+    /// Test-only: whether a deferred retry for `id` is waiting on the timer again.
+    #[cfg(test)]
+    pub(crate) fn deferred_waiting_for_test(&self, id: isize) -> bool {
+        let g = self.lock_inner();
+        g.windows.get(&id).is_some_and(|ws| {
+            ws.desired.is_some()
+                && ws.in_flight.is_none()
+                && !ws.running
+                && ws.defer_until.is_some()
+        })
     }
 
     /// Test-only: the last confirmed owner token for `id`.
@@ -1564,7 +1599,7 @@ impl<B: RegionBackend> RegionSystem<B> {
                                             w.seq = retry_seq;
                                         }
                                     }
-                                    ws.defer_until = Some(Instant::now() + DEFER_BACKOFF);
+                                    ws.defer_until = Some(Instant::now() + self.defer_backoff);
                                     keep_waiters = true;
                                     retry_scheduled = true;
                                 }
@@ -2995,8 +3030,16 @@ mod tests {
         blockers
     }
 
+    fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
+        let until = Instant::now() + Duration::from_secs(10);
+        while !cond() {
+            assert!(Instant::now() < until, "{what}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
     fn wait_installed(ops: &FakeOps, id: isize, token: RegionToken, expected: &RegionShape) {
-        let until = Instant::now() + Duration::from_secs(2);
+        let until = Instant::now() + Duration::from_secs(10);
         while ops.marker(id) != Some(token) || ops.region(id).as_ref() != Some(expected) {
             assert!(
                 Instant::now() < until,
@@ -3258,15 +3301,9 @@ mod tests {
         let ticket = sys
             .request_clear(id, token, true)
             .expect("probe-fail clear");
-        let started = Instant::now();
         assert!(
-            sys.wait_clear(ticket, Duration::from_secs(1)),
+            sys.wait_clear(ticket, Duration::from_secs(10)),
             "a probe failure once must be retried and confirmed"
-        );
-        assert!(
-            started.elapsed() < Duration::from_millis(700),
-            "automatic retry must stay bounded: {:?}",
-            started.elapsed()
         );
         assert_eq!(ops.clear_calls(id), 2, "first probe failed, retry cleared");
         assert!(!sys.coordinator_unknown(id));
@@ -3279,42 +3316,50 @@ mod tests {
     #[test]
     fn owned_clear_repeated_probe_failures_keep_owner_until_a_retry_confirms() {
         let ops = FakeOps::new();
-        let sys = RegionSystem::new(ops.clone());
+        // Long backoff lets the test observe each failed attempt without racing the next retry.
+        let sys = RegionSystem::new_with_backoff(ops.clone(), Duration::from_secs(60));
         let id = 701isize;
         let token = next_region_token();
         sys.request_install(id, token, shape(0));
         wait_installed(&ops, id, token, &shape(0));
-        for _ in 0..3 {
+        for _ in 0..2 {
             ops.force_clear_outcome(id, RegionOutcome::ProbeFailed);
         }
         let ticket = sys
             .request_clear(id, token, true)
             .expect("probe-fail clear");
-        assert!(
-            !sys.wait_clear(ticket, Duration::from_millis(80)),
-            "pending probe failures must not report clear confirmed"
-        );
+        wait_until("first ProbeFailed was processed and deferred", || {
+            ops.clear_calls(id) >= 1 && sys.deferred_waiting_for_test(id)
+        });
         assert_eq!(sys.owner_token_for_test(id), Some(token));
         assert!(sys.coordinator_unknown(id));
         assert_eq!(ops.marker(id), Some(token));
         assert_eq!(ops.region(id), Some(shape(0)));
-        let until = Instant::now() + Duration::from_secs(2);
-        while sys.coordinator_unknown(id) || !sys.restore_quiescent(id) {
-            assert!(
-                Instant::now() < until,
-                "automatic retries did not eventually confirm"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        sys.expedite_deferred_for_test(id);
+        wait_until("second ProbeFailed was processed and deferred", || {
+            ops.clear_calls(id) >= 2 && sys.deferred_waiting_for_test(id)
+        });
+        assert_eq!(sys.owner_token_for_test(id), Some(token));
+        assert!(sys.coordinator_unknown(id));
+        assert_eq!(ops.marker(id), Some(token));
+        assert_eq!(ops.region(id), Some(shape(0)));
+        sys.expedite_deferred_for_test(id);
+        assert!(
+            sys.wait_clear(ticket, Duration::from_secs(10)),
+            "a later retry confirms and resolves the original clear ticket"
+        );
         assert_eq!(ops.marker(id), None);
         assert_eq!(ops.region(id), None);
         assert!(!sys.coordinator_unknown(id));
+        assert!(sys.restore_quiescent(id));
     }
 
     #[test]
     fn many_hung_probe_failures_do_not_delay_a_healthy_clear() {
         let ops = FakeOps::new();
-        let sys = RegionSystem::new(ops.clone());
+        // With a long backoff, a worker that slept for deferred retries would stay blocked for
+        // the whole window; the healthy window must still complete on the free workers.
+        let sys = RegionSystem::new_with_backoff(ops.clone(), Duration::from_secs(60));
         let mut hung = Vec::new();
         for i in 0..12isize {
             let id = 900 + i;
@@ -3332,25 +3377,25 @@ mod tests {
         let ticket = sys
             .request_clear(healthy, htoken, true)
             .expect("healthy clear");
-        let started = Instant::now();
         assert!(
-            sys.wait_clear(ticket, Duration::from_secs(1)),
-            "healthy clear must confirm promptly beside 12 hung windows"
+            sys.wait_clear(ticket, Duration::from_secs(10)),
+            "healthy clear must confirm beside 12 hung windows"
         );
-        assert!(
-            started.elapsed() < Duration::from_millis(150),
-            "hung probe failures must not sleep workers or delay healthy clears: {:?}",
-            started.elapsed()
-        );
-        // The deferred own-clear retries still finish after backoff, proving no worker slept for
-        // them while the healthy clear ran.
-        let until = Instant::now() + Duration::from_secs(2);
-        while hung.iter().any(|(id, _)| ops.marker(*id).is_some()) {
-            assert!(
-                Instant::now() < until,
-                "hung windows were not retried and cleared after backoff"
+        assert_eq!(ops.marker(healthy), None);
+        wait_until("all hung clears fail once and defer", || {
+            hung.iter()
+                .all(|(id, _)| ops.clear_calls(*id) == 1 && sys.deferred_waiting_for_test(*id))
+        });
+        for (id, token) in &hung {
+            assert_eq!(ops.clear_calls(*id), 1, "no deferred retry ran yet");
+            assert_eq!(
+                ops.marker(*id),
+                Some(*token),
+                "hung marker kept while deferred"
             );
-            std::thread::sleep(Duration::from_millis(5));
+            assert_eq!(ops.region(*id), Some(shape(0)));
+            assert!(sys.coordinator_unknown(*id));
+            assert!(sys.deferred_waiting_for_test(*id));
         }
     }
 

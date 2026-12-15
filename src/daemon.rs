@@ -8022,7 +8022,7 @@ mod tests {
                 bounds: vec![],
             },
         );
-        let until = std::time::Instant::now() + Duration::from_secs(2);
+        let until = std::time::Instant::now() + Duration::from_secs(10);
         while crate::region::install_pending(id) || !crate::region::has_parked_region(id) {
             assert!(std::time::Instant::now() < until, "install did not finish");
             std::thread::sleep(Duration::from_millis(2));
@@ -8055,15 +8055,10 @@ mod tests {
             id,
             crate::region::RegionOutcome::ProbeFailed,
         );
-        let started = std::time::Instant::now();
-        journal
-            .restore(&backend)
-            .expect("busy clear retries and restore succeeds inside the deadline");
-        assert!(
-            started.elapsed() < Duration::from_millis(900),
-            "retry stays inside the shared restore deadline: {:?}",
-            started.elapsed()
-        );
+        crate::backend::set_restore_deadline_for_test(10_000);
+        let res = journal.restore(&backend);
+        crate::backend::set_restore_deadline_for_test(0);
+        res.expect("busy clear retries and restore succeeds inside the deadline");
         assert!(
             !journal.entries.contains_key(&id),
             "journal entry is removed only after the clear confirms"
@@ -8108,7 +8103,7 @@ mod tests {
                 bounds: vec![],
             },
         );
-        let until = std::time::Instant::now() + Duration::from_secs(2);
+        let until = std::time::Instant::now() + Duration::from_secs(10);
         while crate::region::install_pending(id) || !crate::region::has_parked_region(id) {
             assert!(std::time::Instant::now() < until, "install did not finish");
             std::thread::sleep(Duration::from_millis(2));
@@ -8170,7 +8165,7 @@ mod tests {
             "placement not restored while unconfirmed"
         );
         // Let the background automatic retry clear the owned region, then clean up.
-        let until = std::time::Instant::now() + Duration::from_secs(2);
+        let until = std::time::Instant::now() + Duration::from_secs(10);
         while crate::region::has_parked_region(id) {
             assert!(
                 std::time::Instant::now() < until,

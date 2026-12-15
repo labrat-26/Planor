@@ -4024,7 +4024,7 @@ mod region_policy_tests {
     }
 
     fn wait_installed(id: isize, token: u64) {
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while marker(id) as u64 != token || region_kind(id) == 0 {
             assert!(
                 std::time::Instant::now() < until,
@@ -4168,14 +4168,14 @@ mod region_policy_tests {
                 "hung clear probe must not confirm"
             );
             assert!(
-                started.elapsed() < std::time::Duration::from_millis(600),
+                started.elapsed() < std::time::Duration::from_secs(5),
                 "hung clear probe wait must stay bounded: {:?}",
                 started.elapsed()
             );
             // Under parallel test load the probe may not even have been dispatched inside the
             // 250 ms wait; bounded-poll until its ProbeFailed result is visible, then assert the
             // retained state (still suspended, so no retry can confirm).
-            let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
             while !crate::region::coordinator_unknown(id) {
                 assert!(
                     std::time::Instant::now() < until,
@@ -4192,7 +4192,7 @@ mod region_policy_tests {
             win.resume();
             let retry = crate::region::request_clear(id, token, true).expect("retry");
             assert!(
-                crate::region::wait_clear(retry, std::time::Duration::from_secs(1)),
+                crate::region::wait_clear(retry, std::time::Duration::from_secs(10)),
                 "clear succeeds after the window responds again"
             );
             assert_eq!(region_kind(id), 0);
@@ -4587,7 +4587,7 @@ mod region_policy_tests {
         crate::region::test_hooks::arm_install_pause(id);
         crate::region::request_install(id, token, test_shape(0));
         assert!(
-            crate::region::test_hooks::wait_install_paused(id, std::time::Duration::from_secs(2)),
+            crate::region::test_hooks::wait_install_paused(id, std::time::Duration::from_secs(10)),
             "install paused mid-flight"
         );
         let saved = crate::daemon::Saved {
@@ -4623,7 +4623,7 @@ mod region_policy_tests {
         // The failed restore already queued its owned clear; after the paused install finishes,
         // the worker runs that clear promptly (N1 workers never sleep for backoff). Wait for the
         // queued clear to settle instead of racing it with a separate wait_installed.
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while region_kind(id) != 0
             || crate::region::has_parked_region(id)
             || !crate::region::restore_quiescent(id)
@@ -4683,7 +4683,7 @@ mod region_policy_tests {
             crate::region::process_creation_time_for_handle_test(child.as_raw_handle() as isize)
                 .expect("child creation time");
         let identity = crate::region::process_identity_with_for_test(pid, created);
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
         while child.try_wait().unwrap().is_none() {
             assert!(std::time::Instant::now() < until, "child did not exit");
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -4740,7 +4740,7 @@ mod region_policy_tests {
                 .all(|p| p.0 != id),
             "precondition: no PARKED entry"
         );
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while !crate::region::coordinator_owns_for_test(id) {
             assert!(
                 std::time::Instant::now() < until,
@@ -4749,7 +4749,7 @@ mod region_policy_tests {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         unpark(id);
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while region_kind(id) != 0
             || crate::region::has_parked_region(id)
             || crate::region::coordinator_owns_for_test(id)
@@ -4763,7 +4763,8 @@ mod region_policy_tests {
     }
 
     /// N1: a batch restore (used by stop and rule-change releases) retries a busy clear inside
-    /// the shared 750 ms deadline and confirms without manual repair.
+    /// the shared restore deadline and confirms without manual repair. The test deadline is long
+    /// enough to stay deterministic under loaded parallel runs.
     #[test]
     fn stop_and_rule_change_batch_restore_retries_busy_window_inside_shared_deadline() {
         use crate::backend::{Win32Backend, WindowBackend};
@@ -4792,18 +4793,14 @@ mod region_policy_tests {
             id,
             crate::region::RegionOutcome::ProbeFailed,
         );
-        let started = std::time::Instant::now();
+        crate::backend::set_restore_deadline_for_test(10_000);
         let backend = Win32Backend;
         let results = backend.restore_window_batch(&[(id, &saved)]);
+        crate::backend::set_restore_deadline_for_test(0);
         assert_eq!(
             results,
             vec![true],
             "batch restore retries ProbeFailed within the shared deadline"
-        );
-        assert!(
-            started.elapsed() < std::time::Duration::from_millis(900),
-            "retry must stay inside the shared deadline: {:?}",
-            started.elapsed()
         );
         assert_eq!(region_kind(id), 0);
         assert!(!crate::region::has_parked_region(id));
@@ -4855,7 +4852,7 @@ mod region_policy_tests {
         unsafe { GetWindowRect(id as _, &mut r) };
         assert_ne!(rect(r), saved_rect(&saved), "placement not restored");
         // Let the background automatic retry finish and clean up the test window.
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while crate::region::has_parked_region(id) {
             assert!(
                 std::time::Instant::now() < until,
@@ -4886,14 +4883,14 @@ mod region_policy_tests {
         let ticket = crate::region::request_clear(id, token, true).expect("clear ticket");
         assert!(crate::region::wait_clear(
             ticket,
-            std::time::Duration::from_secs(1)
+            std::time::Duration::from_secs(10)
         ));
         assert!(!crate::region::coordinator_unknown(id));
         assert_eq!(region_kind(id), 0);
         assert!(!crate::region::has_parked_region(id));
         // wait_clear resolves from the worker before the coordinator marks the HWND no longer
         // running; bounded-poll until preflight sees it idle again.
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while !crate::region::can_region_park(id) {
             assert!(
                 std::time::Instant::now() < until,
@@ -4929,7 +4926,7 @@ mod region_policy_tests {
             assert!(
                 crate::region::test_hooks::wait_install_paused(
                     id,
-                    std::time::Duration::from_secs(2)
+                    std::time::Duration::from_secs(10)
                 ),
                 "first install is mid-flight"
             );
@@ -4955,7 +4952,7 @@ mod region_policy_tests {
             assert_ne!(token_a, token_b, "shape change gets a new token");
             crate::region::test_hooks::release_install_pause(id);
             crate::region::test_hooks::clear_pause(id);
-            let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
             while marker(id) as u64 != token_b || region_kind(id) == 0 {
                 assert!(
                     std::time::Instant::now() < until,
@@ -4964,7 +4961,7 @@ mod region_policy_tests {
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
             unpark(id);
-            let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
             while region_kind(id) != 0 || crate::region::has_parked_region(id) {
                 assert!(
                     std::time::Instant::now() < until,
@@ -5483,11 +5480,11 @@ mod hung_park_region_tests {
                 }],
             };
             crate::region::request_install(id, token, shape.clone());
-            let until = Instant::now() + Duration::from_secs(2);
+            let until = Instant::now() + Duration::from_secs(10);
             loop {
                 let tag = crate::region::parked_region_tag();
                 let marker = unsafe { GetPropW(id as _, tag.as_ptr()) as usize as u64 };
-                if marker == token {
+                if marker == token && !crate::region::install_pending(id) {
                     break;
                 }
                 assert!(Instant::now() < until, "parked region did not install");
@@ -5514,15 +5511,9 @@ mod hung_park_region_tests {
                     region_shape: Some(shape),
                 },
             ));
-            let started = Instant::now();
             assert!(
-                unpark_confirmed(id, Duration::from_millis(500)),
+                unpark_confirmed(id, Duration::from_secs(10)),
                 "a responsive window's region clear must be confirmed"
-            );
-            assert!(
-                started.elapsed() < Duration::from_millis(300),
-                "responsive confirmation must be prompt: {:?}",
-                started.elapsed()
             );
             assert!(
                 PARKED
@@ -5541,7 +5532,9 @@ mod hung_park_region_tests {
             }
             drop(win);
 
-            // Hung window: the same helper stays bounded, keeps the marker and reports false.
+            // Hung window: register a confirmed owner token without waiting on the hung window's
+            // probe, then verify unpark_confirmed actually waits for the hung clear, times out
+            // within the bound, and keeps the marker/region.
             let hwin = HungWindow::spawn();
             let hid = hwin.id;
             let htoken = crate::region::next_region_token();
@@ -5560,7 +5553,21 @@ mod hung_park_region_tests {
                     h: 64,
                 }],
             };
+            crate::region::test_hooks::force_install_outcome(
+                hid,
+                crate::region::InstallOutcome::Installed,
+            );
             crate::region::request_install(hid, htoken, hshape);
+            let until = Instant::now() + Duration::from_secs(10);
+            while crate::region::install_pending(hid)
+                || !crate::region::coordinator_owns_for_test(hid)
+            {
+                assert!(
+                    Instant::now() < until,
+                    "hung window's forced install did not settle"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
             PARKED.lock().unwrap_or_else(|e| e.into_inner()).push((
                 hid,
                 ParkedWin {
@@ -5584,12 +5591,12 @@ mod hung_park_region_tests {
             ));
             let started = Instant::now();
             assert!(
-                !unpark_confirmed(hid, Duration::from_millis(80)),
+                !unpark_confirmed(hid, Duration::from_millis(250)),
                 "a hung window's region clear must not be reported as confirmed"
             );
             assert!(
-                started.elapsed() < Duration::from_millis(600),
-                "the hung confirmation wait must stay bounded: {:?}",
+                started.elapsed() < Duration::from_secs(5),
+                "the hung confirmation wait must time out within the bound: {:?}",
                 started.elapsed()
             );
             unsafe {

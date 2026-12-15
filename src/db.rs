@@ -1533,18 +1533,122 @@ pub fn recovery_commit_pending_for_test() -> bool {
         .is_some()
 }
 
-/// Test-only: delay the writer inside its next ReplaceRecovery handling.
 #[cfg(test)]
-pub fn set_recovery_delay_for_test(ms: u64) {
-    RECOVERY_TEST_DELAY_MS.store(ms, Ordering::Relaxed);
+#[derive(Default)]
+struct RecoveryTestGateState {
+    blocked: bool,
+    entered: bool,
+    timed_out: bool,
 }
 
 #[cfg(test)]
-static RECOVERY_TEST_DELAY_MS: AtomicU64 = AtomicU64::new(0);
+static RECOVERY_TEST_GATE: (Mutex<RecoveryTestGateState>, std::sync::Condvar) = (
+    Mutex::new(RecoveryTestGateState {
+        blocked: false,
+        entered: false,
+        timed_out: false,
+    }),
+    std::sync::Condvar::new(),
+);
+
+/// Test-only: hold the writer inside ReplaceRecovery until released (or the bounded gate timeout).
+#[cfg(test)]
+pub fn block_recovery_writer_for_test() {
+    let (lock, cv) = &RECOVERY_TEST_GATE;
+    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+    g.blocked = true;
+    g.entered = false;
+    g.timed_out = false;
+    cv.notify_all();
+}
+
+/// Test-only: wait (bounded) until the writer entered the blocked ReplaceRecovery gate.
+#[cfg(test)]
+pub fn wait_recovery_writer_entered_for_test(timeout: Duration) -> bool {
+    let (lock, cv) = &RECOVERY_TEST_GATE;
+    let deadline = Instant::now() + timeout;
+    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if g.entered || g.timed_out {
+            return g.entered;
+        }
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            return g.entered;
+        };
+        let (next, _) = cv.wait_timeout(g, rem).unwrap_or_else(|e| e.into_inner());
+        g = next;
+    }
+}
+
+/// Test-only: release the blocked ReplaceRecovery gate.
+#[cfg(test)]
+pub fn release_recovery_writer_for_test() {
+    let (lock, cv) = &RECOVERY_TEST_GATE;
+    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+    g.blocked = false;
+    cv.notify_all();
+}
+
+/// Test-only: whether the gate timed out while still blocked.
+#[cfg(test)]
+pub fn recovery_writer_gate_timed_out_for_test() -> bool {
+    RECOVERY_TEST_GATE
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .timed_out
+}
+
+#[cfg(test)]
+fn reset_recovery_test_gate() {
+    let (lock, cv) = &RECOVERY_TEST_GATE;
+    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+    g.blocked = false;
+    g.entered = false;
+    g.timed_out = false;
+    cv.notify_all();
+}
+
+#[cfg(test)]
+fn recovery_test_gate_wait() {
+    let (lock, cv) = &RECOVERY_TEST_GATE;
+    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if !g.blocked {
+        return;
+    }
+    g.entered = true;
+    cv.notify_all();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if !g.blocked {
+            return;
+        }
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            g.timed_out = true;
+            g.blocked = false;
+            cv.notify_all();
+            return;
+        };
+        let (next, _) = cv.wait_timeout(g, rem).unwrap_or_else(|e| e.into_inner());
+        g = next;
+    }
+}
+
 #[cfg(test)]
 static RECOVERY_WRITES_STARTED: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 static RECOVERY_SUBMITS: AtomicU64 = AtomicU64::new(0);
+
+/// Test-only lock shared by every test that starts the process-wide live DB writer.
+#[cfg(test)]
+static LIVE_WRITER_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn lock_live_writer_for_test() -> std::sync::MutexGuard<'static, ()> {
+    LIVE_WRITER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
 
 /// Non-blocking durable recovery persistence. With the live DB writer active, at most one commit
 /// snapshot is outstanding: a new/different snapshot is queued with `try_send` and returns
@@ -1856,6 +1960,8 @@ pub fn start_live_writer(path: PathBuf, diag: DiagnosticsConfig) -> Result<i64> 
     EVENTS_DROPPED.store(0, Ordering::Relaxed);
 
     clear_pending_recovery();
+    #[cfg(test)]
+    reset_recovery_test_gate();
     let (ctrl_tx, ctrl_rx) = bounded::<ControlMsg>(64);
     let writer_path = path.clone();
     WRITER_ACTIVE.store(true, Ordering::Release);
@@ -2044,6 +2150,8 @@ pub fn stop_live_writer(exit_reason: &str) {
     let handle = LIVE_HANDLE.lock().ok().and_then(|mut g| g.take());
     WRITER_ACTIVE.store(false, Ordering::Release);
     clear_pending_recovery();
+    #[cfg(test)]
+    reset_recovery_test_gate();
     if let Some(mut h) = handle {
         let (reply_tx, reply_rx) = bounded(1);
         let _ = h.ctrl_tx.send(ControlMsg::Shutdown {
@@ -2296,10 +2404,7 @@ fn writer_loop(
                 #[cfg(test)]
                 {
                     RECOVERY_WRITES_STARTED.fetch_add(1, Ordering::Relaxed);
-                    let delay = RECOVERY_TEST_DELAY_MS.swap(0, Ordering::Relaxed);
-                    if delay > 0 {
-                        thread::sleep(Duration::from_millis(delay));
-                    }
+                    recovery_test_gate_wait();
                 }
                 let res = recovery_replace_all_conn(&mut conn, &entries).map_err(|e| e.to_string());
                 let _ = reply.send(res);
@@ -4210,13 +4315,9 @@ pub fn run_doctor(path: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
 
-    static LIVE_WRITER_TEST_LOCK: Mutex<()> = Mutex::new(());
-
     #[test]
     fn recovery_replace_all_async_persists_offline_and_via_live_writer() {
-        let _serial = LIVE_WRITER_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _serial = lock_live_writer_for_test();
         let dir = std::env::temp_dir().join(format!(
             "planor-db-recov-async-{}-{}",
             std::process::id(),
@@ -4286,9 +4387,13 @@ mod tests {
 
     #[test]
     fn recovery_replacement_is_non_blocking_and_keeps_one_outstanding_commit() {
-        let _serial = LIVE_WRITER_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        struct ReleaseGate;
+        impl Drop for ReleaseGate {
+            fn drop(&mut self) {
+                release_recovery_writer_for_test();
+            }
+        }
+        let _serial = lock_live_writer_for_test();
         let dir = std::env::temp_dir().join(format!(
             "planor-db-recovery-async-{}-{}",
             std::process::id(),
@@ -4298,8 +4403,9 @@ mod tests {
         let db = dir.join("planor.db");
         let _ = open_or_create(&db).unwrap();
         let _ = start_live_writer(db.clone(), DiagnosticsConfig::default()).unwrap();
+        let _gate = ReleaseGate;
+        block_recovery_writer_for_test();
         let submits_before = RECOVERY_SUBMITS.load(Ordering::Relaxed);
-        set_recovery_delay_for_test(300);
         let rows_a: Vec<RecoveryRow> = vec![(
             202,
             10,
@@ -4311,16 +4417,18 @@ mod tests {
             None,
             r#"{"pid":2,"cookie":3,"flags":0,"show":1,"normal":[10,20,970,1100]}"#.to_string(),
         )];
-        let started = Instant::now();
         assert_eq!(
             recovery_replace_all_async(&db, rows_a).unwrap(),
             RecoveryWrite::Pending,
             "live writer commit returns pending without waiting"
         );
         assert!(
-            started.elapsed() < Duration::from_millis(60),
-            "recovery submit must not block the daemon thread: {:?}",
-            started.elapsed()
+            wait_recovery_writer_entered_for_test(Duration::from_secs(12)),
+            "writer entered the blocked recovery gate"
+        );
+        assert!(
+            !recovery_writer_gate_timed_out_for_test(),
+            "submit returned while the writer was still blocked"
         );
         let rows_b: Vec<RecoveryRow> = vec![(
             303,
@@ -4333,24 +4441,20 @@ mod tests {
             None,
             r#"{"pid":3,"cookie":5,"flags":0,"show":3,"normal":[970,20,1920,1100]}"#.to_string(),
         )];
-        let started = Instant::now();
         assert_eq!(
             recovery_replace_all_async(&db, rows_b.clone()).unwrap(),
-            RecoveryWrite::Pending
-        );
-        assert!(
-            started.elapsed() < Duration::from_millis(60),
-            "a second submit while one is outstanding must return at once: {:?}",
-            started.elapsed()
+            RecoveryWrite::Pending,
+            "a second submit while one is outstanding returns pending at once"
         );
         assert_eq!(
             RECOVERY_SUBMITS.load(Ordering::Relaxed),
             submits_before + 1,
             "only one recovery commit may be outstanding"
         );
-        // Wait (bounded polling) until the first delayed write finishes, then the newer snapshot
+        release_recovery_writer_for_test();
+        // Wait (bounded polling) until the first blocked write finishes, then the newer snapshot
         // is submitted and acknowledged; both without blocking the caller.
-        let until = Instant::now() + Duration::from_secs(3);
+        let until = Instant::now() + Duration::from_secs(15);
         loop {
             match recovery_replace_all_async(&db, rows_b.clone()).unwrap() {
                 RecoveryWrite::Committed => break,
