@@ -3,7 +3,12 @@
 //! quiet period (so typing is not a write per keystroke) and the running daemon is told to reload.
 use crate::{
     Result,
-    settings_model::{Entry, Model},
+    settings_model::{Entry, Model, display_value, label_for},
+    settings_view::{
+        BrowserState, ReloadState, SavePhase, ViewMode, default_column, diagnostics_video_banner,
+        input_text, is_narrow_logical_width, logical_width, model_bool_opt, results_summary,
+        save_status, saved_column, video_warning_for_change,
+    },
 };
 use std::time::{Duration, Instant};
 
@@ -195,7 +200,6 @@ pub fn close_allowed(job_running: bool) -> bool {
 use crate::{Command, client, pipe_name, theme, wide};
 use std::result::Result::Ok; // GdiPlus exports a constant named `Ok`
 use std::{
-    collections::HashMap,
     path::Path,
     sync::atomic::{AtomicPtr, Ordering},
 };
@@ -219,6 +223,24 @@ use windows_sys::Win32::{
 };
 
 const BANNER_ID: usize = 101;
+const SEARCH_ID: usize = 150;
+const MENU_ID: usize = 151;
+const RESULTS_ID: usize = 152;
+const FILTER_ALL_ID: usize = 153;
+const FILTER_ND_ID: usize = 154;
+const EDITOR_BASE: usize = 20_000;
+const EDITOR_FIELD: usize = EDITOR_BASE;
+const EDITOR_RESET: usize = EDITOR_BASE + 1;
+const EDITOR_RESTORE: usize = EDITOR_BASE + 2;
+const EDITOR_SHOW: usize = EDITOR_BASE + 3;
+const EDITOR_BACK: usize = EDITOR_BASE + 4;
+const EDITOR_EDIT: usize = EDITOR_BASE + 5;
+const EM_SETCUEBANNER: u32 = 0x1501;
+const EM_SETSEL: u32 = 0x00B1;
+const VK_TAB_KEY: u32 = 0x09;
+const VK_RETURN_KEY: u32 = 0x0D;
+const VK_ESCAPE_KEY: u32 = 0x1B;
+const VK_F_KEY: u32 = 0x46;
 const ROW_BASE: usize = 1000;
 const TIMER_SAVE: usize = 1;
 const TIMER_REBUILD: usize = 2;
@@ -236,6 +258,19 @@ const NOTE_BASE: usize = 9001;
 const NOTES_PAGE_LIMIT: usize = 200;
 const WM_INSTALL_DONE: u32 = WM_APP + 2;
 const WM_UNINSTALL_DONE: u32 = WM_APP + 3;
+const WM_RELOAD_DONE: u32 = WM_APP + 4;
+const WM_RESULTS_ACTION: u32 = WM_APP + 5;
+const WM_FIELD_ACTION: u32 = WM_APP + 6;
+const RA_UP: usize = 1;
+const RA_DOWN: usize = 2;
+const RA_FIRST: usize = 3;
+const RA_LAST: usize = 4;
+const RA_OPEN: usize = 5;
+const RA_BACK: usize = 6;
+const RA_CLICK: usize = 7;
+const RA_DBLCLICK: usize = 8;
+const FA_RESTORE: usize = 1;
+const FA_SHIFT_TAB: usize = 2;
 
 struct Fonts {
     title: HFONT,
@@ -267,6 +302,9 @@ struct State {
     banner: HWND,
     viewport: HWND,
     page: HWND,
+    search_box: HWND,
+    results_ctl: HWND,
+    menu_btn: HWND,
     model: Model,
     blocked: Option<String>,
     banner_text: String,
@@ -283,7 +321,6 @@ struct State {
     scroll: i32,
     rows: Vec<Row>,
     kids: Vec<HWND>,
-    errors: HashMap<usize, String>,
     hover: HWND,
     nav_hover: Option<usize>,
     new_matcher: crate::settings_model::RuleMatch,
@@ -296,13 +333,32 @@ struct State {
     notes_note: String,
     install_busy: bool,
     delete_config: bool,
-    save_error: bool,
     scheduler: SaveScheduler,
     stamp: Option<(std::time::SystemTime, u64)>,
     quiet: bool,
     /// #202: animated vector menu visuals; off under reduced motion (static, still readable).
     animations: bool,
     ambient: Instant,
+    browser: BrowserState,
+    narrow: bool,
+    editor_ctl: HWND,
+    editor_reset: HWND,
+    editor_restore: HWND,
+    editor_show: HWND,
+    editor_edit: HWND,
+    editor_back: HWND,
+    editor_field_rc: RECT,
+    reload: ReloadState,
+    last_save_error: Option<String>,
+    warning_note: Option<String>,
+    results_rect: RECT,
+    panel_rect: RECT,
+    filter_all_rc: RECT,
+    filter_nd_rc: RECT,
+    filter_outer_rc: RECT,
+    back_rc: RECT,
+    search_rc: RECT,
+    section_warning: Option<(RECT, String)>,
 }
 
 static STATE: AtomicPtr<State> = AtomicPtr::new(std::ptr::null_mut());
@@ -395,23 +451,7 @@ fn mix_color(a: u32, b: u32, t: f32) -> u32 {
     ch(0) | ch(8) << 8 | ch(16) << 16
 }
 
-/// "gap_px" -> "Gap (px)", "focused_color" -> "Focused color".
-pub fn label_for(key: &str) -> String {
-    let (base, unit) = [
-        ("_px", " (px)"),
-        ("_ms", " (ms)"),
-        ("_percent", " (%)"),
-        ("_mb", " (MB)"),
-    ]
-    .iter()
-    .find_map(|(suffix, unit)| key.strip_suffix(suffix).map(|b| (b, *unit)))
-    .unwrap_or((key, ""));
-    let mut text = base.replace('_', " ");
-    if let Some(first) = text.get(..1) {
-        text = first.to_uppercase() + &text[1..];
-    }
-    text + unit
-}
+/// "gap_px" -> "Gap (px)", "focused_color" -> "Focused color" (moved to settings_model so search shares it).
 /// Segoe Fluent Icons glyph for a navigation entry.
 fn icon_for(page: &str) -> &'static str {
     match page {
@@ -722,63 +762,358 @@ fn measure_height(st: &State, font: HFONT, text: &str, width: i32) -> i32 {
 
 fn clear_page(st: &mut State) {
     for h in st.kids.drain(..) {
-        unsafe { DestroyWindow(h) };
+        if h != st.search_box {
+            unsafe { DestroyWindow(h) };
+        }
     }
     st.rows.clear();
     st.hover = std::ptr::null_mut();
+    st.results_ctl = std::ptr::null_mut();
+    st.editor_ctl = std::ptr::null_mut();
+    st.editor_reset = std::ptr::null_mut();
+    st.editor_restore = std::ptr::null_mut();
+    st.editor_show = std::ptr::null_mut();
+    st.editor_edit = std::ptr::null_mut();
+    st.editor_back = std::ptr::null_mut();
+    st.menu_btn = std::ptr::null_mut();
+    st.section_warning = None;
+    st.editor_field_rc = rect(0, 0, 0, 0);
 }
 
-fn build_page(st: &mut State) {
-    // Quiet first: destroying the focused edit sends EN_KILLFOCUS back into row_command.
-    st.quiet = true;
-    let focus_id = unsafe {
-        let f = GetFocus();
-        if !f.is_null() && GetParent(f) == st.page {
-            GetDlgCtrlID(f)
+fn page_margin(st: &State) -> i32 {
+    mul(if st.narrow { 16 } else { 32 }, st.dpi)
+}
+
+fn content_top(st: &State) -> i32 {
+    if st.narrow {
+        if st.browser.mode == ViewMode::Editor {
+            mul(88, st.dpi)
         } else {
-            0
+            mul(116, st.dpi)
         }
-    };
-    // Freeze viewport redraws while tearing down and recreating child controls so switching
-    // screens or reloading never flashes blank/white controls (#81).
-    unsafe { SendMessageW(st.viewport, WM_SETREDRAW, 0, 0) };
-    clear_page(st);
+    } else {
+        mul(88, st.dpi)
+    }
+}
+
+fn menu_button_rect(st: &State) -> RECT {
+    let s = |px: i32| mul(px, st.dpi);
+    let m = page_margin(st);
+    rect(m, s(12), m + s(36), s(46))
+}
+
+fn back_arrow_rect(st: &State) -> RECT {
+    let s = |px: i32| mul(px, st.dpi);
+    let m = page_margin(st);
+    if st.narrow {
+        rect(m, s(12), m + s(30), s(46))
+    } else {
+        rect(m, s(20), m + s(28), s(64))
+    }
+}
+
+fn search_box_rect(st: &State) -> RECT {
+    let s = |px: i32| mul(px, st.dpi);
+    let m = page_margin(st);
+    if st.narrow {
+        if st.browser.mode == ViewMode::Editor {
+            return rect(0, 0, 0, 0);
+        }
+        return rect(m, s(60), (st.page_w - m).max(m + s(120)), s(100));
+    }
+    let status_w = s(206);
+    let avail = (st.page_w - 2 * m - status_w - s(12)).max(s(180));
+    let w = s(394).min(avail);
+    let x = (st.page_w - m - status_w - s(12) - w).max(m);
+    rect(x, s(22), x + w, s(62))
+}
+
+fn create_child_window(st: &mut State, class: &str, r: RECT, id: usize, extra: u32) -> HWND {
+    unsafe {
+        let h = CreateWindowExW(
+            0,
+            wide(class).as_ptr(),
+            wide("").as_ptr(),
+            extra | WS_CHILD | WS_VISIBLE,
+            r.left,
+            r.top,
+            (r.right - r.left).max(1),
+            (r.bottom - r.top).max(1),
+            st.page,
+            id as isize as HMENU,
+            GetModuleHandleW(std::ptr::null()),
+            std::ptr::null(),
+        );
+        if st.blocked.is_some() {
+            EnableWindow(h, 0);
+        }
+        st.kids.push(h);
+        h
+    }
+}
+
+/// Create the native control for setting i inside outer (a rounded field, or a switch/drop-down box).
+fn create_setting_control(
+    st: &mut State,
+    i: usize,
+    id: usize,
+    outer: RECT,
+    font: HFONT,
+    draft: Option<&str>,
+) -> HWND {
+    let control = control_for(&st.model.entries[i]);
+    let s = |px: i32| mul(px, st.dpi);
+    match control {
+        Control::Check => {
+            let b = child(
+                st,
+                "BUTTON",
+                "",
+                BS_OWNERDRAW as u32 | WS_TABSTOP,
+                0,
+                outer,
+                id,
+                font,
+            );
+            unsafe { SetWindowSubclass(b, Some(hover_proc), 2, 0) };
+            b
+        }
+        Control::Choice(_) => {
+            let b = child(
+                st,
+                "BUTTON",
+                "",
+                BS_OWNERDRAW as u32 | WS_TABSTOP,
+                0,
+                outer,
+                id,
+                font,
+            );
+            unsafe { SetWindowSubclass(b, Some(hover_proc), 2, 0) };
+            b
+        }
+        other => {
+            let swatch = matches!(other, Control::Color);
+            let inner_l = outer.left + s(12) + if swatch { s(28) } else { 0 };
+            let eh = s(20);
+            let top = outer.top + (outer.bottom - outer.top - eh) / 2;
+            let shown = draft
+                .map(str::to_string)
+                .unwrap_or_else(|| input_text(&st.model.value(i)));
+            let edit = child(
+                st,
+                "EDIT",
+                &shown,
+                ES_AUTOHSCROLL as u32 | WS_TABSTOP,
+                0,
+                rect(inner_l, top, outer.right - s(12), top + eh),
+                id,
+                font,
+            );
+            unsafe {
+                if matches!(other, Control::Hotkey) {
+                    SetWindowSubclass(edit, Some(hotkey_proc), 3, i);
+                } else {
+                    SetWindowSubclass(edit, Some(edit_proc), 1, i);
+                }
+            }
+            edit
+        }
+    }
+}
+
+/// Card description: the example help, restart notes, and diagnostics video warnings.
+fn card_description(st: &State, i: usize) -> String {
+    let e = &st.model.entries[i];
+    let mut d = description_for(e);
+    if e.section == "diagnostics" && e.key == "video_recorder_enabled" {
+        let master = model_bool_opt(&st.model, "diagnostics", "enabled").unwrap_or(true);
+        if !master && st.model.saved_value(i).as_bool() == Some(true) {
+            d.push_str(
+                "  Desktop video recording is paused while Enable diagnostics is off. Turning it back on resumes recording frames of your screen into planor.db.",
+            );
+        }
+    }
+    if e.section == "diagnostics" && e.key == "enabled" {
+        let video =
+            model_bool_opt(&st.model, "diagnostics", "video_recorder_enabled").unwrap_or(false);
+        if video {
+            d.push_str(
+                "  Desktop video recording preference is On: enabling diagnostics resumes recording frames of your screen into planor.db.",
+            );
+        }
+    }
+    d
+}
+
+/// The scalar section page rows, with inline native controls. Returns the next y.
+fn build_setting_rows(st: &mut State, start_y: i32) -> i32 {
     let dpi = st.dpi;
     let s = |px: i32| mul(px, dpi);
-    let (margin, pad, gap) = (s(36), s(16), s(6));
-    let card_l = margin;
-    let card_r = (st.page_w - margin).max(card_l + s(420));
-    let mut y = s(24) + s(48) + s(16); // title block
     let page = st.pages[st.selected].clone();
+    let margin = page_margin(st);
+    let pad = s(if st.narrow { 14 } else { 16 });
+    let gap = s(if st.narrow { 10 } else { 6 });
+    let card_l = margin;
+    let card_r = (st.page_w - margin).max(card_l + s(160));
+    let mut y = start_y;
+    if page == "diagnostics"
+        && let Some(text) = diagnostics_video_banner(&st.model, st.warning_note.as_deref())
+    {
+        let h = measure_height(st, st.fonts.small, &text, card_r - card_l - 2 * pad) + pad * 2;
+        let rc = rect(card_l, y, card_r, y + h.max(s(44)));
+        st.section_warning = Some((rc, text));
+        y = rc.bottom + gap + s(4);
+    }
     let body = st.fonts.body;
-    if page == INSTALL_PAGE {
-        y = build_install(st, y);
-    } else if page == RULES_PAGE {
-        y = build_rules(st, y);
-    } else if page == NOTES_PAGE {
-        y = build_notes(st, y);
-    } else {
-        for i in st.model.in_section(&page) {
-            let entry = st.model.entries[i].clone();
-            let base = ROW_BASE + i * 4;
-            let control = control_for(&entry);
-            let value = st.model.value(i);
-            let editable = !matches!(control, Control::Check);
-            let (ctl_w, ctl_h, reset_w) = (if editable { s(220) } else { s(92) }, s(32), s(56));
-            let text_w = (card_r - card_l - 2 * pad - ctl_w - reset_w - s(24)).max(s(160));
-            let title = label_for(&entry.key);
-            let desc_text = description_for(&entry);
-            let desc_h = if desc_text.is_empty() {
+    let entry_indices = st.model.in_section(&page);
+    for i in entry_indices {
+        let entry = st.model.entries[i].clone();
+        let base = ROW_BASE + i * 4;
+        let control = control_for(&entry);
+        let editable = !matches!(control, Control::Check);
+        let desc_text = card_description(st, i);
+        let error = st.browser.errors.get(&i).cloned();
+        let shown_desc = error.clone().unwrap_or_else(|| desc_text.clone());
+        let title = label_for(&entry.key);
+        let saved_non_default = st.model.is_saved_non_default(i);
+        let draft = st.browser.drafts.get(&i).cloned();
+        let mut field = None;
+        let mut swatch = false;
+        let ctl;
+        let reset;
+        let card;
+        let title_rc;
+        let desc_rc;
+        if st.narrow {
+            let inner_w = (card_r - card_l - 2 * pad).max(s(120));
+            let reset_w = if saved_non_default { s(112) } else { 0 };
+            let desc_h = if shown_desc.is_empty() {
                 0
             } else {
-                measure_height(st, st.fonts.small, &desc_text, text_w)
+                measure_height(st, st.fonts.small, &shown_desc, inner_w)
+            };
+            let desc_h = if editable { desc_h.max(s(16)) } else { desc_h };
+            let block = s(20) + if desc_h > 0 { s(2) + desc_h } else { 0 };
+            let row_h = s(32);
+            let h = pad * 2 + block + s(10) + row_h;
+            card = rect(card_l, y, card_r, y + h);
+            let top = y + pad;
+            title_rc = rect(card_l + pad, top, card_r - pad, top + s(20));
+            desc_rc = rect(
+                card_l + pad,
+                top + s(22),
+                card_r - pad,
+                top + s(22) + desc_h.max(s(16)),
+            );
+            let row_y = y + pad + block + s(10);
+            let reset_rc = rect(card_r - pad - reset_w, row_y, card_r - pad, row_y + row_h);
+            let ctl_right = if saved_non_default {
+                reset_rc.left - s(8)
+            } else {
+                card_r - pad
+            };
+            let ctl_rc = match control {
+                Control::Check => rect(ctl_right - s(92), row_y, ctl_right, row_y + row_h),
+                _ => rect(
+                    card_l + pad,
+                    row_y,
+                    ctl_right.max(card_l + pad + s(80)),
+                    row_y + row_h,
+                ),
+            };
+            let inner_left = ctl_rc.left
+                + s(12)
+                + if matches!(control, Control::Color) {
+                    s(28)
+                } else {
+                    0
+                };
+            let eh = s(20);
+            let edit_rect = rect(
+                inner_left,
+                row_y + (row_h - eh) / 2,
+                ctl_rc.right - s(12),
+                row_y + (row_h - eh) / 2 + eh,
+            );
+            ctl = match control {
+                Control::Check | Control::Choice(_) => {
+                    let b = child(
+                        st,
+                        "BUTTON",
+                        "",
+                        BS_OWNERDRAW as u32 | WS_TABSTOP,
+                        0,
+                        ctl_rc,
+                        base,
+                        body,
+                    );
+                    if matches!(control, Control::Check) || matches!(control, Control::Choice(_)) {
+                        unsafe { SetWindowSubclass(b, Some(hover_proc), 2, 0) };
+                    }
+                    b
+                }
+                _ => {
+                    swatch = matches!(control, Control::Color);
+                    let shown = draft
+                        .clone()
+                        .unwrap_or_else(|| input_text(&st.model.value(i)));
+                    let e = child(
+                        st,
+                        "EDIT",
+                        &shown,
+                        ES_AUTOHSCROLL as u32 | WS_TABSTOP,
+                        0,
+                        edit_rect,
+                        base,
+                        body,
+                    );
+                    unsafe {
+                        if matches!(control, Control::Hotkey) {
+                            SetWindowSubclass(e, Some(hotkey_proc), 3, i);
+                        } else {
+                            SetWindowSubclass(e, Some(edit_proc), 1, i);
+                        }
+                    }
+                    e
+                }
+            };
+            if !matches!(control, Control::Check) {
+                field = Some(ctl_rc);
+            }
+            reset = child(
+                st,
+                "BUTTON",
+                "Reset",
+                BS_OWNERDRAW as u32 | WS_TABSTOP,
+                0,
+                reset_rc,
+                base + 1,
+                body,
+            );
+            unsafe { SetWindowSubclass(reset, Some(hover_proc), 2, 0) };
+        } else {
+            let (ctl_w, ctl_h, reset_w) = (
+                match control {
+                    Control::Check => s(92),
+                    Control::Choice(_) => s(160),
+                    _ => s(220),
+                },
+                s(32),
+                s(124),
+            );
+            let text_w = (card_r - card_l - 2 * pad - ctl_w - reset_w - s(24)).max(s(160));
+            let desc_h = if shown_desc.is_empty() {
+                0
+            } else {
+                measure_height(st, st.fonts.small, &shown_desc, text_w)
             };
             let desc_h = if editable { desc_h.max(s(16)) } else { desc_h };
             let block = s(20) + if desc_h > 0 { s(2) + desc_h } else { 0 };
             let h = (pad * 2 + block).max(if editable { s(64) } else { s(56) });
-            let block = if desc_text.is_empty() { s(20) } else { block };
+            let block = if shown_desc.is_empty() { s(20) } else { block };
             let top = y + (h - block) / 2;
-            let card = rect(card_l, y, card_r, y + h);
+            card = rect(card_l, y, card_r, y + h);
             let cy = y + (h - ctl_h) / 2;
             let ctl_rc = rect(card_r - pad - ctl_w, cy, card_r - pad, cy + ctl_h);
             let reset_rc = rect(
@@ -787,12 +1122,17 @@ fn build_page(st: &mut State) {
                 ctl_rc.left - s(8),
                 cy + ctl_h,
             );
-            let mut field = None;
-            let mut swatch = false;
-            let ctl;
-            match control {
-                Control::Check => {
-                    ctl = child(
+            title_rc = rect(card_l + pad, top, card_l + pad + text_w, top + s(20));
+            desc_rc = rect(
+                card_l + pad,
+                top + s(22),
+                card_l + pad + text_w,
+                top + s(22) + desc_h.max(s(16)),
+            );
+            swatch = matches!(control, Control::Color);
+            ctl = match control {
+                Control::Check | Control::Choice(_) => {
+                    let b = child(
                         st,
                         "BUTTON",
                         "",
@@ -802,29 +1142,16 @@ fn build_page(st: &mut State) {
                         base,
                         body,
                     );
+                    unsafe { SetWindowSubclass(b, Some(hover_proc), 2, 0) };
+                    b
                 }
-                Control::Choice(_) => {
-                    ctl = child(
-                        st,
-                        "BUTTON",
-                        "",
-                        BS_OWNERDRAW as u32 | WS_TABSTOP,
-                        0,
-                        ctl_rc,
-                        base,
-                        body,
-                    );
-                    field = Some(ctl_rc);
-                }
-                other => {
-                    swatch = matches!(other, Control::Color);
+                _ => {
                     let inner_l = ctl_rc.left + s(12) + if swatch { s(28) } else { 0 };
                     let eh = s(20);
-                    let shown = match &value {
-                        toml::Value::String(t) => t.clone(),
-                        v => v.to_string(),
-                    };
-                    ctl = child(
+                    let shown = draft
+                        .clone()
+                        .unwrap_or_else(|| input_text(&st.model.value(i)));
+                    let e = child(
                         st,
                         "EDIT",
                         &shown,
@@ -839,19 +1166,20 @@ fn build_page(st: &mut State) {
                         base,
                         body,
                     );
-                    field = Some(ctl_rc);
-                    if matches!(other, Control::Hotkey) {
-                        unsafe { SetWindowSubclass(ctl, Some(hotkey_proc), 3, 0) };
+                    unsafe {
+                        if matches!(control, Control::Hotkey) {
+                            SetWindowSubclass(e, Some(hotkey_proc), 3, i);
+                        } else {
+                            SetWindowSubclass(e, Some(edit_proc), 1, i);
+                        }
                     }
-                    if matches!(other, Control::Number { .. }) {
-                        unsafe { SetWindowSubclass(ctl, Some(edit_proc), 1, i) };
-                    }
+                    e
                 }
+            };
+            if !matches!(control, Control::Check) {
+                field = Some(ctl_rc);
             }
-            if matches!(control, Control::Check | Control::Choice(_)) {
-                unsafe { SetWindowSubclass(ctl, Some(hover_proc), 2, 0) };
-            }
-            let reset = child(
+            reset = child(
                 st,
                 "BUTTON",
                 "Reset",
@@ -861,39 +1189,124 @@ fn build_page(st: &mut State) {
                 base + 1,
                 body,
             );
-            unsafe {
-                SetWindowSubclass(reset, Some(hover_proc), 2, 0);
-                ShowWindow(
-                    reset,
-                    if value != entry.default {
-                        SW_SHOW
-                    } else {
-                        SW_HIDE
-                    },
-                );
-            }
-            st.rows.push(Row {
-                entry: Some(i),
-                err_key: Some(i),
-                card,
-                title,
-                title_rc: rect(card_l + pad, top, card_l + pad + text_w, top + s(20)),
-                desc: desc_text,
-                desc_rc: rect(
-                    card_l + pad,
-                    top + s(22),
-                    card_l + pad + text_w,
-                    top + s(22) + desc_h,
-                ),
-                field,
-                swatch,
-                ctl,
-                reset,
-            });
-            y += h + gap;
+            unsafe { SetWindowSubclass(reset, Some(hover_proc), 2, 0) };
         }
-        if page == "diagnostics" {
-            y = build_diagnostics_db_card(st, y);
+        unsafe {
+            ShowWindow(reset, if saved_non_default { SW_SHOW } else { SW_HIDE });
+        }
+        st.rows.push(Row {
+            entry: Some(i),
+            err_key: Some(i),
+            card,
+            title,
+            title_rc,
+            desc: desc_text,
+            desc_rc,
+            field,
+            swatch,
+            ctl,
+            reset,
+        });
+        y += card.bottom - card.top + gap;
+    }
+    if page == "diagnostics" {
+        y = build_diagnostics_db_card(st, y);
+    }
+    y
+}
+
+fn build_page(st: &mut State) {
+    // Quiet first: destroying the focused edit sends EN_KILLFOCUS back into row_command.
+    st.quiet = true;
+    let focus_hwnd = unsafe { GetFocus() };
+    let search_focused = !st.search_box.is_null() && focus_hwnd == st.search_box;
+    let focus_id = unsafe {
+        if !focus_hwnd.is_null() && GetParent(focus_hwnd) == st.page {
+            GetDlgCtrlID(focus_hwnd)
+        } else {
+            0
+        }
+    };
+    // Freeze viewport redraws while tearing down and recreating child controls so switching
+    // screens or reloading never flashes blank/white controls (#81).
+    unsafe { SendMessageW(st.viewport, WM_SETREDRAW, 0, 0) };
+    clear_page(st);
+    let dpi = st.dpi;
+    let s = |px: i32| mul(px, dpi);
+    if st.browser.mode == ViewMode::Results {
+        st.browser.refresh_results(&st.model);
+        if let Some(e) = st.browser.editing
+            && !st.browser.results.contains(&e)
+        {
+            st.browser.editing = None;
+        }
+    }
+    // The search box is a persistent child of the page, so typing never loses its focus or caret.
+    let search_rc = search_box_rect(st);
+    st.search_rc = search_rc;
+    let search_visible = search_rc.right > search_rc.left && search_rc.bottom > search_rc.top;
+    if !st.search_box.is_null() {
+        unsafe {
+            let edit_rc = rect(
+                search_rc.left + s(34),
+                search_rc.top + s(7),
+                (search_rc.right - s(74)).max(search_rc.left + s(80)),
+                search_rc.bottom - s(7),
+            );
+            MoveWindow(
+                st.search_box,
+                edit_rc.left,
+                edit_rc.top,
+                (edit_rc.right - edit_rc.left).max(1),
+                (edit_rc.bottom - edit_rc.top).max(1),
+                1,
+            );
+            ShowWindow(
+                st.search_box,
+                if search_visible { SW_SHOW } else { SW_HIDE },
+            );
+            EnableWindow(
+                st.search_box,
+                (st.blocked.is_none() && search_visible) as i32,
+            );
+        }
+    }
+    let mut y;
+    match st.browser.mode {
+        ViewMode::Sections => {
+            let page = st.pages[st.selected].clone();
+            st.back_rc = rect(0, 0, 0, 0);
+            y = content_top(st);
+            if page == INSTALL_PAGE {
+                y = build_install(st, y);
+            } else if page == RULES_PAGE {
+                y = build_rules(st, y);
+            } else if page == NOTES_PAGE {
+                y = build_notes(st, y);
+            } else {
+                y = build_setting_rows(st, y);
+            }
+            if st.narrow {
+                let mrc = menu_button_rect(st);
+                let b = child(
+                    st,
+                    "BUTTON",
+                    "",
+                    BS_OWNERDRAW as u32 | WS_TABSTOP,
+                    0,
+                    mrc,
+                    MENU_ID,
+                    st.fonts.body,
+                );
+                unsafe { SetWindowSubclass(b, Some(hover_proc), 2, 0) };
+                st.menu_btn = b;
+            }
+        }
+        ViewMode::Results => {
+            y = build_results(st);
+        }
+        ViewMode::Editor => {
+            y = build_editor_page(st);
         }
     }
     st.content_h = y + s(24);
@@ -908,11 +1321,359 @@ fn build_page(st: &mut State) {
             RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW,
         );
     }
-    if focus_id != 0 {
-        // keep the keyboard where it was across a rebuild (Reset, a rules change, a save error)
-        let h = unsafe { GetDlgItem(st.page, focus_id) };
-        if !h.is_null() {
-            unsafe { SetFocus(h) };
+    unsafe {
+        if search_focused && search_visible {
+            SetFocus(st.search_box);
+        } else if focus_id != 0 && focus_id != SEARCH_ID as i32 {
+            let h = GetDlgItem(st.page, focus_id);
+            if !h.is_null() && IsWindowVisible(h) != 0 {
+                SetFocus(h);
+            }
+        }
+    }
+}
+
+fn build_results(st: &mut State) -> i32 {
+    let dpi = st.dpi;
+    let s = |px: i32| mul(px, dpi);
+    let margin = page_margin(st);
+    let y0 = content_top(st);
+    st.back_rc = back_arrow_rect(st);
+    st.filter_outer_rc = rect(margin, y0, margin + s(176), y0 + s(36));
+    st.filter_all_rc = rect(margin + 2, y0 + 2, margin + s(88), y0 + s(34));
+    st.filter_nd_rc = rect(margin + s(88), y0 + 2, margin + s(174), y0 + s(34));
+    for (rc, id) in [
+        (st.filter_all_rc, FILTER_ALL_ID),
+        (st.filter_nd_rc, FILTER_ND_ID),
+    ] {
+        let b = child(
+            st,
+            "BUTTON",
+            "",
+            BS_OWNERDRAW as u32 | WS_TABSTOP,
+            0,
+            rc,
+            id,
+            st.fonts.body,
+        );
+        unsafe { SetWindowSubclass(b, Some(hover_proc), 2, 0) };
+    }
+    if !st.narrow {
+        let list_top = y0 + s(36) + s(14);
+        let gap = s(12);
+        let avail = (st.page_w - 2 * margin - gap).max(s(320));
+        let left_w = ((avail as i64 * 51 / 100) as i32).clamp(s(300), (avail - s(260)).max(s(300)));
+        let rows = st.browser.results.len() as i32;
+        let list_h = (s(42) + rows * s(64) + s(10)).max(s(170));
+        st.results_rect = rect(margin, list_top, margin + left_w, list_top + list_h);
+        let editing = st.browser.editing;
+        let panel_h = if editing.is_some() { s(650) } else { s(580) };
+        st.panel_rect = rect(
+            margin + left_w + gap,
+            list_top,
+            (st.page_w - margin).max(margin + left_w + gap + s(220)),
+            list_top + panel_h,
+        );
+        let r = st.results_rect;
+        st.results_ctl = create_child_window(st, "PlanorResults", r, RESULTS_ID, WS_TABSTOP as u32);
+        if let Some(entry) = editing {
+            let panel = st.panel_rect;
+            build_editor_controls(st, panel, entry, false, true);
+        } else if let Some(entry) = st.browser.selected {
+            let panel = st.panel_rect;
+            build_editor_controls(st, panel, entry, false, false);
+        }
+        st.results_rect.bottom.max(st.panel_rect.bottom)
+    } else {
+        let list_top = y0 + s(36) + s(26) + s(8);
+        let rows = st.browser.results.len() as i32;
+        let h = if rows == 0 {
+            s(170)
+        } else {
+            rows * (s(148) + s(10)) + s(10)
+        };
+        st.results_rect = rect(
+            margin,
+            list_top,
+            (st.page_w - margin).max(margin + s(120)),
+            list_top + h,
+        );
+        st.panel_rect = rect(0, 0, 0, 0);
+        let r = st.results_rect;
+        st.results_ctl = create_child_window(st, "PlanorResults", r, RESULTS_ID, WS_TABSTOP as u32);
+        st.results_rect.bottom
+    }
+}
+
+fn build_editor_page(st: &mut State) -> i32 {
+    let dpi = st.dpi;
+    let s = |px: i32| mul(px, dpi);
+    let margin = page_margin(st);
+    st.back_rc = rect(0, 0, 0, 0);
+    let back_w = s(164).min((((st.page_w - 2 * margin) * 44) / 100).max(s(96)));
+    let brc = rect(margin, s(8), margin + back_w, s(44));
+    let b = child(
+        st,
+        "BUTTON",
+        "",
+        BS_OWNERDRAW as u32 | WS_TABSTOP,
+        0,
+        brc,
+        EDITOR_BACK,
+        st.fonts.body,
+    );
+    unsafe { SetWindowSubclass(b, Some(hover_proc), 2, 0) };
+    st.editor_back = b;
+    let entry = st.browser.editing.or(st.browser.selected);
+    let Some(entry) = entry else {
+        return content_top(st) + s(40);
+    };
+    st.browser.editing = Some(entry);
+    let top = content_top(st);
+    let bottom = top + s(600);
+    let panel = rect(
+        margin,
+        top,
+        (st.page_w - margin).max(margin + s(160)),
+        bottom,
+    );
+    st.panel_rect = panel;
+    build_editor_controls(st, panel, entry, true, true);
+    panel.bottom
+}
+
+struct EditorLayout {
+    field: RECT,
+    reset: RECT,
+    restore: RECT,
+    show: RECT,
+    edit_btn: RECT,
+}
+
+fn editor_layout(
+    st: &State,
+    panel: RECT,
+    entry: usize,
+    editing: bool,
+    narrow: bool,
+) -> EditorLayout {
+    let s = |px: i32| mul(px, st.dpi);
+    let inner_l = panel.left + s(18);
+    let inner_r = (panel.right - s(18)).max(inner_l + s(120));
+    let control = control_for(&st.model.entries[entry]);
+    let wide_field = matches!(
+        control,
+        Control::Check
+            | Control::Choice(_)
+            | Control::Color
+            | Control::Hotkey
+            | Control::Text
+            | Control::List
+    );
+    let unit = crate::settings_model::unit_for(&st.model.entries[entry].key);
+    let unit_w = if unit.is_empty() || !matches!(control, Control::Number { .. }) {
+        0
+    } else {
+        s(30)
+    };
+    let avail = (inner_r - inner_l).max(s(120));
+    let field_w = if wide_field {
+        s(180).min(avail)
+    } else {
+        s(108)
+    };
+    let field_h = s(40);
+    let row_y = panel.top + if narrow { s(362) } else { s(420) };
+    let field = rect(
+        inner_r - unit_w - field_w,
+        row_y,
+        inner_r - unit_w,
+        row_y + field_h,
+    );
+    let buttons_y = row_y + s(108);
+    let btn_h = s(38);
+    let restore_w = s(176).min(avail);
+    let reset_w = s(150).min(avail);
+    let restore = rect(inner_l, buttons_y, inner_l + restore_w, buttons_y + btn_h);
+    let reset_y = if editing { buttons_y } else { row_y };
+    let reset_h = if editing { btn_h } else { field_h };
+    let reset = rect(inner_r - reset_w, reset_y, inner_r, reset_y + reset_h);
+    let edit_btn = rect(inner_l, row_y, inner_l + s(190).min(avail), row_y + s(42));
+    let show_y = if editing {
+        buttons_y + s(58)
+    } else {
+        row_y + s(72)
+    };
+    let show = rect(inner_l, show_y, inner_l + s(160).min(avail), show_y + s(38));
+    EditorLayout {
+        field,
+        reset,
+        restore,
+        show,
+        edit_btn,
+    }
+}
+
+fn build_editor_controls(st: &mut State, panel: RECT, entry: usize, narrow: bool, editing: bool) {
+    if entry >= st.model.entries.len() {
+        return;
+    }
+    let lay = editor_layout(st, panel, entry, editing, narrow);
+    st.editor_field_rc = lay.field;
+    if editing {
+        let draft = st.browser.drafts.get(&entry).cloned();
+        let ctl = create_setting_control(
+            st,
+            entry,
+            EDITOR_FIELD,
+            lay.field,
+            st.fonts.body,
+            draft.as_deref(),
+        );
+        st.editor_ctl = ctl;
+    } else {
+        let edit_btn = child(
+            st,
+            "BUTTON",
+            "",
+            BS_OWNERDRAW as u32 | WS_TABSTOP,
+            0,
+            lay.edit_btn,
+            EDITOR_EDIT,
+            st.fonts.body,
+        );
+        unsafe { SetWindowSubclass(edit_btn, Some(hover_proc), 2, 0) };
+        st.editor_edit = edit_btn;
+    }
+    let reset = child(
+        st,
+        "BUTTON",
+        "",
+        BS_OWNERDRAW as u32 | WS_TABSTOP,
+        0,
+        lay.reset,
+        EDITOR_RESET,
+        st.fonts.body,
+    );
+    let restore = child(
+        st,
+        "BUTTON",
+        "",
+        BS_OWNERDRAW as u32 | WS_TABSTOP,
+        0,
+        lay.restore,
+        EDITOR_RESTORE,
+        st.fonts.body,
+    );
+    let show = child(
+        st,
+        "BUTTON",
+        "",
+        BS_OWNERDRAW as u32 | WS_TABSTOP,
+        0,
+        lay.show,
+        EDITOR_SHOW,
+        st.fonts.body,
+    );
+    for b in [reset, restore, show] {
+        unsafe { SetWindowSubclass(b, Some(hover_proc), 2, 0) };
+    }
+    st.editor_reset = reset;
+    st.editor_restore = restore;
+    st.editor_show = show;
+    let is_saved_nd = st.model.is_saved_non_default(entry);
+    let draft_diff =
+        st.browser.has_draft_diff(&st.model, entry) || st.browser.errors.contains_key(&entry);
+    unsafe {
+        ShowWindow(reset, if is_saved_nd { SW_SHOW } else { SW_HIDE });
+        ShowWindow(
+            restore,
+            if editing && draft_diff {
+                SW_SHOW
+            } else {
+                SW_HIDE
+            },
+        );
+    }
+}
+
+fn preview_entry(st: &State) -> Option<usize> {
+    st.browser.editing.or(st.browser.selected)
+}
+
+fn entry_control(st: &State, i: usize) -> Option<HWND> {
+    if st.browser.editing == Some(i) && !st.editor_ctl.is_null() {
+        return Some(st.editor_ctl);
+    }
+    row_of(st, i).map(|r| r.ctl)
+}
+
+fn refresh_action_buttons(st: &mut State, i: usize) {
+    let saved_nd = st.model.is_saved_non_default(i);
+    let draft_diff = st.browser.has_draft_diff(&st.model, i) || st.browser.errors.contains_key(&i);
+    if let Some(r) = row_of(st, i) {
+        unsafe { ShowWindow(r.reset, if saved_nd { SW_SHOW } else { SW_HIDE }) };
+    }
+    if preview_entry(st) == Some(i) {
+        unsafe {
+            if !st.editor_reset.is_null() {
+                ShowWindow(st.editor_reset, if saved_nd { SW_SHOW } else { SW_HIDE });
+                InvalidateRect(st.editor_reset, std::ptr::null(), 0);
+            }
+            if !st.editor_restore.is_null() {
+                let editing = st.browser.editing == Some(i);
+                ShowWindow(
+                    st.editor_restore,
+                    if editing && draft_diff {
+                        SW_SHOW
+                    } else {
+                        SW_HIDE
+                    },
+                );
+                InvalidateRect(st.editor_restore, std::ptr::null(), 0);
+            }
+        }
+    }
+    if let Some(h) = entry_control(st, i) {
+        unsafe { InvalidateRect(h, std::ptr::null(), 0) };
+    }
+}
+
+fn refresh_all_action_buttons(st: &mut State) {
+    for i in 0..st.model.entries.len() {
+        let saved_nd = st.model.is_saved_non_default(i);
+        if let Some(r) = row_of(st, i) {
+            unsafe { ShowWindow(r.reset, if saved_nd { SW_SHOW } else { SW_HIDE }) };
+        }
+    }
+    if let Some(i) = preview_entry(st) {
+        refresh_action_buttons(st, i);
+    }
+}
+
+fn style_visible(hwnd: HWND) -> bool {
+    if hwnd.is_null() {
+        return false;
+    }
+    (unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32 & WS_VISIBLE as u32) != 0
+}
+
+fn invalidate_header(st: &State) {
+    if !st.page.is_null() {
+        unsafe { InvalidateRect(st.page, std::ptr::null(), 0) };
+    }
+}
+
+/// Tell accessibility tools the field's description changed (the error text is drawn next to it).
+fn announce_error(st: &State, i: usize, _message: &str) {
+    if let Some(h) = entry_control(st, i) {
+        unsafe {
+            windows_sys::Win32::UI::Accessibility::NotifyWinEvent(
+                EVENT_OBJECT_DESCRIPTIONCHANGE,
+                h,
+                OBJID_CLIENT,
+                CHILDID_SELF as i32,
+            );
         }
     }
 }
@@ -928,8 +1689,45 @@ struct Geo {
 }
 fn geo(st: &State, y: i32, desc: &str, ctl_w: i32, reset_w: i32) -> Geo {
     let s = |px: i32| mul(px, st.dpi);
-    let (margin, pad) = (s(36), s(16));
-    let (l, r) = (margin, (st.page_w - margin).max(margin + s(420)));
+    let margin = page_margin(st);
+    let pad = s(if st.narrow { 14 } else { 16 });
+    let (l, r) = (margin, (st.page_w - margin).max(margin + s(160)));
+    if st.narrow {
+        let inner_w = (r - l - 2 * pad).max(s(100));
+        let desc_h = if desc.is_empty() {
+            0
+        } else {
+            measure_height(st, st.fonts.small, desc, inner_w)
+        };
+        let block = s(20) + if desc_h > 0 { s(2) + desc_h } else { 0 };
+        let has_row = ctl_w > 0 || reset_w > 0;
+        let row_h = if has_row { s(8) + s(36) } else { 0 };
+        let h = pad * 2 + block + row_h;
+        let top = y + pad;
+        let row_y = y + pad + block + s(8);
+        let ctl_actual = ctl_w.min(inner_w).max(0);
+        let reset_actual = reset_w.min((inner_w - ctl_actual - s(8)).max(0));
+        let ctl = rect(r - pad - ctl_actual, row_y, r - pad, row_y + s(36));
+        let reset = rect(
+            ctl.left - s(8) - reset_actual,
+            row_y,
+            ctl.left - s(8),
+            row_y + s(36),
+        );
+        return Geo {
+            card: rect(l, y, r, y + h),
+            title_rc: rect(l + pad, top, l + pad + inner_w, top + s(20)),
+            desc_rc: rect(
+                l + pad,
+                top + s(22),
+                l + pad + inner_w,
+                top + s(22) + desc_h.max(s(16)),
+            ),
+            ctl,
+            reset,
+            h,
+        };
+    }
     let text_w = (r - l - 2 * pad - ctl_w - reset_w - s(24)).max(s(160));
     let desc_h = if desc.is_empty() {
         0
@@ -1321,7 +2119,12 @@ fn layout(st: &mut State) {
         } else {
             mul(44, dpi)
         };
-        let nav_w = mul(260, dpi);
+        let narrow = is_narrow_logical_width(logical_width(rc.right, dpi));
+        if narrow != st.narrow {
+            st.narrow = narrow;
+            st.scroll = 0;
+        }
+        let nav_w = if st.narrow { 0 } else { mul(228, dpi) };
         MoveWindow(
             st.banner,
             mul(16, dpi),
@@ -1331,7 +2134,8 @@ fn layout(st: &mut State) {
             1,
         );
         ShowWindow(st.banner, if banner_h == 0 { SW_HIDE } else { SW_SHOW });
-        MoveWindow(st.nav, 0, banner_h, nav_w, rc.bottom - banner_h, 1);
+        MoveWindow(st.nav, 0, banner_h, nav_w.max(1), rc.bottom - banner_h, 1);
+        ShowWindow(st.nav, if st.narrow { SW_HIDE } else { SW_SHOW });
         MoveWindow(
             st.viewport,
             nav_w,
@@ -1392,6 +2196,7 @@ fn refresh_from_disk(st: &mut State) {
         let _ = st.model.reload_from_disk(); // a missing file keeps the in-memory defaults
     }
     st.stamp = stamp_of(&st.model.path);
+    st.browser.refresh_results(&st.model);
     sync_animations(st);
     let banner = st
         .blocked
@@ -1416,27 +2221,102 @@ fn start_save_timer(st: &mut State) {
     st.scheduler.touch(Instant::now());
     unsafe { SetTimer(st.hwnd, TIMER_SAVE, 50, None) };
 }
+
 fn flush_save(st: &mut State) {
     unsafe { KillTimer(st.hwnd, TIMER_SAVE) };
+    if !st.model.dirty {
+        return;
+    }
+    // Never write an entry that has an invalid draft: its pending prefix was cancelled already.
+    let invalid: Vec<usize> = st
+        .browser
+        .errors
+        .keys()
+        .copied()
+        .filter(|&k| k < st.model.entries.len())
+        .collect();
+    for k in invalid {
+        st.model.reject_draft(k);
+    }
     if !st.model.dirty {
         return;
     }
     match save_guarded(&mut st.model) {
         Ok(()) => {
             st.stamp = stamp_of(&st.model.path);
-            std::thread::spawn(|| {
-                let _ = client(&pipe_name(), &Command::Reload);
-            });
-            if st.save_error {
-                st.save_error = false;
-                if st.blocked.is_none() {
-                    set_banner(st, ""); // the earlier "could not save" no longer applies
+            st.last_save_error = None;
+            st.reload = ReloadState::Reloading;
+            // Canonicalise valid drafts; invalid drafts stay local and visible.
+            let keys: Vec<usize> = st.browser.drafts.keys().copied().collect();
+            for k in keys {
+                if st.browser.errors.contains_key(&k) {
+                    continue;
+                }
+                let text = st.browser.drafts.get(&k).cloned().unwrap_or_default();
+                if let Ok(v) = st.model.parse_input(k, &text)
+                    && v == st.model.saved_value(k)
+                {
+                    st.browser.clear_draft(k);
                 }
             }
+            // Refresh cross-section results from the newly saved values: a successful reset can
+            // remove a row from Non-default and select the nearest remaining result.
+            let mode = st.browser.mode;
+            let old_results = st.browser.results.clone();
+            let old_selected = st.browser.selected;
+            let old_editing = st.browser.editing;
+            let had_results = !old_results.is_empty();
+            let mut changed = false;
+            if mode == ViewMode::Results || mode == ViewMode::Editor {
+                st.browser.refresh_results_after_commit(&st.model);
+                changed = st.browser.results != old_results
+                    || st.browser.selected != old_selected
+                    || st.browser.editing != old_editing;
+            }
+            if changed {
+                build_page(st);
+                if mode == ViewMode::Results
+                    && old_editing.is_some()
+                    && st.browser.editing.is_none()
+                {
+                    if st.browser.selected.is_some() && !st.results_ctl.is_null() {
+                        unsafe { SetFocus(st.results_ctl) };
+                    } else {
+                        focus_filter_after_empty_results(st);
+                    }
+                }
+            } else {
+                refresh_all_action_buttons(st);
+                repaint_results_only(st);
+                invalidate_header(st);
+                if mode == ViewMode::Results && had_results && st.browser.results.is_empty() {
+                    focus_filter_after_empty_results(st);
+                }
+            }
+            // The DB commit is complete; tell the daemon on a worker thread and report its answer
+            // separately from the commit ("Saved to planor.db" vs "Planor reloaded").
+            let hwnd = st.hwnd as usize;
+            std::thread::spawn(move || {
+                let res = client(&pipe_name(), &Command::Reload)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string());
+                let ok = res.is_ok();
+                let err = res.err().unwrap_or_default();
+                let ptr = Box::into_raw(Box::new(err));
+                unsafe { PostMessageW(hwnd as HWND, WM_RELOAD_DONE, ok as usize, ptr as isize) };
+            });
+            invalidate_header(st);
         }
         Err(e) => {
-            st.save_error = true;
-            set_banner(st, &format!("Could not save planor.toml: {e}"));
+            st.last_save_error = Some(e.clone());
+            st.reload = ReloadState::Idle;
+            // Read back saved values: drop drafts and show the real database state.
+            let _ = st.model.reload_from_disk();
+            st.browser.drafts.clear();
+            st.browser.errors.clear();
+            refresh_all_action_buttons(st);
+            build_page(st);
+            invalidate_header(st);
         }
     }
 }
@@ -1454,34 +2334,120 @@ fn repaint_row(st: &State, i: usize) {
                 InvalidateRect(h, std::ptr::null(), 0);
             }
         }
-    }
-}
-fn set_error(st: &mut State, i: usize, error: Option<String>) {
-    match error {
-        Some(e) => st.errors.insert(i, e),
-        None => st.errors.remove(&i),
-    };
-    repaint_row(st, i);
-}
-fn refresh_reset(st: &State, i: usize) {
-    if let Some(r) = row_of(st, i) {
-        let changed = st.model.value(i) != st.model.entries[i].default;
-        unsafe { ShowWindow(r.reset, if changed { SW_SHOW } else { SW_HIDE }) };
-    }
-}
-fn change(st: &mut State, i: usize, v: toml::Value) {
-    match apply_change(&mut st.model, i, v) {
-        Ok(()) => {
-            set_error(st, i, None);
-            refresh_reset(st, i);
-            sync_animations(st);
-            start_save_timer(st);
+    } else if st.browser.editing == Some(i) {
+        invalidate_header(st);
+        if !st.editor_ctl.is_null() {
+            unsafe { InvalidateRect(st.editor_ctl, std::ptr::null(), 0) };
         }
-        Err(e) => set_error(st, i, Some(e)),
+    }
+    if !st.results_ctl.is_null() {
+        unsafe { InvalidateRect(st.results_ctl, std::ptr::null(), 0) };
     }
 }
 
-/// Show `items` in a menu under `button` (the current one ticked) and return the index picked.
+fn change(st: &mut State, i: usize, v: toml::Value) {
+    st.browser.clear_draft(i);
+    match apply_change(&mut st.model, i, v) {
+        Ok(()) => {
+            st.browser.clear_error(i);
+            st.last_save_error = None;
+            let e = &st.model.entries[i];
+            let video_warning_changed = e.section == "diagnostics"
+                && matches!(e.key.as_str(), "enabled" | "video_recorder_enabled");
+            if e.section == "diagnostics" {
+                st.warning_note = video_warning_for_change(&st.model, i, &st.model.value(i));
+            }
+            refresh_action_buttons(st, i);
+            sync_animations(st);
+            start_save_timer(st);
+            if video_warning_changed && st.browser.mode == ViewMode::Sections {
+                build_page(st);
+                return;
+            }
+        }
+        Err(e) => {
+            st.model.reject_draft(i);
+            st.browser.errors.insert(i, e.clone());
+            announce_error(st, i, &e);
+            refresh_action_buttons(st, i);
+        }
+    }
+    repaint_row(st, i);
+    invalidate_header(st);
+}
+
+/// A text-like field changed (number, colour, hotkey, text, list). Invalid text cancels a pending
+/// valid prefix for this key only and never cancels saves of unrelated keys.
+fn text_edited(st: &mut State, i: usize, text: String) {
+    st.browser.record_draft(i, text.clone());
+    let parsed = st.model.parse_input(i, &text);
+    match parsed {
+        Ok(v) => match apply_change(&mut st.model, i, v) {
+            Ok(()) => {
+                st.browser.clear_error(i);
+                st.last_save_error = None;
+                if st.model.entries[i].section == "diagnostics" {
+                    st.warning_note = video_warning_for_change(&st.model, i, &st.model.value(i));
+                }
+                refresh_action_buttons(st, i);
+                sync_animations(st);
+                start_save_timer(st);
+            }
+            Err(e) => {
+                st.model.reject_draft(i);
+                st.browser.errors.insert(i, e.clone());
+                announce_error(st, i, &e);
+                refresh_action_buttons(st, i);
+            }
+        },
+        Err(e) => {
+            st.model.reject_draft(i);
+            st.browser.errors.insert(i, e.clone());
+            announce_error(st, i, &e);
+            refresh_action_buttons(st, i);
+        }
+    }
+    repaint_row(st, i);
+    invalidate_header(st);
+}
+
+fn reset_entry(st: &mut State, i: usize) {
+    if i >= st.model.entries.len() {
+        return;
+    }
+    st.browser.clear_draft(i);
+    st.browser.clear_error(i);
+    let default = st.model.entries[i].default.clone();
+    change(st, i, default);
+    build_page(st);
+}
+
+/// Esc or Restore: discard the draft and return to the last saved value.
+fn restore_entry(st: &mut State, i: usize) {
+    if i >= st.model.entries.len() {
+        return;
+    }
+    st.browser.clear_draft(i);
+    st.browser.clear_error(i);
+    st.model.restore_saved(i);
+    if st.model.entries[i].section == "diagnostics" {
+        st.warning_note = video_warning_for_change(&st.model, i, &st.model.value(i));
+    }
+    refresh_action_buttons(st, i);
+    sync_animations(st);
+    build_page(st);
+}
+
+fn draft_display_text(st: &State, i: usize) -> String {
+    let raw = st.browser.drafts.get(&i).cloned().unwrap_or_default();
+    if raw.trim().is_empty() {
+        return "(empty)".into();
+    }
+    let unit = crate::settings_model::unit_for(&st.model.entries[i].key);
+    format!("{raw}{unit}")
+}
+
+/// Show the items in a menu under the button (the current one ticked) and return the index picked.
 fn popup(owner: HWND, button: HWND, items: &[&str], current: Option<usize>) -> Option<usize> {
     unsafe {
         let menu = CreatePopupMenu();
@@ -1508,7 +2474,7 @@ fn popup(owner: HWND, button: HWND, items: &[&str], current: Option<usize>) -> O
 }
 
 fn choose(st: &mut State, i: usize, choices: &'static [&'static str]) {
-    let Some(ctl) = row_of(st, i).map(|r| r.ctl) else {
+    let Some(ctl) = entry_control(st, i) else {
         return;
     };
     let current = st.model.value(i);
@@ -1517,6 +2483,285 @@ fn choose(st: &mut State, i: usize, choices: &'static [&'static str]) {
     if let Some(n) = picked {
         let st = state();
         change(st, i, toml::Value::String(choices[n].to_string()));
+    }
+}
+
+fn menu_command(st: &mut State) {
+    let labels: Vec<String> = st.pages.iter().map(|p| label_for(p)).collect();
+    let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let button = if !st.menu_btn.is_null() {
+        st.menu_btn
+    } else {
+        st.hwnd
+    };
+    let current = Some(st.selected);
+    if let Some(n) = popup(st.hwnd, button, &refs, current) {
+        let st = state();
+        select_page(st, n);
+    }
+}
+
+fn set_search_text_quiet(st: &mut State, text: &str) {
+    st.quiet = true;
+    if !st.search_box.is_null() {
+        set_text(st.search_box, text);
+    }
+    st.quiet = false;
+}
+
+fn apply_search_query(st: &mut State, query: String) {
+    let page = st.selected;
+    st.browser.set_query(&st.model, query, page);
+    st.warning_note = None;
+    st.scroll = if st.browser.mode == ViewMode::Sections {
+        st.scroll
+    } else {
+        0
+    };
+    build_page(st);
+    if !st.search_box.is_null() && unsafe { IsWindowVisible(st.search_box) } != 0 {
+        unsafe { SetFocus(st.search_box) };
+    }
+}
+
+fn clear_search_and_filter(st: &mut State) {
+    let page = st.browser.back_to_sections();
+    if page < st.pages.len() {
+        st.selected = page;
+    }
+    set_search_text_quiet(st, "");
+    st.warning_note = None;
+    st.scroll = 0;
+    build_page(st);
+}
+
+fn back_to_previous_section_action(st: &mut State) {
+    clear_search_and_filter(st);
+}
+
+fn set_filter_from_click(st: &mut State, non_default: bool) {
+    if st.browser.mode == ViewMode::Editor {
+        return;
+    }
+    let page = st.selected;
+    st.browser.set_filter(&st.model, non_default, page);
+    st.warning_note = None;
+    build_page(st);
+}
+
+fn focus_search(st: &mut State) {
+    if st.narrow && st.browser.mode == ViewMode::Editor {
+        let scroll = st.browser.back_to_results(true, st.scroll);
+        st.scroll = scroll;
+        build_page(st);
+    }
+    if !st.search_box.is_null() && unsafe { IsWindowVisible(st.search_box) } != 0 {
+        unsafe {
+            SetFocus(st.search_box);
+            SendMessageW(st.search_box, EM_SETSEL, 0, -1);
+        }
+    }
+}
+
+fn focus_editor_field(st: &State) {
+    if !st.editor_ctl.is_null() {
+        unsafe {
+            SetFocus(st.editor_ctl);
+            if is_edit(st.editor_ctl) {
+                SendMessageW(st.editor_ctl, EM_SETSEL, 0, -1);
+            }
+        }
+    }
+}
+
+fn open_editor_action(st: &mut State, entry: usize) {
+    if entry >= st.model.entries.len() {
+        return;
+    }
+    let scroll = st.browser.enter_editor(entry, st.narrow, st.scroll);
+    st.scroll = scroll;
+    build_page(st);
+    focus_editor_field(st);
+}
+
+fn focus_filter_after_empty_results(st: &mut State) {
+    if st.browser.mode != ViewMode::Results || !st.browser.results.is_empty() {
+        return;
+    }
+    let id = if st.browser.non_default {
+        FILTER_ND_ID
+    } else {
+        FILTER_ALL_ID
+    };
+    let h = unsafe { GetDlgItem(st.page, id as i32) };
+    if !h.is_null() && style_visible(h) {
+        unsafe { SetFocus(h) };
+    }
+}
+
+fn back_to_results_action(st: &mut State) {
+    let scroll = st.browser.back_to_results(st.narrow, st.scroll);
+    st.scroll = scroll;
+    build_page(st);
+    if st.browser.selected.is_some() && !st.results_ctl.is_null() {
+        unsafe { SetFocus(st.results_ctl) };
+    } else {
+        focus_filter_after_empty_results(st);
+    }
+}
+
+fn show_in_section(st: &mut State, entry: usize) {
+    if entry >= st.model.entries.len() {
+        return;
+    }
+    let section = st.model.entries[entry].section.clone();
+    if let Some(pos) = st.pages.iter().position(|p| *p == section) {
+        st.selected = pos;
+    }
+    st.browser.query.clear();
+    st.browser.non_default = false;
+    st.browser.editing = None;
+    st.browser.mode = ViewMode::Sections;
+    set_search_text_quiet(st, "");
+    st.warning_note = None;
+    st.scroll = 0;
+    build_page(st);
+    if let Some(r) = row_of(st, entry) {
+        let (ctl, card) = (r.ctl, r.card);
+        if !ctl.is_null() {
+            unsafe { SetFocus(ctl) };
+        }
+        ensure_page_visible(st, card.top, card.bottom);
+    }
+    unsafe { InvalidateRect(st.nav, std::ptr::null(), 0) };
+}
+
+fn ensure_page_visible(st: &mut State, top: i32, bottom: i32) {
+    let mut vr: RECT = unsafe { std::mem::zeroed() };
+    unsafe { GetClientRect(st.viewport, &mut vr) };
+    let view_h = vr.bottom;
+    let mut next = st.scroll;
+    if top - next < 0 {
+        next = top;
+    } else if bottom - next > view_h {
+        next = bottom - view_h;
+    }
+    if next != st.scroll {
+        st.scroll = next.max(0);
+        apply_scroll(st);
+        unsafe {
+            RedrawWindow(
+                st.viewport,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                RDW_INVALIDATE | RDW_UPDATENOW,
+            )
+        };
+    }
+}
+
+fn result_row_bounds(st: &State, idx: usize) -> (i32, i32) {
+    let s = |px: i32| mul(px, st.dpi);
+    if st.narrow {
+        let stride = s(148) + s(10);
+        let top = st.results_rect.top + idx as i32 * stride;
+        (top, top + s(148))
+    } else {
+        let top = st.results_rect.top + s(42) + idx as i32 * s(64);
+        (top, top + s(58))
+    }
+}
+
+fn ensure_selected_visible(st: &mut State) {
+    if st.browser.mode != ViewMode::Results {
+        return;
+    }
+    let Some(entry) = st.browser.selected else {
+        return;
+    };
+    let Some(idx) = st.browser.results.iter().position(|&e| e == entry) else {
+        return;
+    };
+    let (top, bottom) = result_row_bounds(st, idx);
+    ensure_page_visible(st, top, bottom);
+}
+
+fn result_row_at(st: &State, y: i32) -> Option<usize> {
+    if st.browser.results.is_empty() || y < 0 {
+        return None;
+    }
+    let s = |px: i32| mul(px, st.dpi);
+    if st.narrow {
+        let stride = s(148) + s(10);
+        let idx = (y / stride) as usize;
+        if idx >= st.browser.results.len() {
+            return None;
+        }
+        let rel = y - idx as i32 * stride;
+        (rel <= s(148)).then(|| st.browser.results[idx])
+    } else {
+        let header = s(42);
+        if y < header {
+            return None;
+        }
+        let rel = y - header;
+        let idx = (rel / s(64)) as usize;
+        if idx >= st.browser.results.len() {
+            return None;
+        }
+        let within = rel - idx as i32 * s(64);
+        (within <= s(58)).then(|| st.browser.results[idx])
+    }
+}
+
+fn repaint_results_only(st: &State) {
+    if !st.results_ctl.is_null() {
+        unsafe { InvalidateRect(st.results_ctl, std::ptr::null(), 0) };
+    }
+}
+
+fn move_selection(st: &mut State, delta: i32) {
+    let old_editing = st.browser.editing;
+    let old_selected = st.browser.selected;
+    if !st.browser.select_delta(delta) {
+        return;
+    }
+    if st.browser.selected != old_selected
+        && st.browser.editing.is_some()
+        && st.browser.editing != st.browser.selected
+    {
+        st.browser.editing = None;
+    }
+    if st.browser.editing != old_editing {
+        build_page(st);
+    } else {
+        refresh_all_action_buttons(st);
+        repaint_results_only(st);
+        invalidate_header(st);
+    }
+    ensure_selected_visible(st);
+}
+
+fn select_result_entry(st: &mut State, entry: usize, from_list: bool) {
+    let old_editing = st.browser.editing;
+    if !st.browser.select_entry(entry) {
+        if from_list && !st.results_ctl.is_null() {
+            unsafe { SetFocus(st.results_ctl) };
+        }
+        return;
+    }
+    if st.browser.editing.is_some() && st.browser.editing != Some(entry) {
+        st.browser.editing = None;
+    }
+    if st.browser.editing != old_editing {
+        build_page(st);
+    } else {
+        refresh_all_action_buttons(st);
+        repaint_results_only(st);
+        invalidate_header(st);
+    }
+    if from_list && !st.results_ctl.is_null() {
+        unsafe { SetFocus(st.results_ctl) };
     }
 }
 
@@ -1537,11 +2782,11 @@ fn matcher_at(n: usize) -> crate::settings_model::RuleMatch {
 fn rules_change(st: &mut State, rules: Vec<crate::settings_model::Rule>) {
     match apply_rules(&mut st.model, &rules) {
         Ok(()) => {
-            st.errors.remove(&ADD_ERR);
+            st.browser.errors.remove(&ADD_ERR);
             start_save_timer(st);
         }
         Err(e) => {
-            st.errors.insert(ADD_ERR, e);
+            st.browser.errors.insert(ADD_ERR, e);
         }
     }
     build_page(st);
@@ -1576,7 +2821,7 @@ fn rules_command(st: &mut State, id: usize, code: u32) {
             3 => {
                 let name = text_of(item(ADD_BASE + 1)).trim().to_string();
                 if name.is_empty() {
-                    st.errors.insert(
+                    st.browser.errors.insert(
                         ADD_ERR,
                         "Type the process name (like Taskmgr.exe) or window class first.".into(),
                     );
@@ -2081,7 +3326,74 @@ fn paint_notes(st: &State, c: &Canvas, rc: RECT, id: usize, hot: bool) {
     }
 }
 
+/// The entry currently shown in the right editor panel or narrow editor page.
+fn editor_entry(st: &State) -> Option<usize> {
+    st.browser.editing.or(st.browser.selected)
+}
+
+/// Clicks and edits in the right editor panel (desktop) or the narrow editor page.
+fn editor_command(st: &mut State, id: usize, code: u32) {
+    if st.quiet {
+        return;
+    }
+    let Some(entry) = editor_entry(st) else {
+        return;
+    };
+    match id - EDITOR_BASE {
+        0 => match control_for(&st.model.entries[entry]) {
+            Control::Check if code == BN_CLICKED => {
+                let on = st.model.value(entry).as_bool() == Some(true);
+                change(st, entry, toml::Value::Boolean(!on));
+            }
+            Control::Choice(choices) if code == BN_CLICKED => choose(st, entry, choices),
+            Control::Check | Control::Choice(_) => (),
+            _ => {
+                let ctl = st.editor_ctl;
+                if ctl.is_null() {
+                    return;
+                }
+                if code == EN_CHANGE {
+                    text_edited(st, entry, text_of(ctl));
+                } else if code == EN_SETFOCUS || code == EN_KILLFOCUS {
+                    repaint_row(st, entry);
+                }
+            }
+        },
+        1 if code == BN_CLICKED => reset_entry(st, entry),
+        2 if code == BN_CLICKED => restore_entry(st, entry),
+        3 if code == BN_CLICKED => show_in_section(st, entry),
+        4 if code == BN_CLICKED => back_to_results_action(st),
+        5 if code == BN_CLICKED => open_editor_action(st, entry),
+        _ => (),
+    }
+}
+
 fn row_command(st: &mut State, id: usize, code: u32) {
+    if id == SEARCH_ID {
+        if code == EN_CHANGE && !st.quiet && !st.search_box.is_null() {
+            let text = text_of(st.search_box);
+            if text != st.browser.query {
+                apply_search_query(st, text);
+            }
+        }
+        return;
+    }
+    if id == MENU_ID {
+        if code == BN_CLICKED {
+            menu_command(st);
+        }
+        return;
+    }
+    if id == FILTER_ALL_ID || id == FILTER_ND_ID {
+        if code == BN_CLICKED {
+            set_filter_from_click(st, id == FILTER_ND_ID);
+        }
+        return;
+    }
+    if id >= EDITOR_BASE {
+        editor_command(st, id, code);
+        return;
+    }
     if st.quiet || id < ROW_BASE {
         return;
     }
@@ -2106,9 +3418,7 @@ fn row_command(st: &mut State, id: usize, code: u32) {
         return;
     }
     if slot == 1 && code == BN_CLICKED {
-        let default = st.model.entries[i].default.clone();
-        change(st, i, default);
-        build_page(st);
+        reset_entry(st, i);
         return;
     }
     if slot != 0 {
@@ -2129,11 +3439,7 @@ fn row_command(st: &mut State, id: usize, code: u32) {
                 return;
             };
             if code == EN_CHANGE {
-                match st.model.parse_input(i, &text_of(ctl)) {
-                    Ok(v) => change(st, i, v),
-                    Err(e) => set_error(st, i, Some(e)),
-                }
-                repaint_row(st, i);
+                text_edited(st, i, text_of(ctl));
             } else if code == EN_SETFOCUS || code == EN_KILLFOCUS {
                 repaint_row(st, i);
             }
@@ -2143,10 +3449,16 @@ fn row_command(st: &mut State, id: usize, code: u32) {
 }
 
 fn select_page(st: &mut State, at: usize) {
-    if at < st.pages.len() && at != st.selected {
+    if at < st.pages.len() && (at != st.selected || st.browser.mode != ViewMode::Sections) {
         st.selected = at;
         st.scroll = 0;
         st.ambient = Instant::now();
+        st.browser.query.clear();
+        st.browser.non_default = false;
+        st.browser.editing = None;
+        st.browser.mode = ViewMode::Sections;
+        st.warning_note = None;
+        set_search_text_quiet(st, "");
         build_page(st);
         unsafe { InvalidateRect(st.nav, std::ptr::null(), 0) };
     }
@@ -2367,31 +3679,1050 @@ fn paint_vignette(st: &State, c: &Canvas, page: &str, r: RECT) {
     }
 }
 
-fn paint_page(st: &State, c: &Canvas, clip: RECT) {
+fn current_save_status(st: &State) -> crate::settings_view::SaveStatus {
+    let unsaved = st.browser.unsaved_field_count(st.model.entries.len());
+    let saving = st.model.dirty;
+    save_status(unsaved, saving, st.last_save_error.as_deref(), &st.reload)
+}
+
+fn saved_int(st: &State, section: &str, key: &str) -> Option<i64> {
+    let i = st
+        .model
+        .entries
+        .iter()
+        .position(|e| e.section == section && e.key == key)?;
+    st.model.saved_value(i).as_integer()
+}
+
+fn saved_bool(st: &State, section: &str, key: &str) -> Option<bool> {
+    let i = st
+        .model
+        .entries
+        .iter()
+        .position(|e| e.section == section && e.key == key)?;
+    st.model.saved_value(i).as_bool()
+}
+
+fn paint_header(st: &State, c: &Canvas) {
     let (pal, dpi) = (st.pal, st.dpi);
     let s = |px: i32| mul(px, dpi);
-    c.fill(clip, pal.bg);
-    let page = &st.pages[st.selected];
-    let header_right = if st.page_w > s(560) {
-        st.page_w - s(216)
+    let m = page_margin(st);
+    let mode = st.browser.mode;
+    let hide_title = st.narrow && mode == ViewMode::Editor;
+    if !hide_title {
+        let title = match mode {
+            ViewMode::Results | ViewMode::Editor => "Results".to_string(),
+            ViewMode::Sections => label_for(&st.pages[st.selected]),
+        };
+        let title_x = if mode == ViewMode::Results {
+            m + s(32)
+        } else if st.narrow && mode == ViewMode::Sections {
+            m + s(42)
+        } else {
+            m
+        };
+        let right = if st.narrow {
+            st.page_w - m - s(176)
+        } else {
+            st.page_w - m - s(220)
+        };
+        c.text(
+            &title,
+            rect(
+                title_x,
+                s(if st.narrow { 10 } else { 20 }),
+                right.max(title_x + s(60)),
+                s(if st.narrow { 44 } else { 64 }),
+            ),
+            st.fonts.title,
+            pal.text,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+        if mode == ViewMode::Results {
+            c.text(
+                "\u{E72B}",
+                st.back_rc,
+                st.fonts.icon,
+                st.accent,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+        }
+    }
+    let status = current_save_status(st);
+    let main_rc = if st.narrow {
+        rect((st.page_w - m - s(170)).max(m), s(12), st.page_w - m, s(36))
     } else {
-        st.page_w - s(36)
+        rect(st.page_w - m - s(206), s(14), st.page_w - m, s(36))
+    };
+    let detail_rc = if st.narrow {
+        rect(m + s(188), s(42), st.page_w - m, s(58))
+    } else {
+        rect(st.page_w - m - s(206), s(36), st.page_w - m, s(54))
+    };
+    let main_color = if status.is_error() {
+        pal.error
+    } else if matches!(status.phase, SavePhase::Saved) {
+        pal.subtext
+    } else {
+        pal.subtext
     };
     c.text(
-        &label_for(page),
-        rect(s(36), s(24), header_right, s(24) + s(48)),
-        st.fonts.title,
+        &status.main,
+        main_rc,
+        if status.is_error() {
+            st.fonts.brand
+        } else {
+            st.fonts.body
+        },
+        main_color,
+        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+    );
+    if !status.detail.is_empty() {
+        c.text(
+            &status.detail,
+            detail_rc,
+            st.fonts.small,
+            pal.subtext,
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+    }
+}
+
+fn paint_search_box(st: &State, c: &Canvas) {
+    let rc = st.search_rc;
+    if rc.right <= rc.left {
+        return;
+    }
+    let (pal, dpi) = (st.pal, st.dpi);
+    let s = |px: i32| mul(px, dpi);
+    let focused = unsafe { GetFocus() } == st.search_box;
+    c.rrect(
+        rc,
+        s(6) as f32,
+        Some(pal.field),
+        Some((
+            if focused { st.accent } else { pal.field_line },
+            if focused { 2.0 } else { 1.0 },
+        )),
+    );
+    c.text(
+        "\u{E721}",
+        rect(rc.left + s(8), rc.top, rc.left + s(32), rc.bottom),
+        st.fonts.icon,
+        pal.subtext,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+    );
+    if st.browser.query.is_empty() {
+        let pill = rect(
+            rc.right - s(68),
+            rc.top + s(8),
+            rc.right - s(8),
+            rc.bottom - s(8),
+        );
+        c.rrect(pill, s(4) as f32, Some(pal.field), Some((pal.border, 1.0)));
+        c.text(
+            "Ctrl + F",
+            pill,
+            st.fonts.small,
+            pal.subtext,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
+    } else {
+        let x_rc = rect(rc.right - s(48), rc.top, rc.right - s(10), rc.bottom);
+        c.text(
+            "\u{E711}",
+            x_rc,
+            st.fonts.icon,
+            pal.subtext,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
+    }
+}
+
+fn paint_results_toolbar(st: &State, c: &Canvas) {
+    let (pal, dpi) = (st.pal, st.dpi);
+    let s = |px: i32| mul(px, dpi);
+    let m = page_margin(st);
+    let outer = st.filter_outer_rc;
+    if outer.right <= outer.left {
+        return;
+    }
+    c.rrect(
+        outer,
+        s(6) as f32,
+        Some(pal.field),
+        Some((pal.field_line, 1.0)),
+    );
+    // The two filter segments are owner-drawn buttons (focusable, Tab and Space reachable).
+    let summary = results_summary(
+        &st.model,
+        &st.browser.query,
+        st.browser.non_default,
+        &st.browser.results,
+    );
+    let show_hints = !st.narrow && st.page_w > s(720);
+    let summary_right = if show_hints {
+        st.page_w - m - s(300)
+    } else {
+        st.page_w - m
+    };
+    c.text(
+        &summary,
+        rect(
+            outer.right + s(12),
+            outer.top,
+            summary_right.max(outer.right + s(60)),
+            outer.bottom,
+        ),
+        st.fonts.small,
+        pal.subtext,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+    );
+    if show_hints {
+        c.text(
+            "\u{2191}\u{2193} Select   Enter Edit",
+            rect(
+                st.page_w - m - s(286),
+                outer.top,
+                st.page_w - m,
+                outer.bottom,
+            ),
+            st.fonts.small,
+            pal.subtext,
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+        );
+    }
+    if st.narrow {
+        c.text(
+            "\u{2191}\u{2193} Select   Enter Edit   Back",
+            rect(m, outer.bottom + s(4), st.page_w - m, outer.bottom + s(24)),
+            st.fonts.small,
+            pal.subtext,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+    }
+}
+
+fn preview_rect_for(panel: RECT, narrow: bool, dpi: u32) -> RECT {
+    let s = |px: i32| mul(px, dpi);
+    let inner_l = panel.left + s(18);
+    let inner_r = (panel.right - s(18)).max(inner_l + s(60));
+    let top = panel.top + if narrow { s(96) } else { s(84) };
+    let h = if narrow { s(140) } else { s(160) };
+    rect(inner_l, top, inner_r, top + h)
+}
+
+fn preview_caption(st: &State, entry: usize) -> String {
+    let e = &st.model.entries[entry];
+    let saved = st.model.saved_value(entry);
+    match e.key.as_str() {
+        "drag_edge_scroll_percent" => format!(
+            "Saved zone \u{00B7} {} on each edge",
+            display_value(&e.key, &saved)
+        ),
+        "gap_px" | "peek_width_px" | "peek_enabled" | "stack_peek_px" => {
+            let gap = saved_int(st, "layout", "gap_px").unwrap_or(6);
+            let peek_on = saved_bool(st, "layout", "peek_enabled").unwrap_or(true);
+            let peek = saved_int(st, "layout", "peek_width_px").unwrap_or(48);
+            if peek_on {
+                format!("Example \u{00B7} {gap} px gap / {peek} px peek")
+            } else {
+                format!("Example \u{00B7} {gap} px gap / no peek")
+            }
+        }
+        _ => format!("Saved value \u{00B7} {}", display_value(&e.key, &saved)),
+    }
+}
+
+fn paint_setting_illustration(st: &State, c: &Canvas, entry: usize, prev: RECT) {
+    let (pal, dpi) = (st.pal, st.dpi);
+    let s = |px: i32| mul(px, dpi);
+    let e = &st.model.entries[entry];
+    let saved = st.model.saved_value(entry);
+    let pad = s(12);
+    let inner = rect(
+        prev.left + pad,
+        prev.top + pad,
+        (prev.right - pad).max(prev.left + pad + s(40)),
+        (prev.bottom - pad).max(prev.top + pad + s(30)),
+    );
+    let surface = mix_color(pal.card, pal.subtext, 0.16);
+    match e.key.as_str() {
+        "drag_edge_scroll_percent" => {
+            c.rrect(inner, s(6) as f32, Some(surface), None);
+            let pct = saved.as_integer().unwrap_or(0).clamp(0, 40) as f32 / 100.0;
+            let zw = (((inner.right - inner.left) as f32) * pct).round() as i32;
+            if zw > 0 {
+                let lz = rect(inner.left, inner.top, inner.left + zw, inner.bottom);
+                let rz = rect(inner.right - zw, inner.top, inner.right, inner.bottom);
+                c.rrect(lz, s(5) as f32, Some(st.accent), None);
+                c.rrect(rz, s(5) as f32, Some(st.accent), None);
+                let cx_l = lz.left + zw / 2;
+                let cx_r = rz.left + zw / 2;
+                let cy = inner.top + (inner.bottom - inner.top) / 2;
+                c.text(
+                    "\u{2039}",
+                    rect(cx_l - s(8), cy - s(10), cx_l + s(8), cy + s(10)),
+                    st.fonts.body,
+                    if st.dark { 0 } else { 0xFFFFFF },
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                );
+                c.text(
+                    "\u{203A}",
+                    rect(cx_r - s(8), cy - s(10), cx_r + s(8), cy + s(10)),
+                    st.fonts.body,
+                    if st.dark { 0 } else { 0xFFFFFF },
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                );
+            }
+            let mid = inner.left + (inner.right - inner.left) / 2;
+            let tile_w = s(110).min((inner.right - inner.left - 4).max(s(40)));
+            let tile = rect(
+                mid - tile_w / 2,
+                inner.top + s(12),
+                mid + tile_w / 2,
+                inner.bottom - s(12),
+            );
+            c.rrect(
+                tile,
+                s(5) as f32,
+                Some(pal.card),
+                Some((
+                    mix_color(pal.subtext, st.accent, 0.45),
+                    if st.dark { 1.5 } else { 2.0 },
+                )),
+            );
+            let line = mix_color(pal.border, pal.subtext, 0.25);
+            c.rrect(
+                rect(
+                    tile.left + s(10),
+                    tile.top + s(10),
+                    tile.right - s(10),
+                    tile.top + s(19),
+                ),
+                s(2) as f32,
+                Some(line),
+                None,
+            );
+            let body = mix_color(pal.card, pal.subtext, 0.28);
+            let side = ((tile.bottom - tile.top) * 52 / 100).max(s(12));
+            c.rrect(
+                rect(
+                    tile.left + s(10),
+                    tile.top + s(28),
+                    tile.left + s(10) + side,
+                    tile.bottom - s(10),
+                ),
+                s(2) as f32,
+                Some(body),
+                None,
+            );
+            let lx = tile.left + s(18) + side;
+            for k in 0..4 {
+                let ly = tile.top + s(30) + k * s(10);
+                if ly + s(4) < tile.bottom - s(8) {
+                    c.rrect(
+                        rect(
+                            lx,
+                            ly,
+                            tile.right - s(10) - if k == 0 { s(16) } else { 0 },
+                            ly + s(4),
+                        ),
+                        1.5 * st.dpi as f32 / 96.0,
+                        Some(if k == 0 {
+                            mix_color(pal.subtext, st.accent, 0.35)
+                        } else {
+                            body
+                        }),
+                        None,
+                    );
+                }
+            }
+        }
+        "gap_px" | "peek_width_px" | "peek_enabled" | "stack_peek_px" => {
+            c.rrect(inner, s(6) as f32, Some(surface), None);
+            let gap_px = saved_int(st, "layout", "gap_px").unwrap_or(6).clamp(0, 24);
+            let gap = s(gap_px as i32 + 2);
+            let peek_on = saved_bool(st, "layout", "peek_enabled").unwrap_or(true);
+            let peek_px = saved_int(st, "layout", "peek_width_px")
+                .unwrap_or(48)
+                .clamp(0, 160);
+            let area_w = inner.right - inner.left;
+            let peek_w = if peek_on {
+                ((peek_px as f32 / 240.0) * area_w as f32).clamp(s(8) as f32, (area_w / 3) as f32)
+                    as i32
+            } else {
+                0
+            };
+            let peek_gap = if peek_on { s(4) } else { 0 };
+            let tile_area_w = (area_w - 3 * gap - peek_w - peek_gap).max(s(40));
+            let tw = (tile_area_w / 3).max(s(18));
+            let mut x = inner.left + s(4);
+            let top = inner.top + s(10);
+            let bottom = inner.bottom - s(10);
+            for k in 0..3 {
+                let tile = rect(x, top, x + tw, bottom);
+                c.rrect(
+                    tile,
+                    s(4) as f32,
+                    Some(pal.card),
+                    Some((
+                        if k == 1 {
+                            st.accent
+                        } else {
+                            mix_color(pal.border, pal.subtext, 0.3)
+                        },
+                        if k == 1 { 2.0 } else { 1.0 },
+                    )),
+                );
+                let body = mix_color(pal.card, pal.subtext, 0.25);
+                c.rrect(
+                    rect(
+                        tile.left + s(6),
+                        tile.top + s(8),
+                        tile.right - s(6),
+                        tile.top + s(14),
+                    ),
+                    1.5 * st.dpi as f32 / 96.0,
+                    Some(body),
+                    None,
+                );
+                c.rrect(
+                    rect(
+                        tile.left + s(6),
+                        tile.top + s(20),
+                        tile.left + s(6) + (tile.right - tile.left) / 3,
+                        tile.bottom - s(8),
+                    ),
+                    1.5 * st.dpi as f32 / 96.0,
+                    Some(body),
+                    None,
+                );
+                x = tile.right + gap;
+            }
+            if peek_on && peek_w > 0 {
+                let peek = rect(x, top, x + peek_w, bottom);
+                if peek.right <= inner.right {
+                    c.rrect(
+                        peek,
+                        s(4) as f32,
+                        Some(mix_color(pal.card, st.accent, 0.20)),
+                        Some((st.accent, 1.0)),
+                    );
+                }
+            }
+        }
+        _ => {
+            c.rrect(inner, s(6) as f32, Some(surface), None);
+            let text = display_value(&e.key, &saved);
+            c.text(
+                &text,
+                inner,
+                st.fonts.title,
+                if st.model.is_saved_non_default(entry) {
+                    st.accent
+                } else {
+                    pal.text
+                },
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+        }
+    }
+}
+
+fn paint_preview_panel(
+    st: &State,
+    c: &Canvas,
+    panel: RECT,
+    entry: Option<usize>,
+    editing: bool,
+    narrow: bool,
+) {
+    let (pal, dpi) = (st.pal, st.dpi);
+    let s = |px: i32| mul(px, dpi);
+    if panel.right <= panel.left || panel.bottom <= panel.top {
+        return;
+    }
+    let Some(entry) = entry else {
+        c.rrect(panel, s(8) as f32, Some(pal.card), Some((pal.border, 1.0)));
+        c.text(
+            "Select a result",
+            rect(
+                panel.left + s(18),
+                panel.top + s(20),
+                panel.right - s(18),
+                panel.top + s(52),
+            ),
+            st.fonts.body,
+            pal.subtext,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+        return;
+    };
+    let e = &st.model.entries[entry];
+    c.rrect(panel, s(8) as f32, Some(pal.card), Some((pal.border, 1.0)));
+    let inner_l = panel.left + s(18);
+    let inner_r = (panel.right - s(18)).max(inner_l + s(60));
+    let section_title = label_for(&e.section);
+    c.text(
+        &section_title,
+        rect(inner_l, panel.top + s(12), inner_r, panel.top + s(32)),
+        st.fonts.small,
+        pal.subtext,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+    );
+    c.text(
+        &label_for(&e.key),
+        rect(inner_l, panel.top + s(32), inner_r, panel.top + s(62)),
+        st.fonts.brand,
         pal.text,
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
     );
-    if st.page_w > s(560) {
-        paint_vignette(
-            st,
-            c,
-            page,
-            rect(st.page_w - s(190), s(20), st.page_w - s(36), s(68)),
+    c.text(
+        &e.key,
+        rect(inner_l, panel.top + s(62), inner_r, panel.top + s(82)),
+        st.fonts.small,
+        pal.subtext,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+    );
+    let prev = preview_rect_for(panel, narrow, dpi);
+    let tint = mix_color(pal.card, st.accent, 0.12);
+    c.rrect(prev, s(8) as f32, Some(tint), None);
+    paint_setting_illustration(st, c, entry, prev);
+    let caption = preview_caption(st, entry);
+    c.text(
+        &caption,
+        rect(inner_l, prev.bottom + s(8), inner_r, prev.bottom + s(26)),
+        st.fonts.small,
+        st.accent,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+    );
+    // Diagnostics video warnings take the description slot, in the error colour.
+    let video_entry = e.section == "diagnostics"
+        && matches!(e.key.as_str(), "video_recorder_enabled" | "enabled");
+    let warning = if video_entry {
+        diagnostics_video_banner(&st.model, st.warning_note.as_deref())
+    } else {
+        None
+    };
+    let (desc_text, desc_color) = if let Some(w) = warning {
+        (w, pal.error)
+    } else {
+        (description_for(e), pal.subtext)
+    };
+    let desc_top = prev.bottom + s(30);
+    let desc_rect = rect(
+        inner_l,
+        desc_top,
+        inner_r,
+        desc_top + if narrow { s(74) } else { s(52) },
+    );
+    if !desc_text.is_empty() {
+        c.text(
+            &desc_text,
+            desc_rect,
+            st.fonts.small,
+            desc_color,
+            DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS,
         );
     }
+    let divider_y = if narrow {
+        panel.top + s(350)
+    } else {
+        panel.top + s(356)
+    };
+    c.fill(rect(inner_l, divider_y, inner_r, divider_y + 1), pal.border);
+    let row_y = panel.top + if narrow { s(362) } else { s(420) };
+    let saved_text = saved_column(&st.model, entry);
+    let default_text = default_column(&st.model, entry);
+    if editing {
+        // field label, control border (native/owner-drawn control sits on top), unit, error lines
+        c.text(
+            &label_for(&e.key),
+            rect(
+                inner_l,
+                row_y,
+                (inner_r - s(40)).max(inner_l + s(40)),
+                row_y + s(40),
+            ),
+            st.fonts.body,
+            pal.text,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+        let unit = crate::settings_model::unit_for(&e.key);
+        if !unit.is_empty() {
+            c.text(
+                unit.trim(),
+                rect(inner_r - s(28), row_y, inner_r, row_y + s(40)),
+                st.fonts.small,
+                pal.subtext,
+                DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+            );
+        }
+        let control = control_for(e);
+        let error = st.browser.errors.get(&entry);
+        let focused = unsafe { GetFocus() } == st.editor_ctl;
+        if !matches!(control, Control::Check | Control::Choice(_)) {
+            let f = st.editor_field_rc;
+            if focused {
+                c.rrect(
+                    rect(f.left - s(4), f.top - s(4), f.right + s(4), f.bottom + s(4)),
+                    s(8) as f32,
+                    None,
+                    Some((st.accent, 2.0)),
+                );
+            }
+            c.rrect(
+                f,
+                s(5) as f32,
+                Some(pal.field),
+                Some((
+                    if error.is_some() {
+                        pal.error
+                    } else {
+                        pal.field_line
+                    },
+                    if error.is_some() { 2.0 } else { 1.0 },
+                )),
+            );
+            if matches!(control, Control::Color) {
+                let hex = st.model.value(entry);
+                let hex = hex.as_str().unwrap_or("#000000");
+                if let Some(color) = theme::hex_to_colorref(hex) {
+                    c.rrect(
+                        rect(
+                            f.left + s(10),
+                            f.top + (f.bottom - f.top - s(18)) / 2,
+                            f.left + s(28),
+                            f.top + (f.bottom - f.top - s(18)) / 2 + s(18),
+                        ),
+                        s(3) as f32,
+                        Some(color),
+                        Some((pal.field_line, 1.0)),
+                    );
+                }
+            }
+        }
+        if let Some(err) = error {
+            let ey = row_y + s(44);
+            c.text(
+                "\u{E7BA}",
+                rect(inner_l, ey, inner_l + s(22), ey + s(24)),
+                st.fonts.icon,
+                pal.error,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+            c.text(
+                err,
+                rect(inner_l + s(24), ey, inner_r, ey + s(34)),
+                st.fonts.small,
+                pal.error,
+                DT_LEFT | DT_WORDBREAK,
+            );
+            let sy = row_y + s(80);
+            let line = format!(
+                "{} was not saved. Saved value: {}.",
+                draft_display_text(st, entry),
+                saved_text
+            );
+            c.text(
+                &line,
+                rect(inner_l, sy, inner_r, sy + s(24)),
+                st.fonts.small,
+                pal.subtext,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+        }
+    } else {
+        // Saved and Default comparison (never the uncommitted draft).
+        let mid = inner_l + (inner_r - inner_l) / 2;
+        let label_y = panel.top + s(366);
+        c.text(
+            "Saved",
+            rect(inner_l, label_y, mid, label_y + s(20)),
+            st.fonts.small,
+            pal.subtext,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+        c.text(
+            "Default",
+            rect(mid + s(12), label_y, inner_r, label_y + s(20)),
+            st.fonts.small,
+            pal.subtext,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+        c.text(
+            &saved_text,
+            rect(inner_l, label_y + s(20), mid, label_y + s(50)),
+            st.fonts.brand,
+            if st.model.is_saved_non_default(entry) {
+                st.accent
+            } else {
+                pal.text
+            },
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+        c.text(
+            &default_text,
+            rect(mid + s(12), label_y + s(20), inner_r, label_y + s(50)),
+            st.fonts.brand,
+            pal.text,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+    }
+}
+
+/// Paint the result list inside its custom control (desktop panel or narrow stacked cards).
+fn paint_results(st: &State, c: &Canvas, rc: RECT) {
+    let (pal, dpi) = (st.pal, st.dpi);
+    let s = |px: i32| mul(px, dpi);
+    let focused_ctl = unsafe { GetFocus() } == st.results_ctl;
+    if st.browser.results.is_empty() {
+        c.rrect(rc, s(8) as f32, Some(pal.card), Some((pal.border, 1.0)));
+        let q = st.browser.query.trim();
+        let title = if q.is_empty() {
+            "No saved changes".to_string()
+        } else {
+            format!("No matches for \u{201C}{q}\u{201D}")
+        };
+        c.text(
+            &title,
+            rect(
+                rc.left + s(20),
+                rc.top + s(20),
+                rc.right - s(20),
+                rc.top + s(54),
+            ),
+            st.fonts.brand,
+            pal.text,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+        let hint = if st.browser.non_default && !q.is_empty() {
+            "Turn off Non-default to see all matches, or clear the search (Esc)."
+        } else if q.is_empty() {
+            "With All, no setting differs from its default. Turn off Non-default to browse sections."
+        } else {
+            "Clear the search (Esc) or try another label or key."
+        };
+        c.text(
+            hint,
+            rect(
+                rc.left + s(20),
+                rc.top + s(60),
+                rc.right - s(20),
+                rc.top + s(110),
+            ),
+            st.fonts.small,
+            pal.subtext,
+            DT_LEFT | DT_WORDBREAK,
+        );
+        return;
+    }
+    if st.narrow {
+        let card_h = s(148);
+        let gap = s(10);
+        for (idx, &entry) in st.browser.results.iter().enumerate() {
+            let top = rc.top + idx as i32 * (card_h + gap);
+            let card = rect(rc.left, top, rc.right, top + card_h);
+            let selected = st.browser.selected == Some(entry);
+            if selected {
+                c.rrect(
+                    card,
+                    s(8) as f32,
+                    Some(mix_color(pal.card, st.accent, 0.14)),
+                    Some((st.accent, if focused_ctl { 2.0 } else { 1.5 })),
+                );
+            } else {
+                c.rrect(card, s(8) as f32, Some(pal.card), Some((pal.border, 1.0)));
+            }
+            let item = &st.model.entries[entry];
+            let pad = s(16);
+            c.text(
+                &label_for(&item.section),
+                rect(
+                    card.left + pad,
+                    card.top + s(12),
+                    card.right - pad,
+                    card.top + s(30),
+                ),
+                st.fonts.small,
+                pal.subtext,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            );
+            if st.browser.errors.contains_key(&entry) {
+                c.text(
+                    "Not saved",
+                    rect(
+                        card.left + pad,
+                        card.top + s(10),
+                        card.right - pad,
+                        card.top + s(30),
+                    ),
+                    st.fonts.small,
+                    pal.error,
+                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+                );
+            }
+            c.text(
+                &label_for(&item.key),
+                rect(
+                    card.left + pad,
+                    card.top + s(32),
+                    card.right - s(34),
+                    card.top + s(56),
+                ),
+                st.fonts.body,
+                if selected { st.accent } else { pal.text },
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            c.text(
+                "\u{E76C}",
+                rect(
+                    card.right - s(30),
+                    card.top + s(30),
+                    card.right - s(10),
+                    card.top + s(56),
+                ),
+                st.fonts.icon,
+                if selected { st.accent } else { pal.subtext },
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+            c.text(
+                &item.key,
+                rect(
+                    card.left + pad,
+                    card.top + s(56),
+                    card.right - pad,
+                    card.top + s(76),
+                ),
+                st.fonts.small,
+                pal.subtext,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            c.fill(
+                rect(
+                    card.left + pad,
+                    card.top + s(84),
+                    card.right - pad,
+                    card.top + s(85),
+                ),
+                pal.border,
+            );
+            let saved = saved_column(&st.model, entry);
+            let default = default_column(&st.model, entry);
+            c.text(
+                "Saved",
+                rect(
+                    card.left + pad,
+                    card.top + s(96),
+                    card.left + pad + s(52),
+                    card.top + s(116),
+                ),
+                st.fonts.small,
+                pal.subtext,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            );
+            c.text(
+                &saved,
+                rect(
+                    card.left + pad + s(52),
+                    card.top + s(92),
+                    card.left + s(190),
+                    card.top + s(118),
+                ),
+                st.fonts.body,
+                if st.model.is_saved_non_default(entry) {
+                    st.accent
+                } else {
+                    pal.text
+                },
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            let mid = card.left + (card.right - card.left) / 2;
+            c.text(
+                "Default",
+                rect(mid, card.top + s(96), mid + s(54), card.top + s(116)),
+                st.fonts.small,
+                pal.subtext,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            );
+            c.text(
+                &default,
+                rect(
+                    mid + s(54),
+                    card.top + s(92),
+                    card.right - pad,
+                    card.top + s(118),
+                ),
+                st.fonts.body,
+                pal.text,
+                DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+        }
+        return;
+    }
+    // Desktop list inside a card with column headers.
+    c.rrect(rc, s(8) as f32, Some(pal.card), Some((pal.border, 1.0)));
+    let header_h = s(42);
+    let saved_right = rc.right - s(132);
+    let default_right = rc.right - s(22);
+    c.text(
+        "Setting",
+        rect(
+            rc.left + s(18),
+            rc.top + s(8),
+            rc.left + s(180),
+            rc.top + header_h,
+        ),
+        st.fonts.small,
+        pal.subtext,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+    );
+    c.text(
+        "Saved",
+        rect(
+            saved_right - s(72),
+            rc.top + s(8),
+            saved_right,
+            rc.top + header_h,
+        ),
+        st.fonts.small,
+        pal.subtext,
+        DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+    );
+    c.text(
+        "Default",
+        rect(
+            default_right - s(72),
+            rc.top + s(8),
+            default_right,
+            rc.top + header_h,
+        ),
+        st.fonts.small,
+        pal.subtext,
+        DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+    );
+    c.fill(
+        rect(
+            rc.left + s(18),
+            rc.top + header_h,
+            rc.right - s(18),
+            rc.top + header_h + 1,
+        ),
+        pal.border,
+    );
+    for (idx, &entry) in st.browser.results.iter().enumerate() {
+        let row_top = rc.top + header_h + idx as i32 * s(64);
+        let row = rect(
+            rc.left + s(6),
+            row_top + s(2),
+            rc.right - s(6),
+            row_top + s(60),
+        );
+        let selected = st.browser.selected == Some(entry);
+        let item = &st.model.entries[entry];
+        if selected {
+            c.rrect(
+                row,
+                s(6) as f32,
+                Some(mix_color(pal.card, st.accent, 0.14)),
+                Some((st.accent, if focused_ctl { 2.0 } else { 1.5 })),
+            );
+            c.rrect(
+                rect(
+                    row.left,
+                    row.top + s(14),
+                    row.left + s(4),
+                    row.bottom - s(14),
+                ),
+                2.0,
+                Some(st.accent),
+                None,
+            );
+        } else if idx + 1 < st.browser.results.len() {
+            c.fill(
+                rect(
+                    rc.left + s(18),
+                    row.bottom - s(2),
+                    rc.right - s(18),
+                    row.bottom - s(1),
+                ),
+                pal.border,
+            );
+        }
+        c.text(
+            &label_for(&item.key),
+            rect(
+                row.left + s(18),
+                row.top + s(8),
+                saved_right - s(82),
+                row.top + s(30),
+            ),
+            st.fonts.body,
+            if selected { st.accent } else { pal.text },
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+        c.text(
+            &label_for(&item.section),
+            rect(
+                row.left + s(18),
+                row.top + s(30),
+                saved_right - s(82),
+                row.top + s(50),
+            ),
+            st.fonts.small,
+            pal.subtext,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+        if st.browser.errors.contains_key(&entry) {
+            c.text(
+                "Not saved",
+                rect(
+                    row.left + s(92),
+                    row.top + s(30),
+                    saved_right - s(82),
+                    row.top + s(50),
+                ),
+                st.fonts.small,
+                pal.error,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            );
+        }
+        let saved = saved_column(&st.model, entry);
+        let default = default_column(&st.model, entry);
+        c.text(
+            &saved,
+            rect(saved_right - s(88), row_top, saved_right, row_top + s(58)),
+            if selected {
+                st.fonts.body
+            } else {
+                st.fonts.body
+            },
+            if st.model.is_saved_non_default(entry) {
+                st.accent
+            } else {
+                pal.text
+            },
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+        c.text(
+            &default,
+            rect(
+                default_right - s(80),
+                row_top,
+                default_right,
+                row_top + s(58),
+            ),
+            st.fonts.body,
+            pal.subtext,
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+    }
+}
+
+fn paint_rows(st: &State, c: &Canvas, clip: RECT) {
+    let (pal, dpi) = (st.pal, st.dpi);
+    let s = |px: i32| mul(px, dpi);
     for row in &st.rows {
         if row.card.bottom < clip.top || row.card.top > clip.bottom {
             continue;
@@ -2402,8 +4733,7 @@ fn paint_page(st: &State, c: &Canvas, clip: RECT) {
             Some(pal.card),
             Some((pal.border, 1.0)),
         );
-        let error = row.err_key.and_then(|k| st.errors.get(&k));
-        // a card with no description makes room for the error line by lifting its title
+        let error = row.err_key.and_then(|k| st.browser.errors.get(&k));
         let lift = if error.is_some() && row.desc.is_empty() {
             s(10)
         } else {
@@ -2440,7 +4770,7 @@ fn paint_page(st: &State, c: &Canvas, clip: RECT) {
             Some(Control::Choice(_))
         ) || (row.entry.is_none() && !is_edit(row.ctl));
         if own_paint {
-            continue; // a drop-down paints itself
+            continue; // a drop-down or button paints itself
         }
         let focused = unsafe { GetFocus() } == row.ctl;
         c.rrect(
@@ -2492,6 +4822,47 @@ fn paint_page(st: &State, c: &Canvas, clip: RECT) {
     }
 }
 
+fn paint_page(st: &State, c: &Canvas, clip: RECT) {
+    let (pal, _dpi) = (st.pal, st.dpi);
+    c.fill(clip, pal.bg);
+    paint_header(st, c);
+    if st.search_rc.right > st.search_rc.left {
+        paint_search_box(st, c);
+    }
+    match st.browser.mode {
+        ViewMode::Sections => {
+            if let Some((rc, text)) = &st.section_warning {
+                c.rrect(
+                    *rc,
+                    mul(6, st.dpi) as f32,
+                    Some(mix_color(pal.card, pal.error, 0.10)),
+                    Some((pal.error, 1.0)),
+                );
+                c.text(
+                    text,
+                    rect(rc.left + 14, rc.top + 8, rc.right - 14, rc.bottom - 8),
+                    st.fonts.small,
+                    pal.error,
+                    DT_LEFT | DT_WORDBREAK,
+                );
+            }
+            paint_rows(st, c, clip);
+        }
+        ViewMode::Results => {
+            paint_results_toolbar(st, c);
+            if !st.narrow {
+                let panel = st.panel_rect;
+                let editing = st.browser.editing.is_some();
+                paint_preview_panel(st, c, panel, preview_entry(st), editing, false);
+            }
+        }
+        ViewMode::Editor => {
+            let panel = st.panel_rect;
+            paint_preview_panel(st, c, panel, preview_entry(st), true, true);
+        }
+    }
+}
+
 fn paint_dropdown(st: &State, c: &Canvas, rc: RECT, text: &str, hot: bool) {
     let (pal, dpi) = (st.pal, st.dpi);
     let s = |px: i32| mul(px, dpi);
@@ -2531,7 +4902,7 @@ fn paint_text_button(st: &State, c: &Canvas, rc: RECT, text: &str, hot: bool, fi
             rc,
             st.fonts.body,
             if st.dark { 0 } else { 0xFFFFFF },
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
     } else {
         if hot {
@@ -2542,7 +4913,7 @@ fn paint_text_button(st: &State, c: &Canvas, rc: RECT, text: &str, hot: bool, fi
             rc,
             st.fonts.body,
             st.accent,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
     }
 }
@@ -2638,9 +5009,73 @@ fn paint_install(
     }
 }
 
+fn paint_filter_button(st: &State, c: &Canvas, rc: RECT, label: &str, active: bool, hot: bool) {
+    let (pal, dpi) = (st.pal, st.dpi);
+    let s = |px: i32| mul(px, dpi);
+    c.fill(rc, pal.field);
+    if active {
+        c.rrect(rc, s(5) as f32, Some(st.accent), None);
+        c.text(
+            label,
+            rc,
+            st.fonts.small,
+            if st.dark { 0 } else { 0xFFFFFF },
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
+    } else {
+        if hot {
+            c.rrect(rc, s(5) as f32, Some(pal.hover), None);
+        }
+        c.text(
+            label,
+            rc,
+            st.fonts.small,
+            pal.text,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
+    }
+}
+
+fn paint_editor_item(st: &State, c: &Canvas, rc: RECT, id: usize, hot: bool, hover: bool) {
+    let Some(entry) = editor_entry(st) else {
+        return;
+    };
+    let e = &st.model.entries[entry];
+    match id - EDITOR_BASE {
+        0 => match control_for(e) {
+            Control::Check => paint_switch(
+                st,
+                c,
+                rc,
+                st.model.value(entry).as_bool() == Some(true),
+                hot,
+                hover,
+                false,
+            ),
+            Control::Choice(_) => {
+                paint_dropdown(st, c, rc, st.model.value(entry).as_str().unwrap_or(""), hot)
+            }
+            _ => (),
+        },
+        1 => {
+            let label = format!("Reset to {}", display_value(&e.key, &e.default));
+            paint_text_button(st, c, rc, &label, hot, false);
+        }
+        2 => {
+            let label = format!("Restore {} \u{00B7} Esc", saved_column(&st.model, entry));
+            paint_text_button(st, c, rc, &label, hot, false);
+        }
+        3 => paint_text_button(st, c, rc, "Show in Layout", hot, false),
+        4 => paint_text_button(st, c, rc, "\u{2039} Back to results", hot, false),
+        5 => paint_text_button(st, c, rc, "Edit value \u{00B7} Enter", hot, true),
+        _ => (),
+    }
+}
+
 fn draw_item(st: &State, d: &DRAWITEMSTRUCT) {
     let id = d.CtlID as usize;
-    if id < ROW_BASE {
+    let filter_id = id == FILTER_ALL_ID || id == FILTER_ND_ID;
+    if id != MENU_ID && !filter_id && id < ROW_BASE && id < EDITOR_BASE {
         return;
     }
     let (pal, dpi) = (st.pal, st.dpi);
@@ -2652,7 +5087,42 @@ fn draw_item(st: &State, d: &DRAWITEMSTRUCT) {
     let focus = d.itemState & ODS_FOCUS != 0 && d.itemState & ODS_NOFOCUSRECT == 0;
     buffered(d.hDC, rc, |c| {
         c.fill(rc, pal.card);
-        if id >= NOTE_CLEAR_ID {
+        if filter_id {
+            let active = if id == FILTER_ALL_ID {
+                !st.browser.non_default
+            } else {
+                st.browser.non_default
+            };
+            paint_filter_button(
+                st,
+                c,
+                rc,
+                if id == FILTER_ALL_ID {
+                    "All"
+                } else {
+                    "Non-default"
+                },
+                active,
+                hot,
+            );
+        } else if id == MENU_ID {
+            c.fill(rc, pal.bg);
+            if hot {
+                c.rrect(rc, s(4) as f32, Some(pal.hover), None);
+            }
+            c.text(
+                "\u{E700}",
+                rc,
+                st.fonts.icon,
+                pal.text,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+        } else if id >= EDITOR_BASE {
+            if id == EDITOR_BACK {
+                c.fill(rc, pal.bg);
+            }
+            paint_editor_item(st, c, rc, id, hot, hover);
+        } else if id >= NOTE_CLEAR_ID {
             paint_notes(st, c, rc, id, hot);
         } else if id >= DB_BASE {
             paint_db(st, c, rc, id, hot);
@@ -2699,9 +5169,13 @@ fn draw_item(st: &State, d: &DRAWITEMSTRUCT) {
         } else {
             let (i, slot) = ((id - ROW_BASE) / 4, (id - ROW_BASE) % 4);
             if slot == 1 {
-                paint_text_button(st, c, rc, "Reset", hot, false);
-            } else {
-                match control_for(&st.model.entries[i]) {
+                let label = match st.model.entries.get(i) {
+                    Some(e) => format!("Reset to {}", display_value(&e.key, &e.default)),
+                    None => "Reset".to_string(),
+                };
+                paint_text_button(st, c, rc, &label, hot, false);
+            } else if let Some(entry) = st.model.entries.get(i) {
+                match control_for(entry) {
                     Control::Check => paint_switch(
                         st,
                         c,
@@ -2729,82 +5203,86 @@ fn draw_item(st: &State, d: &DRAWITEMSTRUCT) {
     });
 }
 
+fn paint_nav_canvas(st: &State, c: &Canvas, rc: RECT) {
+    let (pal, dpi) = (st.pal, st.dpi);
+    let s = |px: i32| mul(px, dpi);
+    c.fill(rc, pal.bg);
+    unsafe {
+        DrawIconEx(
+            c.hdc,
+            s(18),
+            s(18),
+            theme::app_icon(s(28)),
+            s(28),
+            s(28),
+            0,
+            std::ptr::null_mut(),
+            DI_NORMAL,
+        );
+    }
+    c.text(
+        "Planor",
+        rect(s(56), s(14), rc.right - s(8), s(14) + s(36)),
+        st.fonts.brand,
+        pal.text,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+    );
+    for (n, page) in st.pages.iter().enumerate() {
+        let top = s(72) + n as i32 * s(44);
+        let item = rect(s(8), top, rc.right - s(8), top + s(40));
+        let selected = n == st.selected;
+        if selected {
+            c.rrect(item, s(4) as f32, Some(pal.nav_sel), None);
+            c.rrect(
+                rect(item.left, top + s(12), item.left + s(3), top + s(28)),
+                1.5,
+                Some(st.accent),
+                None,
+            );
+        } else if st.nav_hover == Some(n) {
+            c.rrect(item, s(4) as f32, Some(pal.hover), None);
+        }
+        c.text(
+            icon_for(page),
+            rect(item.left + s(12), top, item.left + s(36), top + s(40)),
+            st.fonts.icon,
+            pal.text,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
+        let vis_w = s(58);
+        c.text(
+            &label_for(page),
+            rect(
+                item.left + s(46),
+                top,
+                item.right - vis_w - s(6),
+                top + s(40),
+            ),
+            st.fonts.body,
+            pal.text,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+        paint_vignette(
+            st,
+            c,
+            page,
+            rect(
+                item.right - vis_w - s(4),
+                top + s(6),
+                item.right - s(12),
+                top + s(34),
+            ),
+        );
+    }
+}
+
 fn paint_nav(st: &State, hwnd: HWND) {
     unsafe {
         let mut ps: PAINTSTRUCT = std::mem::zeroed();
         let hdc = BeginPaint(hwnd, &mut ps);
         let mut rc: RECT = std::mem::zeroed();
         GetClientRect(hwnd, &mut rc);
-        let (pal, dpi) = (st.pal, st.dpi);
-        let s = |px: i32| mul(px, dpi);
-        buffered(hdc, rc, |c| {
-            c.fill(rc, pal.bg);
-            DrawIconEx(
-                c.hdc,
-                s(18),
-                s(18),
-                theme::app_icon(s(28)),
-                s(28),
-                s(28),
-                0,
-                std::ptr::null_mut(),
-                DI_NORMAL,
-            );
-            c.text(
-                "Planor",
-                rect(s(56), s(14), rc.right - s(8), s(14) + s(36)),
-                st.fonts.brand,
-                pal.text,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-            );
-            for (n, page) in st.pages.iter().enumerate() {
-                let top = s(72) + n as i32 * s(44);
-                let item = rect(s(8), top, rc.right - s(8), top + s(40));
-                let selected = n == st.selected;
-                if selected {
-                    c.rrect(item, s(4) as f32, Some(pal.nav_sel), None);
-                    c.rrect(
-                        rect(item.left, top + s(12), item.left + s(3), top + s(28)),
-                        1.5,
-                        Some(st.accent),
-                        None,
-                    );
-                } else if st.nav_hover == Some(n) {
-                    c.rrect(item, s(4) as f32, Some(pal.hover), None);
-                }
-                c.text(
-                    icon_for(page),
-                    rect(item.left + s(12), top, item.left + s(36), top + s(40)),
-                    st.fonts.icon,
-                    pal.text,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                );
-                let vis_w = s(58);
-                c.text(
-                    &label_for(page),
-                    rect(
-                        item.left + s(46),
-                        top,
-                        item.right - vis_w - s(6),
-                        top + s(40),
-                    ),
-                    st.fonts.body,
-                    pal.text,
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-                );
-                paint_vignette(
-                    st,
-                    c,
-                    page,
-                    rect(
-                        item.right - vis_w - s(4),
-                        top + s(6),
-                        item.right - s(12),
-                        top + s(34),
-                    ),
-                );
-            }
-        });
+        buffered(hdc, rc, |c| paint_nav_canvas(st, c, rc));
         EndPaint(hwnd, &ps);
     }
 }
@@ -2870,16 +5348,64 @@ unsafe extern "system" fn edit_proc(
     entry: usize,
 ) -> LRESULT {
     unsafe {
-        if msg == WM_KEYDOWN && (wp as u16 == VK_UP || wp as u16 == VK_DOWN) {
-            let p = STATE.load(Ordering::Relaxed);
-            if !p.is_null() {
-                let s = &mut *p;
-                let dir = if wp as u16 == VK_UP { 1 } else { -1 };
+        let p = STATE.load(Ordering::Relaxed);
+        if msg == WM_KEYDOWN && !p.is_null() {
+            let s = &mut *p;
+            let key = wp as u16 as u32;
+            let known = entry < s.model.entries.len();
+            if key == VK_ESCAPE_KEY {
+                if known {
+                    // Deferred: rebuilding the page destroys this edit control inside its own proc.
+                    let hwnd_main = s.hwnd as usize;
+                    PostMessageW(
+                        hwnd_main as HWND,
+                        WM_FIELD_ACTION,
+                        FA_RESTORE,
+                        entry as isize,
+                    );
+                }
+                return 0;
+            }
+            if key == VK_RETURN_KEY {
+                return 0; // autosave already applied; do not trigger a dialog default button
+            }
+            if key == VK_TAB_KEY
+                && GetKeyState(VK_SHIFT as i32) < 0
+                && !s.narrow
+                && s.browser.editing == Some(entry)
+            {
+                // Desktop: Shift+Tab from the focused editor field returns to the list.
+                let hwnd_main = s.hwnd as usize;
+                PostMessageW(
+                    hwnd_main as HWND,
+                    WM_FIELD_ACTION,
+                    FA_SHIFT_TAB,
+                    entry as isize,
+                );
+                return 0;
+            }
+            if (key == 0x26 || key == 0x28)
+                && known
+                && matches!(control_for(&s.model.entries[entry]), Control::Number { .. })
+            {
+                let dir = if key == 0x26 { 1 } else { -1 };
                 if let Ok(v) = s.model.stepped(entry, dir) {
                     set_text(hwnd, &v.to_string()); // EN_CHANGE then validates and saves it
                 }
+                return 0;
             }
-            return 0;
+        }
+        if msg == WM_GETDLGCODE {
+            let base = DefSubclassProc(hwnd, msg, wp, lp);
+            if lp != 0 {
+                let m = &*(lp as *const MSG);
+                if m.message == WM_KEYDOWN
+                    && matches!(m.wParam as u32, VK_ESCAPE_KEY | VK_RETURN_KEY | 0x26 | 0x28)
+                {
+                    return base | DLGC_WANTALLKEYS as LRESULT;
+                }
+            }
+            return base;
         }
         DefSubclassProc(hwnd, msg, wp, lp)
     }
@@ -2892,14 +5418,28 @@ unsafe extern "system" fn hotkey_proc(
     wp: WPARAM,
     lp: LPARAM,
     _id: usize,
-    _data: usize,
+    entry: usize,
 ) -> LRESULT {
     unsafe {
         match msg {
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 let vk = wp as u32;
+                let p = STATE.load(Ordering::Relaxed);
+                if vk == VK_ESCAPE_KEY && !p.is_null() {
+                    let s = &mut *p;
+                    if entry < s.model.entries.len() {
+                        let hwnd_main = s.hwnd as usize;
+                        PostMessageW(
+                            hwnd_main as HWND,
+                            WM_FIELD_ACTION,
+                            FA_RESTORE,
+                            entry as isize,
+                        );
+                    }
+                    return 0;
+                }
                 let down = |k: u16| GetKeyState(k as i32) < 0;
-                if vk == 0x09 || (vk == 0x73 && down(VK_MENU)) {
+                if vk == VK_TAB_KEY || (vk == 0x73 && down(VK_MENU)) {
                     return DefSubclassProc(hwnd, msg, wp, lp); // Tab moves on, Alt+F4 still closes
                 }
                 if matches!(
@@ -2949,18 +5489,185 @@ fn pick_color(i: usize) {
         cc.Flags = CC_RGBINIT | CC_FULLOPEN;
         (ChooseColorW(&mut cc) != 0).then_some(cc.rgbResult)
     };
-    let ctl = row_of(state(), i).map(|r| r.ctl);
+    let ctl = entry_control(state(), i);
     if let (Some(color), Some(ctl)) = (chosen, ctl) {
         set_text(ctl, &theme::colorref_to_hex(color)); // EN_CHANGE then validates and saves it
     }
 }
-/// The colour setting whose swatch (the left part of its field) is at (`x`, `y`) on the page.
+
+/// The colour setting whose swatch (the left part of its field) is at (x, y) on the page.
 fn swatch_at(st: &State, x: i32, y: i32) -> Option<usize> {
     let s = |px: i32| mul(px, st.dpi);
+    if let Some(i) = st.browser.editing
+        && i < st.model.entries.len()
+        && matches!(control_for(&st.model.entries[i]), Control::Color)
+    {
+        let f = st.editor_field_rc;
+        if x >= f.left && x < f.left + s(36) && y >= f.top && y < f.bottom {
+            return Some(i);
+        }
+    }
     st.rows.iter().find_map(|r| {
         let (f, i) = (r.field?, r.entry?);
         (r.swatch && x >= f.left && x < f.left + s(36) && y >= f.top && y < f.bottom).then_some(i)
     })
+}
+
+fn pt_in(rc: RECT, x: i32, y: i32) -> bool {
+    x >= rc.left && x < rc.right && y >= rc.top && y < rc.bottom
+}
+
+unsafe extern "system" fn search_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    unsafe {
+        let p = STATE.load(Ordering::Relaxed);
+        if !p.is_null() {
+            let s = &mut *p;
+            match msg {
+                WM_KEYDOWN => {
+                    let key = wp as u16 as u32;
+                    match key {
+                        VK_ESCAPE_KEY => {
+                            clear_search_and_filter(s);
+                            return 0;
+                        }
+                        0x26 | 0x28 => {
+                            let delta = if key == 0x28 { 1 } else { -1 };
+                            move_selection(s, delta);
+                            return 0;
+                        }
+                        VK_RETURN_KEY => {
+                            if let Some(entry) = s.browser.selected {
+                                open_editor_action(s, entry);
+                            }
+                            return 0;
+                        }
+                        _ => (),
+                    }
+                }
+                WM_SETFOCUS | WM_KILLFOCUS => {
+                    InvalidateRect(s.page, &s.search_rc, 0);
+                }
+                WM_GETDLGCODE => {
+                    let base = DefSubclassProc(hwnd, msg, wp, lp);
+                    if lp != 0 {
+                        let m = &*(lp as *const MSG);
+                        if m.message == WM_KEYDOWN
+                            && matches!(
+                                m.wParam as u32,
+                                VK_ESCAPE_KEY | VK_RETURN_KEY | 0x26 | 0x28 | 0x24 | 0x23
+                            )
+                        {
+                            return base | DLGC_WANTALLKEYS as LRESULT;
+                        }
+                    }
+                    return base;
+                }
+                _ => (),
+            }
+        }
+        DefSubclassProc(hwnd, msg, wp, lp)
+    }
+}
+
+unsafe extern "system" fn results_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        let p = STATE.load(Ordering::Relaxed);
+        if p.is_null() {
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        let s = &mut *p;
+        match msg {
+            WM_ERASEBKGND => 1,
+            WM_PAINT => {
+                let mut ps: PAINTSTRUCT = std::mem::zeroed();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                let mut rc: RECT = std::mem::zeroed();
+                GetClientRect(hwnd, &mut rc);
+                buffered(hdc, rc, |c| paint_results(s, c, rc));
+                EndPaint(hwnd, &ps);
+                0
+            }
+            WM_PRINTCLIENT => {
+                let hdc = wp as HDC;
+                let mut rc: RECT = std::mem::zeroed();
+                GetClientRect(hwnd, &mut rc);
+                buffered(hdc, rc, |c| paint_results(s, c, rc));
+                0
+            }
+            WM_GETDLGCODE => {
+                let mut code = DLGC_WANTARROWS as LRESULT;
+                if lp != 0 {
+                    let m = &*(lp as *const MSG);
+                    if m.message == WM_KEYDOWN
+                        && matches!(
+                            m.wParam as u32,
+                            VK_ESCAPE_KEY | VK_RETURN_KEY | 0x26 | 0x28 | 0x24 | 0x23
+                        )
+                    {
+                        code |= DLGC_WANTALLKEYS as LRESULT;
+                    }
+                }
+                code
+            }
+            WM_SETFOCUS | WM_KILLFOCUS => {
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                0
+            }
+            WM_KEYDOWN => {
+                let key = wp as u16 as u32;
+                let main = s.hwnd;
+                match key {
+                    0x26 => {
+                        PostMessageW(main, WM_RESULTS_ACTION, RA_UP, 0);
+                    }
+                    0x28 => {
+                        PostMessageW(main, WM_RESULTS_ACTION, RA_DOWN, 0);
+                    }
+                    0x24 => {
+                        PostMessageW(main, WM_RESULTS_ACTION, RA_FIRST, 0);
+                    }
+                    0x23 => {
+                        PostMessageW(main, WM_RESULTS_ACTION, RA_LAST, 0);
+                    }
+                    VK_RETURN_KEY => {
+                        PostMessageW(main, WM_RESULTS_ACTION, RA_OPEN, 0);
+                    }
+                    VK_ESCAPE_KEY => {
+                        PostMessageW(main, WM_RESULTS_ACTION, RA_BACK, 0);
+                    }
+                    _ => (),
+                }
+                0
+            }
+            WM_LBUTTONDOWN => {
+                let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
+                let main = s.hwnd;
+                if let Some(entry) = result_row_at(s, y) {
+                    PostMessageW(main, WM_RESULTS_ACTION, RA_CLICK, entry as isize);
+                } else if s.browser.results.is_empty() {
+                    PostMessageW(main, WM_RESULTS_ACTION, RA_BACK, 0);
+                }
+                0
+            }
+            WM_LBUTTONDBLCLK => {
+                let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
+                let main = s.hwnd;
+                if let Some(entry) = result_row_at(s, y) {
+                    PostMessageW(main, WM_RESULTS_ACTION, RA_DBLCLICK, entry as isize);
+                }
+                0
+            }
+            WM_MOUSEWHEEL => SendMessageW(s.viewport, msg, wp, lp),
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
 }
 
 unsafe extern "system" fn page_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -2992,12 +5699,40 @@ unsafe extern "system" fn page_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 EndPaint(hwnd, &ps);
                 0
             }
+            WM_PRINTCLIENT => {
+                let hdc = wp as HDC;
+                let mut rc: RECT = std::mem::zeroed();
+                GetClientRect(hwnd, &mut rc);
+                buffered(hdc, rc, |c| paint_page(s, c, rc));
+                0
+            }
             WM_LBUTTONDOWN => {
-                if let Some(i) = swatch_at(
-                    s,
-                    (lp & 0xFFFF) as i16 as i32,
-                    ((lp >> 16) & 0xFFFF) as i16 as i32,
-                ) {
+                let x = (lp & 0xFFFF) as i16 as i32;
+                let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
+                let search = s.search_rc;
+                if search.right > search.left && pt_in(search, x, y) {
+                    if !s.browser.query.is_empty() && x >= search.right - mul(74, s.dpi) {
+                        clear_search_and_filter(s);
+                    } else if !s.search_box.is_null() {
+                        SetFocus(s.search_box);
+                    }
+                    return 0;
+                }
+                if s.browser.mode == ViewMode::Results {
+                    if pt_in(s.filter_all_rc, x, y) {
+                        set_filter_from_click(s, false);
+                        return 0;
+                    }
+                    if pt_in(s.filter_nd_rc, x, y) {
+                        set_filter_from_click(s, true);
+                        return 0;
+                    }
+                    if pt_in(s.back_rc, x, y) {
+                        back_to_previous_section_action(s);
+                        return 0;
+                    }
+                }
+                if let Some(i) = swatch_at(s, x, y) {
                     pick_color(i);
                 }
                 0
@@ -3017,6 +5752,10 @@ unsafe extern "system" fn viewport_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
         let s = &mut *p;
         match msg {
             WM_ERASEBKGND => erase(hwnd, wp as HDC, s.brushes.bg),
+            WM_PRINTCLIENT => {
+                erase(hwnd, wp as HDC, s.brushes.bg);
+                0
+            }
             WM_VSCROLL | WM_MOUSEWHEEL => {
                 let line = mul(40, s.dpi);
                 let mut view: RECT = std::mem::zeroed();
@@ -3060,6 +5799,13 @@ unsafe extern "system" fn nav_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             WM_ERASEBKGND => 1,
             WM_PAINT => {
                 paint_nav(s, hwnd);
+                0
+            }
+            WM_PRINTCLIENT => {
+                let hdc = wp as HDC;
+                let mut rc: RECT = std::mem::zeroed();
+                GetClientRect(hwnd, &mut rc);
+                buffered(hdc, rc, |c| paint_nav_canvas(s, c, rc));
                 0
             }
             WM_GETDLGCODE => DLGC_WANTARROWS as LRESULT,
@@ -3121,17 +5867,12 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     }
                     TIMER_ANIM => {
                         if s.animations && IsWindowVisible(hwnd) != 0 {
-                            // Only the sidebar glyphs and the page header vignette animate: never repaint
-                            // the whole settings page (rows, fields) at animation cadence.
+                            // Only the sidebar glyphs animate: never repaint the settings rows and
+                            // fields at animation cadence.
                             InvalidateRect(s.nav, std::ptr::null(), 0);
-                            let dpi = s.dpi;
-                            let vr = rect(
-                                s.page_w - mul(196, dpi),
-                                mul(16, dpi),
-                                s.page_w,
-                                mul(72, dpi),
-                            );
-                            InvalidateRect(s.page, &vr, 0);
+                            if !s.results_ctl.is_null() {
+                                InvalidateRect(s.results_ctl, std::ptr::null(), 0);
+                            }
                         }
                     }
                     _ => (),
@@ -3143,12 +5884,80 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 job_done(s, msg, wp == 1, text);
                 0
             }
+            WM_RELOAD_DONE => {
+                let text = *Box::from_raw(lp as *mut String);
+                let outcome = if wp == 1 { Ok(()) } else { Err(text) };
+                s.reload = ReloadState::after_commit_attempt(outcome);
+                invalidate_header(s);
+                0
+            }
+            WM_RESULTS_ACTION => {
+                match wp {
+                    RA_UP => move_selection(s, -1),
+                    RA_DOWN => move_selection(s, 1),
+                    RA_FIRST => {
+                        if let Some(&first) = s.browser.results.first() {
+                            select_result_entry(s, first, true);
+                            ensure_selected_visible(s);
+                        }
+                    }
+                    RA_LAST => {
+                        if let Some(&last) = s.browser.results.last() {
+                            select_result_entry(s, last, true);
+                            ensure_selected_visible(s);
+                        }
+                    }
+                    RA_OPEN => {
+                        if let Some(entry) = s.browser.selected {
+                            open_editor_action(s, entry);
+                        }
+                    }
+                    RA_BACK => clear_search_and_filter(s),
+                    RA_CLICK => {
+                        let entry = lp as usize;
+                        select_result_entry(s, entry, true);
+                        if s.narrow && s.browser.selected == Some(entry) {
+                            open_editor_action(s, entry);
+                        }
+                    }
+                    RA_DBLCLICK => {
+                        let entry = lp as usize;
+                        select_result_entry(s, entry, true);
+                        if s.browser.selected == Some(entry) {
+                            open_editor_action(s, entry);
+                        }
+                    }
+                    _ => (),
+                }
+                0
+            }
+            WM_FIELD_ACTION => {
+                let entry = lp as usize;
+                match wp {
+                    FA_RESTORE => restore_entry(s, entry),
+                    FA_SHIFT_TAB => {
+                        if s.browser.editing == Some(entry) {
+                            s.browser.editing = None;
+                            build_page(s);
+                            if !s.results_ctl.is_null() {
+                                SetFocus(s.results_ctl);
+                            }
+                        }
+                    }
+                    _ => (),
+                }
+                0
+            }
             WM_CTLCOLORSTATIC => {
                 SetTextColor(wp as HDC, s.pal.error);
                 SetBkColor(wp as HDC, s.pal.bg);
                 s.brushes.bg as LRESULT
             }
             WM_ERASEBKGND => erase(hwnd, wp as HDC, s.brushes.bg),
+            WM_PRINTCLIENT => {
+                erase(hwnd, wp as HDC, s.brushes.bg);
+                0
+            }
             WM_SETTINGCHANGE => {
                 if lp != 0 && wstr(lp as *const u16) == "ImmersiveColorSet" {
                     retheme(s);
@@ -3173,6 +5982,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 delete_fonts(&s.fonts);
                 s.fonts = make_fonts(s.dpi);
                 SendMessageW(s.banner, WM_SETFONT, s.fonts.body as usize, 1);
+                SendMessageW(s.search_box, WM_SETFONT, s.fonts.body as usize, 1);
                 layout(s);
                 build_page(s);
                 InvalidateRect(s.nav, std::ptr::null(), 1);
@@ -3192,14 +6002,9 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     if lo(wp) != 0 {
                         SetTimer(hwnd, TIMER_ANIM, 40, None);
                         InvalidateRect(s.nav, std::ptr::null(), 0);
-                        let dpi = s.dpi;
-                        let vr = rect(
-                            s.page_w - mul(196, dpi),
-                            mul(16, dpi),
-                            s.page_w,
-                            mul(72, dpi),
-                        );
-                        InvalidateRect(s.page, &vr, 0);
+                        if !s.results_ctl.is_null() {
+                            InvalidateRect(s.results_ctl, std::ptr::null(), 0);
+                        }
                     } else {
                         KillTimer(hwnd, TIMER_ANIM);
                     }
@@ -3240,22 +6045,13 @@ fn register(name: &str, proc: WNDPROC, style: u32, bg: HBRUSH) {
     }
 }
 
-/// Open the settings window and run until it is closed.
-pub fn run(path: &Path) -> Result<()> {
-    let Some(_guard) = single_instance() else {
-        return Ok(());
-    };
-    theme::enable_app_dark_mode();
-    let mut gdiplus_token = 0usize;
-    unsafe {
-        let input = GdiplusStartupInput {
-            GdiplusVersion: 1,
-            DebugEventCallback: 0,
-            SuppressBackgroundThread: 0,
-            SuppressExternalCodecs: 0,
-        };
-        GdiplusStartup(&mut gdiplus_token, &input, std::ptr::null_mut());
-    }
+/// Create the settings window and its child controls, hidden until the caller shows it.
+/// Used by `run` and by the isolated visual/behaviour tests (temp planor.db, never the owner's).
+fn create_settings_window(
+    path: &Path,
+    width_logical: i32,
+    height_logical: i32,
+) -> Result<*mut State> {
     let (model, load_problem) = match Model::load(path) {
         Ok(m) => (m, None),
         Err(e) => (Model::from_text(path, crate::EXAMPLE)?, Some(e.to_string())),
@@ -3277,18 +6073,22 @@ pub fn run(path: &Path) -> Result<()> {
     register("PlanorViewport", Some(viewport_proc), 0, init_bg);
     register("PlanorPage", Some(page_proc), 0, init_bg);
     register("PlanorNav", Some(nav_proc), 0, init_bg);
+    register("PlanorResults", Some(results_proc), CS_DBLCLKS, init_bg);
     unsafe {
         let dpi = GetDpiForSystem();
         let instance = GetModuleHandleW(std::ptr::null());
+        let style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
+        let mut outer = rect(0, 0, mul(width_logical, dpi), mul(height_logical, dpi));
+        AdjustWindowRectEx(&mut outer, style, 0, WS_EX_CONTROLPARENT);
         let hwnd = CreateWindowExW(
             WS_EX_CONTROLPARENT,
             wide("PlanorSettings").as_ptr(),
             wide("Planor Settings").as_ptr(),
-            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            style,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            mul(1100, dpi),
-            mul(760, dpi),
+            outer.right - outer.left,
+            outer.bottom - outer.top,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             instance,
@@ -3335,7 +6135,25 @@ pub fn run(path: &Path) -> Result<()> {
             instance,
             std::ptr::null(),
         );
+        let search_box = CreateWindowExW(
+            0,
+            wide("EDIT").as_ptr(),
+            wide("").as_ptr(),
+            (ES_AUTOHSCROLL as u32) | WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+            0,
+            0,
+            10,
+            10,
+            page,
+            SEARCH_ID as isize as HMENU,
+            instance,
+            std::ptr::null(),
+        );
         let fonts = make_fonts(dpi);
+        SendMessageW(search_box, WM_SETFONT, fonts.body as usize, 1);
+        let cue = wide("Search all settings");
+        SendMessageW(search_box, EM_SETCUEBANNER, 1, cue.as_ptr() as isize);
+        SetWindowSubclass(search_box, Some(search_proc), 4, 0);
         let animations = ui_motion_enabled(
             model_bool(&model, "animation", "follow_reduced_motion").unwrap_or(true),
             crate::win32::os_animations_enabled(),
@@ -3346,6 +6164,9 @@ pub fn run(path: &Path) -> Result<()> {
             banner,
             viewport,
             page,
+            search_box,
+            results_ctl: std::ptr::null_mut(),
+            menu_btn: std::ptr::null_mut(),
             model,
             blocked: blocked.clone(),
             banner_text: String::new(),
@@ -3362,7 +6183,6 @@ pub fn run(path: &Path) -> Result<()> {
             scroll: 0,
             rows: vec![],
             kids: vec![],
-            errors: HashMap::new(),
             hover: std::ptr::null_mut(),
             nav_hover: None,
             new_matcher: crate::settings_model::RuleMatch::Process,
@@ -3375,15 +6195,35 @@ pub fn run(path: &Path) -> Result<()> {
             notes_note: String::new(),
             install_busy: false,
             delete_config: false,
-            save_error: false,
             scheduler: SaveScheduler::new(Duration::from_millis(250)),
             stamp: stamp_of(path),
             quiet: false,
             animations,
             ambient: Instant::now(),
+            browser: BrowserState::new(),
+            narrow: false,
+            editor_ctl: std::ptr::null_mut(),
+            editor_reset: std::ptr::null_mut(),
+            editor_restore: std::ptr::null_mut(),
+            editor_show: std::ptr::null_mut(),
+            editor_edit: std::ptr::null_mut(),
+            editor_back: std::ptr::null_mut(),
+            editor_field_rc: rect(0, 0, 0, 0),
+            reload: ReloadState::Idle,
+            last_save_error: None,
+            warning_note: None,
+            results_rect: rect(0, 0, 0, 0),
+            panel_rect: rect(0, 0, 0, 0),
+            filter_all_rc: rect(0, 0, 0, 0),
+            filter_nd_rc: rect(0, 0, 0, 0),
+            filter_outer_rc: rect(0, 0, 0, 0),
+            back_rc: rect(0, 0, 0, 0),
+            search_rc: rect(0, 0, 0, 0),
+            section_warning: None,
         });
-        STATE.store(Box::into_raw(boxed), Ordering::Relaxed);
-        let s = state();
+        let ptr = Box::into_raw(boxed);
+        STATE.store(ptr, Ordering::Relaxed);
+        let s = &mut *ptr;
         SendMessageW(banner, WM_SETFONT, s.fonts.body as usize, 1);
         theme::apply_window(hwnd, dark);
         theme::apply_control(viewport, dark);
@@ -3391,17 +6231,51 @@ pub fn run(path: &Path) -> Result<()> {
             s.banner_text = format!("{SYNTAX_ERROR}  ({e})");
             set_text(banner, &s.banner_text.clone());
         }
+        Ok(ptr)
+    }
+}
+
+/// Open the settings window and run until it is closed.
+pub fn run(path: &Path) -> Result<()> {
+    let Some(_guard) = single_instance() else {
+        return Ok(());
+    };
+    theme::enable_app_dark_mode();
+    let mut gdiplus_token = 0usize;
+    unsafe {
+        let input = GdiplusStartupInput {
+            GdiplusVersion: 1,
+            DebugEventCallback: 0,
+            SuppressBackgroundThread: 0,
+            SuppressExternalCodecs: 0,
+        };
+        GdiplusStartup(&mut gdiplus_token, &input, std::ptr::null_mut());
+    }
+    let ptr = create_settings_window(path, 1100, 760)?;
+    unsafe {
+        let s = &mut *ptr;
         layout(s);
         build_page(s);
-        ShowWindow(hwnd, SW_SHOW);
-        UpdateWindow(hwnd);
-        if animations {
-            SetTimer(hwnd, TIMER_ANIM, 40, None);
+        ShowWindow(s.hwnd, SW_SHOW);
+        UpdateWindow(s.hwnd);
+        if s.animations {
+            SetTimer(s.hwnd, TIMER_ANIM, 40, None);
         }
-        SetFocus(nav);
+        if s.narrow {
+            SetFocus(s.search_box);
+        } else {
+            SetFocus(s.nav);
+        }
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
-            if IsDialogMessageW(hwnd, &msg) == 0 {
+            if msg.message == WM_KEYDOWN
+                && msg.wParam as u32 == VK_F_KEY
+                && GetKeyState(VK_CONTROL as i32) < 0
+            {
+                focus_search(state());
+                continue;
+            }
+            if IsDialogMessageW(s.hwnd, &msg) == 0 {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
@@ -3869,5 +6743,690 @@ mod tests {
             Some(false)
         );
         assert_eq!(model_bool(&m, "animation", "missing"), None);
+    }
+    // ---- isolated visual and behaviour checks (hidden windows, temp planor.db) ------------------------
+
+    /// The hidden-window tests share the window STATE pointer and env; run them one at a time.
+    static WINDOW_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn temp_db(name: &str) -> PathBuf {
+        let p =
+            std::env::temp_dir().join(format!("planor-ui-visual-{name}-{}.db", std::process::id()));
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", p.display()));
+        }
+        p
+    }
+
+    fn seed_visual_db(path: &Path) {
+        let _ = crate::db::open_or_create(path).unwrap();
+        let set = |section: &str, key: &str, v: toml::Value| {
+            crate::db::set_setting(path, section, key, &v).unwrap();
+        };
+        set("layout", "gap_px", toml::Value::Integer(8));
+        set(
+            "layout",
+            "drag_edge_scroll_percent",
+            toml::Value::Integer(12),
+        );
+        set("animation", "drag_opacity", toml::Value::Float(0.7));
+        set("touchpad", "swipe_drag_gain", toml::Value::Float(8.0));
+    }
+
+    fn start_gdiplus() -> usize {
+        let mut token = 0usize;
+        unsafe {
+            let input = GdiplusStartupInput {
+                GdiplusVersion: 1,
+                DebugEventCallback: 0,
+                SuppressBackgroundThread: 0,
+                SuppressExternalCodecs: 0,
+            };
+            GdiplusStartup(&mut token, &input, std::ptr::null_mut());
+        }
+        token
+    }
+
+    fn isolated_env() {
+        unsafe {
+            std::env::set_var("PLANOR_INSTANCE", format!("uitest-{}", std::process::id()));
+            std::env::set_var("PLANOR_THEME", "light");
+            std::env::set_var("PLANOR_TEST_MODE", "1");
+        }
+    }
+
+    unsafe fn destroy_settings(ptr: *mut State) {
+        let s = unsafe { &mut *ptr };
+        if !s.hwnd.is_null() {
+            unsafe { DestroyWindow(s.hwnd) };
+        }
+        STATE.store(std::ptr::null_mut(), Ordering::Relaxed);
+        drop(unsafe { Box::from_raw(ptr) });
+    }
+
+    /// A child control's rectangle in its page's client coordinates.
+    fn control_rect(st: &State, hwnd: HWND) -> RECT {
+        unsafe {
+            let mut wr: RECT = std::mem::zeroed();
+            let mut pr: RECT = std::mem::zeroed();
+            GetWindowRect(hwnd, &mut wr);
+            GetWindowRect(st.page, &mut pr);
+            rect(
+                wr.left - pr.left,
+                wr.top - pr.top,
+                wr.right - pr.left,
+                wr.bottom - pr.top,
+            )
+        }
+    }
+
+    fn draw_field_text(st: &State, c: &Canvas, f: RECT, text: &str, swatch: bool, error: bool) {
+        let s = |px: i32| mul(px, st.dpi);
+        let x = f.left + s(12) + if swatch { s(28) } else { 0 };
+        let color = if error { st.pal.text } else { st.pal.text };
+        c.text(
+            text,
+            rect(x, f.top, f.right - s(10), f.bottom),
+            st.fonts.body,
+            color,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+    }
+
+    /// Draw the native/owner-drawn controls that WM_PRINT cannot paint on a hidden window, using
+    /// the same paint helpers the real window uses for owner-draw buttons and fields.
+    fn overlay_native_controls(st: &State, c: &Canvas) {
+        let s = |px: i32| mul(px, st.dpi);
+        let pal = st.pal;
+        // Search box: border/icons are painted by paint_page; the EDIT text/cue is native.
+        if st.search_rc.right > st.search_rc.left {
+            let rc = st.search_rc;
+            let edit = rect(
+                rc.left + s(34),
+                rc.top + s(7),
+                (rc.right - s(74)).max(rc.left + s(80)),
+                rc.bottom - s(7),
+            );
+            let (text, color) = if st.browser.query.is_empty() {
+                ("Search all settings".to_string(), pal.subtext)
+            } else {
+                (st.browser.query.clone(), pal.text)
+            };
+            c.text(
+                &text,
+                edit,
+                if st.browser.query.is_empty() {
+                    st.fonts.body
+                } else {
+                    st.fonts.body
+                },
+                color,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+        }
+        if st.browser.mode == ViewMode::Results {
+            if st.filter_all_rc.right > st.filter_all_rc.left {
+                paint_filter_button(
+                    st,
+                    c,
+                    st.filter_all_rc,
+                    "All",
+                    !st.browser.non_default,
+                    false,
+                );
+            }
+            if st.filter_nd_rc.right > st.filter_nd_rc.left {
+                paint_filter_button(
+                    st,
+                    c,
+                    st.filter_nd_rc,
+                    "Non-default",
+                    st.browser.non_default,
+                    false,
+                );
+            }
+        }
+        if !st.menu_btn.is_null() && style_visible(st.menu_btn) {
+            let rc = control_rect(st, st.menu_btn);
+            c.fill(rc, pal.bg);
+            c.text(
+                "\u{E700}",
+                rc,
+                st.fonts.icon,
+                pal.text,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+        }
+        // Section cards and dedicated rows.
+        for row in &st.rows {
+            if let Some(i) = row.entry {
+                let control = control_for(&st.model.entries[i]);
+                if let Some(f) = row.field {
+                    match control {
+                        Control::Choice(_) => {
+                            paint_dropdown(
+                                st,
+                                c,
+                                f,
+                                st.model.value(i).as_str().unwrap_or(""),
+                                false,
+                            );
+                        }
+                        Control::Check => (),
+                        _ => {
+                            let text = st
+                                .browser
+                                .drafts
+                                .get(&i)
+                                .cloned()
+                                .unwrap_or_else(|| input_text(&st.model.value(i)));
+                            let has_err = st.browser.errors.contains_key(&i);
+                            draw_field_text(st, c, f, &text, row.swatch, has_err);
+                        }
+                    }
+                }
+                if !row.ctl.is_null() && matches!(control, Control::Check) {
+                    let rc = control_rect(st, row.ctl);
+                    let on = st.model.value(i).as_bool() == Some(true);
+                    paint_switch(st, c, rc, on, false, false, false);
+                }
+                if !row.reset.is_null() && style_visible(row.reset) {
+                    let rc = control_rect(st, row.reset);
+                    let label = format!(
+                        "Reset to {}",
+                        display_value(&st.model.entries[i].key, &st.model.entries[i].default)
+                    );
+                    paint_text_button(st, c, rc, &label, false, false);
+                }
+            } else if !row.ctl.is_null() {
+                let label = text_of(row.ctl);
+                let rc = control_rect(st, row.ctl);
+                if !label.is_empty() && is_edit(row.ctl) {
+                    draw_field_text(st, c, rc, &label, false, false);
+                } else if !label.is_empty() {
+                    paint_text_button(st, c, rc, &label, false, false);
+                }
+                if !row.reset.is_null() && style_visible(row.reset) {
+                    let rlabel = text_of(row.reset);
+                    if !rlabel.is_empty() {
+                        let rrc = control_rect(st, row.reset);
+                        paint_text_button(st, c, rrc, &rlabel, false, false);
+                    }
+                }
+            }
+        }
+        // Editor panel field and owner-drawn buttons.
+        if let Some(entry) = preview_entry(st) {
+            let editing = st.browser.editing == Some(entry);
+            if editing && !st.editor_ctl.is_null() {
+                let f = st.editor_field_rc;
+                let control = control_for(&st.model.entries[entry]);
+                match control {
+                    Control::Choice(_) => paint_dropdown(
+                        st,
+                        c,
+                        f,
+                        st.model.value(entry).as_str().unwrap_or(""),
+                        false,
+                    ),
+                    Control::Check => {
+                        let on = st.model.value(entry).as_bool() == Some(true);
+                        paint_switch(st, c, f, on, false, false, false);
+                    }
+                    _ => {
+                        let text = st
+                            .browser
+                            .drafts
+                            .get(&entry)
+                            .cloned()
+                            .unwrap_or_else(|| input_text(&st.model.value(entry)));
+                        let has_err = st.browser.errors.contains_key(&entry);
+                        draw_field_text(
+                            st,
+                            c,
+                            f,
+                            &text,
+                            matches!(control, Control::Color),
+                            has_err,
+                        );
+                    }
+                }
+            }
+            for (hwnd, id) in [
+                (st.editor_edit, EDITOR_EDIT),
+                (st.editor_reset, EDITOR_RESET),
+                (st.editor_restore, EDITOR_RESTORE),
+                (st.editor_show, EDITOR_SHOW),
+                (st.editor_back, EDITOR_BACK),
+            ] {
+                if !hwnd.is_null() && style_visible(hwnd) {
+                    let rc = control_rect(st, hwnd);
+                    if id == EDITOR_BACK {
+                        c.fill(rc, pal.bg);
+                    }
+                    paint_editor_item(st, c, rc, id, false, false);
+                }
+            }
+            if editing {
+                // The hidden window cannot hold keyboard focus; draw the focus ring the real
+                // window paints around the focused editor field.
+                let f = st.editor_field_rc;
+                if f.right > f.left {
+                    c.rrect(
+                        rect(f.left - s(4), f.top - s(4), f.right + s(4), f.bottom + s(4)),
+                        s(8) as f32,
+                        None,
+                        Some((st.accent, 2.0)),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Render the hidden settings window into a PNG: compose the page canvas, the results control
+    /// canvas, the rail and the owner-drawn/native controls. Returns the client size used.
+    unsafe fn capture_png(st: &mut State, out: &Path) -> std::result::Result<(), String> {
+        use windows_sys::Win32::Graphics::Gdi::{
+            BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC,
+            CreateSolidBrush, DIB_RGB_COLORS, DeleteDC, DeleteObject, FillRect, GetDC, GetDIBits,
+            ReleaseDC, SRCCOPY, SelectObject,
+        };
+        unsafe {
+            let mut main_rc: RECT = std::mem::zeroed();
+            GetClientRect(st.hwnd, &mut main_rc);
+            let (w, h) = (main_rc.right, main_rc.bottom);
+            if w <= 0 || h <= 0 {
+                return Err("empty client rect".into());
+            }
+            let dpi = st.dpi;
+            let s = |px: i32| mul(px, dpi);
+            let banner_h = if st.banner_text.is_empty() { 0 } else { s(44) };
+            let nav_w = if st.narrow { 0 } else { s(228) };
+            let (page_w, page_h) = (st.page_w.max(1), st.content_h.max(1));
+
+            let screen = GetDC(std::ptr::null_mut());
+            let make_dc = |bw: i32, bh: i32| -> (HDC, HBITMAP, HGDIOBJ) {
+                let dc = CreateCompatibleDC(screen);
+                let bmp = CreateCompatibleBitmap(screen, bw.max(1), bh.max(1));
+                let old = SelectObject(dc, bmp as HGDIOBJ);
+                // White/background fill.
+                let brush = CreateSolidBrush(st.pal.bg);
+                let full = rect(0, 0, bw.max(1), bh.max(1));
+                FillRect(dc, &full, brush);
+                DeleteObject(brush as HGDIOBJ);
+                (dc, bmp, old)
+            };
+
+            // Page canvas (title, search box, rows/toolbar/panel, then results list).
+            let (page_dc, page_bmp, page_old) = make_dc(page_w, page_h);
+            {
+                let canvas = Canvas::new(page_dc, 0, 0);
+                paint_page(st, &canvas, rect(0, 0, page_w, page_h));
+                if !st.results_ctl.is_null() {
+                    paint_results(st, &canvas, st.results_rect);
+                }
+                overlay_native_controls(st, &canvas);
+            }
+            // Main client canvas.
+            let (main_dc, main_bmp, main_old) = make_dc(w, h);
+            // Rail.
+            if !st.narrow && nav_w > 0 {
+                let (nav_dc, nav_bmp, nav_old) = make_dc(nav_w, (h - banner_h).max(1));
+                {
+                    let canvas = Canvas::new(nav_dc, 0, 0);
+                    paint_nav_canvas(st, &canvas, rect(0, 0, nav_w, h - banner_h));
+                }
+                BitBlt(
+                    main_dc,
+                    0,
+                    banner_h,
+                    nav_w,
+                    h - banner_h,
+                    nav_dc,
+                    0,
+                    0,
+                    SRCCOPY,
+                );
+                SelectObject(nav_dc, nav_old);
+                DeleteObject(nav_bmp as HGDIOBJ);
+                DeleteDC(nav_dc);
+            }
+            // Visible part of the page inside the viewport, at its scroll offset.
+            let view_h = (h - banner_h).max(0);
+            let src_y = st.scroll.max(0);
+            let visible_h = (page_h - src_y).min(view_h).max(0);
+            if visible_h > 0 && page_w > 0 && w - nav_w > 0 {
+                let copy_w = page_w.min(w - nav_w);
+                BitBlt(
+                    main_dc, nav_w, banner_h, copy_w, visible_h, page_dc, 0, src_y, SRCCOPY,
+                );
+            }
+            if !st.banner_text.is_empty() {
+                let canvas = Canvas::new(main_dc, 0, 0);
+                canvas.text(
+                    &st.banner_text,
+                    rect(s(16), s(6), w - s(16), s(44)),
+                    st.fonts.body,
+                    st.pal.error,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+            }
+            let mut bmi: BITMAPINFO = std::mem::zeroed();
+            bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = w;
+            bmi.bmiHeader.biHeight = -h;
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+            let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
+            let lines = GetDIBits(
+                main_dc,
+                main_bmp,
+                0,
+                h as u32,
+                buf.as_mut_ptr() as *mut _,
+                &mut bmi,
+                DIB_RGB_COLORS,
+            );
+            SelectObject(main_dc, main_old);
+            DeleteObject(main_bmp as HGDIOBJ);
+            DeleteDC(main_dc);
+            SelectObject(page_dc, page_old);
+            DeleteObject(page_bmp as HGDIOBJ);
+            DeleteDC(page_dc);
+            ReleaseDC(std::ptr::null_mut(), screen);
+            if lines == 0 {
+                return Err("GetDIBits failed".into());
+            }
+            let mut rgba = vec![0u8; buf.len()];
+            for i in (0..buf.len()).step_by(4) {
+                rgba[i] = buf[i + 2];
+                rgba[i + 1] = buf[i + 1];
+                rgba[i + 2] = buf[i];
+                rgba[i + 3] = 255;
+            }
+            if let Some(dir) = out.parent() {
+                std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            }
+            let file = std::fs::File::create(out).map_err(|e| e.to_string())?;
+            let mut enc = png::Encoder::new(file, w as u32, h as u32);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().map_err(|e| e.to_string())?;
+            writer.write_image_data(&rgba).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn entry_index(m: &Model, section: &str, key: &str) -> usize {
+        m.entries
+            .iter()
+            .position(|e| e.section == section && e.key == key)
+            .unwrap()
+    }
+
+    fn pump_posted_messages() {
+        unsafe {
+            let mut msg: MSG = std::mem::zeroed();
+            while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+
+    fn send_command(st: &State, id: usize) {
+        unsafe {
+            SendMessageW(
+                st.page,
+                WM_COMMAND,
+                (BN_CLICKED as usize) << 16 | (id & 0xFFFF),
+                std::ptr::null_mut::<std::ffi::c_void>() as isize,
+            );
+        }
+    }
+
+    /// Hidden-window keyboard and message path: search, arrows, Enter editor, typing 45, Esc,
+    /// Back to results. Never shows the window and never writes the owner's database.
+    #[test]
+    #[ignore]
+    fn keyboard_results_editor_escape_and_back_work_through_window_messages() {
+        let _lock = WINDOW_TEST_LOCK.lock().unwrap();
+        isolated_env();
+        let token = start_gdiplus();
+        let db = temp_db("keyboard");
+        seed_visual_db(&db);
+        let ptr = create_settings_window(&db, 390, 844).unwrap();
+        let s = unsafe { &mut *ptr };
+        layout(s);
+        build_page(s);
+        assert!(s.narrow);
+        // Typing in the search box reaches the page through EN_CHANGE.
+        let text = wide("drag");
+        unsafe { SendMessageW(s.search_box, WM_SETTEXT, 0, text.as_ptr() as isize) };
+        assert_eq!(s.browser.query, "drag");
+        assert_eq!(s.browser.mode, ViewMode::Results);
+        assert_eq!(s.browser.results.len(), 7);
+        // Native filter button click toggles Non-default.
+        send_command(s, FILTER_ND_ID);
+        assert!(s.browser.non_default);
+        assert_eq!(s.browser.results.len(), 3);
+        let first = s.browser.selected.expect("first selected");
+        // Arrow keys in the search box move the result selection.
+        unsafe { SendMessageW(s.search_box, WM_KEYDOWN, 0x28, 0) };
+        assert_ne!(s.browser.selected, Some(first));
+        unsafe { SendMessageW(s.search_box, WM_KEYDOWN, 0x26, 0) };
+        assert_eq!(s.browser.selected, Some(first));
+        // Enter opens the narrow editor and focuses its control.
+        let before = s.scroll;
+        unsafe { SendMessageW(s.search_box, WM_KEYDOWN, VK_RETURN_KEY as usize, 0) };
+        assert_eq!(s.browser.mode, ViewMode::Editor);
+        assert_eq!(s.browser.editing, Some(first));
+        assert_eq!(s.browser.saved_results_scroll, before);
+        assert!(!s.editor_ctl.is_null());
+        // Typing an invalid 45 through the EDIT control records an error and a local draft.
+        let bad = wide("45");
+        unsafe { SendMessageW(s.editor_ctl, WM_SETTEXT, 0, bad.as_ptr() as isize) };
+        assert!(s.browser.errors.contains_key(&first));
+        assert_eq!(s.browser.drafts.get(&first).map(String::as_str), Some("45"));
+        assert_eq!(s.model.saved_value(first), toml::Value::Integer(12));
+        assert_eq!(current_save_status(s).main, "1 unsaved field");
+        // Esc posts a restore and returns to the saved 12%.
+        unsafe { SendMessageW(s.editor_ctl, WM_KEYDOWN, VK_ESCAPE_KEY as usize, 0) };
+        pump_posted_messages();
+        assert!(!s.browser.errors.contains_key(&first));
+        assert!(!s.browser.drafts.contains_key(&first));
+        assert_eq!(s.model.value(first), toml::Value::Integer(12));
+        assert_eq!(s.browser.mode, ViewMode::Editor);
+        // Type 45 again, then click Back to results: draft/error and view state come back.
+        let bad = wide("45");
+        let ctl = s.editor_ctl;
+        unsafe { SendMessageW(ctl, WM_SETTEXT, 0, bad.as_ptr() as isize) };
+        assert!(s.browser.errors.contains_key(&first));
+        send_command(s, EDITOR_BACK);
+        assert_eq!(s.browser.mode, ViewMode::Results);
+        assert_eq!(s.browser.query, "drag");
+        assert!(s.browser.non_default);
+        assert_eq!(s.browser.selected, Some(first));
+        assert_eq!(s.browser.drafts.get(&first).map(String::as_str), Some("45"));
+        assert!(s.browser.errors.contains_key(&first));
+        assert_eq!(s.scroll, before, "Back preserves the results scroll");
+        // The result list keyboard Enter posts an open action; pumping opens the editor again.
+        unsafe { SendMessageW(s.results_ctl, WM_KEYDOWN, VK_RETURN_KEY as usize, 0) };
+        pump_posted_messages();
+        assert_eq!(s.browser.mode, ViewMode::Editor);
+        assert_eq!(s.browser.editing, Some(first));
+        assert_eq!(
+            s.browser.drafts.get(&first).map(String::as_str),
+            Some("45"),
+            "reopening returns to the preserved draft"
+        );
+        unsafe { destroy_settings(ptr) };
+        unsafe { GdiplusShutdown(token) };
+    }
+
+    /// Real hidden-window behaviour: typing 4 then 45 must not commit 4, while another key still saves.
+    #[test]
+    #[ignore]
+    fn draft_guard_and_restore_work_through_the_settings_ui() {
+        let _lock = WINDOW_TEST_LOCK.lock().unwrap();
+        isolated_env();
+        let token = start_gdiplus();
+        let db = temp_db("behavior");
+        seed_visual_db(&db);
+        let ptr = create_settings_window(&db, 1100, 760).unwrap();
+        let s = unsafe { &mut *ptr };
+        layout(s);
+        build_page(s);
+        let drag = entry_index(&s.model, "layout", "drag_edge_scroll_percent");
+        let width = entry_index(&s.model, "borders", "width_px");
+        text_edited(s, drag, "4".into());
+        assert_eq!(s.model.saved_value(drag), toml::Value::Integer(12));
+        assert!(s.model.is_pending(drag));
+        text_edited(s, width, "4".into());
+        assert!(s.model.is_pending(width));
+        // Typing 5 makes 45 invalid: the pending 4 for this key is cancelled, width stays pending.
+        text_edited(s, drag, "45".into());
+        assert!(!s.model.is_pending(drag));
+        assert_eq!(s.model.saved_value(drag), toml::Value::Integer(12));
+        assert_eq!(s.model.value(drag), toml::Value::Integer(12));
+        assert!(s.model.is_pending(width), "unrelated key save continues");
+        assert!(s.browser.errors.contains_key(&drag));
+        assert_eq!(s.browser.drafts.get(&drag).map(String::as_str), Some("45"));
+        let status = current_save_status(s);
+        assert_eq!(status.main, "1 unsaved field");
+        assert!(s.browser.errors.len() == 1);
+        flush_save(s);
+        let conn = crate::db::open_or_create(&db).unwrap();
+        let cfg = crate::db::load_config_toml(&conn).unwrap();
+        assert_eq!(
+            cfg["layout"]["drag_edge_scroll_percent"].as_integer(),
+            Some(12),
+            "the invalid draft's prefix 4 was never written"
+        );
+        assert_eq!(
+            cfg["borders"]["width_px"].as_integer(),
+            Some(4),
+            "the unrelated key saved"
+        );
+        // Esc / Restore discards the invalid draft and reads back the saved value.
+        restore_entry(s, drag);
+        assert!(!s.browser.errors.contains_key(&drag));
+        assert!(!s.browser.drafts.contains_key(&drag));
+        assert_eq!(s.model.saved_value(drag), toml::Value::Integer(12));
+        unsafe { destroy_settings(ptr) };
+        unsafe { GdiplusShutdown(token) };
+    }
+
+    /// Representative desktop and narrow snapshots, written to build/settings-visual (ignored by git).
+    #[test]
+    #[ignore]
+    fn visual_snapshots_desktop_and_narrow_use_an_isolated_db() {
+        let _lock = WINDOW_TEST_LOCK.lock().unwrap();
+        isolated_env();
+        let token = start_gdiplus();
+        let out = Path::new("build/settings-visual");
+        let db = temp_db("visual");
+        seed_visual_db(&db);
+
+        // Desktop: Layout section, results for "drag", and the focused invalid editor.
+        let ptr = create_settings_window(&db, 1120, 800).unwrap();
+        let s = unsafe { &mut *ptr };
+        unsafe {
+            layout(s);
+            build_page(s);
+            capture_png(s, &out.join("desktop-layout.png")).unwrap();
+        }
+        apply_search_query(s, "drag".into());
+        unsafe { capture_png(s, &out.join("desktop-search.png")).unwrap() };
+        let drag = entry_index(&s.model, "layout", "drag_edge_scroll_percent");
+        open_editor_action(s, drag);
+        text_edited(s, drag, "45".into());
+        if !s.editor_ctl.is_null() {
+            let edit = s.editor_ctl;
+            s.quiet = true;
+            set_text(edit, "45");
+            s.quiet = false;
+        }
+        unsafe {
+            SetFocus(s.editor_ctl);
+            capture_png(s, &out.join("desktop-editor.png")).unwrap();
+            destroy_settings(ptr);
+        }
+
+        // Narrow 390 x 844: filtered results, editor with 45, Back to the same results.
+        let ptr = create_settings_window(&db, 390, 844).unwrap();
+        let s = unsafe { &mut *ptr };
+        layout(s);
+        build_page(s);
+        assert!(s.narrow, "390 logical px is narrow");
+        unsafe { capture_png(s, &out.join("narrow-layout.png")).unwrap() };
+        apply_search_query(s, "drag".into());
+        set_filter_from_click(s, true);
+        assert_eq!(s.browser.results.len(), 3);
+        assert_eq!(s.browser.selected, Some(drag));
+        s.scroll = 40;
+        apply_scroll(s);
+        let before = (
+            s.browser.query.clone(),
+            s.browser.non_default,
+            s.browser.selected,
+            s.scroll,
+        );
+        unsafe { capture_png(s, &out.join("narrow-results.png")).unwrap() };
+        open_editor_action(s, drag);
+        text_edited(s, drag, "45".into());
+        if !s.editor_ctl.is_null() {
+            let edit = s.editor_ctl;
+            s.quiet = true;
+            set_text(edit, "45");
+            s.quiet = false;
+        }
+        unsafe {
+            SetFocus(s.editor_ctl);
+            capture_png(s, &out.join("narrow-editor.png")).unwrap();
+        }
+        back_to_results_action(s);
+        assert_eq!(s.browser.mode, ViewMode::Results);
+        assert_eq!(s.browser.query, before.0);
+        assert_eq!(s.browser.non_default, before.1);
+        assert_eq!(s.browser.selected, before.2);
+        assert_eq!(s.scroll, before.3, "Back restores the results scroll");
+        assert_eq!(s.browser.drafts.get(&drag).map(String::as_str), Some("45"));
+        assert!(s.browser.errors.contains_key(&drag));
+        unsafe {
+            capture_png(s, &out.join("narrow-back.png")).unwrap();
+            destroy_settings(ptr);
+        }
+
+        // Diagnostics paused-video warning: master off, saved video preference on.
+        let db2 = temp_db("diagnostics");
+        let _ = crate::db::open_or_create(&db2).unwrap();
+        crate::db::set_setting(&db2, "diagnostics", "enabled", &toml::Value::Boolean(false))
+            .unwrap();
+        crate::db::set_setting(
+            &db2,
+            "diagnostics",
+            "video_recorder_enabled",
+            &toml::Value::Boolean(true),
+        )
+        .unwrap();
+        let ptr = create_settings_window(&db2, 1120, 800).unwrap();
+        let s = unsafe { &mut *ptr };
+        assert!(s.browser.query.is_empty());
+        let diag = s
+            .pages
+            .iter()
+            .position(|p| p == "diagnostics")
+            .expect("diagnostics page");
+        s.selected = diag;
+        unsafe {
+            layout(s);
+            build_page(s);
+            capture_png(s, &out.join("desktop-diagnostics-video.png")).unwrap();
+            destroy_settings(ptr);
+        }
+        unsafe { GdiplusShutdown(token) };
+        println!("SETTINGS_VISUAL_OUT {}", out.display());
     }
 }

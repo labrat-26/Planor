@@ -18,6 +18,7 @@ mod recorder;
 mod render;
 mod settings_model;
 mod settings_ui;
+mod settings_view;
 #[cfg(test)]
 mod sim_tests;
 mod theme;
