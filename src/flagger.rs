@@ -1391,6 +1391,13 @@ pub fn evaluate_and_emit_daemon(snap: &SceneSnapshot, diag: &DiagnosticsConfig) 
     emit_candidates(findings, snap.qpc_us, snap.seq, diag);
 }
 
+/// Whether a finding pins an incident and its 2-minute evidence when auto-flagger pinning is on.
+/// Errors pin; a pixel-layer finding pins too, even as a warning: a flash lasts one frame and the
+/// unpinned evidence is rotated out within the 10-minute floor, before anyone can inspect it (N-082).
+fn finding_pins_evidence(pin_enabled: bool, severity: &str, layer: &str) -> bool {
+    pin_enabled && (severity == "error" || layer == "pixel")
+}
+
 /// Emit findings with cooldown and optional auto-incident evidence pinning.
 pub fn emit_candidates(
     findings: Vec<FlagCandidate>,
@@ -1436,7 +1443,7 @@ pub fn emit_candidates(
         });
 
         let mut should_pin = false;
-        if pin_enabled && f.severity == "error" {
+        if finding_pins_evidence(pin_enabled, &f.severity, &f.layer) {
             let mut last_pin = pin_cooldown_lock()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
@@ -2608,6 +2615,17 @@ mod tests {
             },
             neg
         ));
+    }
+
+    #[test]
+    fn pixel_warnings_pin_their_evidence_and_non_pixel_warnings_do_not() {
+        assert!(finding_pins_evidence(true, "error", "os_state"));
+        assert!(finding_pins_evidence(true, "error", "pixel"));
+        assert!(finding_pins_evidence(true, "warning", "pixel"));
+        assert!(!finding_pins_evidence(true, "warning", "os_state"));
+        assert!(!finding_pins_evidence(true, "warning", "animation"));
+        assert!(!finding_pins_evidence(false, "error", "os_state"));
+        assert!(!finding_pins_evidence(false, "warning", "pixel"));
     }
 }
 #[cfg(test)]
