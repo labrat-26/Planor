@@ -624,17 +624,23 @@ fn setting_bounds(key: &str, v: &toml::Value) -> (Option<String>, Option<String>
                 "video_scale_percent" => 25,
                 "pre_window_sec" => 5,
                 "max_db_mb" => 32,
+                "hold_preview_ms" => 0,
                 _ => 0,
             };
             (Some(min.to_string()), Some(crate::int_max(key).to_string()))
         }
         toml::Value::Float(_) => {
-            let max = if key == "default_tile_share" {
+            let min = if key == "drag_opacity" {
+                Some("0.2".to_string())
+            } else {
+                Some("0.01".to_string())
+            };
+            let max = if key == "default_tile_share" || key == "drag_opacity" {
                 Some("1.0".to_string())
             } else {
                 None
             };
-            (Some("0.01".to_string()), max)
+            (min, max)
         }
         _ => (None, None),
     }

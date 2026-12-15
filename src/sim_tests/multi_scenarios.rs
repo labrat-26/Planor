@@ -883,68 +883,69 @@ fn two_drags_across_monitors_in_one_burst_keep_every_window_tiled() {
     h.stop_clean();
 }
 
-/// Resize the trailing edge of a portrait window (303 on MON2, bottom edge up by 140 px) and then
-/// the trailing edge of a landscape window (103 on MON0, right edge left by 140 px) in one burst
-/// before a single settle. Both columns keep the dragged length, the neighbours keep theirs (three
-/// columns per strip do not fill the work area, so nothing compensates), both windows are on screen
-/// at their new size and the layout invariants hold.
+/// Resize the trailing (inner) edge of a portrait window (301 on MON2, bottom edge up by 140 px) and
+/// then the trailing (inner) edge of a landscape window (101 on MON0, right edge left by 140 px) in
+/// one burst before a single settle. Both columns keep the dragged length, the neighbours keep theirs
+/// (three columns per strip do not fill the work area, so nothing compensates), both windows are on
+/// screen at their new size and the layout invariants hold. #204: edges flush with the monitor's outer
+/// boundary are not resize handles.
 #[test]
 fn resizing_a_portrait_edge_and_a_landscape_edge_in_one_burst_resizes_both_columns() {
-    let case = "resize burst: portrait 303 then landscape 103";
+    let case = "resize burst: portrait 301 then landscape 101";
     let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
-    focus(&mut h, 303);
-    focus(&mut h, 103);
-    let r303 = h.rect(303);
-    let r103 = h.rect(103);
-    let before303 = column_length(&h, "MON2", 303);
+    focus(&mut h, 301);
+    focus(&mut h, 101);
+    let r301 = h.rect(301);
+    let r101 = h.rect(101);
     let before301 = column_length(&h, "MON2", 301);
     let before302 = column_length(&h, "MON2", 302);
-    let before103 = column_length(&h, "MON0", 103);
+    let before303 = column_length(&h, "MON2", 303);
     let before101 = column_length(&h, "MON0", 101);
     let before102 = column_length(&h, "MON0", 102);
+    let before103 = column_length(&h, "MON0", 103);
     assert_eq!(
-        before303, r303.h,
-        "{case}: precondition: 303's column length is its tile height {r303:?}"
+        before301, r301.h,
+        "{case}: precondition: 301's column length is its tile height {r301:?}"
     );
     assert_eq!(
-        before103, r103.w,
-        "{case}: precondition: 103's column length is its tile width {r103:?}"
+        before101, r101.w,
+        "{case}: precondition: 101's column length is its tile width {r101:?}"
     );
     const SHRINK: i32 = 140;
-    // 1. Portrait: the bottom (trailing) edge of 303 moves up by SHRINK.
-    h.desktop.0.lock().unwrap().cursor = (r303.x + r303.w / 2, r303.y + r303.h / 2);
+    // 1. Portrait: the bottom (trailing) edge of 301 moves up by SHRINK (inner border).
+    h.desktop.0.lock().unwrap().cursor = (r301.x + r301.w / 2, r301.y + r301.h / 2);
     h.engine
-        .event(Event::Window(EVENT_SYSTEM_MOVESIZESTART, 303));
+        .event(Event::Window(EVENT_SYSTEM_MOVESIZESTART, 301));
     {
         let mut g = h.desktop.0.lock().unwrap();
-        g.windows.get_mut(&303).unwrap().rect = Rect {
-            h: r303.h - SHRINK,
-            ..r303
+        g.windows.get_mut(&301).unwrap().rect = Rect {
+            h: r301.h - SHRINK,
+            ..r301
         };
-        g.cursor = (r303.x + r303.w / 2, r303.y + r303.h - SHRINK);
+        g.cursor = (r301.x + r301.w / 2, r301.y + r301.h - SHRINK);
     }
     h.engine.tick().unwrap();
-    h.engine.event(Event::Window(EVENT_SYSTEM_MOVESIZEEND, 303));
-    // 2. Landscape: the right (trailing) edge of 103 moves left by SHRINK, before any settle.
-    h.desktop.0.lock().unwrap().cursor = (r103.x + r103.w / 2, r103.y + r103.h / 2);
+    h.engine.event(Event::Window(EVENT_SYSTEM_MOVESIZEEND, 301));
+    // 2. Landscape: the right (trailing) edge of 101 moves left by SHRINK (inner border), before any settle.
+    h.desktop.0.lock().unwrap().cursor = (r101.x + r101.w / 2, r101.y + r101.h / 2);
     h.engine
-        .event(Event::Window(EVENT_SYSTEM_MOVESIZESTART, 103));
+        .event(Event::Window(EVENT_SYSTEM_MOVESIZESTART, 101));
     {
         let mut g = h.desktop.0.lock().unwrap();
-        g.windows.get_mut(&103).unwrap().rect = Rect {
-            w: r103.w - SHRINK,
-            ..r103
+        g.windows.get_mut(&101).unwrap().rect = Rect {
+            w: r101.w - SHRINK,
+            ..r101
         };
-        g.cursor = (r103.x + r103.w - SHRINK, r103.y + r103.h / 2);
+        g.cursor = (r101.x + r101.w - SHRINK, r101.y + r101.h / 2);
     }
     h.engine.tick().unwrap();
-    h.engine.event(Event::Window(EVENT_SYSTEM_MOVESIZEEND, 103));
+    h.engine.event(Event::Window(EVENT_SYSTEM_MOVESIZEEND, 101));
     h.settle();
     assert_eq!(
-        column_length(&h, "MON2", 303),
-        before303 - SHRINK,
-        "{case}: expected the portrait column of 303 at {} after dragging its bottom edge up {SHRINK} px",
-        before303 - SHRINK
+        column_length(&h, "MON2", 301),
+        before301 - SHRINK,
+        "{case}: expected the portrait column of 301 at {} after dragging its bottom edge up {SHRINK} px",
+        before301 - SHRINK
     );
     assert_eq!(
         column_length(&h, "MON2", 302),
@@ -952,15 +953,15 @@ fn resizing_a_portrait_edge_and_a_landscape_edge_in_one_burst_resizes_both_colum
         "{case}: portrait columns do not fill the work area, so neighbour 302 must keep its length"
     );
     assert_eq!(
-        column_length(&h, "MON2", 301),
-        before301,
-        "{case}: portrait columns do not fill the work area, so neighbour 301 must keep its length"
+        column_length(&h, "MON2", 303),
+        before303,
+        "{case}: portrait columns do not fill the work area, so neighbour 303 must keep its length"
     );
     assert_eq!(
-        column_length(&h, "MON0", 103),
-        before103 - SHRINK,
-        "{case}: expected the landscape column of 103 at {} after dragging its right edge left {SHRINK} px",
-        before103 - SHRINK
+        column_length(&h, "MON0", 101),
+        before101 - SHRINK,
+        "{case}: expected the landscape column of 101 at {} after dragging its right edge left {SHRINK} px",
+        before101 - SHRINK
     );
     assert_eq!(
         column_length(&h, "MON0", 102),
@@ -968,23 +969,23 @@ fn resizing_a_portrait_edge_and_a_landscape_edge_in_one_burst_resizes_both_colum
         "{case}: landscape columns do not fill the work area, so neighbour 102 must keep its length"
     );
     assert_eq!(
-        column_length(&h, "MON0", 101),
-        before101,
-        "{case}: landscape columns do not fill the work area, so neighbour 101 must keep its length"
+        column_length(&h, "MON0", 103),
+        before103,
+        "{case}: landscape columns do not fill the work area, so neighbour 103 must keep its length"
     );
     assert_eq!(
-        h.rect(303).h,
-        before303 - SHRINK,
-        "{case}: expected 303 on screen at its dragged height {}; rect {:?}",
-        before303 - SHRINK,
-        h.rect(303)
+        h.rect(301).h,
+        before301 - SHRINK,
+        "{case}: expected 301 on screen at its dragged height {}; rect {:?}",
+        before301 - SHRINK,
+        h.rect(301)
     );
     assert_eq!(
-        h.rect(103).w,
-        before103 - SHRINK,
-        "{case}: expected 103 on screen at its dragged width {}; rect {:?}",
-        before103 - SHRINK,
-        h.rect(103)
+        h.rect(101).w,
+        before101 - SHRINK,
+        "{case}: expected 101 on screen at its dragged width {}; rect {:?}",
+        before101 - SHRINK,
+        h.rect(101)
     );
     let problems = layout_problems(&h, case);
     assert!(

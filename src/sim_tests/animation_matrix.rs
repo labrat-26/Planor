@@ -116,16 +116,61 @@ fn exit_fullscreen(h: &mut SimHarness, id: isize, tile: Rect) {
     h.settle();
 }
 
-/// Drag the trailing edge of window `id` +180 px with the mouse (the animated resize pathway).
+/// Drag an inner edge of window `id` +180 px with the mouse (the animated resize pathway). #204:
+/// an edge flush with the monitor's outside boundary is not a resize handle, so use the leading
+/// edge when the trailing edge is the outer boundary.
 fn edge_resize(h: &mut SimHarness, key: &(u128, String), id: isize) {
     let r = h.rect(id);
-    let new_rect = Rect {
-        x: r.x,
-        y: r.y,
-        w: r.w + 180,
-        h: r.h,
+    let area = h.engine.strips[key].area;
+    let horizontal = area.horizontal();
+    let flush_trailing = if horizontal {
+        r.x + r.w >= area.x + area.w - 2
+    } else {
+        r.y + r.h >= area.y + area.h - 2
     };
-    let cursor = (new_rect.x + new_rect.w, r.y + r.h / 2);
+    let (new_rect, cursor) = if flush_trailing {
+        if horizontal {
+            (
+                Rect {
+                    x: r.x - 180,
+                    y: r.y,
+                    w: r.w + 180,
+                    h: r.h,
+                },
+                (r.x - 180, r.y + r.h / 2),
+            )
+        } else {
+            (
+                Rect {
+                    x: r.x,
+                    y: r.y - 180,
+                    w: r.w,
+                    h: r.h + 180,
+                },
+                (r.x + r.w / 2, r.y - 180),
+            )
+        }
+    } else if horizontal {
+        (
+            Rect {
+                x: r.x,
+                y: r.y,
+                w: r.w + 180,
+                h: r.h,
+            },
+            (r.x + r.w + 180, r.y + r.h / 2),
+        )
+    } else {
+        (
+            Rect {
+                x: r.x,
+                y: r.y,
+                w: r.w,
+                h: r.h + 180,
+            },
+            (r.x + r.w / 2, r.y + r.h + 180),
+        )
+    };
     let col = h.engine.strips[key].locate(id).expect("window tiled").0;
     let before_len = h.engine.strips[key].columns[col].length;
     h.desktop.0.lock().unwrap().cursor = (r.x + r.w / 2, r.y + r.h / 2);
@@ -143,7 +188,7 @@ fn edge_resize(h: &mut SimHarness, key: &(u128, String), id: isize) {
     h.settle();
     assert_ne!(
         h.engine.strips[key].columns[col].length, before_len,
-        "precondition: dragging the trailing edge resized column {col}"
+        "precondition: dragging an inner edge resized column {col}"
     );
 }
 

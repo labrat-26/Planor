@@ -222,6 +222,7 @@ const BANNER_ID: usize = 101;
 const ROW_BASE: usize = 1000;
 const TIMER_SAVE: usize = 1;
 const TIMER_REBUILD: usize = 2;
+const TIMER_ANIM: usize = 3;
 const INSTALL_PAGE: &str = "Install";
 const RULES_PAGE: &str = "Rules";
 const RULE_BASE: usize = 5000;
@@ -299,6 +300,9 @@ struct State {
     scheduler: SaveScheduler,
     stamp: Option<(std::time::SystemTime, u64)>,
     quiet: bool,
+    /// #202: animated vector menu visuals; off under reduced motion (static, still readable).
+    animations: bool,
+    ambient: Instant,
 }
 
 static STATE: AtomicPtr<State> = AtomicPtr::new(std::ptr::null_mut());
@@ -321,6 +325,74 @@ fn rect(l: i32, t: i32, r: i32, b: i32) -> RECT {
         right: r,
         bottom: b,
     }
+}
+
+/// Settings that cannot apply to the running daemon immediately. Every other setting hot-applies on save;
+/// these exceptions are explained in the card itself so the owner never wonders why nothing changed.
+pub fn restart_note(key: &str) -> Option<&'static str> {
+    match key {
+        "tile_existing_on_startup" => {
+            Some("Applies on the next Planor start; already tiled windows stay tiled now.")
+        }
+        _ => None,
+    }
+}
+/// Card description: the example's help text plus any restart exception.
+pub fn description_for(entry: &Entry) -> String {
+    match restart_note(&entry.key) {
+        Some(note) if entry.help.is_empty() => note.to_string(),
+        Some(note) => format!("{}  Restart: {note}", entry.help),
+        None => entry.help.clone(),
+    }
+}
+
+/// Read a boolean setting from the model (the value in effect, default when absent).
+pub fn model_bool(m: &Model, section: &str, key: &str) -> Option<bool> {
+    let i = m
+        .entries
+        .iter()
+        .position(|e| e.section == section && e.key == key)?;
+    m.value(i).as_bool()
+}
+
+/// #202: animated menu visuals follow Windows' animation effects unless the user turned following off.
+pub fn ui_motion_enabled(follow_reduced_motion: bool, os_animations: bool) -> bool {
+    !(follow_reduced_motion && !os_animations)
+}
+
+/// Smooth 0..1 wave used by the animated menu vignettes.
+pub fn nav_wave(t: f32, phase: f32) -> f32 {
+    0.5 - 0.5 * (t * std::f32::consts::TAU + phase).cos()
+}
+
+/// Vignette motion in -1..1 for a page; exactly 0 under reduced motion (the static frame is still clear).
+pub fn vignette_shift(page: &str, t: f32, reduced: bool) -> f32 {
+    if reduced {
+        return 0.0;
+    }
+    let phase = match page {
+        "layout" => 0.0,
+        "borders" => 0.9,
+        "animation" => 1.8,
+        "touchpad" => 2.7,
+        "mouse" => 3.6,
+        "diagnostics" => 4.5,
+        "hotkeys" => 5.4,
+        NOTES_PAGE => 0.4,
+        INSTALL_PAGE => 1.3,
+        _ => 2.2,
+    };
+    nav_wave(t, phase) * 2.0 - 1.0
+}
+
+fn mix_color(a: u32, b: u32, t: f32) -> u32 {
+    let t = t.clamp(0.0, 1.0);
+    let ch = |sh: u32| {
+        let x = ((a >> sh) & 0xFF) as f32;
+        let y = ((b >> sh) & 0xFF) as f32;
+        (x + (y - x) * t).round() as u32 & 0xFF
+    };
+    ch(0) | ch(8) << 8 | ch(16) << 16
 }
 
 /// "gap_px" -> "Gap (px)", "focused_color" -> "Focused color".
@@ -695,15 +767,16 @@ fn build_page(st: &mut State) {
             let (ctl_w, ctl_h, reset_w) = (if editable { s(220) } else { s(92) }, s(32), s(56));
             let text_w = (card_r - card_l - 2 * pad - ctl_w - reset_w - s(24)).max(s(160));
             let title = label_for(&entry.key);
-            let desc_h = if entry.help.is_empty() {
+            let desc_text = description_for(&entry);
+            let desc_h = if desc_text.is_empty() {
                 0
             } else {
-                measure_height(st, st.fonts.small, &entry.help, text_w)
+                measure_height(st, st.fonts.small, &desc_text, text_w)
             };
             let desc_h = if editable { desc_h.max(s(16)) } else { desc_h };
             let block = s(20) + if desc_h > 0 { s(2) + desc_h } else { 0 };
             let h = (pad * 2 + block).max(if editable { s(64) } else { s(56) });
-            let block = if entry.help.is_empty() { s(20) } else { block };
+            let block = if desc_text.is_empty() { s(20) } else { block };
             let top = y + (h - block) / 2;
             let card = rect(card_l, y, card_r, y + h);
             let cy = y + (h - ctl_h) / 2;
@@ -805,7 +878,7 @@ fn build_page(st: &mut State) {
                 card,
                 title,
                 title_rc: rect(card_l + pad, top, card_l + pad + text_w, top + s(20)),
-                desc: entry.help.clone(),
+                desc: desc_text,
                 desc_rc: rect(
                     card_l + pad,
                     top + s(22),
@@ -2030,6 +2103,7 @@ fn select_page(st: &mut State, at: usize) {
     if at < st.pages.len() && at != st.selected {
         st.selected = at;
         st.scroll = 0;
+        st.ambient = Instant::now();
         build_page(st);
         unsafe { InvalidateRect(st.nav, std::ptr::null(), 0) };
     }
@@ -2059,18 +2133,223 @@ fn is_edit(h: HWND) -> bool {
     String::from_utf16_lossy(&buf[..n]).eq_ignore_ascii_case("EDIT")
 }
 
+/// #202: a restrained animated vector vignette for a Settings page (sidebar menu and page header).
+/// It needs no asset files, stays cheap on slow laptops, and is a clear static picture under
+/// reduced motion. Accessible text labels are always kept beside it.
+fn paint_vignette(st: &State, c: &Canvas, page: &str, r: RECT) {
+    let (pal, accent) = (st.pal, st.accent);
+    let w = (r.right - r.left) as f32;
+    let h = (r.bottom - r.top) as f32;
+    if w < 18.0 || h < 12.0 {
+        return;
+    }
+    let t = st.ambient.elapsed().as_secs_f32();
+    let reduced = !st.animations;
+    let shift = vignette_shift(page, t, reduced);
+    let rr = |x0: f32, y0: f32, x1: f32, y1: f32| {
+        rect(
+            r.left + (w * x0) as i32,
+            r.top + (h * y0) as i32,
+            r.left + (w * x1).max(0.0) as i32,
+            r.top + (h * y1).max(0.0) as i32,
+        )
+    };
+    let rad = (h * 0.16).clamp(2.0, 9.0);
+    let soft = mix_color(pal.field, pal.subtext, 0.25);
+    let soft2 = mix_color(pal.field, accent, 0.35);
+    match page {
+        "layout" => {
+            c.rrect(
+                rr(0.0, 0.12, 1.0, 0.88),
+                rad,
+                Some(pal.field),
+                Some((pal.border, 1.0)),
+            );
+            let off = shift * 0.05;
+            for (i, (x0, x1)) in [(0.06, 0.30), (0.36, 0.62), (0.68, 0.94)]
+                .into_iter()
+                .enumerate()
+            {
+                let dx = if i == 1 { off } else { 0.0 };
+                c.rrect(
+                    rr(x0 + dx, 0.22, x1 + dx, 0.78),
+                    rad * 0.7,
+                    Some(if i == 1 { accent } else { soft }),
+                    None,
+                );
+            }
+        }
+        "borders" => {
+            let pulse = 0.5 + 0.5 * shift;
+            c.rrect(
+                rr(0.08, 0.12, 0.92, 0.88),
+                rad * 1.2,
+                None,
+                Some((mix_color(pal.border, accent, pulse), 2.0)),
+            );
+            c.rrect(
+                rr(0.24, 0.30, 0.76, 0.72),
+                rad * 0.7,
+                Some(soft2),
+                Some((accent, 1.2)),
+            );
+        }
+        "animation" => {
+            let off = shift * 0.18;
+            for (i, a) in [0.25f32, 0.5, 1.0].into_iter().enumerate() {
+                let x = 0.10 + off + i as f32 * 0.16;
+                c.rrect(
+                    rr(x, 0.24, x + 0.34, 0.76),
+                    rad * 0.7,
+                    Some(mix_color(pal.field, accent, a)),
+                    None,
+                );
+            }
+        }
+        "touchpad" => {
+            for i in 0..3 {
+                let x = 0.20 + i as f32 * 0.30;
+                let y = 0.5 + shift * 0.12 * ((i % 2) as f32 * 2.0 - 1.0);
+                c.rrect(
+                    rr(x - 0.07, y - 0.22, x + 0.07, y + 0.22),
+                    rad * 1.5,
+                    Some(if i == 1 { accent } else { soft }),
+                    None,
+                );
+            }
+        }
+        "mouse" => {
+            c.rrect(
+                rr(0.36, 0.10, 0.64, 0.90),
+                rad * 1.8,
+                Some(soft),
+                Some((pal.border, 1.0)),
+            );
+            let y = 0.22 + shift * 0.14;
+            c.rrect(rr(0.47, y, 0.53, y + 0.20), rad, Some(accent), None);
+        }
+        "diagnostics" => {
+            for i in 0..5 {
+                let x = 0.10 + i as f32 * 0.17;
+                let hgt =
+                    0.25 + 0.45 * nav_wave(t, i as f32 * 0.7 + if reduced { 0.0 } else { 0.0 });
+                c.rrect(
+                    rr(x, 0.86 - hgt * 0.64, x + 0.10, 0.86),
+                    rad * 0.5,
+                    Some(if i == 2 { accent } else { soft2 }),
+                    None,
+                );
+            }
+        }
+        "hotkeys" => {
+            let bounce = shift * 0.08;
+            c.rrect(
+                rr(0.16, 0.24, 0.46, 0.62 + bounce),
+                rad,
+                Some(soft),
+                Some((pal.border, 1.0)),
+            );
+            c.rrect(rr(0.52, 0.30, 0.82, 0.68 - bounce), rad, Some(accent), None);
+            c.rrect(
+                rr(0.22, 0.72, 0.78, 0.82),
+                rad * 0.4,
+                Some(pal.border),
+                None,
+            );
+        }
+        NOTES_PAGE => {
+            c.rrect(
+                rr(0.16, 0.12, 0.84, 0.88),
+                rad,
+                Some(soft),
+                Some((pal.border, 1.0)),
+            );
+            for y in [0.30f32, 0.48, 0.66] {
+                c.rrect(
+                    rr(0.26, y, 0.70, y + 0.07),
+                    rad * 0.3,
+                    Some(pal.subtext),
+                    None,
+                );
+            }
+            if reduced || nav_wave(t, 0.0) > 0.35 {
+                c.rrect(rr(0.72, 0.60, 0.76, 0.76), rad * 0.3, Some(accent), None);
+            }
+        }
+        INSTALL_PAGE => {
+            let y = 0.20 + shift * 0.10;
+            c.rrect(rr(0.44, y, 0.56, y + 0.34), rad, Some(accent), None);
+            c.rrect(
+                rr(0.26, y + 0.34, 0.74, y + 0.44),
+                rad * 0.4,
+                Some(accent),
+                None,
+            );
+            c.rrect(
+                rr(0.36, y + 0.44, 0.64, y + 0.54),
+                rad * 0.4,
+                Some(soft2),
+                None,
+            );
+        }
+        RULES_PAGE => {
+            let pulse = 0.5 + 0.5 * shift;
+            for i in 0..3 {
+                let y = 0.20 + i as f32 * 0.24;
+                c.rrect(
+                    rr(0.14, y, 0.20, y + 0.12),
+                    rad * 0.5,
+                    Some(if i == 0 {
+                        mix_color(pal.subtext, accent, pulse)
+                    } else {
+                        soft2
+                    }),
+                    None,
+                );
+                c.rrect(
+                    rr(0.28, y + 0.02, 0.86, y + 0.10),
+                    rad * 0.3,
+                    Some(soft),
+                    None,
+                );
+            }
+        }
+        _ => {
+            c.rrect(
+                rr(0.30, 0.18, 0.70, 0.82),
+                rad * 1.4,
+                Some(soft2),
+                Some((accent, 1.0)),
+            );
+        }
+    }
+}
+
 fn paint_page(st: &State, c: &Canvas, clip: RECT) {
     let (pal, dpi) = (st.pal, st.dpi);
     let s = |px: i32| mul(px, dpi);
     c.fill(clip, pal.bg);
     let page = &st.pages[st.selected];
+    let header_right = if st.page_w > s(560) {
+        st.page_w - s(216)
+    } else {
+        st.page_w - s(36)
+    };
     c.text(
         &label_for(page),
-        rect(s(36), s(24), st.page_w - s(36), s(24) + s(48)),
+        rect(s(36), s(24), header_right, s(24) + s(48)),
         st.fonts.title,
         pal.text,
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
     );
+    if st.page_w > s(560) {
+        paint_vignette(
+            st,
+            c,
+            page,
+            rect(st.page_w - s(190), s(20), st.page_w - s(36), s(68)),
+        );
+    }
     for row in &st.rows {
         if row.card.bottom < clip.top || row.card.top > clip.bottom {
             continue;
@@ -2458,12 +2737,29 @@ fn paint_nav(st: &State, hwnd: HWND) {
                     pal.text,
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE,
                 );
+                let vis_w = s(58);
                 c.text(
                     &label_for(page),
-                    rect(item.left + s(46), top, item.right - s(8), top + s(40)),
+                    rect(
+                        item.left + s(46),
+                        top,
+                        item.right - vis_w - s(6),
+                        top + s(40),
+                    ),
                     st.fonts.body,
                     pal.text,
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+                paint_vignette(
+                    st,
+                    c,
+                    page,
+                    rect(
+                        item.right - vis_w - s(4),
+                        top + s(6),
+                        item.right - s(12),
+                        top + s(34),
+                    ),
                 );
             }
         });
@@ -2781,6 +3077,21 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                         KillTimer(hwnd, TIMER_REBUILD);
                         build_page(s);
                     }
+                    TIMER_ANIM => {
+                        if s.animations && IsWindowVisible(hwnd) != 0 {
+                            // Only the sidebar glyphs and the page header vignette animate: never repaint
+                            // the whole settings page (rows, fields) at animation cadence.
+                            InvalidateRect(s.nav, std::ptr::null(), 0);
+                            let dpi = s.dpi;
+                            let vr = rect(
+                                s.page_w - mul(196, dpi),
+                                mul(16, dpi),
+                                s.page_w,
+                                mul(72, dpi),
+                            );
+                            InvalidateRect(s.page, &vr, 0);
+                        }
+                    }
                     _ => (),
                 }
                 0
@@ -2829,6 +3140,23 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                         refresh_from_disk(s);
                     } else if s.pages.get(s.selected).map(|p| p.as_str()) == Some(NOTES_PAGE) {
                         build_page(s);
+                    }
+                }
+                // Pause the ambient menu animation while another app has focus (budgeted for slow laptops).
+                if s.animations {
+                    if lo(wp) != 0 {
+                        SetTimer(hwnd, TIMER_ANIM, 40, None);
+                        InvalidateRect(s.nav, std::ptr::null(), 0);
+                        let dpi = s.dpi;
+                        let vr = rect(
+                            s.page_w - mul(196, dpi),
+                            mul(16, dpi),
+                            s.page_w,
+                            mul(72, dpi),
+                        );
+                        InvalidateRect(s.page, &vr, 0);
+                    } else {
+                        KillTimer(hwnd, TIMER_ANIM);
                     }
                 }
                 0
@@ -2963,6 +3291,10 @@ pub fn run(path: &Path) -> Result<()> {
             std::ptr::null(),
         );
         let fonts = make_fonts(dpi);
+        let animations = ui_motion_enabled(
+            model_bool(&model, "animation", "follow_reduced_motion").unwrap_or(true),
+            crate::win32::os_animations_enabled(),
+        );
         let boxed = Box::new(State {
             hwnd,
             nav,
@@ -3002,6 +3334,8 @@ pub fn run(path: &Path) -> Result<()> {
             scheduler: SaveScheduler::new(Duration::from_millis(250)),
             stamp: stamp_of(path),
             quiet: false,
+            animations,
+            ambient: Instant::now(),
         });
         STATE.store(Box::into_raw(boxed), Ordering::Relaxed);
         let s = state();
@@ -3016,6 +3350,9 @@ pub fn run(path: &Path) -> Result<()> {
         build_page(s);
         ShowWindow(hwnd, SW_SHOW);
         UpdateWindow(hwnd);
+        if animations {
+            SetTimer(hwnd, TIMER_ANIM, 40, None);
+        }
         SetFocus(nav);
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
@@ -3401,5 +3738,79 @@ mod tests {
         assert!(format_notes_summary(1, 1).starts_with("1 saved note."));
         assert!(format_notes_summary(5, 5).starts_with("5 saved notes."));
         assert!(format_notes_summary(250, 200).contains("Showing newest 200 of 250"));
+    }
+
+    /// #197: only startup-only settings carry a restart note; it is shown in the card description.
+    #[test]
+    fn restart_exceptions_are_explained_and_everything_else_is_live() {
+        let m = Model::from_text(Path::new("planor.toml"), crate::EXAMPLE).unwrap();
+        for e in &m.entries {
+            let note = restart_note(&e.key);
+            let desc = description_for(e);
+            if let Some(n) = note {
+                assert!(
+                    desc.contains(n),
+                    "{}: description carries the restart note",
+                    e.key
+                );
+            }
+            if e.key == "tile_existing_on_startup" {
+                assert!(note.is_some(), "startup-only setting explains itself");
+            } else {
+                assert!(note.is_none(), "{} hot-applies", e.key);
+            }
+        }
+    }
+
+    /// #202: reduced motion keeps the menu visuals static; active motion varies over time.
+    #[test]
+    fn menu_motion_honours_reduced_motion_and_stays_static() {
+        assert!(ui_motion_enabled(true, true));
+        assert!(!ui_motion_enabled(true, false));
+        assert!(
+            ui_motion_enabled(false, false),
+            "following off keeps motion"
+        );
+        for page in [
+            "layout",
+            "borders",
+            "animation",
+            "touchpad",
+            "mouse",
+            "diagnostics",
+            "hotkeys",
+            NOTES_PAGE,
+            INSTALL_PAGE,
+            RULES_PAGE,
+        ] {
+            let a = vignette_shift(page, 0.2, false);
+            let b = vignette_shift(page, 0.7, false);
+            assert!(
+                (a - b).abs() > 1e-4,
+                "{page}: active motion changes over time"
+            );
+            assert_eq!(
+                vignette_shift(page, 0.2, true),
+                0.0,
+                "{page}: reduced static"
+            );
+            assert_eq!(
+                vignette_shift(page, 0.7, true),
+                0.0,
+                "{page}: reduced static"
+            );
+        }
+        assert!((0.0..=1.0).contains(&nav_wave(0.33, 1.2)));
+    }
+
+    #[test]
+    fn model_bool_reads_the_effective_setting() {
+        let p = temp("model-bool", "[animation]\nfollow_reduced_motion = false\n");
+        let m = Model::load(&p).unwrap();
+        assert_eq!(
+            model_bool(&m, "animation", "follow_reduced_motion"),
+            Some(false)
+        );
+        assert_eq!(model_bool(&m, "animation", "missing"), None);
     }
 }

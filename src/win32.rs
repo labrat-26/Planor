@@ -607,12 +607,17 @@ pub fn events(
                 emit(Event::Topology)
             } else if m.message == WM_TIMER
                 && let Ok(cfg) = reload.try_recv()
-                && !test_mode
             {
-                for id in 1..=keys.len() {
-                    KeyboardAndMouse::UnregisterHotKey(h, id as _);
+                NOTE_HOTKEY.store(
+                    cfg["diagnostics"]["enabled"].as_bool() == Some(true),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                if !test_mode {
+                    for id in 1..=keys.len() {
+                        KeyboardAndMouse::UnregisterHotKey(h, id as _);
+                    }
+                    keys = input::bindings(h, &cfg);
                 }
-                keys = input::bindings(h, &cfg)
             }
             TranslateMessage(&m);
             DispatchMessageW(&m);

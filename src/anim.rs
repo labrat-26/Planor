@@ -116,12 +116,31 @@ pub enum Entry {
 }
 
 /// Sample a sprite at eased progress `p` (0 = start, 1 = end). The scene loop already applies the easing
-/// curve (`crate::motion`); this function is linear in `p`. Nothing is ever faded: windows slide and resize.
-pub fn sample(_effect: Effect, from: Rect, to: Rect, p: f64) -> Frame {
+/// curve (`crate::motion`); this function is linear in `p`. The default keeps full opacity (used by the
+/// pure geometry tests); the renderer calls `sample_with_opacity` with `animation.drag_opacity`.
+pub fn sample(effect: Effect, from: Rect, to: Rect, p: f64) -> Frame {
+    sample_with_opacity(effect, from, to, p, 1.0)
+}
+/// Sample a sprite with the configured moving opacity: while it moves (`p < 1`) a sliding/resizing sprite is
+/// drawn at `moving_opacity` (restrained 85% by default); at rest it is fully opaque. A fullscreen switch
+/// never fades (the same content grows or shrinks; fading would blank the screen mid-switch).
+pub fn sample_with_opacity(
+    effect: Effect,
+    from: Rect,
+    to: Rect,
+    p: f64,
+    moving_opacity: f32,
+) -> Frame {
     let p = p.clamp(0., 1.) as f32;
+    let moving = matches!(effect, Effect::FullscreenEnter | Effect::FullscreenExit);
+    let opacity = if p >= 1.0 || moving {
+        1.0
+    } else {
+        moving_opacity.clamp(0.2, 1.0)
+    };
     Frame {
         rect: RectF::from(from).lerp(RectF::from(to), p),
-        opacity: 1.,
+        opacity,
     }
 }
 

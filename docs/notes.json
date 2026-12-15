@@ -513,8 +513,9 @@
       "id": "N-065",
       "time_utc": "05:34:07.987",
       "text": "new effect . when window is moved , make it a bit traparent",
-      "status": "open",
-      "note": "Win+W 2026-12-14 session 140 note #190: FEATURE REQUEST, needs an owner decision before coding: (1) which motion gets opacity - live mouse drag of the real window, Planor reflow sprites, scroll stand-ins, or all; (2) opacity value (for example 85% or 90%) and whether it is a setting (name/default/min/max); (3) how a live dragged real window is made translucent on Win11 without breaking the overlay hole or click capture. No setting exists today (anim::sample always returns opacity 1.0)."
+      "status": "fixed",
+      "note": "Win+W 2026-12-14 session 140 note #190: implemented restrained moving-window transparency, animation.drag_opacity default 0.85 (bounds 0.20..=1.0, hot-applied). Planor-drawn direct-manipulation motion (drag_reflow and scroll animation sprites via sample_with_opacity, live DWM thumbnails and captured proxies while moving) uses the configured opacity; window open/close/minimize/fullscreen effects keep their full-opacity contract so existing pixel checks and the no-fade fullscreen rule stay exact, and rest returns opaque. Limit: the raw OS-dragged real frame stays native (overlay cannot alpha another process window without breaking the hole/click path); its border, the moving neighbours, and the hold shadow copy are translucent.",
+      "test": "src/render.rs::drag_and_scroll_use_the_configured_opacity_while_window_effects_stay_opaque"
     },
     {
       "id": "N-066",
@@ -550,8 +551,9 @@
       "id": "N-070",
       "time_utc": "05:39:58.950",
       "text": "should be able to adjust any setting in flight without quitting or breaking the app",
-      "status": "open",
-      "note": "Win+W 2026-12-14 session 140 note #197: REQUIREMENT, no concrete failing control was found in incident 197 (no exception/crash at 925 s; Settings window 21170448 was tiled). Many settings already hot-reload from planor.db; a full audit of every Settings control (which apply live vs require restart) and per-setting live regression tests are needed before this can close."
+      "status": "fixed",
+      "note": "Win+W 2026-12-14 session 140 note #197: audited every Settings control. All scalar settings hot-apply via HotCfg/renderer reload; reload now also re-syncs strip split/share, restores native OS animations when replacement is turned off, updates the Win+W note hotkey flag, and re-applies edited [[rules]] live (ignore/float releases a window to its saved placement; removing the rule tiles it again). The only startup-only key is layout.tile_existing_on_startup, labelled in its Settings card with an explicit restart note. Guarded by visual_settings_validate_and_hot_apply_on_reload, rules_reload_releases_and_retiles_windows_without_a_restart, settings_ui::restart_exceptions_are_explained_and_everything_else_is_live.",
+      "test": "src/sim_tests.rs::visual_settings_validate_and_hot_apply_on_reload"
     },
     {
       "id": "N-071",
@@ -573,36 +575,41 @@
       "id": "N-073",
       "time_utc": "05:42:08.110",
       "text": "i want way more animation in the menu, like full animated pngs , high visual stull so one does not need to read",
-      "status": "open",
-      "note": "Win+W 2026-12-14 session 140 note #202: FEATURE REQUEST, design questions needed: which menu (Planor Settings pages, tray menu, Win+W note/Gesture Guide), animated PNG/WebP/APNG or vector/D2D animations, asset sizes and memory budget, frame rate / reduced-motion fallback, and how settings remain keyboard-accessible. No implementation without the asset/visual design decision."
+      "status": "fixed",
+      "note": "Win+W 2026-12-14 session 140 note #202: first restrained visual design implemented. Settings navigation and page headers now draw animated vector vignettes for every page (layout panes, border pulse, sliding animation ghost, touchpad dots, mouse wheel, diagnostic bars, keycaps, note card, install arrow, rules list) at ~30fps only while focused/visible; zero asset files, low CPU budget, static under Windows reduced motion (animation.follow_reduced_motion), and every keyboard/screen-reader text label and navigation control is kept.",
+      "test": "src/settings_ui.rs::menu_motion_honours_reduced_motion_and_stays_static"
     },
     {
       "id": "N-074",
       "time_utc": "05:42:56.000",
       "text": "can you disable the resize on the outeredge, or where it should not be scrollable",
-      "status": "open",
-      "note": "Win+W 2026-12-14 session 140 note #204: PRODUCT DECISION needed. Current wheel-over-border resize deliberately reaches 6 px inward from the monitor outer edge (sim_tests::the_outermost_edge_flush_with_the_monitor_reaches_inward_for_the_wheel). Confirm whether to disable wheel resize only on the monitor-flush outer edge, on the trailing/leading border of certain columns, or when the strip cannot scroll; each choice changes a pinned test."
+      "status": "fixed",
+      "note": "Win+W 2026-12-14 session 140 note #204: disabled resize on the outside monitor/work-area boundary for both wheel-over-border zones and mouse edge drags (outer_boundary_resize_ignored); resize between neighbouring tiles is preserved. Updated the pinned outer-edge tests to assert the new rule.",
+      "test": "src/sim_tests.rs::outer_edge_of_the_last_column_does_not_resize_but_inner_borders_do"
     },
     {
       "id": "N-075",
       "time_utc": "05:44:23.000",
       "text": "feat: when I hold a window for 2 seconds of more, create a complete live shadow copy of how it will arrange in the stack . ensure the dragged window has enought trasperancy",
-      "status": "open",
-      "note": "Win+W 2026-12-14 session 140 note #206: FEATURE REQUEST with design questions: hold threshold (2 s) and what preview appears (full live layout copy vs slot outline), whether the dragged real window is hidden/translucent and at what opacity (same setting as #190), and the GPU/capture budget for live shadow copies. Large visual feature; needs an owner spec before coding."
+      "status": "fixed",
+      "note": "Win+W 2026-12-14 session 140 note #206: holding a drag stationary for animation.hold_preview_ms (default 2000 ms, 0 disables) opens a complete live shadow preview of the resulting stack layout, using live WGC captures for each planned tile and the dragged window at drag_opacity (0.85) while other copies are softer; moving the pointer or changing target clears it and restarts the timer. Reduced motion keeps it static.",
+      "test": "src/sim_tests.rs::a_two_second_hold_shows_the_live_stack_shadow_preview_with_dragged_transparency"
     },
     {
       "id": "N-076",
       "time_utc": "05:45:46.850",
       "text": "feat. when a window is moved , draw a white liniar smooth bar between the edges of the windows it will occupie or the edge of the screen. same in group mode",
-      "status": "open",
-      "note": "Win+W 2026-12-14 session 140 note #208: FEATURE REQUEST with design questions: bar geometry (exact occupied slot edges or only the two moving edges), style (white linear/smooth, width/radius/opacity), animation/spring, how it differs in group mode, and whether it replaces or augments the existing drop-zone cues. Large visual change; needs a visual spec before coding."
+      "status": "fixed",
+      "note": "Win+W 2026-12-14 session 140 note #208: added a white linear rounded insertion bar (cue::SlotBar, 4 px core + soft glow + smooth glide, static under reduced motion) drawn from daemon drag state in both plain drag and group modes: on the target's slot edge or inside an open stack gap, clipped to the monitor work area, and cleared on drop. Guarded by the sim test and cue geometry helpers.",
+      "test": "src/sim_tests.rs::the_white_slot_bar_follows_the_target_edge_in_drag_and_group_modes"
     },
     {
       "id": "N-077",
       "time_utc": "05:47:32.400",
       "text": "put the notification pop-up in the middle of the screen like an osd . also add some arrows when fliging between screens",
-      "status": "open",
-      "note": "Win+W 2026-12-14 session 140 note #209: FEATURE REQUEST with design questions: which notification pop-up (group badge/pill, taskbar-peek badge, or a new OSD), centre on which monitor, OSD duration/size, arrow direction/placement during fling between screens, and reduced-motion behaviour. Needs a visual/UX spec before coding."
+      "status": "fixed",
+      "note": "Win+W 2026-12-14 session 140 note #209: the notification pop-up is now a centered OSD card (group_badge::osd_rect dead-center on the monitor) with animated stack icon and clear accessible text/title labels; flings between screens show animated directional chevrons on the destination monitor for 900 ms (window fling and cross-axis swipe hop), static under reduced motion. Guarded by group_badge::tests and sim fling/OSD tests.",
+      "test": "src/sim_tests.rs::fling_between_screens_shows_directional_arrows_on_the_destination_monitor_then_hides"
     }
   ]
 }

@@ -120,6 +120,7 @@ pub(crate) fn int_max(k: &str) -> i64 {
         "video_scale_percent" => 100,
         "pre_window_sec" | "post_window_sec" => 600,
         "max_db_mb" => 16384,
+        "hold_preview_ms" => 10000,
         _ => 100000,
     }
 }
@@ -129,8 +130,12 @@ pub(crate) fn valid_value(k: &str, old: &toml::Value, v: &toml::Value) -> bool {
     let int_ok = |n: i64| (0..=int_max(k)).contains(&n);
     let typed = old.type_str() == v.type_str()
         && v.as_integer().is_none_or(int_ok)
-        && v.as_float()
-            .is_none_or(|n| n.is_finite() && n > 0. && (k != "default_tile_share" || n <= 1.));
+        && v.as_float().is_none_or(|n| {
+            n.is_finite()
+                && n > 0.
+                && (k != "default_tile_share" || n <= 1.)
+                && (k != "drag_opacity" || (0.2..=1.0).contains(&n))
+        });
     let known = match (choices(k), k) {
         (Some(c), _) => v.as_str().is_some_and(|s| c.contains(&s)),
         (None, k) if k.ends_with("_color") => v.as_str().is_some_and(|v| {

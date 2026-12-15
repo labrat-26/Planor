@@ -333,6 +333,104 @@ pub fn place_cue_rect(cue: &GestureCue, holes: &[Rect], dpi: f32) -> Rect {
     best
 }
 
+/// #208: the white insertion bar between the edges of the windows a drag will occupy, or the edge of the
+/// screen. `rect` is thin along the insertion axis and spans the target's cross extent; `horizontal` says
+/// whether the bar itself runs horizontally (portrait strip / stacked gap) or vertically (landscape strip).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SlotBar {
+    pub rect: Rect,
+    pub horizontal: bool,
+}
+
+/// Bar thickness in desktop pixels (scaled by the renderer's DPI).
+pub const SLOT_BAR_PX: i32 = 4;
+
+/// Bar at the leading/trailing edge of `target`, clamped to the monitor work area `area`.
+pub fn slot_bar_between(
+    target: Rect,
+    area: Rect,
+    strip_horizontal: bool,
+    trailing: bool,
+) -> Option<SlotBar> {
+    let bar = clip(target, area)?;
+    let half = SLOT_BAR_PX / 2;
+    if strip_horizontal {
+        let edge = if trailing {
+            target.x + target.w
+        } else {
+            target.x
+        };
+        let x = (edge - half).clamp(area.x, area.x + area.w - SLOT_BAR_PX);
+        Some(SlotBar {
+            rect: Rect {
+                x,
+                y: bar.y,
+                w: SLOT_BAR_PX,
+                h: bar.h,
+            },
+            horizontal: false,
+        })
+    } else {
+        let edge = if trailing {
+            target.y + target.h
+        } else {
+            target.y
+        };
+        let y = (edge - half).clamp(area.y, area.y + area.h - SLOT_BAR_PX);
+        Some(SlotBar {
+            rect: Rect {
+                x: bar.x,
+                y,
+                w: bar.w,
+                h: SLOT_BAR_PX,
+            },
+            horizontal: true,
+        })
+    }
+}
+
+/// Bar across the insertion gap `gap` of a stack column: between two members, or between the stack and
+/// the screen edge. Landscape strips insert along y (a horizontal bar across the column), portrait along x.
+pub fn slot_bar_in_gap(gap: Rect, strip_horizontal: bool, area: Rect) -> Option<SlotBar> {
+    let g = clip(gap, area)?;
+    if strip_horizontal {
+        let y = (g.y + g.h / 2 - SLOT_BAR_PX / 2).clamp(area.y, area.y + area.h - SLOT_BAR_PX);
+        Some(SlotBar {
+            rect: Rect {
+                x: g.x,
+                y,
+                w: g.w,
+                h: SLOT_BAR_PX,
+            },
+            horizontal: true,
+        })
+    } else {
+        let x = (g.x + g.w / 2 - SLOT_BAR_PX / 2).clamp(area.x, area.x + area.w - SLOT_BAR_PX);
+        Some(SlotBar {
+            rect: Rect {
+                x,
+                y: g.y,
+                w: SLOT_BAR_PX,
+                h: g.h,
+            },
+            horizontal: false,
+        })
+    }
+}
+
+fn clip(r: Rect, area: Rect) -> Option<Rect> {
+    let x = r.x.max(area.x);
+    let y = r.y.max(area.y);
+    let right = (r.x + r.w).min(area.x + area.w);
+    let bottom = (r.y + r.h).min(area.y + area.h);
+    (right > x && bottom > y).then_some(Rect {
+        x,
+        y,
+        w: right - x,
+        h: bottom - y,
+    })
+}
+
 /// Evaluate the animated SVG cue at `phase_ms` into concrete vector primitives.
 /// The drop strip's rectangle (desktop coordinates): the middle half of the target.
 pub fn drop_box_rect(cue: &GestureCue, dpi: f32) -> Rect {

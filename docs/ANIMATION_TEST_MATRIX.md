@@ -134,3 +134,15 @@ GPU/render handoff and frame checks: `src/render.rs` unit tests and live `tests/
 - Native Windows animations are suppressed per window / globally on real runs; `SimDesktop` models
   the switches (`transitions_disabled`, `global_animations_disabled`, `os_animations`) but cannot prove
   DWM behavior for elevated or self-drawing apps (Chrome, VS Code, system menu, Aero Snap; N-039).
+
+## 2026-12-15 visual notes regression tests
+
+| Note | Test / evidence |
+|---|---|
+| #190 moving opacity | `tests/anim.rs::moving_windows_use_the_configured_translucent_opacity_and_rest_opaque`, `src/render.rs::drag_and_scroll_use_the_configured_opacity_while_window_effects_stay_opaque`, live `scn_animation::animations_stay_inside_the_gpu_and_frame_budgets` |
+| #197 settings hot-apply | `src/sim_tests.rs::visual_settings_validate_and_hot_apply_on_reload`, `rules_reload_releases_and_retiles_windows_without_a_restart`, `src/settings_ui.rs::restart_exceptions_are_explained_and_everything_else_is_live` |
+| #202 animated menu | `src/settings_ui.rs::menu_motion_honours_reduced_motion_and_stays_static`; live review frames `build/visual-review` (layout, borders, animation pages) |
+| #204 outer-edge resize | `src/sim_tests.rs::outer_edge_of_the_last_column_does_not_resize_but_inner_borders_do`, `the_outermost_edge_flush_with_the_monitor_has_no_wheel_zone` |
+| #206 hold shadow preview | `src/sim_tests.rs::a_two_second_hold_shows_the_live_stack_shadow_preview_with_dragged_transparency`; live `scn_drag::capture_visual_notes_for_review` (all three displays, hold-preview frames) |
+| #208 white slot bar | `src/sim_tests.rs::the_white_slot_bar_follows_the_target_edge_in_drag_and_group_modes`, `cue::slot_bar_*` helpers; live review frames |
+| #209 centered OSD + fling arrows | `src/group_badge.rs::tests`, `src/sim_tests.rs::fling_between_screens_shows_directional_arrows_on_the_destination_monitor_then_hides`, `cross_axis_swipe_hop_shows_fling_arrows_on_the_entered_monitor`; live review frames show the centered OSD on all three displays (fling arrows simulated: no touchpad hardware) |

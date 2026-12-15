@@ -99,6 +99,24 @@ pub struct Scene {
     /// Window animations Planor draws itself (open, close, minimize, restore, full screen): each is a snapshot of
     /// the window scaled, moved and faded on the GPU over the scene's duration. Empty when none play.
     pub sprites: Vec<planor::anim::Sprite>,
+    /// #190: opacity of Planor-drawn windows while they move (0.2..1, default 0.85).
+    pub drag_opacity: f32,
+    /// #202/#208/#209: honour Windows/Planor reduced motion (static visuals, no pulses or shimmers).
+    pub reduced_motion: bool,
+    /// #208: white insertion bar between target slot edges / monitor edge during drag and group mode.
+    pub slot_bar: Option<crate::cue::SlotBar>,
+    /// #206: live shadow copies of the stack layout while a drag is held still.
+    pub shadow_preview: Vec<ShadowTile>,
+}
+
+/// One live shadow copy of a window in the hold preview (#206): screen rect, window id and opacity.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShadowTile {
+    pub id: isize,
+    /// Recovery cookie of the window: the capture source key is `(id, cookie)`.
+    pub cookie: usize,
+    pub rect: Rect,
+    pub opacity: f32,
 }
 pub enum Message {
     Scene(Scene),
@@ -112,6 +130,8 @@ pub enum Message {
         colors: Vec<(isize, Option<u32>)>,
         cue: Option<crate::cue::GestureCue>,
         drag_border: Option<(Rect, u32)>,
+        slot_bar: Option<crate::cue::SlotBar>,
+        shadow_preview: Vec<ShadowTile>,
     },
     /// Monitors (name, bounds) to build overlay hosts for ahead of the first scene.
     Warm(Vec<(String, Rect)>),
@@ -125,9 +145,13 @@ pub(crate) fn apply_overlay_update(
     holes: std::sync::Arc<[Rect]>,
     colors: &[(isize, Option<u32>)],
     cue: Option<crate::cue::GestureCue>,
+    slot_bar: Option<crate::cue::SlotBar>,
+    shadow_preview: Vec<ShadowTile>,
 ) {
     scene.holes = holes;
     scene.cue = cue;
+    scene.slot_bar = slot_bar;
+    scene.shadow_preview = shadow_preview;
     for tile in &mut scene.tiles {
         if let Some(&(_, c)) = colors.iter().find(|&&(id, _)| id == tile.id) {
             tile.color = c;
@@ -423,6 +447,8 @@ pub(crate) fn idle_scene_from_settled(mut settled: Scene) -> Scene {
     settled.live = false;
     settled.force_place = false;
     settled.cue = None;
+    settled.slot_bar = None;
+    settled.shadow_preview.clear();
     settled.sprites.clear();
     settled
 }
@@ -622,6 +648,17 @@ pub(crate) struct BorderLine {
 /// The carried window's border is drawn on ONE monitor: the one holding the window's centre. A window straddling
 /// monitors (or one whose frame grows when it crosses a DPI boundary) must not leave outline fragments on a
 /// neighbouring screen.
+/// #190: the configured drag opacity applies to direct-manipulation movement (drag reflow and scroll
+/// stand-ins). Window open/close/minimize/fullscreen effects keep their full-opacity contract so existing
+/// pixel checks (and the no-fade rule for a fullscreen switch) stay exact.
+pub(crate) fn moving_opacity_for_action(action: &str, drag_opacity: f32) -> f32 {
+    if matches!(action, "drag_reflow" | "scroll") {
+        drag_opacity.clamp(0.2, 1.0)
+    } else {
+        1.0
+    }
+}
+
 pub(crate) fn drag_border_belongs_here(frame: Rect, monitor: Rect) -> bool {
     let (cx, cy) = (frame.x + frame.w / 2, frame.y + frame.h / 2);
     cx >= monitor.x && cx < monitor.x + monitor.w && cy >= monitor.y && cy < monitor.y + monitor.h
@@ -804,18 +841,39 @@ struct SpriteDraw {
 }
 struct DrawFrame<'a> {
     backdrops: &'a [(Rect, u32)],
-    pictures: &'a [(Rect, Rect, ID2D1Bitmap1)],
+    pictures: &'a [(Rect, Rect, ID2D1Bitmap1, f32)],
     sprites: &'a [SpriteDraw],
     /// Host-local rects of stationary live (non-proxy) tiles cleared over the underneath pass so real
     /// windows behind the overlay stay visually on top of underneath sprites/cards/borders.
     live_occluders: &'a [Rect],
     cue: Option<&'a CueDraw>,
+    slot_bar: Option<&'a SlotBarDraw>,
+    shadows: &'a [ShadowDraw],
     cards: &'a [CardDraw],
     lines: &'a [BorderLine],
     holes: &'a [Rect],
+    world_holes: &'a [Rect],
+    host_origin: (i32, i32),
+    dragged_hole: Option<usize>,
     width: f32,
     radius: f32,
     dpi: f32,
+    noise_ms: u64,
+    reduced_motion: bool,
+}
+/// Host-local white insertion bar draw data (#208).
+#[derive(Clone)]
+struct SlotBarDraw {
+    rect: Rect,
+    horizontal: bool,
+}
+/// Host-local live shadow copy in the hold preview (#206).
+#[derive(Clone)]
+struct ShadowDraw {
+    rect: Rect,
+    opacity: f32,
+    bitmap: Option<ID2D1Bitmap1>,
+    focused: bool,
 }
 struct Surface {
     device_gen: u64,
@@ -895,12 +953,19 @@ impl Surface {
             sprites,
             live_occluders,
             cue,
+            slot_bar,
+            shadows,
             cards,
             lines,
             holes,
+            world_holes,
+            host_origin,
+            dragged_hole,
             width,
             radius,
             dpi,
+            noise_ms,
+            reduced_motion,
         } = frame;
         let (width, radius, dpi) = (*width, *radius, *dpi);
         unsafe {
@@ -926,6 +991,117 @@ impl Surface {
                 rt.BeginDraw();
                 rt.Clear(Some(&D2D1_COLOR_F::default()));
 
+                let draw_shadow = |brushes: &mut HashMap<u32, ID2D1SolidColorBrush>,
+                                   sh: &ShadowDraw|
+                 -> Result<()> {
+                    let x = (sh.rect.x + off.x) as f32;
+                    let y = (sh.rect.y + off.y) as f32;
+                    let w = sh.rect.w as f32;
+                    let h = sh.rect.h as f32;
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: x,
+                            top: y,
+                            right: x + w,
+                            bottom: y + h,
+                        },
+                        radiusX: radius,
+                        radiusY: radius,
+                    };
+                    // Soft dark backing makes the shadow layout readable over any wallpaper.
+                    let bg = Self::brush_for(brushes, rt, 0x0B1220)?;
+                    bg.SetOpacity((sh.opacity * 0.42).clamp(0., 0.45));
+                    rt.FillRoundedRectangle(&rr, bg);
+                    if let Some(bitmap) = &sh.bitmap {
+                        rt.DrawBitmap(
+                            bitmap,
+                            Some(&D2D_RECT_F {
+                                left: x,
+                                top: y,
+                                right: x + w,
+                                bottom: y + h,
+                            }),
+                            sh.opacity.clamp(0., 1.),
+                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                            None,
+                        );
+                    }
+                    let rim =
+                        Self::brush_for(brushes, rt, if sh.focused { 0xFFFFFF } else { 0xD8E3F5 })?;
+                    rim.SetOpacity(if sh.focused { 0.92 } else { 0.58 });
+                    rt.DrawRoundedRectangle(&rr, rim, (1.5 * dpi).max(1.0), None);
+                    Ok(())
+                };
+                let draw_slot_bar = |brushes: &mut HashMap<u32, ID2D1SolidColorBrush>,
+                                     b: &SlotBarDraw|
+                 -> Result<()> {
+                    let x = (b.rect.x + off.x) as f32;
+                    let y = (b.rect.y + off.y) as f32;
+                    let w = b.rect.w.max(1) as f32;
+                    let h = b.rect.h.max(1) as f32;
+                    let t = crate::cue::SLOT_BAR_PX as f32 * dpi;
+                    let rad = (t * 0.5).max(1.0);
+                    let glow_pad = 5.0 * dpi;
+                    let glow_brush = Self::brush_for(brushes, rt, 0xFFFFFF)?;
+                    glow_brush.SetOpacity(if *reduced_motion { 0.14 } else { 0.20 });
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: x - glow_pad,
+                                top: y - glow_pad,
+                                right: x + w + glow_pad,
+                                bottom: y + h + glow_pad,
+                            },
+                            radiusX: rad + glow_pad,
+                            radiusY: rad + glow_pad,
+                        },
+                        glow_brush,
+                    );
+                    let core = Self::brush_for(brushes, rt, 0xFFFFFF)?;
+                    core.SetOpacity(0.96);
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: x,
+                                top: y,
+                                right: x + w,
+                                bottom: y + h,
+                            },
+                            radiusX: rad,
+                            radiusY: rad,
+                        },
+                        core,
+                    );
+                    if !*reduced_motion {
+                        // A soft highlight glides smoothly along the bar.
+                        let phase = (*noise_ms % 1400) as f32 / 1400.0;
+                        let span = if b.horizontal { w } else { h };
+                        let seg = (span * 0.28).max(12.0);
+                        let travel = (span - seg).max(0.0);
+                        let pos = travel * (0.5 - 0.5 * (phase * std::f32::consts::TAU).cos());
+                        let hi = Self::brush_for(brushes, rt, 0xFFFFFF)?;
+                        hi.SetOpacity(0.55);
+                        let (hx, hy, hw, hh) = if b.horizontal {
+                            (x + pos, y + h * 0.25, seg, (h * 0.5).max(1.0))
+                        } else {
+                            (x + w * 0.25, y + pos, (w * 0.5).max(1.0), seg)
+                        };
+                        rt.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F {
+                                    left: hx,
+                                    top: hy,
+                                    right: hx + hw,
+                                    bottom: hy + hh,
+                                },
+                                radiusX: 1.0,
+                                radiusY: 1.0,
+                            },
+                            hi,
+                        );
+                    }
+                    Ok(())
+                };
                 let draw_sprite = |brushes: &mut HashMap<u32, ID2D1SolidColorBrush>,
                                    sp: &SpriteDraw|
                  -> Result<()> {
@@ -1175,7 +1351,7 @@ impl Surface {
                         brush,
                     );
                 }
-                for (dst, src, bitmap) in *pictures {
+                for (dst, src, bitmap, opacity) in *pictures {
                     let x = (dst.x + off.x) as f32;
                     let y = (dst.y + off.y) as f32;
                     rt.DrawBitmap(
@@ -1186,7 +1362,7 @@ impl Surface {
                             right: x + dst.w as f32,
                             bottom: y + dst.h as f32,
                         }),
-                        1.,
+                        opacity.clamp(0., 1.),
                         if src.w == 1 || src.h == 1 {
                             D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR
                         } else {
@@ -1391,6 +1567,45 @@ impl Surface {
                             .SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
                     }
                 }
+                // #208: the white insertion bar and #206: live stack shadow copies paint over the
+                // holes (so they show over the dragged window and its neighbours), then unmanaged
+                // windows are re-punched above them.
+                if let Some(b) = *slot_bar {
+                    draw_slot_bar(&mut self.brushes, b)?;
+                }
+                for sh in *shadows {
+                    draw_shadow(&mut self.brushes, sh)?;
+                }
+                if (cue.is_some() || slot_bar.is_some() || !shadows.is_empty())
+                    && !world_holes.is_empty()
+                {
+                    let clear = match self.clear_brush.as_ref() {
+                        Some(b) => b,
+                        None => {
+                            let b = rt.CreateSolidColorBrush(&D2D1_COLOR_F::default(), None)?;
+                            self.clear_brush.insert(b)
+                        }
+                    };
+                    self.context.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
+                    for (i, h) in world_holes.iter().enumerate() {
+                        if Some(i) == *dragged_hole {
+                            continue;
+                        }
+                        let x = (h.x - host_origin.0 + off.x) as f32;
+                        let y = (h.y - host_origin.1 + off.y) as f32;
+                        rt.FillRectangle(
+                            &D2D_RECT_F {
+                                left: x,
+                                top: y,
+                                right: x + h.w as f32,
+                                bottom: y + h.h as f32,
+                            },
+                            clear,
+                        );
+                    }
+                    self.context
+                        .SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+                }
                 let end = rt.EndDraw(None, None);
                 self.context.SetTarget(None);
                 end?;
@@ -1409,6 +1624,7 @@ struct ThumbState {
     tile: Rect,
     clip: Rect,
     source_size: (i32, i32),
+    opacity: u8,
     visible: bool,
     /// The last (source, host-local destination) the thumbnail was set to (obs frame records).
     blit: Option<(Rect, Rect)>,
@@ -1565,7 +1781,7 @@ impl Host {
     /// the thumbnail again, and a thumbnail made visible in between was composed for a frame over everything,
     /// before the overlay's region holes are applied, covering topmost windows such as a PiP player. A thumbnail
     /// that is already visible stays visible (hiding it until the deferred show would blank the stand-in).
-    fn thumbnail(&mut self, id: isize, r: Rect, clip: Rect, show: bool) -> bool {
+    fn thumbnail(&mut self, id: isize, r: Rect, clip: Rect, show: bool, opacity: u8) -> bool {
         unsafe {
             let state = self.thumbs.entry(id).or_insert_with(|| {
                 let mut t = 0;
@@ -1578,6 +1794,7 @@ impl Host {
                     tile: r,
                     clip,
                     source_size: (0, 0),
+                    opacity,
                     visible: false,
                     blit: None,
                 }
@@ -1646,7 +1863,7 @@ impl Host {
                     right: src.x + src.w,
                     bottom: src.y + src.h,
                 },
-                opacity: 255,
+                opacity,
                 fVisible: (show || state.visible).into(),
                 fSourceClientAreaOnly: 0,
             };
@@ -1662,6 +1879,7 @@ impl Host {
             state.tile = r;
             state.clip = clip;
             state.source_size = src_size;
+            state.opacity = opacity;
             state.blit = Some((src, dst));
             state.visible |= show;
             true
@@ -1741,7 +1959,7 @@ impl Host {
                         right: src.x + src.w,
                         bottom: src.y + src.h,
                     },
-                    opacity: 255,
+                    opacity: state.opacity,
                     fVisible: 1,
                     fSourceClientAreaOnly: 0,
                 };
@@ -3198,7 +3416,7 @@ struct FrameScratch {
     verify_items: Vec<Placement>,
     lines: Vec<BorderLine>,
     backdrops: Vec<(Rect, u32)>,
-    backing: Vec<(Rect, Rect, ID2D1Bitmap1)>,
+    backing: Vec<(Rect, Rect, ID2D1Bitmap1, f32)>,
     /// Animated window snapshots drawn this frame (GPU `DrawBitmap` with opacity), host-local.
     sprites: Vec<SpriteDraw>,
     /// Windows whose fullscreen sprites were drawn on the current host.
@@ -3216,6 +3434,10 @@ struct FrameScratch {
     async_pre_resize: HashSet<isize>,
     host_hits: Vec<(Rect, isize)>,
     cue: Option<CueDraw>,
+    slot_bar: Option<SlotBarDraw>,
+    shadows: Vec<ShadowDraw>,
+    world_holes: Vec<Rect>,
+    dragged_hole: Option<usize>,
     mine: Vec<Rect>,
     local_holes: Vec<Rect>,
     thumb_rects: Vec<Rect>,
@@ -3556,12 +3778,19 @@ impl RenderState {
                             sprites: &[],
                             live_occluders: &[],
                             cue: None,
+                            slot_bar: None,
+                            shadows: &[],
                             cards: &cards,
                             lines: &host.last_draw.lines,
                             holes: &host.last_draw.holes,
+                            world_holes: &[],
+                            host_origin: (host.b.x, host.b.y),
+                            dragged_hole: None,
                             width: f32::from_bits(host.last_draw.width_bits),
                             radius: f32::from_bits(host.last_draw.radius_bits),
                             dpi: f32::from_bits(host.last_draw.dpi_bits),
+                            noise_ms: 0,
+                            reduced_motion: false,
                         };
                         match s.draw(&frame) {
                             Ok(()) => {
@@ -3933,17 +4162,32 @@ impl RenderState {
             self.kept_snaps.observe(&s.sprites, &tile_ids);
             let kept = &self.kept_snaps;
             for (name, host) in &mut self.hosts {
+                let shadow_here = |id: isize, c: usize| {
+                    s.shadow_preview.iter().any(|sh| {
+                        sh.id == id
+                            && sh.cookie == c
+                            && s.monitors.iter().any(|(n, _, b)| {
+                                n == name
+                                    && sh.rect.x + sh.rect.w / 2 >= b.x
+                                    && sh.rect.x + sh.rect.w / 2 < b.x + b.w
+                                    && sh.rect.y + sh.rect.h / 2 >= b.y
+                                    && sh.rect.y + sh.rect.h / 2 < b.y + b.h
+                            })
+                    })
+                };
                 host.pictures.retain(|&(id, c), _| {
                     s.sprites.iter().any(|sp| sp.id == id)
                         || kept.contains(id)
+                        || shadow_here(id, c)
                         || s.tiles
                             .iter()
                             .any(|t| t.id == id && t.cookie == c && &t.monitor == name)
                 });
                 host.failed_sources.retain(|&(id, c), _| {
-                    s.tiles
-                        .iter()
-                        .any(|t| t.id == id && t.cookie == c && &t.monitor == name)
+                    shadow_here(id, c)
+                        || s.tiles
+                            .iter()
+                            .any(|t| t.id == id && t.cookie == c && &t.monitor == name)
                 });
             }
             for (n, _, b) in s.monitors.iter() {
@@ -3984,6 +4228,42 @@ impl RenderState {
                     host.pending_sources.insert(key);
                     let _ = self.source_tx.send((
                         tile.monitor.clone(),
+                        host.generation,
+                        key,
+                        SendDevice(surface.gpu.clone()),
+                    ));
+                }
+            }
+            // #206: the hold preview also needs capture sources for the dragged window (it has no
+            // tile during the drag) so its shadow copy is live instead of a fallback panel.
+            for sh in &s.shadow_preview {
+                let (cx, cy) = (sh.rect.x + sh.rect.w / 2, sh.rect.y + sh.rect.h / 2);
+                let Some(mon) = s
+                    .monitors
+                    .iter()
+                    .find(|(_, _, b)| cx >= b.x && cx < b.x + b.w && cy >= b.y && cy < b.y + b.h)
+                    .map(|(n, _, _)| n.clone())
+                else {
+                    continue;
+                };
+                let Some(host) = self.hosts.get_mut(&mon) else {
+                    continue;
+                };
+                let key = (sh.id, sh.cookie);
+                if host.pictures.contains_key(&key)
+                    || host
+                        .failed_sources
+                        .get(&key)
+                        .is_some_and(|at| at.elapsed() < WGC_RETRY_COOLDOWN)
+                {
+                    continue;
+                }
+                if !host.pending_sources.contains(&key)
+                    && let Some(surface) = host.surface.as_ref()
+                {
+                    host.pending_sources.insert(key);
+                    let _ = self.source_tx.send((
+                        mon,
                         host.generation,
                         key,
                         SendDevice(surface.gpu.clone()),
@@ -4140,6 +4420,7 @@ impl RenderState {
         key: (isize, usize),
         visible: Rect,
         t: f64,
+        moving_opacity: f32,
     ) -> Option<SpriteDraw> {
         unsafe {
             let origin = (host.b.x, host.b.y);
@@ -4227,7 +4508,8 @@ impl RenderState {
                 window_rect,
                 win32::insets(sp.id).unwrap_or((0, 0)),
             );
-            let frame = planor::anim::sample(sp.effect, sp.from, sp.to, t);
+            let frame =
+                planor::anim::sample_with_opacity(sp.effect, sp.from, sp.to, t, moving_opacity);
             // Whole pixels only: a fractional offset made Direct2D resample the picture and smear the title bar.
             let frame = planor::anim::Frame {
                 rect: planor::anim::snap(sp.from, sp.to, frame.rect),
@@ -4276,6 +4558,7 @@ impl RenderState {
     }
     unsafe fn build_all_hosts(&mut self, s: &Scene, t: f64, park: i32, open_handoff: bool) -> bool {
         unsafe {
+            let scene_opacity = moving_opacity_for_action(s.action, s.drag_opacity);
             let scratch = &mut self.scratch;
             scratch.placements.clear();
             scratch.cover_placements.clear();
@@ -4298,6 +4581,10 @@ impl RenderState {
                     host.invalidate_gpu(&mut self.next_host_gen);
                 }
                 scratch.lines.clear();
+                scratch.slot_bar = None;
+                scratch.shadows.clear();
+                scratch.world_holes.clear();
+                scratch.dragged_hole = None;
                 scratch.backdrops.clear();
                 scratch.backing.clear();
                 scratch.sprites.clear();
@@ -4328,11 +4615,13 @@ impl RenderState {
                 // The zone is drawn over the dragged window, so that window's own hole must not cut the overlay's
                 // window region (a region cut removes the overlay there and hides the zone). Unmanaged windows and
                 // PiP keep theirs: the cue block re-punches them above the zone.
-                let skip = s
+                let dragged_rect = s
                     .cue
                     .as_ref()
                     .filter(|c| &c.monitor == name)
-                    .and_then(|c| dragged_hole_index(c.held_rect, &scratch.mine));
+                    .map(|c| c.held_rect)
+                    .or_else(|| s.drag_border.map(|(r, _)| r));
+                let skip = dragged_rect.and_then(|h| dragged_hole_index(h, &scratch.mine));
                 scratch.region_holes.clear();
                 for (i, h) in scratch.mine.iter().enumerate() {
                     if Some(i) != skip {
@@ -4686,7 +4975,7 @@ impl RenderState {
                         ) {
                             None
                         } else {
-                            Self::sprite_draw(host, sp, key, tile.rect, t.min(1.))
+                            Self::sprite_draw(host, sp, key, tile.rect, t.min(1.), scene_opacity)
                         };
                         let fullscreen_effect = matches!(
                             sp.effect,
@@ -5000,7 +5289,12 @@ impl RenderState {
                                         x: dst_r.x + offset_x,
                                         ..dst_r
                                     };
-                                    scratch.backing.push((drawn, src_r, bitmap.clone()));
+                                    scratch.backing.push((
+                                        drawn,
+                                        src_r,
+                                        bitmap.clone(),
+                                        if moving { scene_opacity } else { 1.0 },
+                                    ));
                                 }
                                 host.hide_thumbnail(tile.id);
                                 scratch.keep.insert(tile.id);
@@ -5038,7 +5332,14 @@ impl RenderState {
                         {
                             host.apply_rgn_holes(&cut);
                         }
-                        let thumb_ok = proxy_thumb && host.thumbnail(tile.id, rs, c, !defer_show);
+                        let proxy_opacity = if moving || live_proxy {
+                            scene_opacity
+                        } else {
+                            1.0
+                        };
+                        let thumb_opacity = (proxy_opacity.clamp(0.2, 1.0) * 255.0).round() as u8;
+                        let thumb_ok = proxy_thumb
+                            && host.thumbnail(tile.id, rs, c, !defer_show, thumb_opacity);
                         let mut drew_backing = false;
                         if proxy
                             && should_draw_backing(moving, live_proxy, open_handoff, thumb_ok)
@@ -5117,7 +5418,12 @@ impl RenderState {
                                         } else {
                                             dst_r
                                         };
-                                    scratch.backing.push((drawn, src_r, bitmap.clone()));
+                                    scratch.backing.push((
+                                        drawn,
+                                        src_r,
+                                        bitmap.clone(),
+                                        proxy_opacity,
+                                    ));
                                     if crate::obs::frames_active() {
                                         let d = Rect {
                                             x: dst_r.x + host.b.x,
@@ -5253,7 +5559,8 @@ impl RenderState {
                         }
                         let key = host.pictures.keys().find(|k| k.0 == sp.id).copied();
                         if let Some(key) = key
-                            && let Some(draw) = Self::sprite_draw(host, sp, key, sp.from, t)
+                            && let Some(draw) =
+                                Self::sprite_draw(host, sp, key, sp.from, t, scene_opacity)
                         {
                             let dst_rect = Rect {
                                 x: draw.dst.x as i32,
@@ -5410,6 +5717,54 @@ impl RenderState {
                         phase_bucket: phase_ms,
                     }
                 });
+                scratch.slot_bar = s.slot_bar.and_then(|b| {
+                    let local = b.rect.intersect(host.b)?;
+                    Some(SlotBarDraw {
+                        rect: Rect {
+                            x: local.x - host.b.x,
+                            y: local.y - host.b.y,
+                            ..local
+                        },
+                        horizontal: b.horizontal,
+                    })
+                });
+                scratch.shadows.clear();
+                for st in &s.shadow_preview {
+                    let Some(local) = st.rect.intersect(host.b) else {
+                        continue;
+                    };
+                    // Keep the shadow copy live: pull the newest capture while the preview is shown.
+                    let bitmap = {
+                        let (pics, surface) = (&mut host.pictures, host.surface.as_ref());
+                        if let (Some((_, src)), Some(surface)) = (
+                            pics.iter_mut()
+                                .find(|(k, _)| k.0 == st.id && k.1 == st.cookie),
+                            surface,
+                        ) {
+                            if src.bitmap.is_some() {
+                                let _ = src.update_live(surface);
+                            } else {
+                                let _ = src.update(surface, 0);
+                            }
+                        }
+                        pics.iter()
+                            .find(|(k, _)| k.0 == st.id && k.1 == st.cookie)
+                            .and_then(|(_, src)| src.bitmap.clone())
+                    };
+                    scratch.shadows.push(ShadowDraw {
+                        rect: Rect {
+                            x: local.x - host.b.x,
+                            y: local.y - host.b.y,
+                            ..local
+                        },
+                        opacity: st.opacity,
+                        bitmap,
+                        focused: (st.opacity - s.drag_opacity).abs() < 0.01,
+                    });
+                }
+                scratch.world_holes = scratch.mine.clone();
+                scratch.dragged_hole =
+                    dragged_rect.and_then(|h| dragged_hole_index(h, &scratch.world_holes));
                 if let Some(dead_gen) = source_device_lost {
                     reset_shared_devices_if_generation(dead_gen);
                     invalidated_device_gen = Some(dead_gen);
@@ -5422,6 +5777,8 @@ impl RenderState {
                 let radius = s.radius * dpi;
                 let has_d2d = !scratch.lines.is_empty()
                     || scratch.cue.is_some()
+                    || scratch.slot_bar.is_some()
+                    || !scratch.shadows.is_empty()
                     || !scratch.cards.is_empty()
                     || !scratch.sprites.is_empty()
                     || !scratch.backing.is_empty();
@@ -5497,7 +5854,10 @@ impl RenderState {
                             width,
                             radius,
                             dpi,
-                            !scratch.backing.is_empty() || !scratch.sprites.is_empty(),
+                            !scratch.backing.is_empty()
+                                || !scratch.sprites.is_empty()
+                                || !scratch.shadows.is_empty()
+                                || scratch.slot_bar.is_some(),
                             false,
                         );
                     }
@@ -5505,6 +5865,8 @@ impl RenderState {
                     if let Some(surface) = host.surface.as_mut() {
                         let sig_matches = scratch.backing.is_empty()
                             && scratch.sprites.is_empty()
+                            && scratch.shadows.is_empty()
+                            && scratch.slot_bar.is_none()
                             && host.last_draw_valid
                             && host.last_draw.matches(
                                 scratch.cue.as_ref(),
@@ -5524,12 +5886,19 @@ impl RenderState {
                                 sprites: &scratch.sprites,
                                 live_occluders: &scratch.live_occluders,
                                 cue: scratch.cue.as_ref(),
+                                slot_bar: scratch.slot_bar.as_ref(),
+                                shadows: &scratch.shadows,
                                 cards: &scratch.cards,
                                 lines: &scratch.lines,
                                 holes: &scratch.local_holes,
+                                world_holes: &scratch.world_holes,
+                                host_origin: (host.b.x, host.b.y),
+                                dragged_hole: scratch.dragged_hole,
                                 width,
                                 radius,
                                 dpi,
+                                noise_ms: self.scene_started.elapsed().as_millis() as u64,
+                                reduced_motion: s.reduced_motion,
                             };
                             let draw_start = Instant::now();
                             let drawn = if removed_before_skip {
@@ -5584,12 +5953,19 @@ impl RenderState {
                                     sprites: &[],
                                     live_occluders: &[],
                                     cue: scratch.cue.as_ref(),
+                                    slot_bar: scratch.slot_bar.as_ref(),
+                                    shadows: &scratch.shadows,
                                     cards: &scratch.cards,
                                     lines: &scratch.lines,
                                     holes: &scratch.local_holes,
+                                    world_holes: &scratch.world_holes,
+                                    host_origin: (host.b.x, host.b.y),
+                                    dragged_hole: scratch.dragged_hole,
                                     width,
                                     radius,
                                     dpi,
+                                    noise_ms: self.scene_started.elapsed().as_millis() as u64,
+                                    reduced_motion: s.reduced_motion,
                                 };
                                 // Always retry borders on a surviving surface. Recreate a lost
                                 // surface immediately only on the first failure. A degraded draw must
@@ -5630,7 +6006,10 @@ impl RenderState {
                                     width,
                                     radius,
                                     dpi,
-                                    !scratch.backing.is_empty() || !scratch.sprites.is_empty(),
+                                    !scratch.backing.is_empty()
+                                        || !scratch.sprites.is_empty()
+                                        || !scratch.shadows.is_empty()
+                                        || scratch.slot_bar.is_some(),
                                     immediate_ok,
                                 );
                                 if immediate_ok && scratch.backing.is_empty() {
@@ -5671,7 +6050,10 @@ impl RenderState {
                                     width,
                                     radius,
                                     dpi,
-                                    !scratch.backing.is_empty() || !scratch.sprites.is_empty(),
+                                    !scratch.backing.is_empty()
+                                        || !scratch.sprites.is_empty()
+                                        || !scratch.shadows.is_empty()
+                                        || scratch.slot_bar.is_some(),
                                     true,
                                 );
                             }
@@ -6317,6 +6699,7 @@ impl RenderState {
 impl RenderState {
     /// Patch holes, colours, cue and the carried window's border into the live scene (or the settled one, which
     /// is re-armed to paint it). A stale epoch is ignored.
+    #[allow(clippy::too_many_arguments)]
     fn apply_overlay(
         &mut self,
         seq: u64,
@@ -6324,17 +6707,19 @@ impl RenderState {
         colors: &[(isize, Option<u32>)],
         cue: Option<crate::cue::GestureCue>,
         drag_border: Option<(Rect, u32)>,
+        slot_bar: Option<crate::cue::SlotBar>,
+        shadow_preview: Vec<ShadowTile>,
     ) {
         if seq != EPOCH.load(std::sync::atomic::Ordering::Acquire) {
             return;
         }
         if let Some(active) = self.scene.as_mut().filter(|s| s.epoch == seq) {
             active.drag_border = drag_border;
-            apply_overlay_update(active, holes, colors, cue);
+            apply_overlay_update(active, holes, colors, cue, slot_bar, shadow_preview);
         } else if let Some(mut settled) = self.last_settled_scene.take().filter(|s| s.epoch == seq)
         {
             settled.drag_border = drag_border;
-            apply_overlay_update(&mut settled, holes, colors, cue);
+            apply_overlay_update(&mut settled, holes, colors, cue, slot_bar, shadow_preview);
             self.scene = Some(overlay_patched_settled_scene(settled));
         }
     }
@@ -6400,11 +6785,9 @@ pub fn start() -> crossbeam_channel::Sender<Message> {
             }
             let timeout = if state.scene.is_some() {
                 Duration::ZERO
-            } else if state
-                .last_settled_scene
-                .as_ref()
-                .is_some_and(|s| s.live || s.cue.is_some())
-            {
+            } else if state.last_settled_scene.as_ref().is_some_and(|s| {
+                s.live || s.cue.is_some() || s.slot_bar.is_some() || !s.shadow_preview.is_empty()
+            }) {
                 // Live stand-ins or animated SVG cues at display refresh cadence without driving layout.
                 Duration::from_micros(state.live_refresh_us.clamp(4_000., 33_000.) as u64)
                     .saturating_sub(live_polled.elapsed())
@@ -6442,9 +6825,19 @@ pub fn start() -> crossbeam_channel::Sender<Message> {
                     colors,
                     cue,
                     drag_border,
+                    slot_bar,
+                    shadow_preview,
                     ..
                 }) => {
-                    state.apply_overlay(seq, holes, &colors, cue, drag_border);
+                    state.apply_overlay(
+                        seq,
+                        holes,
+                        &colors,
+                        cue,
+                        drag_border,
+                        slot_bar,
+                        shadow_preview,
+                    );
                     // Every update paints a full frame (a DWM flush each), and they arrive faster than that: queued
                     // ones are folded into the newest so the border/cue never trails the window by a growing backlog.
                     while let Ok(next) = rx.try_recv() {
@@ -6455,8 +6848,18 @@ pub fn start() -> crossbeam_channel::Sender<Message> {
                                 colors,
                                 cue,
                                 drag_border,
+                                slot_bar,
+                                shadow_preview,
                                 ..
-                            } => state.apply_overlay(seq, holes, &colors, cue, drag_border),
+                            } => state.apply_overlay(
+                                seq,
+                                holes,
+                                &colors,
+                                cue,
+                                drag_border,
+                                slot_bar,
+                                shadow_preview,
+                            ),
                             other => {
                                 pending = Some(other);
                                 break;
@@ -6490,11 +6893,20 @@ pub fn start() -> crossbeam_channel::Sender<Message> {
                                 colors,
                                 cue,
                                 drag_border,
+                                slot_bar,
+                                shadow_preview,
                                 ..
                             } => {
                                 if s.epoch == seq {
                                     s.drag_border = drag_border;
-                                    apply_overlay_update(&mut s, holes, &colors, cue);
+                                    apply_overlay_update(
+                                        &mut s,
+                                        holes,
+                                        &colors,
+                                        cue,
+                                        slot_bar,
+                                        shadow_preview,
+                                    );
                                 }
                             }
                             Message::Warm(monitors) => {
@@ -6533,10 +6945,9 @@ pub fn start() -> crossbeam_channel::Sender<Message> {
                 // Fingers resting mid-swipe: the parked windows' stand-ins must keep playing. Redraw
                 // only when one of them actually delivered a new frame (a static window costs nothing).
                 let live = state.last_settled_scene.as_ref().is_some_and(|s| s.live);
-                let has_cue = state
-                    .last_settled_scene
-                    .as_ref()
-                    .is_some_and(|s| s.cue.is_some());
+                let has_cue = state.last_settled_scene.as_ref().is_some_and(|s| {
+                    s.cue.is_some() || s.slot_bar.is_some() || !s.shadow_preview.is_empty()
+                });
                 let period =
                     Duration::from_micros(state.live_refresh_us.clamp(4_000., 33_000.) as u64);
                 // Woken early by a message: wait for the period instead of polling again.
@@ -8540,6 +8951,10 @@ mod tests {
             live: false,
             force_place: false,
             sprites: Vec::new(),
+            drag_opacity: 0.85,
+            reduced_motion: false,
+            slot_bar: None,
+            shadow_preview: Vec::new(),
         };
         let new_holes = std::sync::Arc::from([Rect {
             x: 200,
@@ -8552,6 +8967,8 @@ mod tests {
             std::sync::Arc::clone(&new_holes),
             &[(101, None)],
             None,
+            None,
+            Vec::new(),
         );
         assert_eq!(scene.epoch, 42);
         assert_eq!(scene.action, "open_close");
@@ -8645,6 +9062,10 @@ mod tests {
             live: true,
             force_place: true,
             sprites: Vec::new(),
+            drag_opacity: 0.85,
+            reduced_motion: false,
+            slot_bar: None,
+            shadow_preview: Vec::new(),
         };
         let idle = idle_scene_from_settled(settled);
         assert_eq!(idle.action, "idle");
@@ -8695,6 +9116,10 @@ mod tests {
             live,
             force_place: true,
             sprites: Vec::new(),
+            drag_opacity: 0.85,
+            reduced_motion: false,
+            slot_bar: None,
+            shadow_preview: Vec::new(),
         };
         let mut live = scene(true);
         let holes: std::sync::Arc<[Rect]> = std::sync::Arc::from([Rect {
@@ -8703,7 +9128,14 @@ mod tests {
             w: 50,
             h: 40,
         }]);
-        apply_overlay_update(&mut live, std::sync::Arc::clone(&holes), &[], None);
+        apply_overlay_update(
+            &mut live,
+            std::sync::Arc::clone(&holes),
+            &[],
+            None,
+            None,
+            Vec::new(),
+        );
         let live = overlay_patched_settled_scene(live);
         assert!(
             live.live,
@@ -10899,5 +11331,22 @@ mod sprite_layer_and_staging_tests {
             }
         );
         assert!(intersect(ptrim, pfg).is_none());
+    }
+}
+
+#[cfg(test)]
+mod moving_opacity_tests {
+    use super::moving_opacity_for_action;
+
+    #[test]
+    fn drag_and_scroll_use_the_configured_opacity_while_window_effects_stay_opaque() {
+        assert!((moving_opacity_for_action("drag_reflow", 0.85) - 0.85).abs() < 1e-6);
+        assert!((moving_opacity_for_action("scroll", 0.85) - 0.85).abs() < 1e-6);
+        assert_eq!(moving_opacity_for_action("open_close", 0.85), 1.0);
+        assert_eq!(moving_opacity_for_action("minimize", 0.85), 1.0);
+        assert_eq!(moving_opacity_for_action("fullscreen", 0.85), 1.0);
+        assert_eq!(moving_opacity_for_action("idle", 0.85), 1.0);
+        assert_eq!(moving_opacity_for_action("drag_reflow", 0.05), 0.2);
+        assert_eq!(moving_opacity_for_action("scroll", 2.0), 1.0);
     }
 }

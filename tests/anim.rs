@@ -342,6 +342,32 @@ fn a_bulk_open_animates_only_the_first_few_windows() {
 }
 
 #[test]
+fn moving_windows_use_the_configured_translucent_opacity_and_rest_opaque() {
+    let (a, b) = (r(0, 0, 900, 600), r(200, 50, 900, 600));
+    for e in ALL {
+        let moving = matches!(e, Effect::FullscreenEnter | Effect::FullscreenExit);
+        let mid = sample_with_opacity(e, a, b, 0.4, 0.85);
+        let expected = if moving { 1.0 } else { 0.85 };
+        assert!(
+            (mid.opacity - expected).abs() < 1e-6,
+            "{e:?}: {}",
+            mid.opacity
+        );
+        assert_eq!(sample_with_opacity(e, a, b, 1.0, 0.85).opacity, 1.0);
+    }
+    assert_eq!(
+        sample_with_opacity(Effect::Open, a, b, 0.4, 0.1).opacity,
+        0.2,
+        "clamped to the documented 20% floor"
+    );
+    assert_eq!(
+        sample_with_opacity(Effect::Open, a, b, 0.4, 1.5).opacity,
+        1.0,
+        "clamped to opaque"
+    );
+}
+
+#[test]
 fn a_fullscreen_switch_never_fades_the_window_out() {
     // The window is the same content getting bigger or smaller: fading it would blank the screen mid-switch.
     let (tile, full) = (r(0, 0, 900, 1000), r(0, 0, 1920, 1080));

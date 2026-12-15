@@ -246,6 +246,10 @@ pub(crate) struct HotCfg {
     /// `animation.reduced_motion_scope`: "all" (the default, also for an unknown value) also stops the slides and the scroll
     /// animation under reduced motion; "effects" stops only the window effects.
     pub anim_reduced_motion_all: bool,
+    /// `animation.drag_opacity`: opacity of Planor-drawn moving windows and hold-preview shadow copies (0.2..1).
+    pub drag_opacity: f32,
+    /// `animation.hold_preview_ms`: stationary drag hold time that opens the live stack shadow preview.
+    pub hold_preview_ms: u64,
     pub three_finger_enabled: bool,
     pub axis_lock_deadzone: f64,
     pub swipe_step_px: f64,
@@ -352,6 +356,14 @@ impl HotCfg {
                 != Some(false),
             anim_reduced_motion_all: cfg_get(animation, "reduced_motion_scope").as_str()
                 != Some("effects"),
+            drag_opacity: cfg_get(animation, "drag_opacity")
+                .as_float()
+                .unwrap_or(0.85)
+                .clamp(0.2, 1.0) as f32,
+            hold_preview_ms: cfg_get(animation, "hold_preview_ms")
+                .as_integer()
+                .unwrap_or(2000)
+                .clamp(0, 10000) as u64,
             three_finger_enabled: cfg_get(touchpad, "three_finger_enabled").as_bool() == Some(true),
             axis_lock_deadzone: cfg_get(touchpad, "axis_lock_deadzone")
                 .as_integer()
@@ -499,6 +511,11 @@ pub(crate) struct DragSession {
     /// #67: `WindowBackend::last_release` sequence when the drag began. A newer release is this drag's button-up,
     /// and its hook point is the drop position (the cursor may have moved on before the next tick sampled it).
     pub release_seq: u64,
+    /// #206: stationary-hold tracking for the live stack shadow preview. Moving more than a few pixels
+    /// resets the timer and clears the preview.
+    pub hold_anchor: (i32, i32),
+    pub hold_since: Option<Instant>,
+    pub hold_preview: bool,
 }
 /// A window being carried by a four-finger touchpad swipe. Planor moves it itself (there is no OS move
 /// loop without a mouse button) and moves the cursor with it, so the normal drag logic sees an
@@ -670,8 +687,10 @@ pub(crate) struct Engine<B: WindowBackend> {
     /// Group mode: groups are locked by default; this latches on a four-finger double tap (or three wheel clicks) so a
     /// drop over a group joins it and a member can be pulled out. Ends after the join or the detach.
     pub group_mode: bool,
-    /// Monitor the "Group mode" pill is currently shown on.
+    /// Monitor the "Group mode" OSD is currently shown on.
     pub badge_on: Option<Rect>,
+    /// #209: active directional fling arrows OSD `(monitor, direction, hide_at)`.
+    pub fling_badge: Option<(Rect, (i8, i8), Instant)>,
     /// The window lifted topmost for the running drag (released when the drag ends or is cancelled).
     pub lifted: Option<isize>,
     /// Instant a four-finger tap lifted, to recognise the second tap of a double tap.
@@ -787,6 +806,7 @@ impl<B: WindowBackend> Engine<B> {
             wheel_fingers: 0,
             group_mode: false,
             badge_on: None,
+            fling_badge: None,
             lifted: None,
             last_tap: None,
             tap_start: None,
@@ -817,6 +837,9 @@ impl<B: WindowBackend> Engine<B> {
         self.monitors_checked = past;
         self.desktop_checked = past;
         self.last_scan = past;
+        if let Some((_, _, until)) = self.fling_badge.as_mut() {
+            *until = past;
+        }
     }
     #[cfg(test)]
     pub(crate) fn advance_drag_timers_for_test(&mut self, delta: Duration) {
@@ -830,10 +853,143 @@ impl<B: WindowBackend> Engine<B> {
             if let Some(z) = d.zone_since.as_mut() {
                 *z = z.checked_sub(delta).unwrap_or(*z);
             }
+            if let Some(h) = d.hold_since.as_mut() {
+                *h = h.checked_sub(delta).unwrap_or(*h);
+            }
         }
     }
     fn key(&self) -> Option<Key> {
         Some((self.desktop?, self.active.clone()))
+    }
+    /// #206: the future stack layout while a drag is held still, as translucent live shadow copies.
+    fn hold_preview_tiles(&self) -> Vec<render::ShadowTile> {
+        let Some(d) = self.drag.as_ref() else {
+            return Vec::new();
+        };
+        if !d.hold_preview || !d.moved || d.resizing || d.visuals_cleared {
+            return Vec::new();
+        }
+        let dest_key = d.destination.clone().unwrap_or_else(|| d.key.clone());
+        let Some(strip) = self.strips.get(&dest_key) else {
+            return Vec::new();
+        };
+        let peek = self.hot.stack_peek_px.unwrap_or(DEFAULT_STACK_PEEK);
+        let mut preview = strip.clone();
+        match d.phase {
+            DragPhase::MiddleGroup { target, direction } => {
+                if preview.locate(d.id).is_none() {
+                    preview.insert(d.id, 1);
+                }
+                let others: Vec<isize> = preview
+                    .locate(target)
+                    .map(|(c, _)| {
+                        preview.columns[c]
+                            .members
+                            .iter()
+                            .copied()
+                            .filter(|m| *m != d.id)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let slot = d.group_slot_in(&others, target, direction);
+                preview.group_insert(d.id, target, slot);
+            }
+            DragPhase::PastThreeQuarters { target, after } => {
+                if preview.locate(d.id).is_none() {
+                    preview.insert(d.id, 1);
+                }
+                let in_group = preview
+                    .locate(d.id)
+                    .is_some_and(|(c, _)| preview.columns[c].members.len() > 1);
+                if in_group {
+                    preview.reorder_column(d.id, target, after);
+                } else {
+                    preview.reorder(d.id, target, after);
+                }
+            }
+            DragPhase::SiblingSwap { target } => preview.swap(d.id, target),
+            DragPhase::StackExit { trailing } => preview.ungroup_to_side(d.id, trailing),
+            DragPhase::BeforeQuarter { .. } | DragPhase::None => return Vec::new(),
+        }
+        preview.scroll(0);
+        let held_opacity = self.hot.drag_opacity.clamp(0.2, 1.0);
+        let other_opacity = (held_opacity * 0.65).clamp(0.2, 1.0);
+        preview
+            .rects(peek)
+            .into_iter()
+            .filter_map(|(id, rect)| {
+                let rect = clip(rect, preview.area)?;
+                Some(render::ShadowTile {
+                    id,
+                    cookie: self
+                        .journal
+                        .entries
+                        .get(&id)
+                        .map(|saved| saved.cookie)
+                        .unwrap_or(0),
+                    rect,
+                    opacity: if id == d.id {
+                        held_opacity
+                    } else {
+                        other_opacity
+                    },
+                })
+            })
+            .collect()
+    }
+    /// #208: the white insertion bar between the target's slot edges (or the monitor edge).
+    fn current_slot_bar(
+        &self,
+        cue: Option<&crate::cue::GestureCue>,
+    ) -> Option<crate::cue::SlotBar> {
+        let d = self.drag.as_ref()?;
+        if !(d.moved && !d.resizing && !d.visuals_cleared) {
+            return None;
+        }
+        let dest_key = d.destination.clone().unwrap_or_else(|| d.key.clone());
+        let strip = self.strips.get(&dest_key)?;
+        let peek = self.hot.stack_peek_px.unwrap_or(DEFAULT_STACK_PEEK);
+        let horizontal = strip.area.horizontal();
+        let target_rect = |id: isize| {
+            strip
+                .rects(peek)
+                .into_iter()
+                .find(|(w, _)| *w == id)
+                .map(|(_, r)| r)
+        };
+        match d.phase {
+            DragPhase::MiddleGroup { target, .. } => {
+                if let Some(gap) = cue.and_then(|c| c.slot) {
+                    return crate::cue::slot_bar_in_gap(gap, horizontal, strip.area);
+                }
+                let tr = target_rect(target)?;
+                let trailing = d.drop_after || d.entry_edge == Some(planor::EntryEdge::Trailing);
+                crate::cue::slot_bar_between(tr, strip.area, horizontal, trailing)
+            }
+            DragPhase::PastThreeQuarters { target, after } => {
+                crate::cue::slot_bar_between(target_rect(target)?, strip.area, horizontal, after)
+            }
+            DragPhase::BeforeQuarter { target } => crate::cue::slot_bar_between(
+                target_rect(target)?,
+                strip.area,
+                horizontal,
+                d.entry_edge == Some(planor::EntryEdge::Trailing),
+            ),
+            DragPhase::SiblingSwap { target } => crate::cue::slot_bar_between(
+                target_rect(target)?,
+                strip.area,
+                horizontal,
+                d.drop_after,
+            ),
+            DragPhase::StackExit { trailing } => {
+                let r = target_rect(d.id).or_else(|| strip.rects(peek).first().map(|x| x.1))?;
+                crate::cue::slot_bar_between(r, strip.area, horizontal, trailing)
+            }
+            DragPhase::None => {
+                let z = cue.and_then(|c| c.zones.first().copied())?;
+                crate::cue::slot_bar_between(z, strip.area, horizontal, d.drop_after)
+            }
+        }
     }
     pub(crate) fn owning(&self, id: isize) -> Option<Key> {
         self.strips
@@ -1263,6 +1419,43 @@ impl<B: WindowBackend> Engine<B> {
             self.anim_global_applied = false;
         }
     }
+    /// Re-apply edited `[[rules]]` to the running daemon: windows that now match ignore/float are released
+    /// back to their saved placement, and eligible windows matched by a new tile rule are tiled.
+    fn apply_rule_changes(&mut self) {
+        if self.blocked() || self.paused || self.locked {
+            return;
+        }
+        let managed: Vec<isize> = self
+            .strips
+            .values()
+            .flat_map(|s| s.columns.iter().flat_map(|c| c.members.iter().copied()))
+            .collect();
+        let mut released = false;
+        for id in managed {
+            let proc_name = self.backend.process_name(id);
+            if matches!(
+                self.matching_rule_action(id, Some(&proc_name)).as_deref(),
+                Some("ignore" | "float")
+            ) {
+                if let Some(k) = self.owning(id) {
+                    self.strips.get_mut(&k).unwrap().remove(id);
+                }
+                if let Some(saved) = self.journal.entries.remove(&id) {
+                    let _ = self.backend.restore_window_placement(id, &saved);
+                    self.backend.remove_recovery_cookie(id);
+                }
+                self.covering.remove(&id);
+                released = true;
+            }
+        }
+        if released {
+            for s in self.strips.values_mut() {
+                s.fill_gaps();
+            }
+            let _ = self.journal.save();
+        }
+        self.scan();
+    }
     /// The tile a new window slides out from on monitor `name`: under the mouse (on this monitor) if
     /// it moved within 2 s, else the focused tile on this monitor; `None` when the monitor is empty.
     fn anim_origin(&mut self, name: &str) -> Option<isize> {
@@ -1495,6 +1688,7 @@ impl<B: WindowBackend> Engine<B> {
                 }
             }
             Command::Reload => {
+                let old_rules = self.cfg.get("rules").cloned();
                 self.cfg = self.backend.load_config()?;
                 self.hot = HotCfg::from_toml(&self.cfg);
                 self.config_version += 1;
@@ -1504,10 +1698,19 @@ impl<B: WindowBackend> Engine<B> {
                 crate::db::update_live_diag(diag_cfg.clone());
                 crate::recorder::sync_with_config(&diag_cfg, crate::test_mode());
                 let _ = reload.send(self.cfg.clone());
+                // Hot-apply the settings whose effect lives in long-lived state, not only in HotCfg.
+                if !(self.hot.anim_enabled && self.hot.anim_native_replacement) {
+                    self.restore_native_animations();
+                }
                 for s in self.strips.values_mut() {
                     s.set_gap(self.hot.gap_px);
+                    s.split = self.hot.first_pair_split;
+                    s.share = self.hot.default_tile_share;
                 }
                 win32::apply_window_shadows(&self.journal.path, self.hot.disable_window_shadows);
+                if old_rules.as_ref() != self.cfg.get("rules") {
+                    self.apply_rule_changes();
+                }
                 self.force_place = true;
                 self.reveal()
             }
@@ -2029,6 +2232,7 @@ impl<B: WindowBackend> Engine<B> {
             std::sync::atomic::Ordering::Release,
         );
         self.follow_group_badge();
+        self.expire_fling_osd();
         // The origin rule needs to know when the mouse last moved, not just where it is when a window opens.
         if self.hot.anim_native_replacement && self.hot.anim_enabled {
             let now = self.started.elapsed().as_millis() as u64;
@@ -3240,6 +3444,9 @@ impl<B: WindowBackend> Engine<B> {
             // resizing, no new peeks) until the drop actually groups the window; only the gap below shows.
             // (owner: dragging onto a window must not move it). The strip reorders on drop.
         }
+        // #206 held shadow preview and #208 white slot bar depend on the final drag/cue state.
+        let shadow_preview = self.hold_preview_tiles();
+        let slot_bar = self.current_slot_bar(cue.as_ref());
         for (key, base_strip) in &self.strips {
             let (desk, name) = key;
             if Some(*desk) != self.desktop {
@@ -3527,6 +3734,8 @@ impl<B: WindowBackend> Engine<B> {
                 colors,
                 cue,
                 drag_border,
+                slot_bar,
+                shadow_preview,
             })?;
             slow("layout", t);
             return Ok(());
@@ -3683,6 +3892,10 @@ impl<B: WindowBackend> Engine<B> {
             live,
             force_place,
             sprites,
+            drag_opacity: hot.drag_opacity,
+            reduced_motion: hot.anim_follow_reduced_motion && !self.windows_motion_on(),
+            slot_bar,
+            shadow_preview,
         }))?;
         self.last_scene_live = live;
         self.anim_until = if !live && duration > 0 {
@@ -4074,6 +4287,9 @@ impl<B: WindowBackend> Engine<B> {
                 visuals_cleared: false,
                 movesize_exit_since: None,
                 release_seq: self.backend.last_release().0,
+                hold_anchor: point,
+                hold_since: Some(Instant::now()),
+                hold_preview: false,
             });
             self.dirty = true;
         } else if self.drag.take().is_some() {
@@ -4157,12 +4373,15 @@ impl<B: WindowBackend> Engine<B> {
                     let forward = (self.v_travel > 0.) != natural;
                     self.v_travel = 0.;
                     self.hopped = true;
+                    let from = self.active.clone();
                     self.keypress(match (vertical, forward) {
                         (true, true) => "focus_down",
                         (true, false) => "focus_up",
                         (false, true) => "focus_right",
                         (false, false) => "focus_left",
                     });
+                    let to = self.active.clone();
+                    self.flash_monitor_fling(&from, &to);
                 }
                 return (false, false);
             }
@@ -4344,7 +4563,12 @@ impl<B: WindowBackend> Engine<B> {
                 continue;
             };
             let Some(c) = clip(r, s.area) else { continue };
-            let Some(mon) = self.displays.iter().find(|m| m.0 == key.1).map(|m| m.2) else {
+            let Some((mlo, mhi, _mon)) = self
+                .displays
+                .iter()
+                .find(|m| m.0 == key.1)
+                .map(|m| (m.1.x, m.1.y, m.2))
+            else {
                 continue;
             };
             let horizontal = s.area.horizontal();
@@ -4377,16 +4601,16 @@ impl<B: WindowBackend> Engine<B> {
                     (
                         r.x,
                         r.x + r.w,
-                        mon.x,
-                        mon.x + mon.w,
+                        mlo,
+                        mlo + s.area.w,
                         c.x == r.x || c.x + c.w == r.x + r.w,
                     )
                 } else {
                     (
                         r.y,
                         r.y + r.h,
-                        mon.y,
-                        mon.y + mon.h,
+                        mhi,
+                        mhi + s.area.h,
                         c.y == r.y || c.y + c.h == r.y + r.h,
                     )
                 };
@@ -4400,19 +4624,15 @@ impl<B: WindowBackend> Engine<B> {
                 if (lead && clo != lo) || (!lead && chi != hi) {
                     continue;
                 }
-                // An edge flush with the monitor boundary has its invisible resize border off-screen where the cursor can
-                // never go: its band reaches inward by that border's width instead, so hovering at the screen edge counts.
-                let inward = |r: i32| IN.max(r);
+                // #204: an edge flush with the monitor's outside boundary is never a resize handle
+                // (wheel or mouse drag). Resize between neighbouring tiles is preserved.
+                if (lead && lo <= mlo) || (!lead && hi >= mhi) {
+                    continue;
+                }
                 let (from, to) = if lead {
-                    (
-                        lo - reach(true),
-                        lo + if lo <= mlo { inward(reach(true)) } else { IN },
-                    )
+                    (lo - reach(true), lo + IN)
                 } else {
-                    (
-                        hi - if hi >= mhi { inward(reach(false)) } else { IN },
-                        hi + reach(false),
-                    )
+                    (hi - IN, hi + reach(false))
                 };
                 let (from, to) = (from.max(mlo), to.min(mhi));
                 if to <= from {
@@ -4503,11 +4723,53 @@ impl<B: WindowBackend> Engine<B> {
             .find(|b| px >= b.x && py >= b.y && px < b.x + b.w && py < b.y + b.h)
             .or_else(|| self.displays.first().map(|m| m.2))
     }
-    /// Latch group mode on or off and show or hide the "Group mode" pill on the monitor the mouse is on.
+    /// Latch group mode on or off and show or hide the "Group mode" OSD on the monitor the mouse is on.
     fn set_group_mode(&mut self, on: bool) {
         self.group_mode = on;
         self.badge_on = if on { self.mouse_monitor() } else { None };
         self.backend.set_group_badge(self.badge_on);
+    }
+    /// #209: show the fling arrow OSD on the destination monitor for a short moment.
+    fn show_fling_osd(&mut self, monitor: Rect, dir: (i8, i8)) {
+        if dir == (0, 0) {
+            return;
+        }
+        self.fling_badge = Some((
+            monitor,
+            dir,
+            Instant::now() + Duration::from_millis(crate::group_badge::FLING_MS),
+        ));
+        self.backend.flash_fling(Some(monitor), dir);
+    }
+    /// Fling arrows between two monitors, pointing from the source toward the destination screen.
+    fn flash_monitor_fling(&mut self, from: &str, to: &str) {
+        if from == to {
+            return;
+        }
+        let centre = |name: &str| {
+            self.displays
+                .iter()
+                .find(|m| m.0 == name)
+                .map(|m| (m.2.x + m.2.w / 2, m.2.y + m.2.h / 2, m.2))
+        };
+        let (Some((ax, ay, _)), Some((bx, by, mon))) = (centre(from), centre(to)) else {
+            return;
+        };
+        let (dx, dy) = ((bx - ax) as i64, (by - ay) as i64);
+        let dir = if dx.abs() >= dy.abs() {
+            (if dx >= 0 { 1 } else { -1 }, 0)
+        } else {
+            (0, if dy >= 0 { 1 } else { -1 })
+        };
+        self.show_fling_osd(mon, dir);
+    }
+    fn expire_fling_osd(&mut self) {
+        if let Some((_, _, until)) = self.fling_badge
+            && Instant::now() >= until
+        {
+            self.fling_badge = None;
+            self.backend.flash_fling(None, (0, 0));
+        }
     }
     /// Keep the pill on the monitor the mouse is on while group mode stays latched.
     fn follow_group_badge(&mut self) {
@@ -5074,7 +5336,8 @@ impl<B: WindowBackend> Engine<B> {
             let bounds = self.displays.iter().map(|m| m.2).collect::<Vec<_>>();
             // #111: a fling transfers only across a connected/reachable monitor boundary, never a disconnected gap.
             let dest = current
-                .and_then(|n| self.displays.iter().position(|m| m.0 == n))
+                .as_ref()
+                .and_then(|n| self.displays.iter().position(|m| &m.0 == n))
                 .and_then(|i| {
                     // Up, down, left or right only (dominant axis, no diagonals): the monitor on that side nearest the
                     // centre, even when it is offset or across a small gap.
@@ -5083,6 +5346,8 @@ impl<B: WindowBackend> Engine<B> {
             if let Some(i) = dest {
                 let b = bounds[i];
                 let dest_mon = self.displays[i].0.clone();
+                let from_mon = current.clone().unwrap_or_default();
+                self.flash_monitor_fling(&from_mon, &dest_mon);
                 self.backend.set_cursor_pos(b.x + b.w / 2, b.y + b.h / 2);
                 if let Some(d) = self.drag.as_mut() {
                     d.destination = Some((d.key.0, dest_mon));
@@ -5200,7 +5465,14 @@ impl<B: WindowBackend> Engine<B> {
                         // Only follow a drag whose start frame matched the tile layout (not an app's own frame
                         // mismatch): a cancelled resize must leave such a mismatched slot and neighbour untouched.
                         let aligned = (origin_len - s.columns[col].length).abs() <= 2;
-                        if aligned && len > 0 && s.columns[col].length != len {
+                        let outer = self
+                            .displays
+                            .iter()
+                            .find(|m| m.0 == drag_key.1)
+                            .is_some_and(|m| {
+                                outer_boundary_resize_ignored(original, cur, m.1, horizontal)
+                            });
+                        if aligned && !outer && len > 0 && s.columns[col].length != len {
                             s.resize(col, len, leading);
                             self.active = drag_key.1.clone();
                             self.action = "resize";
@@ -5224,6 +5496,33 @@ impl<B: WindowBackend> Engine<B> {
         let prev_point = d.point;
         let point_moved = p != d.point;
         d.point = p;
+        // #206: a stationary drag held for animation.hold_preview_ms opens the live shadow preview.
+        let held_still = (p.0 - d.hold_anchor.0).abs() <= 6 && (p.1 - d.hold_anchor.1).abs() <= 6;
+        if !held_still {
+            d.hold_anchor = p;
+            d.hold_since = Some(now);
+            if d.hold_preview {
+                d.hold_preview = false;
+                self.action = "drag_reflow";
+                self.instant = true;
+                self.dirty = true;
+            }
+        } else if d.hold_since.is_none() {
+            d.hold_since = Some(now);
+        }
+        if d.moved
+            && !d.resizing
+            && !d.hold_preview
+            && hot.hold_preview_ms > 0
+            && d.hold_since.is_some_and(|t| {
+                now.duration_since(t) >= Duration::from_millis(hot.hold_preview_ms)
+            })
+        {
+            d.hold_preview = true;
+            self.action = "drag_reflow";
+            self.instant = true;
+            self.dirty = true;
+        }
 
         // #111: four-finger pad drags stay bound to their starting monitor (only fling transfers).
         // Mouse drags resolve the monitor currently under the cursor; disconnected gaps yield None.
@@ -5467,6 +5766,8 @@ impl<B: WindowBackend> Engine<B> {
         });
         d.target_rect = hit.map(|h| (h.0, h.7));
 
+        // A target/phase change under a held pointer (e.g. the strip scrolled or the group slot
+        // moved) invalidates the preview layout until the pointer rests again.
         let prev_phase = d.phase;
         let prev_target = d.target;
         let prev_mode = d.mode;
@@ -5721,6 +6022,15 @@ impl<B: WindowBackend> Engine<B> {
         };
 
         if new_phase != prev_phase {
+            if let Some(d) = self.drag.as_mut()
+                && d.hold_preview
+            {
+                d.hold_preview = false;
+                d.hold_since = Some(now);
+                self.action = "drag_reflow";
+                self.instant = true;
+                self.dirty = true;
+            }
             if self.diag.enabled || crate::obs::active() {
                 diag::trace(format!(
                     "DRAG phase {prev_phase:?} -> {new_phase:?} at {p:?}"
@@ -5809,8 +6119,15 @@ impl<B: WindowBackend> Engine<B> {
             let h = (r.y + r.h).min(b.y + b.h) - r.y.max(b.y);
             w > 0 && h > 0 && (w as i64 * h as i64) * 2 >= r.w as i64 * r.h as i64
         });
+        let horizontal = s.area.horizontal();
+        let outer_ignored = self
+            .displays
+            .iter()
+            .find(|m| m.0 == d.key.1)
+            .is_some_and(|m| outer_boundary_resize_ignored(d.original, r, m.1, horizontal));
         let resized = !flung
             && !d.pad_drag
+            && !outer_ignored
             && (d.resizing || (!d.moved && on_home && is_edge_resize(d.original, r)));
         if resized {
             let horizontal = s.area.horizontal();
@@ -6762,6 +7079,28 @@ pub(crate) fn is_edge_resize(original: Rect, current: Rect) -> bool {
     (changed(current.w, original.w) || changed(current.h, original.h)) && x_anchored && y_anchored
 }
 
+/// #204: a resize drag that moves an edge lying on the monitor's outside boundary is ignored. Resizes
+/// between neighbouring tiles (both edges inside the monitor) stay allowed.
+pub(crate) fn outer_boundary_resize_ignored(
+    original: Rect,
+    current: Rect,
+    area: Rect,
+    horizontal: bool,
+) -> bool {
+    let changed = |a: i32, b: i32| (a - b).abs() > 2;
+    if horizontal {
+        let left_changed = changed(current.x, original.x);
+        let right_changed = changed(current.x + current.w, original.x + original.w);
+        (left_changed && original.x <= area.x)
+            || (right_changed && original.x + original.w >= area.x + area.w)
+    } else {
+        let top_changed = changed(current.y, original.y);
+        let bottom_changed = changed(current.y + current.h, original.y + original.h);
+        (top_changed && original.y <= area.y)
+            || (bottom_changed && original.y + original.h >= area.y + area.h)
+    }
+}
+
 /// Subtract every rectangle in `blockers` from `r`, returning the remaining non-empty
 /// non-overlapping pieces. Used for Z-order-aware overlay hole occlusion.
 /// What `Engine::topology` did when the set of screens changed.
@@ -7078,6 +7417,7 @@ pub fn run() -> Result<()> {
         wheel_fingers: 0,
         group_mode: false,
         badge_on: None,
+        fling_badge: None,
         lifted: None,
         last_tap: None,
         tap_start: None,

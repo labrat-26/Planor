@@ -111,3 +111,36 @@ Decisions made while building:
 - How often the per-window DWM path fails for Chrome/Electron (measure in Phase C).
 - Per-browser PiP detection signals.
 - Whether DWM live thumbnails keep a parked window painting (re-measure).
+
+## 2026-12-15 visual notes batch (#190, #197, #202, #204, #206, #208, #209)
+
+- **Moving opacity (#190):** `animation.drag_opacity` defaults to `0.85` (validated 0.20..=1.0, hot-reload).
+  It applies to direct-manipulation motion (`drag_reflow` and `scroll` sprites, live DWM thumbnails and captured
+  proxies while moving) and to the dragged copy in the hold preview; fullscreen, open/close and minimize/restore
+  keep full opacity so the no-fade and pixel-visibility contracts stay exact. `anim::sample_with_opacity` owns the
+  pure rule; `render::moving_opacity_for_action` scopes it to the scene action. Rest is opaque. The raw OS-dragged
+  real window remains native (an overlay cannot alpha another process window without breaking the hole/click path).
+- **Hold shadow preview (#206):** `animation.hold_preview_ms` defaults to `2000` (0 disables, max 10000). A stationary
+  drag held that long shows the complete future layout as live captured shadow copies (dragged window at
+  `drag_opacity`, others at 65% of it) with a soft dark backing and rim; the renderer keeps a capture source for the
+  dragged window too (it has no tile during the drag). Moving, changing target, or dropping clears it and restarts
+  the hold timer. Reduced motion keeps the preview static.
+- **White slot bar (#208):** `cue::SlotBar` (4 px core + soft glow, thin white rounded bar) sits on the target's
+  insertion edge or in an open stack gap in plain drag and group modes, clipped to the work area, with a gentle
+  gliding highlight (static under reduced motion); cleared on drop.
+- **Centered OSD and fling arrows (#209):** the group notification is a dark OSD card dead-centre on the monitor
+  with a breathing stack icon and visible/title text labels (`group_badge::osd_rect`). Monitor flings (pad window
+  fling and cross-axis swipe hop) flash directional chevrons on the destination monitor for 900 ms. Reduced motion
+  draws the static card/chevrons; no asset files are added.
+- **Settings menu visuals (#202):** Settings navigation and page headers draw animated vector vignettes for every
+  page at 25 fps (40 ms timer), only while the window is active and visible; only the sidebar and header strip are
+  invalidated (measured ~6.25% of one CPU core compared with 7.81% for a full-page repaint). Every key label,
+  help text, focus order and keyboard control is kept; reduced motion shows the static vignettes.
+- **Outer-edge resize disabled (#204):** wheel-border zones and mouse edge drags ignore an edge flush with the
+  monitor/work-area outside boundary (on both landscape and portrait strips); resize between neighbouring tiles
+  remains.
+- **Settings hot-apply (#197):** every scalar setting hot-applies; reload also re-syncs strip split/share, restores
+  native OS animations when replacement is turned off, refreshes the Win+W hotkey flag, and re-applies edited
+  `[[rules]]` live (ignore/float releases a managed window to its saved placement; removing the rule tiles it
+  again). Only `layout.tile_existing_on_startup` is startup-only and now carries an explicit restart note in its
+  Settings card.

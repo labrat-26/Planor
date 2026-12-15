@@ -102,8 +102,10 @@ pub(crate) trait WindowBackend {
     fn restore_native_animations_globally(&self) {}
 
     fn cursor_pos(&self) -> (i32, i32);
-    /// Show the "Group mode" pill on the monitor with these bounds, or hide it (`None`).
+    /// Show the "Group mode" OSD on the monitor with these bounds, or hide it (`None`).
     fn set_group_badge(&self, _monitor: Option<Rect>) {}
+    /// #209: show directional fling arrows centered on the destination monitor, or clear (`None`).
+    fn flash_fling(&self, _monitor: Option<Rect>, _dir: (i8, i8)) {}
     /// #67: the last mouse-button release seen by the low-level hook, as `(sequence, point)`; the sequence grows
     /// on every release and 0 means none was seen (hooks not installed).
     fn last_release(&self) -> (u64, (i32, i32)) {
@@ -538,6 +540,10 @@ impl WindowBackend for Win32Backend {
         crate::group_badge::set(monitor);
     }
 
+    fn flash_fling(&self, monitor: Option<Rect>, dir: (i8, i8)) {
+        crate::group_badge::flash_fling(monitor, dir);
+    }
+
     fn contact_dpi(&self) -> Option<f64> {
         crate::input::last_contacts_dpi()
     }
@@ -653,6 +659,10 @@ pub(crate) mod sim {
         pub os_frames: Vec<(isize, Option<Rect>)>,
         /// The window animations Planor draws this scene (GPU sprites in the real renderer).
         pub sprites: Vec<planor::anim::Sprite>,
+        pub drag_opacity: f32,
+        pub reduced_motion: bool,
+        pub slot_bar: Option<crate::cue::SlotBar>,
+        pub shadow_preview: Vec<render::ShadowTile>,
     }
 
     pub(crate) struct SimDesktop {
@@ -672,8 +682,10 @@ pub(crate) mod sim {
         pub scenes: Vec<SimSceneSummary>,
         pub overlay_updates: usize,
         pub peeks: Vec<(Rect, isize)>,
-        /// Monitor bounds the "Group mode" pill is shown on, `None` while hidden.
+        /// Monitor bounds the "Group mode" OSD is shown on, `None` while hidden.
         pub group_badge: Option<Rect>,
+        /// #209: destination monitor and direction of the active fling arrow OSD.
+        pub fling_arrow: Option<(Rect, (i8, i8))>,
         pub next_id: isize,
         /// Windows' "Animation effects" setting (false = reduced motion).
         pub os_animations: bool,
@@ -702,6 +714,7 @@ pub(crate) mod sim {
                 overlay_updates: 0,
                 peeks: Vec::new(),
                 group_badge: None,
+                fling_arrow: None,
                 next_id: 100,
                 os_animations: true,
                 transitions_disabled: HashSet::new(),
@@ -819,6 +832,10 @@ pub(crate) mod sim {
                 holes: scene.holes.to_vec(),
                 cue: scene.cue.clone(),
                 drag_border: scene.drag_border,
+                drag_opacity: scene.drag_opacity,
+                reduced_motion: scene.reduced_motion,
+                slot_bar: scene.slot_bar,
+                shadow_preview: scene.shadow_preview.clone(),
                 covered: scene
                     .tiles
                     .iter()
@@ -1387,6 +1404,10 @@ pub(crate) mod sim {
 
         fn set_group_badge(&self, monitor: Option<Rect>) {
             self.0.lock().unwrap().group_badge = monitor;
+        }
+
+        fn flash_fling(&self, monitor: Option<Rect>, dir: (i8, i8)) {
+            self.0.lock().unwrap().fling_arrow = monitor.map(|m| (m, dir));
         }
 
         fn contact_dpi(&self) -> Option<f64> {
