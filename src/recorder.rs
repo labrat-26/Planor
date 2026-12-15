@@ -221,6 +221,7 @@ fn capture_monitor_loop(mon: MonitorInfo, cfg: ActiveCfg, stop: Arc<AtomicBool>)
                             d.height,
                             d.width,
                             d.height,
+                            crate::obs::frame_id(),
                             Instant::now(),
                         ));
                     }

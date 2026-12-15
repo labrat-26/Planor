@@ -9,7 +9,8 @@
 //! - `full`:     `deep` + pixel scan on every captured DXGI frame (30-60 Hz) + automatic incident evidence pinning.
 //!
 //! Pixel rules on captured frames: `pixel_border_clip_app`, `pixel_border_on_taskbar`, `pixel_tile_blank` (a visible
-//! window whose whole tile shows only the desktop colour) and `pixel_black_flash` (a sudden black block).
+//! window whose whole tile shows only the desktop colour) and `pixel_black_flash` (a sudden black block drawn while
+//! the overlay presented a newer frame, outside dark app tiles, overlay holes and unmanaged windows).
 //!
 //! All findings are labeled with `rule_code`, `severity`, `layer`, `process_name`, `expected_rect`,
 //! and `actual_rect`, deduplicated into episodes, and persisted in `planor.db` (`verification_findings`).
@@ -1036,6 +1037,17 @@ const BLANK_TILE_PCT: u32 = 85;
 const BLACK_FLASH_PERMILLE: u32 = 200;
 /// ...after at most this many permille in the previous frame less (a sudden jump, not a black window that was there).
 const BLACK_FLASH_JUMP_PERMILLE: u32 = 150;
+/// The previous captured frame must be at most this old to compare against it.
+const BLACK_FLASH_PREV_AGE_MS: u64 = 300;
+/// A visible tile counts as dark app content when at least 60 % of the flash grid points in its expected
+/// rectangle are pure black. Black pixels inside dark app content (a dark web page or terminal) move and
+/// grow with that window, so they are not evidence of an overlay black block.
+const DARK_TILE_PERMILLE: u32 = 600;
+/// A tile needs at least this many flash grid points before it can count as dark app content.
+const DARK_TILE_MIN_SAMPLES: u32 = 4;
+/// Grid the black-flash rule samples over the monitor work area (48 x 30 cell centres).
+const FLASH_GX: u32 = 48;
+const FLASH_GY: u32 = 30;
 
 /// Where desktop point (`x`, `y`) lies in a captured frame (`None` outside it).
 fn frame_pixel(
@@ -1158,14 +1170,37 @@ pub fn evaluate_blank_tiles(
     out
 }
 
-/// Remembers how much of each monitor's work area was pure black in the previous captured frame, so a sudden black
-/// block (an overlay frame or stand-in that drew nothing) is told from a black window that was already there.
+/// One captured frame's context for the black-flash rule: how black the work area was, which overlay render frame
+/// was the newest when it was captured, and which visible window tiles it showed as dark app content.
+struct BlackFrame {
+    permille: u32,
+    at: Instant,
+    overlay_frame_id: u64,
+    work: Rect,
+    origin: (i32, i32),
+    frame: (u32, u32),
+    native: (u32, u32),
+    black: Vec<bool>,
+    dark_tiles: Vec<(isize, Rect)>,
+}
+
+/// Remembers how much of each monitor's work area was pure black in the previous captured frame, together with the
+/// overlay render frame counter and the dark-content geometry, so a black block drawn by the overlay is told from a
+/// dark app window whose own content appeared, grew, moved or closed.
 #[derive(Default)]
 pub struct BlackFlashWatch {
-    previous: HashMap<i64, (u32, Instant)>,
+    previous: HashMap<i64, BlackFrame>,
 }
 
 impl BlackFlashWatch {
+    /// Judge one captured frame of a monitor.
+    ///
+    /// `overlay_frame_id` is the overlay render frame counter (`crate::obs::frame_id()`) when the frame was captured.
+    /// A black block can only be blamed on the overlay when the overlay actually drew a newer frame since the previous
+    /// capture (`overlay_frame_id` advanced); a repaint of a static window while the overlay stayed idle (incident 229)
+    /// never draws an overlay frame and is not flagged. Newly black samples inside dark app tiles (a tile at least
+    /// 60 % pure black in the previous frame, or the same window tile after it moved or resized), inside overlay
+    /// holes, or inside unmanaged windows are attributed to app content or the desktop, not to an overlay black block.
     #[allow(clippy::too_many_arguments)]
     pub fn evaluate(
         &mut self,
@@ -1177,6 +1212,7 @@ impl BlackFlashWatch {
         frame_h: u32,
         native_w: u32,
         native_h: u32,
+        overlay_frame_id: u64,
         now: Instant,
     ) -> Vec<FlagCandidate> {
         let mut out = Vec::new();
@@ -1200,50 +1236,143 @@ impl BlackFlashWatch {
             self.previous.remove(&monitor_index);
             return out;
         }
-        let (mut total, mut black) = (0u32, 0u32);
-        for gy in 0..30 {
-            for gx in 0..48 {
-                let x = work.x + (work.w * (2 * gx + 1)) / 96;
-                let y = work.y + (work.h * (2 * gy + 1)) / 60;
+        let mut samples: Vec<(i32, i32, bool)> = Vec::with_capacity((FLASH_GX * FLASH_GY) as usize);
+        let mut black = 0u32;
+        for gy in 0..FLASH_GY {
+            for gx in 0..FLASH_GX {
+                let x = work.x + (work.w * (2 * gx as i32 + 1)) / (2 * FLASH_GX as i32);
+                let y = work.y + (work.h * (2 * gy as i32 + 1)) / (2 * FLASH_GY as i32);
                 if let Some(idx) =
                     frame_pixel(x, y, mon_origin, (native_w, native_h), (frame_w, frame_h))
                 {
-                    total += 1;
-                    if color_matches_bgra(bgra, idx, [0, 0, 0], 3) {
+                    let is_black = color_matches_bgra(bgra, idx, [0, 0, 0], 3);
+                    if is_black {
                         black += 1;
                     }
+                    samples.push((x, y, is_black));
                 }
             }
         }
+        let total = samples.len() as u32;
         if total == 0 {
             return out;
         }
         let permille = black * 1000 / total;
-        let was = self
-            .previous
-            .insert(monitor_index, (permille, now))
-            .filter(|(_, at)| now.duration_since(*at) <= Duration::from_millis(300))
-            .map(|(p, _)| p);
-        if let Some(was) = was
-            && permille >= BLACK_FLASH_PERMILLE
-            && permille >= was + BLACK_FLASH_JUMP_PERMILLE
-        {
-            out.push(FlagCandidate {
-                monitor_index,
-                rule_code: "pixel_black_flash",
-                severity: "warning",
-                layer: "pixel",
-                window_hwnd: None,
-                process_name: None,
-                expected_rect: Some(work),
-                actual_rect: None,
-                detail: format!(
-                    "{}% of the work area turned pure black in one frame (was {}%), nothing full-screen is open",
-                    permille / 10,
-                    was / 10
-                ),
-            });
+
+        // Visible window tiles on this monitor and the ones whose own content is dark in this frame.
+        let visible_tiles: Vec<&TileSnap> = snap
+            .tiles
+            .iter()
+            .filter(|t| {
+                t.monitor_index == monitor_index
+                    && !t.parked
+                    && !t.hidden
+                    && !t.fullscreen
+                    && !t.is_minimized
+                    && !t.is_cloaked
+                    && t.is_alive
+                    && t.is_on_current_desktop
+            })
+            .collect();
+        let mut dark_tiles: Vec<(isize, Rect)> = Vec::new();
+        for t in &visible_tiles {
+            let (mut considered, mut tile_black) = (0u32, 0u32);
+            for &(x, y, is_black) in &samples {
+                if point_in(t.expected, x, y) {
+                    considered += 1;
+                    if is_black {
+                        tile_black += 1;
+                    }
+                }
+            }
+            if considered >= DARK_TILE_MIN_SAMPLES
+                && tile_black * 1000 >= considered * DARK_TILE_PERMILLE
+            {
+                dark_tiles.push((t.hwnd, t.expected));
+            }
         }
+
+        let geometry = (work, mon_origin, (frame_w, frame_h), (native_w, native_h));
+        let previous = self.previous.remove(&monitor_index).filter(|p| {
+            (p.work, p.origin, p.frame, p.native) == geometry
+                && p.black.len() == samples.len()
+                && now
+                    .checked_duration_since(p.at)
+                    .is_some_and(|age| age <= Duration::from_millis(BLACK_FLASH_PREV_AGE_MS))
+        });
+        self.previous.insert(
+            monitor_index,
+            BlackFrame {
+                permille,
+                at: now,
+                overlay_frame_id,
+                work,
+                origin: mon_origin,
+                frame: (frame_w, frame_h),
+                native: (native_w, native_h),
+                black: samples.iter().map(|&(_, _, is_black)| is_black).collect(),
+                dark_tiles: dark_tiles.clone(),
+            },
+        );
+        let Some(previous) = previous else {
+            return out;
+        };
+        if overlay_frame_id <= previous.overlay_frame_id {
+            // The overlay drew no new frame since the previous capture: this black came from app content or the
+            // desktop itself, not from an overlay black block.
+            return out;
+        }
+        if permille < BLACK_FLASH_PERMILLE
+            || permille < previous.permille + BLACK_FLASH_JUMP_PERMILLE
+        {
+            return out;
+        }
+        // Count only newly black samples not explained by dark app content or by desktop/unmanaged areas the overlay
+        // does not paint (transparent holes).
+        let prev_dark_hwnds: Vec<isize> =
+            previous.dark_tiles.iter().map(|&(hwnd, _)| hwnd).collect();
+        let mut newly_black = 0u32;
+        let mut unattributed = 0u32;
+        for (i, &(x, y, is_black)) in samples.iter().enumerate() {
+            if !is_black || previous.black[i] {
+                continue;
+            }
+            newly_black += 1;
+            let in_previous_dark_tile = previous
+                .dark_tiles
+                .iter()
+                .any(|&(_, rect)| point_in(rect, x, y));
+            let in_moved_dark_tile = dark_tiles
+                .iter()
+                .any(|&(hwnd, rect)| prev_dark_hwnds.contains(&hwnd) && point_in(rect, x, y));
+            let in_cutout = snap.holes.iter().any(|r| point_in(*r, x, y))
+                || snap.unmanaged_above.iter().any(|u| point_in(u.rect, x, y));
+            if !in_previous_dark_tile && !in_moved_dark_tile && !in_cutout {
+                unattributed += 1;
+            }
+        }
+        if newly_black == 0 || unattributed * 1000 < total * BLACK_FLASH_JUMP_PERMILLE {
+            return out;
+        }
+        out.push(FlagCandidate {
+            monitor_index,
+            rule_code: "pixel_black_flash",
+            severity: "warning",
+            layer: "pixel",
+            window_hwnd: None,
+            process_name: None,
+            expected_rect: Some(work),
+            actual_rect: None,
+            detail: format!(
+                "{}% of the work area turned pure black in one frame (was {}%, overlay frame {} -> {}); {}/{} newly black samples are not dark app content",
+                permille / 10,
+                previous.permille / 10,
+                previous.overlay_frame_id,
+                overlay_frame_id,
+                unattributed,
+                newly_black
+            ),
+        });
         out
     }
 }
@@ -2308,6 +2437,7 @@ mod tests {
                 FH,
                 1920,
                 1140,
+                ms + 1,
                 t0 + Duration::from_millis(ms),
             )
         };
@@ -2325,7 +2455,7 @@ mod tests {
         fs_snap.tiles[0].fullscreen = true;
         let mut w = BlackFlashWatch::default();
         assert!(
-            w.evaluate(&fs_snap, 0, (0, 0), &grey, FW, FH, 1920, 1140, t0)
+            w.evaluate(&fs_snap, 0, (0, 0), &grey, FW, FH, 1920, 1140, 1, t0)
                 .is_empty()
         );
         assert!(
@@ -2338,6 +2468,7 @@ mod tests {
                 FH,
                 1920,
                 1140,
+                2,
                 t0 + Duration::from_millis(33)
             )
             .is_empty()
@@ -2403,7 +2534,18 @@ mod tests {
                 [0, 0, 90],
                 &|h| alive.contains(&h),
             );
-            flags.extend(watch.evaluate(&snap, 0, (0, 0), frame, fw, fh, 1920, 1200, now));
+            flags.extend(watch.evaluate(
+                &snap,
+                0,
+                (0, 0),
+                frame,
+                fw,
+                fh,
+                1920,
+                1200,
+                n as u64 + 1,
+                now,
+            ));
             for f in flags {
                 report.push(format!("frame {n}: {} {}", f.rule_code, f.detail));
             }
