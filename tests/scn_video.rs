@@ -2039,6 +2039,252 @@ fn parked_video_keeps_painting_with_default_region_park() {
     d.stop();
 }
 
+/// A real browser-class top-level window (Chrome_WidgetWin prefix) that does not pump messages for
+/// `stall_ms` after showing, then pumps normally. Used for live hung-window placement tests.
+struct BrowserClassWindow {
+    hwnd: isize,
+    thread_id: u32,
+    join: Option<thread::JoinHandle<()>>,
+}
+impl BrowserClassWindow {
+    fn spawn(x: i32, y: i32, w: i32, h: i32, stall_ms: u64) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let join = thread::spawn(move || unsafe {
+            let name = wide(&format!(
+                "Chrome_WidgetWin_PlanorTest_p{}",
+                std::process::id()
+            ));
+            let inst = GetModuleHandleW(null());
+            let brush = CreateSolidBrush(0x00ff00);
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(DefWindowProcW),
+                hInstance: inst,
+                hbrBackground: brush,
+                lpszClassName: name.as_ptr(),
+                ..Default::default()
+            });
+            let h = CreateWindowExW(
+                0,
+                name.as_ptr(),
+                wide("planor browser-class hung/window test").as_ptr(),
+                WS_OVERLAPPEDWINDOW,
+                x,
+                y,
+                w,
+                h,
+                null_mut(),
+                null_mut(),
+                inst,
+                null(),
+            );
+            ShowWindow(h, SW_SHOW);
+            UpdateWindow(h);
+            let _ = tx.send((
+                h as isize,
+                windows_sys::Win32::System::Threading::GetCurrentThreadId(),
+            ));
+            if stall_ms > 0 {
+                thread::sleep(Duration::from_millis(stall_ms));
+            }
+            let mut m = MSG::default();
+            while !h.is_null() && GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
+                TranslateMessage(&m);
+                DispatchMessageW(&m);
+            }
+            DestroyWindow(h);
+            DeleteObject(brush as _);
+        });
+        let (hwnd, thread_id) = rx.recv().unwrap();
+        assert_ne!(hwnd, 0);
+        if unsafe { GetForegroundWindow() } as isize != hwnd {
+            let _ = take_foreground(hwnd);
+        }
+        Self {
+            hwnd,
+            thread_id,
+            join: Some(join),
+        }
+    }
+    fn rect(&self) -> RECT {
+        let mut r = RECT::default();
+        unsafe { GetWindowRect(self.hwnd as _, &mut r) };
+        r
+    }
+}
+impl Drop for BrowserClassWindow {
+    fn drop(&mut self) {
+        unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0) };
+        join_window_thread(self.join.take());
+    }
+}
+
+/// A hung browser-class window must not block the daemon: state answers promptly while it is
+/// stalled, and after it recovers it parks behind the hardened region and restores visible on stop.
+#[test]
+#[ignore]
+fn hung_browser_class_window_parks_and_restores_without_blocking_daemon() {
+    aware();
+    let mon = primary_monitor_bounds();
+    let (ml, mt, mr, mb) = (mon.left, mon.top, mon.right, mon.bottom);
+    let s0 = Sentinel::at(0, 0, 40, 40);
+    let s1 = Sentinel::at(1, 0, 120, 160);
+    let browser = BrowserClassWindow::spawn(320, 80, 640, 480, 1500);
+    let s2 = Sentinel::at(2, 0, 200, 120);
+    let mut d = Daemon::new_animated("hung-browser-park");
+    d.start();
+    let started = Instant::now();
+    let out = d.call_output(&["state", "--json"]);
+    assert!(
+        out.status.success(),
+        "daemon must answer state while a browser-class window is hung"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "state must not wait on the hung browser: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        wait_settled(&d, 4, Duration::from_secs(10)),
+        "four windows must settle once the hung browser pumps again"
+    );
+    claim_fg(s0.hwnd);
+    assert!(
+        wait_settled(&d, 4, Duration::from_secs(4)),
+        "layout did not settle after focusing the first window"
+    );
+    assert!(
+        tile_of(&daemon_state(&d), browser.hwnd)
+            .is_some_and(|t| t["parked"].as_bool() == Some(true)),
+        "setup: the browser-class window never got parked"
+    );
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            window_region_kind(browser.hwnd) != 0
+                && has_park_marker(browser.hwnd)
+                && has_park_hash(browser.hwnd)
+        }),
+        "parked browser-class window must carry marker, hash and hiding region"
+    );
+    let started = Instant::now();
+    let out = d.call_output(&["state", "--json"]);
+    assert!(out.status.success());
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "parking the recovered window must not stall the daemon: {:?}",
+        started.elapsed()
+    );
+    d.stop();
+    let r = browser.rect();
+    assert!(
+        r.left >= ml && r.right <= mr && r.top >= mt && r.bottom <= mb,
+        "clean stop must restore the browser-class window inside the monitor: {:?}",
+        (r.left, r.top, r.right, r.bottom)
+    );
+    assert_eq!(window_region_kind(browser.hwnd), 0);
+    assert!(!has_park_marker(browser.hwnd));
+    assert!(!has_park_hash(browser.hwnd));
+    drop(s0);
+    drop(s1);
+    drop(s2);
+}
+
+fn parse_repair_hwnds(text: &str) -> Vec<isize> {
+    text.lines()
+        .filter(|l| l.starts_with("would clear"))
+        .filter_map(|l| {
+            let rest = l.split("hwnd=0x").nth(1)?;
+            let hex: String = rest.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+            isize::from_str_radix(&hex, 16).ok()
+        })
+        .collect()
+}
+
+/// `repair-regions` acts only on the test's own marked window: it lists it (refusing --confirm if
+/// any unrelated marked window exists), clears its legacy marker/region and restores visible size,
+/// while an unmarked app-region window keeps its region and geometry.
+#[test]
+#[ignore]
+fn repair_regions_command_acts_only_on_test_marked_windows() {
+    aware();
+    let dir = std::env::temp_dir().join(format!("planor-repair-cli-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let mon = primary_monitor_bounds();
+    let (ml, mt, mr, mb) = (mon.left, mon.top, mon.right, mon.bottom);
+    let marked = Sentinel::at(0, 0, 400, 300);
+    plant_stale_park_region(marked.hwnd);
+    assert_ne!(window_region_kind(marked.hwnd), 0);
+    let unmarked = Sentinel::at(1, 0, 500, 300);
+    unsafe {
+        let app = windows_sys::Win32::Graphics::Gdi::CreateRectRgn(0, 0, 20, 20);
+        assert_ne!(
+            windows_sys::Win32::Graphics::Gdi::SetWindowRgn(unmarked.hwnd as _, app, 0),
+            0,
+            "set unmarked app region"
+        );
+    }
+    let unmarked_rect = unmarked.rect();
+    let run = |args: &[&str]| {
+        Command::new(EXE)
+            .args(args)
+            .env("APPDATA", &dir)
+            .env("LOCALAPPDATA", &dir)
+            .output()
+            .expect("run planor repair-regions")
+    };
+    let list = run(&["repair-regions"]);
+    let list_text = String::from_utf8_lossy(&list.stdout).to_string();
+    assert!(
+        list.status.success(),
+        "repair-regions list failed: {list_text} {}",
+        String::from_utf8_lossy(&list.stderr)
+    );
+    let listed = parse_repair_hwnds(&list_text);
+    assert_eq!(
+        listed,
+        vec![marked.hwnd],
+        "only the test's own marked window may be listed; refusing --confirm otherwise: {list_text}"
+    );
+    assert_ne!(window_region_kind(marked.hwnd), 0, "list must not clear");
+    assert!(has_park_marker(marked.hwnd), "list must keep the marker");
+    assert_ne!(
+        window_region_kind(unmarked.hwnd),
+        0,
+        "unmarked app region untouched by list"
+    );
+    let confirm = run(&["repair-regions", "--confirm"]);
+    let confirm_text = String::from_utf8_lossy(&confirm.stdout).to_string();
+    assert!(
+        confirm.status.success(),
+        "repair-regions --confirm failed: {confirm_text} {}",
+        String::from_utf8_lossy(&confirm.stderr)
+    );
+    assert!(
+        confirm_text.contains("cleared hiding region + marker"),
+        "confirm prints per-window cleared result: {confirm_text}"
+    );
+    assert_eq!(window_region_kind(marked.hwnd), 0);
+    assert!(!has_park_marker(marked.hwnd) && !has_park_hash(marked.hwnd));
+    let r = marked.rect();
+    assert!(
+        r[0] >= ml && r[2] <= mr && r[1] >= mt && r[3] <= mb,
+        "repair must restore the marked window to a visible size inside the monitor: {:?}",
+        r
+    );
+    assert_ne!(
+        window_region_kind(unmarked.hwnd),
+        0,
+        "unmarked app region must be kept by repair"
+    );
+    assert!(!has_park_marker(unmarked.hwnd));
+    assert_eq!(
+        unmarked.rect(),
+        unmarked_rect,
+        "unmarked window geometry must not change"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
 // ---- Real browsers ---------------------------------------------------------------------------------------------
 
 /// A current parent map. A failed snapshot must not authorize a window or a cleanup operation.
