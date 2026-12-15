@@ -1,0 +1,99 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="390" height="844" viewBox="0 0 390 844" role="img" aria-labelledby="title desc">
+<title id="title">Planor Settings · Editing a filtered result</title>
+<desc id="desc">Back returns to the 3 non-default matches for drag. The 45% draft is invalid. Restore returns to the saved 12%, not the 10% default.</desc>
+<style>text{font-family:"Segoe UI",Arial,sans-serif;font-variant-numeric:tabular-nums}</style>
+<g id="window">
+<rect x="0" y="0" width="390" height="844" fill="#f4f6f9"/>
+<g transform="translate(16 10) scale(0.625)">
+<rect x="0" y="0" width="32" height="32" rx="7" fill="#3b82f6"/>
+<rect x="7" y="7" width="9" height="18" rx="2" fill="white"/>
+<rect x="18" y="7" width="8" height="8" rx="2" fill="white"/>
+<rect x="18" y="17" width="8" height="8" rx="2" fill="white"/>
+</g>
+<text x="46" y="25" font-size="14" fill="#192437" font-weight="600">Planor Settings</text>
+<path d="M270 20h10m36 -5h10v10h-10z m46 0l10 10m-10 0l10 -10" stroke="#192437" stroke-width="1.15" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="0" y="39" width="390" height="1" fill="#dce2ea"/>
+</g>
+<g id="header">
+<path transform="translate(18 63)" d="M9 3L2 10L9 17M2 10H18" fill="none" stroke="#075db5" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="46" y="78" font-size="16" fill="#075db5" font-weight="600">Back to results</text>
+<path transform="translate(240 63)" d="M10 2L19 18H1Z M10 8V12 M10 15V15.1" fill="none" stroke="#b1262e" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="374" y="78" font-size="14" fill="#b1262e" font-weight="600" text-anchor="end">1 unsaved field</text>
+</g>
+<text x="16" y="121" font-size="14" fill="#536175">Layout   /   Dragging</text>
+<text x="16" y="160" font-size="28" fill="#192437" font-weight="600">Edge scroll zone</text>
+<text x="16" y="185" font-size="14" fill="#536175">drag_edge_scroll_percent</text>
+<rect x="16" y="206" width="358" height="184" rx="9" fill="#e5effe"/>
+<g id="saved-example">
+<defs>
+<linearGradient id="sky" x2="1" y2="0.9">
+<stop stop-color="#dbe9fd"/>
+<stop offset="1" stop-color="#b4d3f7"/>
+</linearGradient>
+<pattern id="dots" patternUnits="userSpaceOnUse" width="12" height="12">
+<circle cx="1" cy="1" r="1" fill="#99bcec"/>
+</pattern>
+</defs>
+<g transform="translate(45 222)">
+<rect x="0" y="0" width="300" height="100" rx="7" fill="url(#sky)"/>
+<rect x="0" y="0" width="300" height="100" rx="7" fill="url(#dots)"/>
+<path transform="translate(0 0)" d="M36 0H7Q0 0 0 7V93Q0 100 7 100H36Z M264 0H293Q300 0 300 7V93Q300 100 293 100H264Z" fill="#075db5" stroke="none" stroke-width="0" stroke-linecap="round" stroke-linejoin="round"/>
+<path transform="translate(0 0)" d="M25 50H10M16 44L10 50L16 56M275 50H290M284 44L290 50L284 56" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="48" y="13" width="81" height="74" rx="5" fill="#fff" stroke="#90acd1" stroke-width="1"/>
+<rect x="56" y="22" width="65" height="7" rx="2" fill="#d8e2ef"/>
+<rect x="56" y="36" width="17" height="42" rx="2" fill="#d8e2ef"/>
+<rect x="79" y="36" width="42" height="7" rx="2" fill="#b1c5e2"/>
+<rect x="79" y="49" width="36" height="3" rx="1" fill="#d8e2ef"/>
+<rect x="79" y="57" width="41" height="3" rx="1" fill="#d8e2ef"/>
+<rect x="79" y="65" width="33" height="3" rx="1" fill="#d8e2ef"/>
+<rect x="79" y="73" width="29" height="3" rx="1" fill="#d8e2ef"/>
+<rect x="138" y="13" width="114" height="74" rx="5" fill="#fff" stroke="#075db5" stroke-width="2"/>
+<circle cx="149" cy="23" r="2" fill="#6998d3"/>
+<circle cx="156" cy="23" r="2" fill="#9dbfe6"/>
+<circle cx="163" cy="23" r="2" fill="#c4d8f4"/>
+<rect x="147" y="32" width="96" height="46" rx="3" fill="#d8eafe"/>
+<circle cx="219" cy="45" r="7" fill="#fff"/>
+<path transform="translate(147 32)" d="M0 40L30 9L66 46H0Z" fill="#7caef0" stroke="none" stroke-width="0" stroke-linecap="round" stroke-linejoin="round"/>
+<path transform="translate(147 32)" d="M12 46L44 19L63 34L77 24L96 39V46Z" fill="#236ec4" stroke="none" stroke-width="0" stroke-linecap="round" stroke-linejoin="round"/>
+<path transform="translate(239 18)" d="M0 0V21L6 15L11 25L16 22L11 12H19Z" fill="#192437" stroke="#fff" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="18" y="122" font-size="14" fill="#075db5" font-weight="600" text-anchor="middle">12%</text>
+<text x="150" y="122" font-size="14" fill="#536175" text-anchor="middle">No edge scroll</text>
+<text x="282" y="122" font-size="14" fill="#075db5" font-weight="600" text-anchor="middle">12%</text>
+</g>
+</g>
+<text x="195" y="372" font-size="14" fill="#075db5" font-weight="600" text-anchor="middle">Saved zone · 12% on each edge</text>
+<g id="zone-width">
+<rect x="16" y="402" width="358" height="304" rx="9" fill="#fff" stroke="#dce2ea" stroke-width="1"/>
+<text x="32" y="431" font-size="14" fill="#536175">Drag a window into a blue zone to scroll.</text>
+<text x="32" y="453" font-size="14" fill="#536175">Use a mouse or four fingers. Set to 0 to turn off.</text>
+<rect x="32" y="473" width="326" height="1" fill="#dce2ea"/>
+<text x="32" y="516" font-size="16" fill="#192437" font-weight="600">Zone width</text>
+<rect x="254" y="485" width="108" height="52" rx="9" fill="none" stroke="#075db5" stroke-width="2"/>
+<rect x="258" y="489" width="100" height="44" rx="5" fill="#fff" stroke="#b1262e" stroke-width="2"/>
+<text x="271" y="516" font-size="16" fill="#192437">45</text>
+<rect x="291" y="501" width="1.5" height="20" fill="#192437"/>
+<text x="346" y="516" font-size="14" fill="#536175" text-anchor="end">%</text>
+<path transform="translate(32 554)" d="M10 2L19 18H1Z M10 8V12 M10 15V15.1" fill="none" stroke="#b1262e" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="58" y="569" font-size="14" fill="#b1262e" font-weight="600">Enter a whole number from 0 to 40.</text>
+<text x="32" y="596" font-size="14" fill="#536175">45% was not saved. Saved value: 12%.</text>
+<rect x="32" y="630" width="162" height="44" rx="6" fill="#fff" stroke="#768396" stroke-width="1"/>
+<text x="113" y="657" font-size="14" fill="#075db5" font-weight="600" text-anchor="middle">Restore 12%  ·  Esc</text>
+<text x="358" y="657" font-size="14" fill="#075db5" font-weight="600" text-anchor="end">Reset to 10%</text>
+</g>
+<g id="open-section">
+<text x="16" y="751" font-size="16" fill="#075db5" font-weight="600">Show in Layout</text>
+<path transform="translate(138 736)" d="M7 5L12 10L7 15" fill="none" stroke="#075db5" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<g id="note-access">
+<rect x="0" y="788" width="390" height="56" fill="#ffffff"/>
+<rect x="0" y="788" width="390" height="1" fill="#dce2ea"/>
+<rect x="16" y="804" width="44" height="24" rx="4" fill="#ffffff" stroke="#768396" stroke-width="1"/>
+<text x="38" y="821" font-size="12" fill="#192437" font-weight="600" text-anchor="middle">Win</text>
+<text x="66" y="821" font-size="14" fill="#536175">+</text>
+<rect x="82" y="804" width="28" height="24" rx="4" fill="#ffffff" stroke="#768396" stroke-width="1"/>
+<text x="96" y="821" font-size="12" fill="#192437" font-weight="600" text-anchor="middle">W</text>
+<text x="122" y="821" font-size="14" fill="#536175">New note</text>
+<text x="340" y="821" font-size="14" fill="#075db5" font-weight="600" text-anchor="end">Saved notes</text>
+<path d="M7 5L12 10L7 15" stroke="#075db5" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" transform="translate(350 806) scale(1)"/>
+</g>
+</svg>

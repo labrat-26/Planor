@@ -1,32 +1,49 @@
 # Planor Settings · design review #175
 
-**Recommend A, Section view.** It keeps the existing pages and lets someone tune the gap, peek width and dragging without switching editors. Choose B if finding a specific key or comparing saved values matters more than editing adjacent controls.
+**Chosen direction: sections with search.** Keep A’s section rail, inline controls and small illustrations. Add B’s search and focused editor when needed. Someone tuning tile spacing can stay in Layout. Someone looking for “drag” can compare settings across Layout, Animation and Touchpad without knowing which page to open.
 
-These are static SVGs, not screenshots or working controls. Open a link at full size, or compare the desktop views below. Both show the same example: an 8 px gap and an invalid **45%** edge zone. The saved zone is still **10%**. No live data, new storage or app changes.
+These are **static SVGs**, not working controls or live screenshots. They use sample values. No app, storage or daemon changes.
 
-| | Desktop · 1120 × 800 | Narrow Windows tile · 390 × 844 |
+| Window | Open the states in order |
+| --- | --- |
+| Desktop · 1120 × 800 | [1. Layout](hybrid-layout.svg) → [2. Search “drag”](hybrid-search.svg) → [3. Edit the edge zone](hybrid-editor.svg) |
+| Narrow Windows tile · 390 × 844 | [1. Non-default matches](hybrid-results-narrow.svg) → [2. Edit](hybrid-editor-narrow.svg) → [3. Back to results](hybrid-back-narrow.svg) |
+| Privacy · 1120 × 800 | [Confirm before resuming desktop recording](hybrid-diagnostics.svg) · proposed safeguard |
+
+## Browse first, search when needed
+
+![Layout with global search, tile spacing example, adjacent controls and next-start notice](hybrid-layout.svg)
+
+The section page stays the starting point. It keeps A’s Segoe UI type, blue selection and focus, neutral surfaces and spacing. The example explains the **8 px** gap and **48 px** peek without capturing the desktop. Unassigned keys still get a generated row. Rules, Notes and Install stay dedicated destinations, not editable scalar results.
+
+**Ctrl+F** focuses search from any section. Match labels and keys across sections. With an empty query, **Non-default** shows all saved changes. With `drag`, it narrows 7 matches to 3. Compare **Saved** with **Default**, never with an uncommitted draft. For no matches, show the query and offer to clear the filter or search. The arrow beside Results returns to the previous section.
+
+![All 7 matches with the selected edge zone and a focused invalid edit](hybrid-editor.svg)
+
+- **Results:** Up/Down selects a row and updates the preview. Enter opens the editor and focuses its control. On desktop, Shift+Tab from the field returns to the list. **Show in Layout** opens that same field in its section.
+- **Editing:** The outer ring marks keyboard focus. A separate border, icon and message identify an error. Announce the message with the field. Up/Down now steps a number. Tab and Shift+Tab move between controls. Space toggles a switch.
+- **Restore vs reset:** The draft **45%** exceeds the 0–40% range. The row and diagram still show **12%**. **Esc** or **Restore 12%** discards the draft. **Reset to 10%** chooses the factory default. Show Reset only for a saved non-default value. Keep a single draft per key across views.
+
+## Narrow windows and Back
+
+Below 900 logical px, a menu replaces the rail. Search results and the editor use the same space, one at a time. Stack tight rows, wrap help and errors, scroll vertically and keep focus visible. Support Windows light/dark themes and reduced motion.
+
+| [Results](hybrid-results-narrow.svg) | [Editor](hybrid-editor-narrow.svg) | [After Back](hybrid-back-narrow.svg) |
 | --- | --- | --- |
-| A · Section view | [Layout](sections-desktop.svg) · [Diagnostics on](sections-diagnostics.svg) | [Layout](sections-narrow.svg) · [Diagnostics off](sections-diagnostics-narrow.svg) |
-| B · Finder | [List and editor](finder-desktop.svg) | [Find “drag”](finder-results-narrow.svg) → [Edit](finder-narrow.svg) · [Confirm import](finder-import.svg) |
+| ![3 non-default matches for drag](hybrid-results-narrow.svg) | ![Invalid draft with Back to results](hybrid-editor-narrow.svg) | ![Same selection and position, now marked Not saved](hybrid-back-narrow.svg) |
 
-## A · Section view
+**Back to results** restores the query, filter, selected key, scroll position and keyboard focus. It does not save or discard the draft. Reopening the marked row returns to `45`. If a successful reset removes the row from **Non-default**, focus the nearest remaining result, or the filter if none remain.
 
-![Layout with inline controls, gap and peek illustration, focused invalid field and next-start notice](sections-desktop.svg)
+## Save and safety
 
-Keep the native navigation and group related controls. Replace the decorative page graphic with a labelled example. The illustration is not a desktop capture. New keys still get a generated row if no group is assigned. This design takes more scrolling and does not search across sections.
+- **Save status:** Distinguish **Saving**, **Saved to planor.db** and **Not saved**. Keep invalid text local and count unsaved fields even outside the visible results. Cancel a pending write for that key if a valid prefix becomes invalid. Typing `4` then `5` quickly must not save `4`. Do not cancel other valid edits. On failure, show the database error and read back saved values. A successful write is not a daemon acknowledgement.
+- **Capture:** [The proposed confirmation](hybrid-diagnostics.svg) shows Diagnostics still off, saved child preferences on and capture paused. Cancel has focus. Esc cancels. Explain what enabling the master switch would record before starting video. Keep saved Notes accessible while Win+W is paused.
+- **Other actions:** Keep the next-start notice visible. Before import, identify the source, explain database replacement and offer a way back to Export. Focus Cancel. Esc cancels. Keep confirmation for Remove all and Uninstall. Do not allow closing during an install job.
 
-## B · Finder
+## Open behavior decisions
 
-![Finder with saved values on the left and a focused edge zone editor on the right](finder-desktop.svg)
-
-Search labels and keys with **Ctrl+F**, or filter to non-default values. Arrows select a result; Enter opens its editor. The list and diagram show saved values, never invalid text. This is faster for comparing settings, but adds selection, search and return-to-list state. Rules, Notes and Install remain dedicated destinations in **All sections**, not scalar settings.
-
-## Proposed interaction in both designs
-
-- **Fit:** Below 900 logical px, A replaces the fixed rail with a menu. B opens the editor in place of results; Back restores the filter, selection and scroll position. Stack tight rows, wrap help and errors, scroll vertically and keep focus visible. Both designs follow Windows light/dark and reduced motion; the sample themes are not tied to the layouts.
-- **Keyboard:** Tab and Shift+Tab move between controls. Space toggles switches. Up/Down steps a number. The outer ring marks focus; a separate border, icon and message explain an error. Announce errors with the field. Esc restores the last saved value, not the factory default. Reset names the default and appears only for a changed value.
-- **Save:** Keep invalid input local. Cancel a pending edit for that key if a valid prefix becomes invalid. For example, typing `4` then `5` quickly must not save `4`. Do not cancel other valid edits. Distinguish **Saving**, **Saved to planor.db** and **Not saved**. On failure, show the database error and read back saved values. A successful write is not a daemon acknowledgement.
-- **Safety:** Keep the next-start notice visible. Show what the master switch disables without rewriting subordinate preferences. Keep saved Notes accessible. Before import, identify the source, explain replacement and offer a way back to Export. Focus Cancel; Esc cancels. Keep confirmation for Remove all and Uninstall. Do not allow closing during an install job.
+1. **Numeric input:** Keep the short autosave delay with the draft safeguard above, or wait for Enter/focus loss so even a long pause cannot save a partial number?
+2. **Privacy:** Confirm before enabling desktop video, including when restoring the master switch would resume it, or keep the immediate toggle with an inline warning? The mockup recommends confirmation in both Settings and the tray.
 
 ## Map to the current app
 
@@ -37,8 +54,11 @@ Search labels and keys with **Ctrl+F**, or filter to non-default values. Arrows 
 | Saving | `SaveScheduler` uses [Debounce](../../../src/config_watch.rs) with 250 ms of quiet. `flush_save` requests reload after a guarded write. The file watcher is test-only. Draft isolation and explicit save status above are proposals, not current guarantees. |
 | Diagnostics | [Master and child flags](../../../src/db.rs) gate capture. Physical Win+W needs both `enabled` and `win_w_enabled`. [Enter saves a note](../../../src/note.rs) with available evidence. Continuous traces are **off by default**; the example enables them with 60 s before and after. Video is separate. Preserve [tray access](../../../src/tray.rs), remaining recorder, trace, watchdog and auto-flagger controls, and [database workflows](../../LLM_DIAGNOSTICS_GUIDE.md). |
 
-## Owner decisions before implementation
+## Earlier alternatives · history only
 
-1. **Navigation:** Ship A first, or prioritize B’s cross-section search and non-default filter?
-2. **Numeric input:** Keep the short autosave delay with the draft safeguard above, or wait for Enter/focus loss so even a long pause cannot save a partial number?
-3. **Privacy:** Require a confirmation before enabling desktop video, including when restoring the master switch would resume it, or keep the current immediate toggle with an inline warning? Recommend confirmation in both Settings and the tray.
+A established the section layout. B introduced the finder. Both original examples used a saved zone of **10%**. The blend uses **12%** to distinguish restoring a saved value from resetting to the default.
+
+| | Desktop · 1120 × 800 | Narrow Windows tile · 390 × 844 |
+| --- | --- | --- |
+| A · Section view | [Layout](sections-desktop.svg) · [Diagnostics on](sections-diagnostics.svg) | [Layout](sections-narrow.svg) · [Diagnostics off](sections-diagnostics-narrow.svg) |
+| B · Finder | [List and editor](finder-desktop.svg) | [Find “drag”](finder-results-narrow.svg) → [Edit](finder-narrow.svg) · [Confirm import](finder-import.svg) |
