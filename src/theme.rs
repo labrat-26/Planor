@@ -11,6 +11,9 @@ use windows_sys::Win32::{
     UI::Controls::SetWindowTheme,
 };
 
+const SPI_GETHIGHCONTRAST: u32 = 0x0042;
+const HCF_HIGHCONTRASTON: u32 = 0x0000_0001;
+
 const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
 const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
 const BACKDROP_MAIN_WINDOW: i32 = 2; // Mica
@@ -41,6 +44,112 @@ pub fn system_is_dark() -> bool {
         )
     };
     !parse_light_theme((status == 0).then_some(data))
+}
+
+/// `HIGHCONTRASTW.dwFlags` says whether a high contrast theme is active.
+pub fn parse_high_contrast(flags: Option<u32>) -> bool {
+    flags.is_some_and(|f| f & HCF_HIGHCONTRASTON != 0)
+}
+/// Whether Windows is in a high contrast theme (Settings > Accessibility > Contrast themes).
+pub fn high_contrast() -> bool {
+    match std::env::var("PLANOR_HIGH_CONTRAST").as_deref() {
+        Ok("1") | Ok("true") => return true,
+        Ok("0") | Ok("false") => return false,
+        _ => (),
+    }
+    #[repr(C)]
+    struct HighContrast {
+        cb_size: u32,
+        dw_flags: u32,
+        lpsz_default_scheme: *mut u16,
+    }
+    let mut hc = HighContrast {
+        cb_size: std::mem::size_of::<HighContrast>() as u32,
+        dw_flags: 0,
+        lpsz_default_scheme: std::ptr::null_mut(),
+    };
+    let ok = unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            hc.cb_size,
+            (&mut hc as *mut HighContrast).cast(),
+            0,
+        )
+    };
+    parse_high_contrast((ok != 0).then_some(hc.dw_flags))
+}
+
+/// A GDI system color (`GetSysColor`: `0x00BBGGRR`) as `0xRRGGBB`, the byte order Direct2D brushes use.
+pub fn colorref_to_rgb(c: u32) -> u32 {
+    ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF)
+}
+
+/// The system colours a high contrast placeholder card uses, read through `GetSysColor`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SystemColors {
+    pub window: u32,
+    pub window_text: u32,
+    pub gray_text: u32,
+    pub highlight: u32,
+}
+/// The current system colours in `0xRRGGBB` (for the high contrast placeholder card).
+pub fn system_colors() -> SystemColors {
+    use windows_sys::Win32::Graphics::Gdi::{
+        COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_WINDOW, COLOR_WINDOWTEXT, GetSysColor,
+    };
+    unsafe {
+        SystemColors {
+            window: colorref_to_rgb(GetSysColor(COLOR_WINDOW)),
+            window_text: colorref_to_rgb(GetSysColor(COLOR_WINDOWTEXT)),
+            gray_text: colorref_to_rgb(GetSysColor(COLOR_GRAYTEXT)),
+            highlight: colorref_to_rgb(GetSysColor(COLOR_HIGHLIGHT)),
+        }
+    }
+}
+
+/// Colours of the placeholder card the overlay paints over a starting window (`src/render.rs`), as
+/// `0xRRGGBB`. It must belong to the Windows theme: a black card in the light theme reads as a black
+/// overlay flash, so light is a white card, dark is the dark card, and high contrast uses system colours.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CoverPalette {
+    pub base: u32,
+    pub rim: u32,
+    pub track: u32,
+    pub dot: u32,
+}
+impl CoverPalette {
+    /// The dark theme card (navy black, matches the dark matte `0x191919`).
+    pub const DARK: Self = Self {
+        base: 0x161B26,
+        rim: 0x2A3347,
+        track: 0x334155,
+        dot: 0x60A5FA,
+    };
+    /// The light theme card (white, with a light grey rim and the Windows blue spinner).
+    pub const LIGHT: Self = Self {
+        base: 0xFFFFFF,
+        rim: 0xCBD5E1,
+        track: 0xCFD8E3,
+        dot: 0x2563EB,
+    };
+}
+/// The placeholder card palette: `high_contrast` carries the system colours when a contrast theme is on
+/// (`None` for the normal light/dark theme).
+pub fn cover_palette(dark: bool, high_contrast: Option<SystemColors>) -> CoverPalette {
+    match high_contrast {
+        Some(c) => CoverPalette {
+            base: c.window,
+            rim: c.window_text,
+            track: c.gray_text,
+            dot: c.highlight,
+        },
+        None if dark => CoverPalette::DARK,
+        None => CoverPalette::LIGHT,
+    }
+}
+/// The placeholder card palette for the current Windows theme (light, dark or high contrast).
+pub fn system_cover_palette() -> CoverPalette {
+    cover_palette(system_is_dark(), high_contrast().then(system_colors))
 }
 
 /// Let this process's menus and common controls follow the system theme (uxtheme ordinals 135 and 136,
@@ -273,5 +382,79 @@ mod tests {
     #[test]
     fn dwm_argb_becomes_colorref() {
         assert_eq!(argb_to_colorref(0xC40078D4), rgb(0x00, 0x78, 0xD4));
+    }
+
+    fn relative_luminance(c: u32) -> f64 {
+        let chan = |shift: u32| {
+            let s = ((c >> shift) & 0xFF) as f64 / 255.0;
+            if s <= 0.03928 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * chan(16) + 0.7152 * chan(8) + 0.0722 * chan(0)
+    }
+
+    #[test]
+    fn placeholder_card_follows_the_windows_theme() {
+        // Light theme: a white card, never the dark (near black) one.
+        let light = cover_palette(false, None);
+        assert_eq!(light, CoverPalette::LIGHT);
+        assert!(
+            relative_luminance(light.base) > 0.9,
+            "light placeholder must be white-ish: {:#08X}",
+            light.base
+        );
+        // Dark theme: the dark card (owner: dark/black in the dark theme).
+        let dark = cover_palette(true, None);
+        assert_eq!(dark, CoverPalette::DARK);
+        assert_eq!(dark.base, 0x161B26);
+        assert!(relative_luminance(dark.base) < 0.03);
+        // The rim and spinner stay visible on their card in both themes.
+        for p in [light, dark] {
+            let base = relative_luminance(p.base);
+            for (name, c) in [("rim", p.rim), ("track", p.track), ("dot", p.dot)] {
+                let ratio = (relative_luminance(c).max(base) + 0.05)
+                    / (relative_luminance(c).min(base) + 0.05);
+                assert!(
+                    ratio > 1.2,
+                    "{name}: contrast {ratio:.2} on {:#08X}",
+                    p.base
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn high_contrast_placeholder_uses_system_colors() {
+        let sys = SystemColors {
+            window: 0x000000,
+            window_text: 0xFFFFFF,
+            gray_text: 0x808080,
+            highlight: 0x00FF00,
+        };
+        for dark in [false, true] {
+            let p = cover_palette(dark, Some(sys));
+            assert_eq!(p.base, sys.window);
+            assert_eq!(p.rim, sys.window_text);
+            assert_eq!(p.track, sys.gray_text);
+            assert_eq!(p.dot, sys.highlight);
+        }
+        // A high contrast theme overrides the dark card even on a dark Windows theme.
+        assert_ne!(cover_palette(true, Some(sys)), CoverPalette::DARK);
+    }
+
+    #[test]
+    fn high_contrast_flag_and_colorref_order() {
+        assert!(parse_high_contrast(Some(0x1)));
+        assert!(parse_high_contrast(Some(0x1 | 0x80)));
+        assert!(!parse_high_contrast(Some(0x0)));
+        assert!(!parse_high_contrast(Some(0x2)));
+        assert!(!parse_high_contrast(None));
+        // GetSysColor returns COLORREF 0x00BBGGRR; Direct2D brushes take 0xRRGGBB.
+        assert_eq!(colorref_to_rgb(0x804020), 0x204080);
+        assert_eq!(colorref_to_rgb(0x000000), 0x000000);
+        assert_eq!(colorref_to_rgb(0xFFFFFF), 0xFFFFFF);
     }
 }

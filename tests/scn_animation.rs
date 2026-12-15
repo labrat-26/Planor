@@ -2146,3 +2146,98 @@ fn a_full_monitor_new_window_never_shows_its_native_frame_before_tiling() {
     );
     d.stop();
 }
+
+/// N-061 (owner-approved 2026-12-15): a starting app that does not pump its message loop keeps its
+/// real window on screen at its own place and size, unpainted, until the queued park reaches it.
+/// Planor covers that frame with its theme-coloured placeholder (white in the light Windows theme,
+/// the dark card in the dark theme); the foreign window is never re-cloaked or hidden and the card
+/// ends as soon as the window parks.
+#[test]
+#[ignore]
+fn a_starting_app_that_does_not_pump_shows_the_light_placeholder_instead_of_its_unpainted_frame() {
+    let d = animated_daemon("anim-open-placeholder-light");
+    // Force the light Windows theme on the test daemon (inherited through the environment): the
+    // placeholder is the white card there, so the check does not depend on the machine's theme.
+    unsafe { std::env::set_var("PLANOR_THEME", "light") };
+    let (mut ws, mut d, cap) = two_settled_with(d);
+    unsafe { std::env::remove_var("PLANOR_THEME") };
+    let work = primary_work();
+    let (mon, _) = primary_monitor();
+    let (nx, ny, nw, nh) = (work.left + 140, work.top + 110, 900, 640);
+    let started = Instant::now();
+    let slow = Sentinel::slow_start(2, 0, nx, ny, nw, nh, 260);
+    // Precondition: the app's window is on screen at its own native rect right after showing.
+    assert_eq!(slow.rect(), [nx, ny, nx + nw, ny + nh], "native frame");
+    let rel_x = nx - mon.left;
+    let rel_y = ny - mon.top;
+    let row = rel_y + nh / 2;
+    let cols: Vec<usize> = (0..12)
+        .map(|i| (rel_x + 80 + i * (nw - 160) / 11) as usize)
+        .collect();
+    let mut samples = 0;
+    let mut placeholder_frames = 0;
+    let mut dark_frames = 0;
+    let mut log: Vec<(u64, usize, usize)> = Vec::new();
+    while started.elapsed() < Duration::from_millis(300) {
+        let px = match cap.row_pixels(row) {
+            Ok(px) => px,
+            Err(_) => continue,
+        };
+        let ms = started.elapsed().as_millis() as u64;
+        // The daemon must first receive the SHOW event and draw a frame: only judge frames after 60 ms.
+        if ms < 60 {
+            continue;
+        }
+        if ms > 240 {
+            break;
+        }
+        samples += 1;
+        let white = cols
+            .iter()
+            .filter(|&&c| {
+                let p = *px.get(c).unwrap_or(&0);
+                let (r, g, b) = ((p >> 16) & 255, (p >> 8) & 255, p & 255);
+                r >= 240 && g >= 240 && b >= 240
+            })
+            .count();
+        let dark = cols
+            .iter()
+            .filter(|&&c| {
+                let p = *px.get(c).unwrap_or(&0);
+                let (r, g, b) = ((p >> 16) & 255, (p >> 8) & 255, p & 255);
+                r <= 16 && g <= 16 && b <= 16
+            })
+            .count();
+        log.push((ms, white, dark));
+        if white * 2 >= cols.len() {
+            placeholder_frames += 1;
+        }
+        if dark * 2 >= cols.len() {
+            dark_frames += 1;
+        }
+    }
+    eprintln!("N-061 slow-start samples (ms, white cols, dark cols): {log:?}");
+    assert!(samples >= 2, "too few frames sampled: {log:?}");
+    assert_eq!(
+        dark_frames, 0,
+        "the unpainted native frame showed dark in {dark_frames} of {samples} frames: {log:?}"
+    );
+    assert!(
+        placeholder_frames >= 2,
+        "the light theme placeholder did not cover the unpainted frame ({placeholder_frames} of {samples} frames): {log:?}"
+    );
+    ws.push(slow);
+    thread::sleep(Duration::from_millis(900));
+    // The placeholder ends: once the app pumps, the window parks and lands on its tile.
+    let landed = ws[2].rect();
+    assert_ne!(
+        landed,
+        [nx, ny, nx + nw, ny + nh],
+        "the window stayed at its native frame after the stall: {landed:?}"
+    );
+    assert!(
+        landed[2] - landed[0] > 400 && landed[3] - landed[1] > 400,
+        "the window did not land visible on its tile after the stall: {landed:?}"
+    );
+    d.stop();
+}

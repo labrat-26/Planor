@@ -1057,10 +1057,12 @@ struct Surface {
     brushes: HashMap<u32, ID2D1SolidColorBrush>,
     clear_brush: Option<ID2D1SolidColorBrush>,
     timer: crate::gpu::GpuTimer,
-    /// Cached `theme::system_is_dark()` and `theme::accent_color()` (registry/DWM reads):
-    /// refreshed at most once a second and only while a gesture cue is drawn (#102, #112).
+    /// Cached `theme::system_is_dark()`, `theme::accent_color()` and the placeholder card palette
+    /// (registry/DWM/system-colour reads): refreshed at most once a second while a draw happens, so
+    /// a theme switch reaches the next card or gesture cue (#102, #112).
     dark: bool,
     accent: u32,
+    cover_palette: crate::theme::CoverPalette,
     dark_at: Instant,
 }
 impl Surface {
@@ -1114,6 +1116,7 @@ impl Surface {
                 timer: Default::default(),
                 dark: crate::theme::system_is_dark(),
                 accent: crate::theme::accent_color(),
+                cover_palette: crate::theme::system_cover_palette(),
                 dark_at: Instant::now(),
             })
         }
@@ -1163,6 +1166,16 @@ impl Surface {
                 rt.BeginDraw();
                 rt.Clear(Some(&D2D1_COLOR_F::default()));
 
+                // The Windows theme (light, dark, high contrast) and accent colour are registry,
+                // DWM and system-colour reads: cached on the surface and refreshed at most once a
+                // second, so a placeholder card and a gesture cue always match the current theme.
+                if self.dark_at.elapsed() >= Duration::from_secs(1) {
+                    self.dark = crate::theme::system_is_dark();
+                    self.accent = crate::theme::accent_color();
+                    self.cover_palette = crate::theme::system_cover_palette();
+                    self.dark_at = Instant::now();
+                }
+                let cover_palette = self.cover_palette;
                 let draw_shadow = |brushes: &mut HashMap<u32, ID2D1SolidColorBrush>,
                                    sh: &ShadowDraw|
                  -> Result<()> {
@@ -1390,7 +1403,7 @@ impl Surface {
                     let y = (card.rect.y + off.y) as f32;
                     let w = card.rect.w as f32;
                     let h = card.rect.h as f32;
-                    let base = Self::brush_for(brushes, rt, 0x161B26)?;
+                    let base = Self::brush_for(brushes, rt, cover_palette.base)?;
                     base.SetOpacity(1.0);
                     rt.FillRoundedRectangle(
                         &D2D1_ROUNDED_RECT {
@@ -1408,7 +1421,7 @@ impl Surface {
                     let rim_w = 1.0 * dpi;
                     let rim_d = rim_w * 0.5;
                     let rim_r = (radius - rim_d).max(0.0);
-                    let rim = Self::brush_for(brushes, rt, 0x2A3347)?;
+                    let rim = Self::brush_for(brushes, rt, cover_palette.rim)?;
                     rim.SetOpacity(0.85);
                     rt.DrawRoundedRectangle(
                         &D2D1_ROUNDED_RECT {
@@ -1436,7 +1449,7 @@ impl Surface {
                         };
                         track.point.X = cx;
                         track.point.Y = cy;
-                        let track_brush = Self::brush_for(brushes, rt, 0x334155)?;
+                        let track_brush = Self::brush_for(brushes, rt, cover_palette.track)?;
                         track_brush.SetOpacity(0.35 * card.spinner_alpha);
                         rt.DrawEllipse(&track, track_brush, 2.2 * dpi, None);
                         for i in 0..12 {
@@ -1451,7 +1464,7 @@ impl Surface {
                             };
                             dot.point.X = cx + ring_r * theta.cos();
                             dot.point.Y = cy + ring_r * theta.sin();
-                            let dot_brush = Self::brush_for(brushes, rt, 0x60A5FA)?;
+                            let dot_brush = Self::brush_for(brushes, rt, cover_palette.dot)?;
                             dot_brush.SetOpacity((0.12 + 0.88 * frac * frac) * card.spinner_alpha);
                             rt.FillEllipse(&dot, dot_brush);
                         }
@@ -1594,14 +1607,7 @@ impl Surface {
                 }
                 // The cue is drawn AFTER the holes so it shows over the dragged window (whose own hole would erase it);
                 // unmanaged windows, flyouts and PiP are re-punched on top again, so they always stay above it.
-                // The theme and accent are registry/DWM reads: cached on the surface, refreshed at
-                // most once a second, and only while an animated SVG cue is drawn (#102, #112).
                 if let Some(cd) = *cue {
-                    if self.dark_at.elapsed() >= Duration::from_secs(1) {
-                        self.dark = crate::theme::system_is_dark();
-                        self.accent = crate::theme::accent_color();
-                        self.dark_at = Instant::now();
-                    }
                     let palette = crate::cue::CuePalette::from_system(self.dark, self.accent);
                     let svg = crate::cue::evaluate_cue(
                         &cd.cue,
@@ -2892,6 +2898,36 @@ pub(crate) fn needs_open_landing(
         return false;
     }
     origin != want || async_landing.contains(&(id, want))
+}
+
+/// Longest a starting app's still-native window is covered by the theme-coloured placeholder
+/// (N-061, owner-approved 2026-12-15). Bounded so a hung app never stays hidden behind it.
+pub(crate) const OPEN_NATIVE_PLACEHOLDER_MAX_MS: u64 = 600;
+
+/// The host-clipped rectangle of the theme-coloured placeholder over an opening window's real
+/// frame (N-061): `Some` when the window is the `Open` sprite, has no usable picture yet, is still
+/// visible on this monitor, is not sitting on its staging rect (that one already hides behind a
+/// covering stand-in), and the bounded wait has not expired. The foreign window is never
+/// re-cloaked or hidden: a card in the overlay covers its unpainted frame.
+pub(crate) fn open_native_placeholder(
+    effect: planor::anim::Effect,
+    has_picture: bool,
+    staged_at: Option<Rect>,
+    actual: Option<Rect>,
+    host: Rect,
+    elapsed_ms: u64,
+) -> Option<Rect> {
+    if !matches!(effect, planor::anim::Effect::Open)
+        || has_picture
+        || elapsed_ms >= OPEN_NATIVE_PLACEHOLDER_MAX_MS
+    {
+        return None;
+    }
+    let actual = actual?;
+    if staged_at.is_some_and(|r| rect_matches(actual, r)) {
+        return None;
+    }
+    intersect(actual, host)
 }
 
 /// Recompute 1:1 thumbnail
@@ -5311,6 +5347,42 @@ impl RenderState {
                                 | planor::anim::Effect::FullscreenExit
                         );
                         let fullscreen_waiting = fullscreen_effect && draw.is_none() && t < 1.;
+                        // N-061: a starting app that does not pump its message loop keeps its own
+                        // window on screen (still unpainted) until the queued park reaches it. Cover
+                        // that real frame with the theme-coloured placeholder; the card is clipped
+                        // to the monitor, stays below unmanaged-window holes, and ends as soon as
+                        // the window parks or the bounded wait expires.
+                        if !s.live && !tile.hidden && !tile.preview {
+                            let staged_at = match open_stage {
+                                Some(
+                                    OpenStage::ParkingFirst { rect }
+                                    | OpenStage::StagingOnScreen { rect }
+                                    | OpenStage::Capturing { rect, .. },
+                                ) => Some(rect),
+                                _ => None,
+                            };
+                            if let Some(r) = open_native_placeholder(
+                                sp.effect,
+                                draw.is_some(),
+                                staged_at,
+                                win32::frame(tile.id),
+                                host.b,
+                                self.scene_started.elapsed().as_millis() as u64,
+                            ) {
+                                scratch.cards.push(CardDraw {
+                                    rect: Rect {
+                                        x: r.x - host.b.x,
+                                        y: r.y - host.b.y,
+                                        w: r.w,
+                                        h: r.h,
+                                    },
+                                    spinner_alpha: 0.0,
+                                    spinner_angle_rad: 0.0,
+                                    clip: None,
+                                    underneath: false,
+                                });
+                            }
+                        }
                         // A missing or undersized fullscreen capture must not fall through to ordinary live resizing:
                         // hold the real window at its source rect while capture retries, then use the normal resize
                         // fallback only if the bounded wait expires. Appearing windows keep their existing wait behavior.
@@ -8103,6 +8175,113 @@ mod tests {
         assert_eq!(
             blank_probe_points(1, 1),
             vec![(0, 0); BLANK_PROBE_AXIS * BLANK_PROBE_AXIS]
+        );
+    }
+
+    #[test]
+    fn open_native_placeholder_covers_the_unpainted_frame_only_while_visible_and_bounded() {
+        use planor::anim::Effect;
+        let host = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1200,
+        };
+        let native = Rect {
+            x: 133,
+            y: 100,
+            w: 1602,
+            h: 1026,
+        };
+        let staged = Rect {
+            x: 6,
+            y: 0,
+            w: 957,
+            h: 1200,
+        };
+        // A starting app that does not pump yet: its real window is still on screen at its own
+        // place and the open sprite has no usable picture. Cover it with the placeholder.
+        assert_eq!(
+            open_native_placeholder(Effect::Open, false, None, Some(native), host, 40),
+            Some(native)
+        );
+        // The window parked off-screen (or is hidden): nothing to cover.
+        let parked = Rect {
+            x: 2944,
+            y: 100,
+            w: 1602,
+            h: 1026,
+        };
+        assert_eq!(
+            open_native_placeholder(Effect::Open, false, None, Some(parked), host, 40),
+            None
+        );
+        assert_eq!(
+            open_native_placeholder(Effect::Open, false, None, None, host, 40),
+            None
+        );
+        // A usable picture (painted content) is drawn by the sprite itself.
+        assert_eq!(
+            open_native_placeholder(Effect::Open, true, None, Some(native), host, 40),
+            None
+        );
+        // A window sitting on its staging rect already hides behind a covering stand-in.
+        assert_eq!(
+            open_native_placeholder(Effect::Open, false, Some(staged), Some(staged), host, 40),
+            None
+        );
+        // Only a monitor-sized part of the frame is painted, never past the host.
+        let spilling = Rect {
+            x: 1700,
+            y: 100,
+            w: 600,
+            h: 400,
+        };
+        assert_eq!(
+            open_native_placeholder(Effect::Open, false, None, Some(spilling), host, 40),
+            Some(Rect {
+                x: 1700,
+                y: 100,
+                w: 220,
+                h: 400
+            })
+        );
+        // Other effects (close, minimize, restore, fullscreen) never get this placeholder.
+        for effect in [
+            Effect::Close,
+            Effect::Minimize,
+            Effect::Restore,
+            Effect::FullscreenEnter,
+            Effect::FullscreenExit,
+        ] {
+            assert_eq!(
+                open_native_placeholder(effect, false, None, Some(native), host, 40),
+                None,
+                "{effect:?}"
+            );
+        }
+        // Bounded lifetime: a hung app is not covered forever.
+        assert!(
+            open_native_placeholder(
+                Effect::Open,
+                false,
+                None,
+                Some(native),
+                host,
+                OPEN_NATIVE_PLACEHOLDER_MAX_MS - 1
+            )
+            .is_some()
+        );
+        assert_eq!(
+            open_native_placeholder(
+                Effect::Open,
+                false,
+                None,
+                Some(native),
+                host,
+                OPEN_NATIVE_PLACEHOLDER_MAX_MS
+            ),
+            None
         );
     }
 

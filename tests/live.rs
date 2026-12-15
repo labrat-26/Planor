@@ -601,20 +601,58 @@ fn scroll_frames_stay_inside_the_budget_with_ten_tiles() {
             .find(|s| s["name"].as_str() == Some(name))
             .and_then(|s| s[key].as_u64())
     };
+    // The whole span table in every failure message, so a slow frame is attributed to the right
+    // owner: Planor's own render/placement work, or the desktop compositor's DwmFlush wait.
+    let table = || {
+        spans
+            .iter()
+            .map(|s| {
+                format!(
+                    "{} min={} avg={} max={} p99={}",
+                    s["name"].as_str().unwrap_or("?"),
+                    s["min_us"],
+                    s["avg_us"],
+                    s["max_us"],
+                    s["p99_us"]
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
     let p99_flush = stat("render.dwm_flush", "p99_us").expect("render.dwm_flush span recorded");
     assert!(
         p99_flush < 26_000,
-        "expected render.dwm_flush p99 < 26 ms while scrolling ten tiles, observed {p99_flush} us"
+        "expected render.dwm_flush p99 < 26 ms while scrolling ten tiles, observed {p99_flush} us (DWM composition wait, not Planor work: {})",
+        table()
     );
     let place = stat("gesture.to_place", "max_us").expect("gesture.to_place span recorded");
     assert!(
         place < 26_000,
-        "expected gesture.to_place max < 26 ms, observed {place} us"
+        "expected gesture.to_place max < 26 ms, observed {place} us: {}",
+        table()
     );
+    // Planor-owned per-frame work: scene build, overlay draw, GPU draw and the placement call,
+    // each must stay under one 60 Hz frame even when the end-to-end or DwmFlush wait is delayed by
+    // other load on the desktop (N-067 isolation: the embedded 60 fps recorder or the pixel flagger).
+    for (name, budget_us) in [
+        ("render.scene", 16_000),
+        ("render.draw", 16_000),
+        ("gpu.draw", 16_000),
+        ("win32.place", 26_000),
+    ] {
+        if let Some(max) = stat(name, "max_us") {
+            assert!(
+                max < budget_us,
+                "Planor-owned span {name} max {max} us exceeded its {budget_us} us budget: {}",
+                table()
+            );
+        }
+    }
     if let Some(holes) = stat("daemon.holes", "max_us") {
         assert!(
             holes < 16_000,
-            "expected daemon.holes max < one frame, observed {holes} us"
+            "expected daemon.holes max < one frame, observed {holes} us: {}",
+            table()
         );
     }
 }
