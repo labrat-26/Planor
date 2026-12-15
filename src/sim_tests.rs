@@ -17894,6 +17894,79 @@ fn capture_durability_failure_leaves_window_unmanaged_unparked_and_retries_next_
     let _ = std::fs::remove_file(&db);
 }
 
+/// S-a: with a blocked DB writer, capture returns without blocking the daemon thread and never
+/// parks/manages the window before the recovery snapshot is durably committed. It retries on later
+/// ticks and manages the window once the writer acknowledges the commit.
+#[test]
+fn capture_with_blocked_writer_does_not_block_or_park_before_durable() {
+    struct StopWriter;
+    impl Drop for StopWriter {
+        fn drop(&mut self) {
+            crate::db::stop_live_writer("test");
+        }
+    }
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), |_| {});
+    let id = anim_new_window(&mut h, 150);
+    let original = h.desktop.frame(id).unwrap();
+    let db = h.dir.join("recovery.db");
+    crate::db::open_or_create(&db).unwrap();
+    h.engine.journal.path = db.clone();
+    crate::db::start_live_writer(db.clone(), crate::db::DiagnosticsConfig::default()).unwrap();
+    let _stop = StopWriter;
+    crate::db::set_recovery_delay_for_test(300);
+    let started = Instant::now();
+    h.engine.event(Event::Window(EVENT_OBJECT_SHOW, id));
+    assert!(
+        started.elapsed() < Duration::from_millis(40),
+        "capture with a blocked writer must not block the daemon thread: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        crate::db::recovery_commit_pending_for_test(),
+        "capture queued a pending durable commit"
+    );
+    assert!(
+        h.engine.owning(id).is_none(),
+        "window must not be managed before the record is durable"
+    );
+    assert_eq!(
+        h.desktop.frame(id).unwrap(),
+        original,
+        "window must not be parked before the record is durable"
+    );
+    assert!(h.engine.capture_retry.contains(&id));
+    let tick_started = Instant::now();
+    h.engine.tick().unwrap();
+    assert!(
+        tick_started.elapsed() < Duration::from_millis(40),
+        "retry tick with blocked writer must stay non-blocking: {:?}",
+        tick_started.elapsed()
+    );
+    assert!(
+        h.engine.owning(id).is_none(),
+        "still not managed while the commit is pending"
+    );
+    let until = Instant::now() + Duration::from_secs(3);
+    while h.engine.owning(id).is_none() {
+        assert!(
+            Instant::now() < until,
+            "capture retry did not manage the window after the commit became durable"
+        );
+        h.engine.tick().unwrap();
+        h.settle_quiet();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        crate::db::recovery_load_all(&db)
+            .unwrap()
+            .iter()
+            .any(|(hwnd, _)| *hwnd == id),
+        "the window's recovery row is durably present"
+    );
+    assert!(h.engine.journal.entries.contains_key(&id));
+    h.stop_clean();
+}
+
 /// #197: a rule edit that arrives while the daemon is paused is remembered and applied on resume.
 #[test]
 fn rules_reload_while_paused_applies_on_resume() {

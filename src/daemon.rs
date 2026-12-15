@@ -22,6 +22,15 @@ pub(crate) struct Saved {
 /// placement call on a hung window; past this the daemon carries on (and `planor stop` still exits, #133).
 pub(crate) const RENDERER_ACK_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Outcome of capturing one window's recovery placement. `Pending` means the durable snapshot is
+/// queued on the DB writer (or an earlier snapshot is still outstanding); the window must not be
+/// managed or parked yet and the capture is retried on the next tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CaptureOutcome {
+    Captured,
+    Pending,
+}
+
 /// Hint in the `planor stop` reply when journal entries stay after a failed restore. A retained
 /// window that still has a Planor hiding-region marker also names `planor repair-regions`.
 fn retained_restore_hint(entries: &BTreeMap<isize, Saved>) -> String {
@@ -77,10 +86,10 @@ impl Journal {
         }
         Ok(())
     }
-    pub(crate) fn save(&mut self) -> Result<()> {
+    pub(crate) fn save(&mut self) -> Result<crate::db::RecoveryWrite> {
         if self.defer_save {
             self.dirty_save = true;
-            return Ok(());
+            return Ok(crate::db::RecoveryWrite::Committed);
         }
         let _span = perf::SpanGuard::new(perf::SpanKind::DaemonJournal);
         if self.path.extension().and_then(|e| e.to_str()) == Some("db") {
@@ -103,24 +112,26 @@ impl Journal {
                     ))
                 })
                 .collect();
-            if let Err(e) = crate::db::recovery_replace_all_async(&self.path, rows) {
-                crate::db::record_error(
-                    "db_error",
-                    "daemon::journal::save",
-                    None,
-                    None,
-                    None,
-                    format!("recovery journal persistence failed: {e}"),
-                );
-                return Err(e);
+            match crate::db::recovery_replace_all_async(&self.path, rows) {
+                Ok(write) => return Ok(write),
+                Err(e) => {
+                    crate::db::record_error(
+                        "db_error",
+                        "daemon::journal::save",
+                        None,
+                        None,
+                        None,
+                        format!("recovery journal persistence failed: {e}"),
+                    );
+                    return Err(e);
+                }
             }
-            return Ok(());
         }
         if self.entries.is_empty() {
             if self.path.exists() {
                 fs::remove_file(&self.path)?
             }
-            return Ok(());
+            return Ok(crate::db::RecoveryWrite::Committed);
         }
         let tmp = self.path.with_extension("tmp");
         let f = File::create(&tmp)?;
@@ -129,23 +140,47 @@ impl Journal {
         // reboot, so per-save FlushFileBuffers (10-21 ms) only stalls window-open events.
         drop(f);
         fs::rename(tmp, &self.path)?;
-        Ok(())
+        Ok(crate::db::RecoveryWrite::Committed)
     }
-    pub(crate) fn capture(&mut self, id: isize, backend: &impl WindowBackend) -> Result<()> {
+    pub(crate) fn capture(
+        &mut self,
+        id: isize,
+        backend: &impl WindowBackend,
+    ) -> Result<CaptureOutcome> {
         if self
             .entries
             .get(&id)
             .is_some_and(|s| s.cookie == backend.get_recovery_cookie(id))
         {
-            return Ok(());
+            return Ok(CaptureOutcome::Captured);
         }
         let Some(info) = backend.get_window_placement(id) else {
             return Err("GetWindowPlacement / GetWindowRect failed".into());
         };
-        let cookie = (std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos() as usize)
-            | 1;
+        // Reuse the cookie/entry of an unacknowledged pending capture for the same placement so
+        // repeated ticks submit/confirm the SAME snapshot instead of generating a new cookie each
+        // time and never converging.
+        let existing_cookie = self
+            .entries
+            .get(&id)
+            .filter(|s| {
+                s.pid == info.pid
+                    && s.flags == info.flags
+                    && s.show == info.show
+                    && s.min == info.min
+                    && s.max == info.max
+                    && s.normal == info.normal
+                    && s.rect == info.rect
+                    && s.topmost == info.topmost
+            })
+            .map(|s| s.cookie);
+        let cookie = existing_cookie.unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as usize)
+                .unwrap_or(0)
+                | 1
+        });
         let previous = self.entries.insert(
             id,
             Saved {
@@ -161,21 +196,28 @@ impl Journal {
             },
         );
         // Capture must be durable before the first park of this window: force the write even
-        // inside a scan batch, and roll the in-memory entry back if persistence fails.
+        // inside a scan batch. Pending is not an error: keep the entry in memory without setting
+        // the backend cookie, and retry on the next tick. On persistence error roll back.
         let was_deferred = self.defer_save;
         self.defer_save = false;
         let saved = self.save();
         self.defer_save = was_deferred;
-        if let Err(e) = saved {
-            match previous {
-                Some(prev) => {
-                    self.entries.insert(id, prev);
+        let write = match saved {
+            Ok(write) => write,
+            Err(e) => {
+                match previous {
+                    Some(prev) => {
+                        self.entries.insert(id, prev);
+                    }
+                    None => {
+                        self.entries.remove(&id);
+                    }
                 }
-                None => {
-                    self.entries.remove(&id);
-                }
+                return Err(e);
             }
-            return Err(e);
+        };
+        if write == crate::db::RecoveryWrite::Pending {
+            return Ok(CaptureOutcome::Pending);
         }
         if crate::db::writer_is_active() && crate::db::current_diag().eff_traces() {
             let (exe_path, is_elevated) = crate::db::query_process_debug_info(info.pid);
@@ -213,7 +255,7 @@ impl Journal {
             }));
         }
         backend.set_recovery_cookie(id, cookie)?;
-        Ok(())
+        Ok(CaptureOutcome::Captured)
     }
     pub(crate) fn restore(&mut self, backend: &impl WindowBackend) -> Result<()> {
         self.defer_save = false;
@@ -1376,18 +1418,27 @@ impl<B: WindowBackend> Engine<B> {
         else {
             return;
         };
-        if let Err(e) = self.journal.capture(id, &self.backend) {
-            crate::db::record_error(
-                "db_error",
-                "daemon::journal::capture",
-                None,
-                Some(id),
-                None,
-                format!("journal capture failed before park; window not managed yet: {e}"),
-            );
-            self.skipped.insert(id);
-            self.capture_retry.insert(id);
-            return;
+        match self.journal.capture(id, &self.backend) {
+            Ok(CaptureOutcome::Captured) => {}
+            Ok(CaptureOutcome::Pending) => {
+                // Durable commit is still outstanding: never manage/park before it is durable.
+                self.skipped.insert(id);
+                self.capture_retry.insert(id);
+                return;
+            }
+            Err(e) => {
+                crate::db::record_error(
+                    "db_error",
+                    "daemon::journal::capture",
+                    None,
+                    Some(id),
+                    None,
+                    format!("journal capture failed before park; window not managed yet: {e}"),
+                );
+                self.skipped.insert(id);
+                self.capture_retry.insert(id);
+                return;
+            }
         }
         self.capture_retry.remove(&id);
         self.active = name.clone();
@@ -6563,16 +6614,20 @@ impl<B: WindowBackend> Engine<B> {
                 if r.w > area.w || r.h > area.h {
                     return false;
                 }
-                if let Err(e) = self.journal.capture(dlg, &self.backend) {
-                    crate::db::record_error(
-                        "db_error",
-                        "daemon::journal::capture",
-                        None,
-                        Some(dlg),
-                        None,
-                        format!("journal capture for owned dialog failed; not moved: {e}"),
-                    );
-                    return false;
+                match self.journal.capture(dlg, &self.backend) {
+                    Ok(CaptureOutcome::Captured) => {}
+                    Ok(CaptureOutcome::Pending) => return false,
+                    Err(e) => {
+                        crate::db::record_error(
+                            "db_error",
+                            "daemon::journal::capture",
+                            None,
+                            Some(dlg),
+                            None,
+                            format!("journal capture for owned dialog failed; not moved: {e}"),
+                        );
+                        return false;
+                    }
                 }
                 moves.push((
                     dlg,
@@ -7940,6 +7995,190 @@ mod tests {
         assert!(hint.contains("1 marked window"), "{hint}");
         let empty: BTreeMap<isize, Saved> = BTreeMap::new();
         assert!(!retained_restore_hint(&empty).contains("repair-regions"));
+    }
+
+    /// N1: stop restore with one busy window retries its owned clear inside the shared deadline
+    /// and removes the recovery journal entry only once the clear confirms.
+    #[test]
+    fn journal_restore_retries_busy_clear_and_removes_entry_once_confirmed() {
+        let win = crate::win32::test_windows::PumpWindow::spawn_class(
+            "STATIC",
+            "planor-journal-restore-retry",
+            (450, 320, 64, 64),
+            None,
+        );
+        let id = win.id;
+        let token = crate::region::next_region_token();
+        crate::region::request_install(
+            id,
+            token,
+            crate::region::RegionShape {
+                outer: Rect {
+                    x: 0,
+                    y: 0,
+                    w: 64,
+                    h: 64,
+                },
+                bounds: vec![],
+            },
+        );
+        let until = std::time::Instant::now() + Duration::from_secs(2);
+        while crate::region::install_pending(id) || !crate::region::has_parked_region(id) {
+            assert!(std::time::Instant::now() < until, "install did not finish");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let backend = Win32Backend;
+        backend.set_recovery_cookie(id, 1).unwrap();
+        let saved = Saved {
+            pid: std::process::id(),
+            cookie: 1,
+            flags: 0,
+            show: 1,
+            min: [0, 0],
+            max: [0, 0],
+            normal: [140, 140, 540, 440],
+            rect: [140, 140, 340, 340],
+            topmost: false,
+        };
+        let path = std::env::temp_dir().join(format!(
+            "planor-journal-restore-retry-{}.json",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&path);
+        let mut journal = Journal {
+            path: path.clone(),
+            entries: BTreeMap::from([(id, saved.clone())]),
+            defer_save: false,
+            dirty_save: false,
+        };
+        crate::region::test_hooks::force_clear_outcome(
+            id,
+            crate::region::RegionOutcome::ProbeFailed,
+        );
+        let started = std::time::Instant::now();
+        journal
+            .restore(&backend)
+            .expect("busy clear retries and restore succeeds inside the deadline");
+        assert!(
+            started.elapsed() < Duration::from_millis(900),
+            "retry stays inside the shared restore deadline: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            !journal.entries.contains_key(&id),
+            "journal entry is removed only after the clear confirms"
+        );
+        assert_eq!(backend.get_recovery_cookie(id), 0);
+        assert!(!crate::region::has_parked_region(id));
+        assert_eq!(
+            backend.window_rect(id).unwrap(),
+            Rect {
+                x: 140,
+                y: 140,
+                w: 200,
+                h: 200,
+            },
+            "placement restored after the retried clear confirms"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    /// N1: stop restore keeps the journal entry and cookie when the busy window never confirms
+    /// inside the shared deadline.
+    #[test]
+    fn journal_restore_keeps_entry_when_busy_window_never_confirms() {
+        let win = crate::win32::test_windows::PumpWindow::spawn_class(
+            "STATIC",
+            "planor-journal-restore-busy",
+            (470, 320, 64, 64),
+            None,
+        );
+        let id = win.id;
+        let token = crate::region::next_region_token();
+        crate::region::request_install(
+            id,
+            token,
+            crate::region::RegionShape {
+                outer: Rect {
+                    x: 0,
+                    y: 0,
+                    w: 64,
+                    h: 64,
+                },
+                bounds: vec![],
+            },
+        );
+        let until = std::time::Instant::now() + Duration::from_secs(2);
+        while crate::region::install_pending(id) || !crate::region::has_parked_region(id) {
+            assert!(std::time::Instant::now() < until, "install did not finish");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let backend = Win32Backend;
+        backend.set_recovery_cookie(id, 1).unwrap();
+        let saved = Saved {
+            pid: std::process::id(),
+            cookie: 1,
+            flags: 0,
+            show: 1,
+            min: [0, 0],
+            max: [0, 0],
+            normal: [160, 160, 560, 460],
+            rect: [160, 160, 360, 360],
+            topmost: false,
+        };
+        let path = std::env::temp_dir().join(format!(
+            "planor-journal-restore-busy-{}.json",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&path);
+        let mut journal = Journal {
+            path: path.clone(),
+            entries: BTreeMap::from([(id, saved.clone())]),
+            defer_save: false,
+            dirty_save: false,
+        };
+        for _ in 0..2 {
+            crate::region::test_hooks::force_clear_outcome(
+                id,
+                crate::region::RegionOutcome::ProbeFailed,
+            );
+        }
+        crate::backend::set_restore_deadline_for_test(160);
+        let res = journal.restore(&backend);
+        crate::backend::set_restore_deadline_for_test(0);
+        assert!(
+            res.is_err(),
+            "unconfirmed busy window keeps restore incomplete"
+        );
+        assert!(
+            journal.entries.contains_key(&id),
+            "journal entry stays when the busy clear never confirms"
+        );
+        assert_eq!(backend.get_recovery_cookie(id), 1);
+        assert!(
+            crate::region::has_parked_region(id),
+            "region marker stays while clear is unconfirmed"
+        );
+        assert_ne!(
+            backend.window_rect(id).unwrap(),
+            Rect {
+                x: 160,
+                y: 160,
+                w: 200,
+                h: 200,
+            },
+            "placement not restored while unconfirmed"
+        );
+        // Let the background automatic retry clear the owned region, then clean up.
+        let until = std::time::Instant::now() + Duration::from_secs(2);
+        while crate::region::has_parked_region(id) {
+            assert!(
+                std::time::Instant::now() < until,
+                "deferred retry did not clear"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = fs::remove_file(&path);
     }
 
     #[test]
