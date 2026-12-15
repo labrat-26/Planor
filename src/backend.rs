@@ -216,7 +216,7 @@ impl WindowBackend for Win32Backend {
             }
             tokens.push((id, token));
         }
-        let confirmed = crate::region::wait_clear_tickets(tickets, RESTORE_CLEARS_DEADLINE);
+        let confirmed = crate::region::wait_clear_tickets(tickets, restore_clears_deadline());
         let mut results = Vec::with_capacity(items.len());
         for ((id, saved), (_, token)) in items.iter().zip(tokens.iter()) {
             let id = *id;
@@ -231,7 +231,11 @@ impl WindowBackend for Win32Backend {
                 win32::restore_commit(id);
                 results.push(true);
             } else {
-                // Keep fence, journal entry and recovery cookie for a later retry/repair.
+                // The fence covered only this bounded restore attempt. Lift it after the attempt so
+                // a failed startup restore does not make the browser park far away (no painting)
+                // for the whole session; the journal entry and recovery cookie stay for the next
+                // restore/repair.
+                win32::restore_unfence(id);
                 results.push(false);
             }
         }
@@ -549,6 +553,26 @@ impl WindowBackend for Win32Backend {
 /// Shared deadline for the batched restore clear wait (~750 ms for any number of windows).
 const RESTORE_CLEARS_DEADLINE: std::time::Duration = std::time::Duration::from_millis(750);
 
+#[cfg(test)]
+static RESTORE_TEST_DEADLINE_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+pub(crate) fn set_restore_deadline_for_test(ms: u64) {
+    RESTORE_TEST_DEADLINE_MS.store(ms, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn restore_clears_deadline() -> std::time::Duration {
+    #[cfg(test)]
+    {
+        let over = RESTORE_TEST_DEADLINE_MS.load(std::sync::atomic::Ordering::Relaxed);
+        if over > 0 {
+            return std::time::Duration::from_millis(over);
+        }
+    }
+    RESTORE_CLEARS_DEADLINE
+}
+
 /// Restore one window's saved placement without touching its region/fence (the caller confirmed
 /// the region clear and checked the window is not hung). SetWindowPlacement / SetWindowPos on a
 /// hung app's window block until it pumps messages, which froze `planor stop` (#133).
@@ -752,6 +776,8 @@ pub(crate) mod sim {
         pub async_places: Vec<(isize, Rect)>,
         /// Planor fell back to switching the native animations off system-wide.
         pub global_animations_disabled: bool,
+        /// Batched restore calls received, one entry per restore_window_batch invocation.
+        pub restore_batches: Vec<Vec<isize>>,
     }
 
     impl SimDesktop {
@@ -779,6 +805,7 @@ pub(crate) mod sim {
                 transitions_disabled: HashSet::new(),
                 async_places: Vec::new(),
                 global_animations_disabled: false,
+                restore_batches: Vec::new(),
             }
         }
 
@@ -987,6 +1014,19 @@ pub(crate) mod sim {
                 rect: [w.rect.x, w.rect.y, w.rect.x + w.rect.w, w.rect.y + w.rect.h],
                 topmost: w.topmost,
             })
+        }
+
+        fn restore_window_batch(&self, items: &[(isize, &Saved)]) -> Vec<bool> {
+            self.0
+                .lock()
+                .unwrap()
+                .restore_batches
+                .push(items.iter().map(|(id, _)| *id).collect());
+            let mut out = Vec::with_capacity(items.len());
+            for (id, s) in items {
+                out.push(self.restore_window_placement(*id, s));
+            }
+            out
         }
 
         fn restore_window_placement(&self, id: isize, s: &Saved) -> bool {
