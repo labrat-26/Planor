@@ -1199,6 +1199,43 @@ fn a_window_that_only_moves_never_flashes_blank_when_a_neighbour_closes() {
 
 #[test]
 #[ignore]
+fn closing_a_window_grows_the_remaining_one_at_once_without_a_dark_matte() {
+    let work = primary_work();
+    let work_w = work.right - work.left;
+    let (mut ws, mut d, cap) = two_settled("anim-close-grow");
+    let before = frames_area(&cap, 150);
+    let last = before.last().expect("settled frame captured");
+    assert!(
+        bw(last[0]) > work_w / 3 && bw(last[1]) > work_w / 3,
+        "precondition: two windows side by side, observed widths {} and {}",
+        bw(last[0]),
+        bw(last[1])
+    );
+    let closing_w = bw(last[1]);
+    drop(ws.pop().unwrap());
+    let seen = frames_area(&cap, 900);
+    // Ignore frames captured before the daemon processed the destroy (both windows still settled).
+    let closing_started = seen.iter().position(|f| (bw(f[1]) - closing_w).abs() > 20);
+    let Some(start) = closing_started else {
+        panic!("no frame captured after the close changed the closing window: {seen:?}");
+    };
+    let widths: Vec<i32> = seen[start..].iter().map(|f| bw(f[0])).collect();
+    let bad: Vec<(usize, i32)> = widths
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|&(_, w)| w < work_w * 85 / 100)
+        .collect();
+    assert!(
+        bad.is_empty(),
+        "closing the right window left the remaining one narrow (dark matte band) in {} frames: {bad:?}\nall widths: {widths:?}",
+        bad.len()
+    );
+    d.stop();
+}
+
+#[test]
+#[ignore]
 fn closing_sprite_is_never_sliced_by_neighbour_focus_border() {
     let (mut ws, mut d, cap) = two_settled("anim-border-layer-close");
     // Repeat the close with a fresh window until 2 mid-slide frames were judged in total: the CPU capture can sample

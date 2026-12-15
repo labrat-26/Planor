@@ -3,8 +3,8 @@ use crate::backend::{Win32Backend, WindowBackend};
 use std::collections::BTreeMap;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW,
-    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
-    EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART,
+    EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+    EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART,
 };
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub(crate) struct Saved {
@@ -666,6 +666,10 @@ pub(crate) struct Engine<B: WindowBackend> {
     /// managed until the button is released, so the neighbours do not reflow and the window does not park and slide
     /// in while the user still carries it (2026-12-10 note #4).
     pub(crate) held_births: HashMap<isize, Instant>,
+    /// Newborn windows whose SHOW arrived while Windows still had them cloaked (Firefox cloaks its
+    /// window while starting): retried on every tick for a short grace instead of waiting for the 1 s scan,
+    /// so the window is parked as soon as it uncloaks instead of lingering as an unpainted native frame (#185).
+    pub(crate) pending_shows: HashMap<isize, (planor::anim::Effect, Instant)>,
     /// When the left mouse button was last released (`Event::Button`), for the release grace in
     /// `birth_held_by_user` (a torn-off tab window can appear a few ms after the button-up).
     pub last_button_up: Option<Instant>,
@@ -797,6 +801,7 @@ impl<B: WindowBackend> Engine<B> {
             hopped: false,
             born: HashMap::new(),
             held_births: HashMap::new(),
+            pending_shows: HashMap::new(),
             last_button_up: None,
             button_was_down: false,
             unmanaged_fg_seen: HashMap::new(),
@@ -1222,6 +1227,39 @@ impl<B: WindowBackend> Engine<B> {
             }
         }
     }
+    /// Retry SHOW events whose window was not yet eligible (Windows cloaks a starting Firefox window for a
+    /// few frames). Runs before the 1 s scan so the window is managed and parked as soon as it uncloaks.
+    fn retry_pending_shows(&mut self) {
+        if self.pending_shows.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let items: Vec<(isize, planor::anim::Effect, Instant)> = self
+            .pending_shows
+            .iter()
+            .map(|(&id, &(effect, at))| (id, effect, at))
+            .collect();
+        for (id, effect, at) in items {
+            if self.owning(id).is_some()
+                || self.skipped.contains(&id)
+                || !self.backend.is_window(id)
+                || now.saturating_duration_since(at) >= Duration::from_secs(2)
+            {
+                self.pending_shows.remove(&id);
+                continue;
+            }
+            self.add_effect(id, effect);
+            if self.owning(id).is_some() {
+                diag::trace(format!(
+                    "NEWBORN {id} managed after {} ms cloaked/starting-app wait",
+                    at.elapsed().as_millis()
+                ));
+            }
+            if self.owning(id).is_some() || self.skipped.contains(&id) {
+                self.pending_shows.remove(&id);
+            }
+        }
+    }
     /// `prechecked`: the caller (`scan`) already ran the ownership, eligibility and desktop filters this
     /// turn; repeating them costs an OpenProcess + class/rule lookup per window (daemon.scan stalls).
     fn add_with_frame(
@@ -1292,13 +1330,6 @@ impl<B: WindowBackend> Engine<B> {
         } else {
             "open_close"
         };
-        // Only a window that really appeared needs the native animation switches: an existing window found by
-        // the startup/topology scan (or a re-pinned one) already finished its native open. Suppressing globally
-        // there called SystemParametersInfo(SPI_SET... SENDCHANGE) for the first existing window of the scan,
-        // and the synchronous broadcast to every top-level window stalled `daemon.scan.manage` by ~330 ms (#221).
-        if cover_newborn {
-            self.suppress_native_animation(effect, id);
-        }
         let mut origin = None;
         if effect == planor::anim::Effect::Open
             && let Some(start) = open_start
@@ -1340,6 +1371,15 @@ impl<B: WindowBackend> Engine<B> {
             }
             self.anim
                 .request(planor::anim::Request { id, effect, origin });
+        }
+        // Only a window that really appeared needs the native animation switches: an existing window found by
+        // the startup/topology scan (or a re-pinned one) already finished its native open. Suppressing globally
+        // there called SystemParametersInfo(SPI_SET... SENDCHANGE) for the first existing window of the scan,
+        // and the synchronous broadcast to every top-level window stalled `daemon.scan.manage` by ~330 ms (#221).
+        // Park first: the broadcast (now off-thread) and the per-window transition switch used to run before the
+        // park, leaving Firefox's unpainted native window at its default size for ~400 ms on its first open (#185).
+        if cover_newborn {
+            self.suppress_native_animation(effect, id);
         }
         let s = self
             .strips
@@ -2823,6 +2863,7 @@ impl<B: WindowBackend> Engine<B> {
             return;
         }
         self.release_held_births();
+        self.retry_pending_shows();
         if self.last_scan.elapsed() >= Duration::from_secs(1) {
             self.last_scan = Instant::now();
             for id in self.backend.windows() {
@@ -6674,6 +6715,7 @@ impl<B: WindowBackend> Engine<B> {
                 }
             }
             Event::Window(EVENT_OBJECT_DESTROY, id) if self.blocked() => {
+                self.pending_shows.remove(&id);
                 if let Some(k) = self.owning(id) {
                     self.strips.get_mut(&k).unwrap().remove(id);
                 }
@@ -6684,7 +6726,7 @@ impl<B: WindowBackend> Engine<B> {
                 self.dirty = true;
             }
             Event::Window(e, id) if !self.blocked() => match e {
-                EVENT_OBJECT_SHOW | EVENT_SYSTEM_MINIMIZEEND => {
+                EVENT_OBJECT_SHOW | EVENT_OBJECT_UNCLOAKED | EVENT_SYSTEM_MINIMIZEEND => {
                     if self.hot.spawn_on_cursor_monitor && e == EVENT_OBJECT_SHOW {
                         let (px, py) = self.backend.cursor_pos();
                         self.spawn_hint = self
@@ -6713,6 +6755,11 @@ impl<B: WindowBackend> Engine<B> {
                         planor::anim::Effect::Open
                     };
                     self.add_effect(id, effect);
+                    if self.owning(id).is_some() || self.skipped.contains(&id) {
+                        self.pending_shows.remove(&id);
+                    } else if !self.held_births.contains_key(&id) && self.backend.is_window(id) {
+                        self.pending_shows.insert(id, (effect, Instant::now()));
+                    }
                     if self.owning(id).is_none()
                         && !self.pinned.contains(&id)
                         && self.backend.overlay_occluder(id)
@@ -6875,6 +6922,7 @@ impl<B: WindowBackend> Engine<B> {
                     self.covering.remove(&id);
                     self.born.remove(&id);
                     self.held_births.remove(&id);
+                    self.pending_shows.remove(&id);
                     if self.scroll_hold_fg == Some(id) {
                         self.scroll_hold_fg = None;
                     }
@@ -7484,6 +7532,7 @@ pub fn run() -> Result<()> {
         hopped: false,
         born: HashMap::new(),
         held_births: HashMap::new(),
+        pending_shows: HashMap::new(),
         last_button_up: None,
         button_was_down: false,
         unmanaged_fg_seen: HashMap::new(),

@@ -199,3 +199,32 @@ Decisions made while building:
   windows (`cover_newborn`) now apply the native-animation switches; existing scanned windows keep their native
   state. Re-measured latest daemon startup: no STALL mark, scan/SCENE ready in ~110 ms (previously 327-381 ms
   `daemon.scan.manage`).
+
+## 2026-12-15 round 3 probe (close matte #194, Firefox startup #185)
+
+- **Close matte (#194):** the old resizing stand-in froze a 1:1 bitmap and painted a dark `#191919` matte over
+  the uncovered growth for the whole close animation. During `open_close`/`minimize`, a tile without its own
+  sprite that grows into the vacated space now snaps its origin to the final rect
+  (`snap_growing_tile_for_handoff`), so the real remaining window fills the space immediately. If that neighbour
+  now covers the whole monitor, the closing sprite would have no clip half-plane left; it is instead drawn above
+  the neighbour clipped to the pre-close boundary (`resolve_underneath_sprite_clip`), keeping the slide-under
+  animation visible. New live test `closing_a_window_grows_the_remaining_one_at_once_without_a_dark_matte`
+  (passed) and fresh disposable two-Explorer capture `build/probe-capture/explorer-close-new2/frames`: no matte
+  band and no desktop gap; the remaining window is full width on the first post-close frame. Portrait and
+  three-screen close remain unverified because only the laptop display (1920x1200) is enumerated.
+- **Firefox startup / unpainted native frame (#185):** two causes were found and fixed. (1) Windows sends the
+  SHOW event while Firefox's window is still DWM-cloaked; `eligible` rejected it and the daemon waited for the 1 s
+  scan (~0.5 s), during which the unpainted native window stayed visible. Show events that miss eligibility now go
+  into `pending_shows`, retried each tick for 2 s, and the WinEvent hook also listens for
+  `EVENT_OBJECT_UNCLOAKED` so the window is managed on uncloak. (2) `win32::place`/`prepare_move` called
+  `SetWindowRgn` and `EndDeferWindowPos` synchronously on a starting app that does not pump its message loop,
+  blocking the daemon 120-350 ms (and the renderer on repeated park frames). `win32::responds_within` probes a
+  `WM_NULL` with a 2 ms timeout; unresponsive windows get an async `SetWindowPos` and skip the park region until
+  they pump, logged as `PLACE_ASYNC`. Fresh capture `build/probe-capture/firefox-open-new6/frames`: management now
+  starts at the UNCLOAKED event, the painted New Tab page slides in, and the daemon does not stall. Residual:
+  Firefox uncloaks ~25 ms after SHOW but does not pump its window loop or paint until ~150-250 ms later, so its own
+  unpainted `#1C1B22` native frame (~1602x1026) is still visible for roughly that long before the async park
+  applies and the capture is painted. Hiding that residual would need re-cloaking a foreign window (crash hazard)
+  or a dark placeholder card (the thing owner note #185 rejected). `NEWBORN ... managed after N ms` and
+  `PLACE_ASYNC` traces distinguish app startup/paint time from Planor animation time. No 3-screen capture; only
+  the single laptop display is present.

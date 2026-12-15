@@ -531,6 +531,7 @@ pub fn events(
         let hooks = [
             (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
             (EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE),
+            (EVENT_OBJECT_UNCLOAKED, EVENT_OBJECT_UNCLOAKED),
             (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
             (EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY),
             (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
@@ -827,6 +828,23 @@ pub fn is_cloaked(id: isize) -> bool {
             size_of::<u32>() as _,
         ) >= 0
             && cloaked != 0
+    }
+}
+/// Whether the window's UI thread answers a WM_NULL within `timeout_ms`. A starting app can be
+/// visible for hundreds of ms before its loop pumps; synchronous cross-thread calls (SetWindowRgn,
+/// SetWindowPos) then block the caller. false means use the non-blocking path.
+pub fn responds_within(id: isize, timeout_ms: u32) -> bool {
+    let mut result = 0usize;
+    unsafe {
+        SendMessageTimeoutW(
+            id as HWND,
+            0,
+            0,
+            0,
+            0x0002 | 0x0001, // SMTO_ABORTIFHUNG | SMTO_BLOCK
+            timeout_ms,
+            &mut result,
+        ) != 0
     }
 }
 pub fn is_hung(id: isize) -> bool {
@@ -1403,6 +1421,37 @@ fn set_client_area_animation(on: bool) {
 /// Global fallback for windows that refuse the per-window switch: turn the system-wide minimize/restore and
 /// client-area animations off. The values found are saved to `animation-settings.json` next to `system_backup`
 /// the first time (a crashed session keeps its backup) and put back by `restore_system`.
+static GLOBAL_ANIM_WORKER: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> =
+    std::sync::Mutex::new(None);
+fn join_global_animation_worker() {
+    let worker = GLOBAL_ANIM_WORKER
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take());
+    if let Some(worker) = worker {
+        let _ = worker.join();
+    }
+}
+/// Run the global native-animation switch on a worker thread so the daemon event loop never waits
+/// on the synchronous `WM_SETTINGCHANGE` broadcast (~330 ms, #221/#185). Restore waits for this
+/// worker before putting the user's settings back, so a quick stop cannot leave them switched off.
+pub fn disable_native_animations_globally_async(system_backup: &std::path::Path) {
+    join_global_animation_worker();
+    let path = system_backup.to_path_buf();
+    match std::thread::Builder::new()
+        .name("planor-anim-fallback".into())
+        .spawn(move || disable_native_animations_globally(&path))
+    {
+        Ok(worker) => {
+            if let Ok(mut slot) = GLOBAL_ANIM_WORKER.lock() {
+                *slot = Some(worker);
+            } else {
+                let _ = worker.join();
+            }
+        }
+        Err(_) => disable_native_animations_globally(system_backup),
+    }
+}
 pub fn disable_native_animations_globally(system_backup: &std::path::Path) {
     if !instance().is_empty() {
         return; // isolated test daemons must not touch the user's settings
@@ -1434,6 +1483,7 @@ pub fn disable_native_animations_globally(system_backup: &std::path::Path) {
 }
 /// Put back what `disable_native_animations_globally` changed. False when nothing was saved.
 pub fn restore_native_animations(system_backup: &std::path::Path) -> bool {
+    join_global_animation_worker();
     let is_db = system_backup.extension().and_then(|e| e.to_str()) == Some("db");
     let raw = if is_db {
         crate::db::system_backup_get(system_backup, "animations")
@@ -1894,6 +1944,14 @@ pub(crate) fn paints_only_when_on_a_monitor(class: &str) -> bool {
 /// The outer rectangle to hand to SetWindowPos for a placement of `id` at visible-frame `r`, or None when nothing
 /// needs to move. Parking and unparking switch the window region here.
 fn prepare_move(id: isize, r: Rect) -> Option<Rect> {
+    let responsive = responds_within(id, 2);
+    prepare_move_inner(id, r, !responsive)
+}
+fn prepare_move_for_place(id: isize, r: Rect) -> (Option<Rect>, bool) {
+    let responsive = responds_within(id, 2);
+    (prepare_move_inner(id, r, !responsive), responsive)
+}
+fn prepare_move_inner(id: isize, r: Rect, skip_region: bool) -> Option<Rect> {
     unsafe {
         // First, so a changed monitor layout drops the hiding regions before any border inset is measured.
         let bounds = monitor_bounds_cached();
@@ -1963,7 +2021,13 @@ fn prepare_move(id: isize, r: Rect) -> Option<Rect> {
                     w: phys.w + delta.2,
                     h: phys.h + delta.3,
                 };
-                set_parked_region(id, outer_at, &bounds);
+                // A starting browser (Firefox) can show its window before its loop pumps:
+                // SetWindowRgn sends a cross-thread message and blocked the daemon ~120 ms (#185).
+                // Skip the hiding region when the app does not answer promptly; the physical park rect
+                // is still offscreen (behind the taskbar/edge) and parking never waits for the app.
+                if !skip_region {
+                    set_parked_region(id, outer_at, &bounds);
+                }
                 if let Some(x) = DELTAS
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -2064,16 +2128,50 @@ pub fn place_async_checked(items: &[(isize, Rect)]) -> Result<()> {
 }
 pub fn place(items: &[(isize, Rect)]) -> Result<()> {
     unsafe {
-        let moves: Vec<(isize, Rect)> = items
-            .iter()
-            .filter_map(|&(id, r)| prepare_move(id, r).map(|m| (id, m)))
-            .collect();
-        if moves.is_empty() {
+        let _span = crate::perf::SpanGuard::new(crate::perf::SpanKind::Win32Place);
+        // A starting app (Firefox) can show its window for hundreds of ms before its message loop pumps.
+        // DeferWindowPos/EndDeferWindowPos, SetWindowRgn and SetWindowPos all wait on that thread, so a
+        // synchronous placement blocked the daemon 120-350 ms and left the unpainted native frame visible
+        // (#185). Windows that do not answer a WM_NULL promptly get the async placement instead; their
+        // park region is skipped until they pump (see prepare_move_inner).
+        let mut sync_moves = Vec::new();
+        let mut async_moves = Vec::new();
+        for &(id, r) in items {
+            let (m, responsive) = prepare_move_for_place(id, r);
+            let Some(m) = m else { continue };
+            if responsive {
+                sync_moves.push((id, m));
+            } else {
+                async_moves.push((id, m));
+            }
+        }
+        if !async_moves.is_empty() {
+            crate::diag::trace(format!(
+                "PLACE_ASYNC {} starting-app window(s) did not answer WM_NULL; placed without blocking",
+                async_moves.len()
+            ));
+        }
+        for (id, mr) in async_moves {
+            if SetWindowPos(
+                id as _,
+                null_mut(),
+                mr.x,
+                mr.y,
+                mr.w,
+                mr.h,
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS,
+            ) == 0
+            {
+                let e = io::Error::last_os_error();
+                record_place_error(Some(id), &e, "SetWindowPos (non-blocking move) failed");
+                return Err(e.into());
+            }
+        }
+        if sync_moves.is_empty() {
             return Ok(());
         }
-        let _span = crate::perf::SpanGuard::new(crate::perf::SpanKind::Win32Place);
-        let mut batch = BeginDeferWindowPos(moves.len() as _);
-        for (id, mr) in moves {
+        let mut batch = BeginDeferWindowPos(sync_moves.len() as _);
+        for (id, mr) in sync_moves {
             batch = DeferWindowPos(
                 batch,
                 id as _,

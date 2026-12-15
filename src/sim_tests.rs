@@ -16,8 +16,8 @@ use std::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW,
-    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
-    EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART,
+    EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+    EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART,
 };
 
 static NEXT_SIM_DIR: AtomicU64 = AtomicU64::new(1);
@@ -14512,6 +14512,68 @@ fn anim_hold_newborn_ignores_edge_parked_monitor_bottom_rect() {
         before,
         "edge-parked rect (0, mon.h - 1) must not trigger hold_newborn instant scene"
     );
+}
+
+#[test]
+fn anim_cloaked_newborn_show_is_retried_each_tick_until_uncloaked() {
+    let mut h = anim_rig(anim_cfg());
+    let w = anim_new_window(&mut h, 209);
+    {
+        let mut g = h.desktop.0.lock().unwrap();
+        let win = g.windows.get_mut(&w).unwrap();
+        win.visible = true;
+        win.cloaked = true;
+    }
+    h.engine.event(Event::Window(EVENT_OBJECT_SHOW, w));
+    assert!(
+        h.engine.owning(w).is_none(),
+        "a show event for a still-cloaked window (starting Firefox) must wait instead of tiling a cloaked window"
+    );
+    assert!(
+        h.engine.pending_shows.contains_key(&w),
+        "the cloaked newborn must be queued for prompt retry"
+    );
+    h.desktop
+        .0
+        .lock()
+        .unwrap()
+        .windows
+        .get_mut(&w)
+        .unwrap()
+        .cloaked = false;
+    h.engine.tick().unwrap();
+    h.settle();
+    assert!(
+        h.engine.owning(w).is_some(),
+        "the uncloaked newborn must be managed on the next tick, before the 1 s scan"
+    );
+    assert!(h.engine.pending_shows.is_empty());
+    // A window that uncloaks later is managed on the UNCLOAKED event itself, without waiting for a tick.
+    let w2 = anim_new_window(&mut h, 210);
+    {
+        let mut g = h.desktop.0.lock().unwrap();
+        let win = g.windows.get_mut(&w2).unwrap();
+        win.visible = true;
+        win.cloaked = true;
+    }
+    h.engine.event(Event::Window(EVENT_OBJECT_SHOW, w2));
+    assert!(h.engine.owning(w2).is_none());
+    h.desktop
+        .0
+        .lock()
+        .unwrap()
+        .windows
+        .get_mut(&w2)
+        .unwrap()
+        .cloaked = false;
+    h.engine.event(Event::Window(EVENT_OBJECT_UNCLOAKED, w2));
+    h.settle();
+    assert!(
+        h.engine.owning(w2).is_some(),
+        "the UNCLOAKED event must manage the started window at once"
+    );
+    assert!(h.engine.pending_shows.is_empty());
+    h.stop_clean();
 }
 
 #[test]

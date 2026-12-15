@@ -2878,6 +2878,42 @@ pub(crate) fn shrink_clip_for_underneath(
         Some(clip)
     }
 }
+/// A window that grows into the space a closing or minimizing neighbour leaves must be shown as the
+/// real window at its final rect at once. The stand-in resizing path can only paint its old 1:1 bitmap
+/// and fills the uncovered growth with a solid matte, which flashed as a dark band beside the closing
+/// window (#194). Appearing and vanishing windows have their own sprites; other motions keep the
+/// captured stand-in so drags and scrolls stay cheap.
+pub(crate) fn snap_growing_tile_for_handoff(
+    action: &str,
+    has_sprite: bool,
+    origin: Rect,
+    target: Rect,
+) -> bool {
+    let handoff = matches!(action, "open_close" | "minimize");
+    let grows = target.w > origin.w + 2 || target.h > origin.h + 2;
+    handoff
+        && !has_sprite
+        && grows
+        && origin.w > 0
+        && origin.h > 0
+        && intersect(target, origin) == Some(origin)
+}
+/// Resolve an underneath sprite's clip against its neighbour's visual rect. When the neighbour now
+/// covers the whole monitor (a remaining window snapped to the vacated space), clipping against its
+/// new rect would drop the closing sprite completely; keep the sprite drawn above that neighbour,
+/// clipped against its pre-close rect so the slide-under animation stays visible (#194).
+pub(crate) fn resolve_underneath_sprite_clip(
+    bound: Rect,
+    anchor_visual: Rect,
+    anchor_before: Rect,
+    side: planor::anim::ClipSide,
+) -> Option<(Rect, bool)> {
+    match planor::anim::clip_rect_for_underneath(bound, anchor_visual, side) {
+        Some(clip) => Some((clip, false)),
+        None => planor::anim::clip_rect_for_underneath(bound, anchor_before, side)
+            .map(|clip| (clip, true)),
+    }
+}
 /// While a scene is actively animating (`t < 1.`), keep a parked resizing tile at its pre-scene
 /// `origin` size instead of sending a `WM_SIZE` off-screen:
 /// - avoids mid-animation Chromium/Electron reflows that stall DWM (`dwm_flush` 40-80 ms);
@@ -4176,6 +4212,8 @@ impl RenderState {
         for (&k, &v) in &self.current {
             self.origins.insert(k, v);
         }
+        let sprite_ids: std::collections::HashSet<isize> =
+            s.sprites.iter().map(|sp| sp.id).collect();
         for t in &s.tiles {
             let o = *self
                 .origins
@@ -4187,6 +4225,9 @@ impl RenderState {
                 && (o.y - t.rect.y).abs() <= 2
                 && (o.w - t.rect.w).abs() <= 2
                 && (o.h - t.rect.h).abs() <= 2
+            {
+                self.origins.insert(t.id, t.rect);
+            } else if snap_growing_tile_for_handoff(s.action, sprite_ids.contains(&t.id), o, t.rect)
             {
                 self.origins.insert(t.id, t.rect);
             }
@@ -5662,9 +5703,12 @@ impl RenderState {
                         .get(&u.anchor)
                         .copied()
                         .unwrap_or(u.anchor_rect);
-                    let Some(clip_world) =
-                        planor::anim::clip_rect_for_underneath(clip_bound, anchor_vis, u.clip)
-                    else {
+                    let Some((clip_world, on_top)) = resolve_underneath_sprite_clip(
+                        clip_bound,
+                        anchor_vis,
+                        u.anchor_rect,
+                        u.clip,
+                    ) else {
                         continue;
                     };
                     draw.clip = Some(Rect {
@@ -5672,7 +5716,7 @@ impl RenderState {
                         y: clip_world.y - host.b.y,
                         ..clip_world
                     });
-                    draw.underneath = true;
+                    draw.underneath = !on_top;
                     if crate::obs::frames_active()
                         && let Some(vis) = intersect(at, clip_world)
                     {
@@ -7143,7 +7187,8 @@ mod tests {
     use super::{
         async_place_jitter_ms, choose_proxy_backing, is_capture_stale, open_landing_items,
         parked_target_rect, partition_landing_placements, proxy_blit_rects,
-        refresh_thumb_props_if_resized, rescue_retry_due, should_draw_backing, wgc_capture_insets,
+        refresh_thumb_props_if_resized, rescue_retry_due, resolve_underneath_sprite_clip,
+        should_draw_backing, snap_growing_tile_for_handoff, wgc_capture_insets,
     };
     use super::{holes_intersecting_rects, holes_needed_before_showing};
     use planor::Rect;
@@ -8074,6 +8119,116 @@ mod tests {
             &mut out,
         );
         assert_eq!(out, vec![holes[1]]);
+    }
+
+    #[test]
+    fn closing_neighbour_growth_snaps_the_real_window_and_keeps_the_sprite_visible() {
+        let bound = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1140,
+        };
+        let half = Rect {
+            x: 0,
+            y: 0,
+            w: 957,
+            h: 1140,
+        };
+        let right = Rect {
+            x: 963,
+            y: 0,
+            w: 957,
+            h: 1140,
+        };
+        let full = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1140,
+        };
+        // A remaining window that grows into the closed neighbour's space is snapped to its final
+        // rect instead of animating behind a matte backdrop.
+        assert!(snap_growing_tile_for_handoff(
+            "open_close",
+            false,
+            half,
+            full
+        ));
+        assert!(snap_growing_tile_for_handoff(
+            "minimize", false, right, full
+        ));
+        assert!(!snap_growing_tile_for_handoff(
+            "open_close",
+            true,
+            half,
+            full
+        ));
+        assert!(!snap_growing_tile_for_handoff(
+            "open_close",
+            false,
+            full,
+            full
+        ));
+        assert!(!snap_growing_tile_for_handoff(
+            "drag_reflow",
+            false,
+            half,
+            full
+        ));
+        assert!(!snap_growing_tile_for_handoff(
+            "open_close",
+            false,
+            half,
+            Rect {
+                x: 2000,
+                y: 0,
+                w: 1200,
+                h: 1140
+            }
+        ));
+        // Once the neighbour covers the monitor, clipping against its new rect would drop the
+        // closing sprite; draw it on top clipped to the old boundary instead.
+        assert_eq!(
+            resolve_underneath_sprite_clip(bound, full, half, planor::anim::ClipSide::RightOf),
+            Some((
+                Rect {
+                    x: 957,
+                    y: 0,
+                    w: 963,
+                    h: 1140
+                },
+                true
+            ))
+        );
+        // A neighbour that has not covered the monitor keeps the ordinary underneath layer and moving
+        // boundary (the clip uses the visual rect, not the pre-close rect).
+        assert_eq!(
+            resolve_underneath_sprite_clip(
+                bound,
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: 1400,
+                    h: 1140
+                },
+                half,
+                planor::anim::ClipSide::RightOf
+            ),
+            Some((
+                Rect {
+                    x: 1400,
+                    y: 0,
+                    w: 520,
+                    h: 1140
+                },
+                false
+            ))
+        );
+        assert_eq!(
+            resolve_underneath_sprite_clip(bound, right, right, planor::anim::ClipSide::RightOf),
+            None
+        );
     }
 
     #[test]

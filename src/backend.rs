@@ -483,7 +483,7 @@ impl WindowBackend for Win32Backend {
 
     fn disable_native_animations_globally(&self) {
         if let Ok(path) = crate::db::resolve_db_path() {
-            win32::disable_native_animations_globally(&path);
+            win32::disable_native_animations_globally_async(&path);
         }
     }
 
