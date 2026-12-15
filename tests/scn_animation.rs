@@ -397,6 +397,31 @@ fn partial_h(seen: &[Boxes], i: usize, full_h: i32) -> Vec<(i32, i32)> {
         .filter(|&(_, h)| h > full_h / 10 && h < full_h * 95 / 100)
         .collect()
 }
+/// Every frame of window `i` that is visibly mid-slide: on screen but not yet at its settled size
+/// on both axes. Covers an entry from the top/bottom (partial height, full width) and from the
+/// left/right monitor edge (partial width, full height).
+fn partial_slide_boxes(seen: &[Boxes], i: usize, full_w: i32, full_h: i32) -> Vec<(i32, i32)> {
+    seen.iter()
+        .map(|f| (bw(f[i]), bh(f[i])))
+        .filter(|&(w, h)| {
+            w > full_w / 10
+                && h > full_h / 10
+                && ((w - full_w).abs() > 24 || (h - full_h).abs() > 24)
+        })
+        .collect()
+}
+/// A pure 1:1 edge slide keeps the window at full size across the slide axis: an entry from the
+/// top/bottom keeps its full width (only the height is partial), an entry from the left/right
+/// monitor edge keeps its full height (only the width is partial). A resized or deformed sprite
+/// fails on both axes.
+fn assert_pure_edge_slide(part: &[(i32, i32)], full_w: i32, full_h: i32, what: &str) {
+    for &(w, h) in part {
+        assert!(
+            (w - full_w).abs() <= 24 || (h - full_h).abs() <= 24,
+            "{what}: the window resized while sliding ({w}x{h} vs settled {full_w}x{full_h}): {part:?}"
+        );
+    }
+}
 /// Partial-height frames of a slide, without a leading OS-native transition frame if the capture caught one.
 /// `ShowWindow(SW_MINIMIZE)` / `SW_RESTORE` makes Windows draw its own window transition before Planor's overlay
 /// covers the window, and the CPU capture can catch one frame of it at the window's scaled size (the same one-frame
@@ -443,24 +468,21 @@ fn a_new_window_slides_in_from_above_at_full_size() {
             full_w > 100 && full_h > 100,
             "attempt {attempt}: expected window 2 in view when settled, observed {last:?}"
         );
-        let part = partial_h(&seen, 2, full_h);
-        if part.iter().any(|&(w, _)| (w - full_w).abs() > 24) {
-            let first = seen.iter().position(|f| bh(f[2]) > 0).unwrap_or(0);
-            eprintln!("OPEN_FRAMES first visible = {first}");
-            for (n, f) in seen
-                .iter()
-                .enumerate()
-                .skip(first.saturating_sub(1))
-                .take(6)
-            {
-                eprintln!("OPEN_FRAME {n}: w0={:?} w1={:?} w2={:?}", f[0], f[1], f[2]);
-            }
-        }
-        assert_pure_slide(&part, full_w, &format!("open (attempt {attempt})"));
-        let hs: Vec<i32> = seen.iter().map(|f| bh(f[2])).filter(|&h| h > 0).collect();
+        let part = partial_slide_boxes(&seen, 2, full_w, full_h);
+        assert_pure_edge_slide(&part, full_w, full_h, &format!("open (attempt {attempt})"));
+        // The window enters from above (vertical slide, heights grow) when the neighbour did not
+        // vacate its slot, or from the monitor's side edge (full-height horizontal slide, widths
+        // grow) when the neighbour shrank or slid off the slot (N-080). Either way it only ever
+        // moves in, never back out.
+        let side_entry = part.first().is_some_and(|&(w, _)| (w - full_w).abs() > 24);
+        let progress: Vec<i32> = if side_entry {
+            part.iter().map(|&(w, _)| w).collect()
+        } else {
+            part.iter().map(|&(_, h)| h).collect()
+        };
         assert!(
-            hs.windows(2).all(|p| p[1] + 16 >= p[0]),
-            "open (attempt {attempt}): the window must only slide in, never back out: {hs:?}"
+            progress.windows(2).all(|p| p[1] + 16 >= p[0]),
+            "open (attempt {attempt}): the window must only slide in, never back out: {progress:?} (side_entry={side_entry})"
         );
         judged += part.len();
         drop(ws.pop().unwrap());
@@ -663,20 +685,43 @@ fn border_vs_window(cap: &Capture, ms: u64, win: usize, column: (i32, i32)) -> V
 /// For every frame where the window is partly slid (not absent, not settled) a border in its column must not be taller
 /// than the window itself. Returns how many such frames there were: the caller repeats the transition with a fresh
 /// window until at least 2 were judged in total (a 400 ms slide can be sampled only once under load).
-fn assert_border_follows(frames: &[(BBox, BBox)], full_h: i32, what: &str) -> usize {
+fn assert_border_follows(
+    frames: &[(BBox, BBox)],
+    full_w: i32,
+    full_h: i32,
+    column_w: i32,
+    what: &str,
+) -> usize {
     let mut mid_slide = 0;
     for (border, win) in frames {
         let Some(w) = win else { continue };
-        let wh = w.3 - w.1;
-        if wh <= 0 || wh > full_h * 95 / 100 {
+        let (ww, wh) = (w.2 - w.0, w.3 - w.1);
+        if ww <= full_w / 10 || wh <= full_h / 10 {
+            continue;
+        }
+        let vertical_entry =
+            (ww - full_w).abs() <= 24 && (wh - full_h).abs() > 24 && wh < full_h * 95 / 100;
+        let side_entry = (wh - full_h).abs() <= 24 && (ww - full_w).abs() > 24;
+        if !vertical_entry && !side_entry {
             continue;
         }
         mid_slide += 1;
-        if let Some(b) = border {
-            let bh = b.3 - b.1;
+        if vertical_entry {
+            if let Some(b) = border {
+                let bh_ = b.3 - b.1;
+                assert!(
+                    bh_ <= wh + 24,
+                    "{what}: the border ({bh_} px tall, {border:?}) reaches beyond the sliding window ({wh} px tall, {win:?})"
+                );
+            }
+        } else if border.is_some() {
+            // A border row needs 40% of the search column in border colour. A border that stayed
+            // at the final slot would cover it from the first frame on; a border travelling with
+            // the side-sliding window can only qualify once the window itself is that wide.
+            let needed = column_w * 40 / 100;
             assert!(
-                bh <= wh + 24,
-                "{what}: the border ({bh} px tall, {border:?}) reaches beyond the sliding window ({wh} px tall, {win:?})"
+                ww + 24 >= needed,
+                "{what}: the border was detected while the sliding window is only {ww} px wide (a row needs {needed} px of the {column_w} px column): {win:?}"
             );
         }
     }
@@ -1079,20 +1124,33 @@ fn the_border_travels_with_a_window_sliding_in() {
             thread::sleep(Duration::from_millis(100));
             Sentinel::new(2, 0)
         });
-        // Window 2 will take the right half: its column is x 960..1920 on a 1920 px work area.
-        let seen = border_vs_window(&cap, 2200, 2, (900, 1930));
+        // Window 2 takes the slot right of the shrinking neighbour (x 963..1920 on a 1920 px work
+        // area). The column starts at 963 so the neighbour's own top border never counts as window
+        // 2's border.
+        let seen = border_vs_window(&cap, 2200, 2, (963, 1930));
         ws.push(maker.join().unwrap());
         let full_h = seen
             .iter()
             .filter_map(|(_, w)| w.map(|w| w.3 - w.1))
             .max()
             .unwrap_or(0);
+        let full_w = seen
+            .iter()
+            .filter_map(|(_, w)| w.map(|w| w.2 - w.0))
+            .max()
+            .unwrap_or(0);
         assert!(
-            full_h > 100,
+            full_h > 100 && full_w > 100,
             "attempt {attempt}: expected window 2 to come into view, observed {:?}",
             seen.last()
         );
-        judged += assert_border_follows(&seen, full_h, &format!("open (attempt {attempt})"));
+        judged += assert_border_follows(
+            &seen,
+            full_w,
+            full_h,
+            1930 - 963,
+            &format!("open (attempt {attempt})"),
+        );
         drop(ws.pop().unwrap());
         if judged >= 2 {
             break;

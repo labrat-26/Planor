@@ -233,6 +233,54 @@ pub fn open_from(slot: Rect, monitor: Rect, entry: Entry) -> Rect {
     }
 }
 
+/// Where a new window enters when its anchor's previous rectangle overlapped (part of) the new
+/// window's slot and the anchor's edge on that side receded: from beyond the monitor edge the slot
+/// touches on its own side, at full size, so the moving window stays flush with that edge while
+/// the anchor recedes and no desktop strip opens beside it. `None` when the slot does not lie
+/// beyond a receding anchor edge along the strip or cross axis (the caller keeps the tuck-behind
+/// or edge slide from `entry`).
+fn edge_slide_from_vacated_slot(
+    slot: Rect,
+    anchor: Rect,
+    prev_anchor: Rect,
+    monitor: Rect,
+) -> Option<Rect> {
+    let anchor_right = anchor.x + anchor.w;
+    let anchor_bottom = anchor.y + anchor.h;
+    let prev_right = prev_anchor.x + prev_anchor.w;
+    let prev_bottom = prev_anchor.y + prev_anchor.h;
+    // Horizontal strip: the slot to the right of an anchor whose right edge receded enters from the
+    // monitor's right edge; the slot to the left of an anchor whose left edge receded enters from
+    // the monitor's left edge.
+    if anchor_right < prev_right && slot.x >= anchor_right - 1 {
+        return Some(Rect {
+            x: monitor.x + monitor.w,
+            ..slot
+        });
+    }
+    if anchor.x > prev_anchor.x && slot.x + slot.w <= anchor.x + 1 {
+        return Some(Rect {
+            x: monitor.x - slot.w,
+            ..slot
+        });
+    }
+    // Vertical strip or grouped column: the slot below/above a receding anchor edge enters from
+    // the monitor's bottom/top edge.
+    if anchor_bottom < prev_bottom && slot.y >= anchor_bottom - 1 {
+        return Some(Rect {
+            y: monitor.y + monitor.h,
+            ..slot
+        });
+    }
+    if anchor.y > prev_anchor.y && slot.y + slot.h <= anchor.y + 1 {
+        return Some(Rect {
+            y: monitor.y - slot.h,
+            ..slot
+        });
+    }
+    None
+}
+
 /// Which side of its neighbour an underneath sprite lives on (where it emerges on `Open` and tucks
 /// back from on `Close`). The renderer clips the sprite to this half-plane relative to the neighbour's
 /// live visual edge so it never pokes out the neighbour's far side or through gaps behind it.
@@ -603,32 +651,41 @@ pub fn resolve(
                 } else if let Some(anchor) = r.origin.filter(|&a| a != r.id)
                     && let Some(anchor_rect) = slot_of(anchor)
                 {
-                    // When the anchor slid away from `slot` (same dimensions, different position,
-                    // overlapping `slot` before this scene — e.g. a full-width tile scrolling left
-                    // to make room for a new right-hand tile), tucking behind the anchor on the
-                    // left would open the new window on the wrong side and leave a mid-motion void
-                    // (#76). Slide in cleanly from the monitor edge right behind the moving anchor.
-                    let anchor_slid_off_slot = last_rect(anchor).is_some_and(|prev| {
-                        prev != anchor_rect
-                            && prev.w == anchor_rect.w
-                            && prev.h == anchor_rect.h
+                    // The anchor's previous rectangle overlapped `slot` before this scene, so the
+                    // anchor vacated (part of) the new window's slot. Slide the new window in from
+                    // the monitor edge on the slot's own side: the moving window then stays flush
+                    // with that edge while the anchor recedes. Tucking it behind the anchor sweeps
+                    // its outer edge from the anchor's new edge outward and exposes the desktop in
+                    // the new tile for the whole animation (full-width anchor shrunk 1920 -> 957
+                    // with a new right tile: up to ~480 px of wallpaper for ~170 ms). #76 saw the
+                    // same void when a full-width anchor slid off the slot without resizing.
+                    let vacated = last_rect(anchor).filter(|prev| {
+                        *prev != anchor_rect
                             && prev.x < slot.x + slot.w
                             && prev.x + prev.w > slot.x
                             && prev.y < slot.y + slot.h
                             && prev.y + prev.h > slot.y
                     });
-                    let (tucked, clip) = tuck_behind(slot, anchor_rect, mon.horizontal());
-                    if !anchor_slid_off_slot && tucked != slot {
-                        (
-                            tucked,
-                            Some(Underneath {
-                                anchor,
-                                anchor_rect,
-                                clip,
-                            }),
-                        )
+                    if let Some(from) = vacated
+                        .and_then(|prev| edge_slide_from_vacated_slot(slot, anchor_rect, prev, mon))
+                    {
+                        (from, None)
                     } else {
-                        (open_from(slot, mon, entry), None)
+                        let anchor_slid_off_slot = vacated
+                            .is_some_and(|prev| prev.w == anchor_rect.w && prev.h == anchor_rect.h);
+                        let (tucked, clip) = tuck_behind(slot, anchor_rect, mon.horizontal());
+                        if !anchor_slid_off_slot && tucked != slot {
+                            (
+                                tucked,
+                                Some(Underneath {
+                                    anchor,
+                                    anchor_rect,
+                                    clip,
+                                }),
+                            )
+                        } else {
+                            (open_from(slot, mon, entry), None)
+                        }
                     }
                 } else {
                     (open_from(slot, mon, entry), None)

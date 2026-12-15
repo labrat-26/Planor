@@ -228,3 +228,40 @@ Decisions made while building:
   or a dark placeholder card (the thing owner note #185 rejected). `NEWBORN ... managed after N ms` and
   `PLACE_ASYNC` traces distinguish app startup/paint time from Planor animation time. No 3-screen capture; only
   the single laptop display is present.
+
+## 2026-12-15 incident #229 follow-up probe (open void, Chrome hang, pixel_black_flash)
+
+- **Open void next to a shrinking tile (N-080):** an isolated copied Chromium (renamed `probebrowser.exe`, own
+  `--user-data-dir`, isolated test daemon, `planor-rec record` at 60 fps, 1920x1200) opening a second window beside
+  the full-width first tile showed desktop wallpaper (grid check 31.0% -> 3.9% of the right slot, plus the owner's
+  unmanaged "Restore pages?" bubble) inside the new tile for ~170 ms (frames 0294-0300). Cause: `anim::resolve`
+  tucked the new window behind the shrinking anchor (`tuck_behind`, from x=0 to x=963 at 957 px wide, clipped to the
+  right of the anchor's live edge), so the sprite's outer edge swept 957 -> 1920 and left the rest of its slot
+  uncovered. Fixed: when the anchor's previous rectangle overlapped the new slot and its edge on that side receded
+  (anchor shrank or slid off the slot), `edge_slide_from_vacated_slot` starts the new window at full size just beyond
+  the monitor edge on the slot's own side; it stays flush with that edge for the whole slide. After the fix the same
+  capture has zero frames with wallpaper in the new slot (frames 286-315). The three Window SIDES use the same rule
+  (right/left on landscape, bottom/top on portrait/grouped stacks). Tests updated to the new geometry:
+  `tests/anim.rs::open_next_to_a_shrinking_anchor_slides_from_the_slot_edge_without_a_void`,
+  `src/sim_tests.rs::anim_second_window_opens_from_the_monitor_right_edge_not_from_behind_the_shrinking_tile`,
+  `anim_empty_screen_uses_edge_slide_and_non_empty_slides_underneath_neighbour` (open leg) and
+  `anim_portrait_open_slides_across_from_the_side_without_a_monitor` (open leg); live
+  `scn_animation::a_new_window_slides_in_from_above_at_full_size` and
+  `the_border_travels_with_a_window_sliding_in` now accept a full-size slide from the slot's monitor edge (any axis)
+  and still reject resized sprites or a border that sits at the final slot while the picture is still entering.
+- **Incident #229 Chrome stuck at old client size (N-081, open):** at the Win+W trigger the real Chrome window was
+  at 1920x1140 but its page was painted only in the old 1285x960 client rectangle; `render_frames` 53-55 have no
+  proxies and no holes over the tile, so the overlay drew nothing there. Chrome's UI thread did not answer WM_NULL at
+  the first placement (`PLACE_ASYNC`), and the owner restarted Chrome with a crash prompt. A fresh isolated Chromium
+  painted the full tile right away and did not reproduce it: not attributed to Planor, tracked as N-081.
+- **Close flash / `pixel_black_flash` (N-082, open):** with the isolated Chromium on bright pages, open and close
+  frames have zero pure-black pixels and no desktop gap; the closing window's blank `#1f1f1f` strip while the
+  remaining window repaints its grown width lasts 1-2 frames. Pure-black frames reproduced only with a black real
+  page (owner Edge dark 404 tab: 83% black before close, 95.5 -> 41.9% as it slid out) and incident 229 flagged at
+  +23.677 s while Chrome alone was full tile and no overlay frame existed. No `dwm_frame_skip` in the clean runs
+  (only two ~32 ms open_close JANK marks). The rule still mislabels dark content as an overlay black block; tracked
+  as N-082.
+- **Newborn on-screen-before-park (N-061 update):** fresh Chromium capture reproduces the documented residual:
+  native unpainted window visible from first show until the async park applies (~100-280 ms). The daemon already
+  requests the park immediately without blocking; hiding it needs DWM cloak or a placeholder card, both previously
+  rejected/deferred.

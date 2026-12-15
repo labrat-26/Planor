@@ -14204,6 +14204,66 @@ fn anim_open_sends_one_open_sprite_growing_into_the_slot() {
     assert_ne!(s.from, s.to, "starts elsewhere");
 }
 
+/// Incident 229 probe: opening a second window beside the full-width first tile must slide the
+/// new window in from the monitor's right edge at full size. Tucking it behind the shrinking tile
+/// sweeps its outer edge outward and leaves the desktop (wallpaper and any unmanaged window)
+/// visible in the new tile for the whole open animation.
+#[test]
+fn anim_second_window_opens_from_the_monitor_right_edge_not_from_behind_the_shrinking_tile() {
+    let mut h = anim_rig(anim_cfg());
+    let anchor_before = last_tile_rect(&h, 101);
+    let before = scene_count(&h);
+    open_window(&mut h, 102);
+    let sprites = sprites_since(&h, before);
+    let s = *sprites
+        .iter()
+        .rev()
+        .find(|sp| sp.id == 102 && sp.effect == planor::anim::Effect::Open)
+        .unwrap_or_else(|| panic!("no open sprite for 102: {sprites:?}"));
+    let slot = last_tile_rect(&h, 102);
+    let anchor_after = last_tile_rect(&h, 101);
+    assert_eq!(s.to, slot, "the sprite lands in the new tile");
+    assert_eq!(
+        s.underneath, None,
+        "the new window slides from the monitor edge, not from behind the shrinking anchor"
+    );
+    assert_eq!(
+        s.from,
+        Rect {
+            x: 1920,
+            y: slot.y,
+            w: slot.w,
+            h: slot.h,
+        },
+        "full size just beyond the right monitor edge (anchor {anchor_before:?} -> {anchor_after:?}, slot {slot:?})"
+    );
+    // At every sample the new window reaches the monitor's right edge and its left edge never
+    // trails the anchor's receding right edge by more than the tile gap.
+    let gap = slot.x - (anchor_after.x + anchor_after.w);
+    assert!(
+        gap >= 0,
+        "precondition: slot right of anchor: {anchor_after:?} / {slot:?}"
+    );
+    for i in 0..=20 {
+        let p = i as f64 / 20.;
+        let a =
+            planor::anim::sample(planor::anim::Effect::Open, anchor_before, anchor_after, p).rect;
+        let b = planor::anim::sample(planor::anim::Effect::Open, s.from, s.to, p).rect;
+        let a_edge = f64::from(a.x) + f64::from(a.w);
+        let b_left = f64::from(b.x);
+        let b_right = b_left + f64::from(b.w);
+        assert!(
+            b_left <= a_edge + gap as f64 + 0.5,
+            "step {i}: void of {:.1} px between anchor edge {a_edge} and new window edge {b_left} (gap {gap})",
+            b_left - a_edge
+        );
+        assert!(
+            b_right >= f64::from(anchor_before.x + anchor_before.w) - 0.5,
+            "step {i}: the new window must reach the right monitor edge (right = {b_right})"
+        );
+    }
+}
+
 #[test]
 fn anim_close_sends_a_close_sprite_from_the_last_rect() {
     let mut h = anim_rig(anim_cfg());
@@ -14314,7 +14374,10 @@ fn anim_empty_screen_uses_edge_slide_and_non_empty_slides_underneath_neighbour()
         s1[0]
     );
 
-    // Opening a 2nd window on the non-empty monitor slides out horizontally from underneath window 201.
+    // Opening a 2nd window on the non-empty monitor: window 201 shrinks from full width, vacating
+    // the new slot, so window 202 slides in at full size from the monitor's right edge (N-080).
+    // Tucking it behind the shrinking neighbour used to sweep its outer edge outward and expose
+    // the desktop in the new tile for the whole animation.
     let before = scene_count(&h);
     open_window(&mut h, 202);
     let s2 = sprites_since(&h, before);
@@ -14325,17 +14388,18 @@ fn anim_empty_screen_uses_edge_slide_and_non_empty_slides_underneath_neighbour()
     assert_eq!(s2[0].to, w2_rect);
     assert_eq!(s2[0].from.y, w2_rect.y, "horizontal slide along strip");
     assert_eq!(
-        s2[0].from.x + s2[0].from.w,
-        w1_rect.x + w1_rect.w,
-        "starts tucked behind window 201's right edge"
+        s2[0].underneath, None,
+        "the new window slides from the monitor edge, not from behind the shrinking anchor"
     );
     assert_eq!(
-        s2[0].underneath,
-        Some(planor::anim::Underneath {
-            anchor: 201,
-            anchor_rect: w1_rect,
-            clip: planor::anim::ClipSide::RightOf,
-        })
+        s2[0].from.x,
+        w2_rect.x + w2_rect.w,
+        "full size just beyond the right monitor edge, flush with the slot's outer edge"
+    );
+    assert_eq!((s2[0].from.w, s2[0].from.h), (w2_rect.w, w2_rect.h));
+    assert!(
+        w1_rect.w < w2_rect.x + w2_rect.w,
+        "precondition: anchor shrank"
     );
 
     // Closing the leftmost window (201) while 202 remains slides 201 right underneath 202.
@@ -15047,7 +15111,9 @@ fn anim_portrait_open_slides_across_from_the_side_without_a_monitor() {
         sp.from
     );
 
-    // Now MON2 is non-empty: opening a 2nd window on MON2 slides down from underneath window 150.
+    // Now MON2 is non-empty: window 150 shrinks vertically, vacating the new lower slot, so window
+    // 151 slides in at full size from the portrait monitor's bottom edge (N-080) instead of tucking
+    // behind the shrinking anchor (which left the bottom of its slot open mid-animation).
     let before = scene_count(&h);
     h.desktop.0.lock().unwrap().cursor = (-700, 600);
     let w2 = anim_new_window(&mut h, 151);
@@ -15060,18 +15126,16 @@ fn anim_portrait_open_slides_across_from_the_side_without_a_monitor() {
     let r150 = last_tile_rect(&h, 150);
     assert_eq!(sp2.from.x, sp2.to.x, "vertical slide along portrait strip");
     assert_eq!(
-        sp2.from.y + sp2.from.h,
-        r150.y + r150.h,
-        "tucked behind window 150's bottom edge"
+        sp2.underneath, None,
+        "the new window slides from the monitor edge, not from behind the shrinking anchor"
     );
     assert_eq!(
-        sp2.underneath,
-        Some(planor::anim::Underneath {
-            anchor: 150,
-            anchor_rect: r150,
-            clip: planor::anim::ClipSide::Below,
-        })
+        sp2.from.y,
+        b.y + b.h,
+        "full size just below the portrait monitor, flush with the slot's outer edge"
     );
+    assert_eq!((sp2.from.w, sp2.from.h), (sp2.to.w, sp2.to.h));
+    assert!(r150.y + r150.h < b.y + b.h, "precondition: anchor shrank");
 }
 
 #[test]
