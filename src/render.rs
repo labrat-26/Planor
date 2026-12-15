@@ -12428,12 +12428,13 @@ mod source_retirement_tests {
 
     #[test]
     fn source_core_holds_no_direct2d_or_texture_and_source_retires_picture_first() {
-        let source = include_str!("render.rs");
+        // Windows checkouts can use CRLF even when the committed source uses LF.
+        let source = include_str!("render.rs").replace("\r\n", "\n");
         assert!(
             source.contains("D2D1_FACTORY_TYPE_SINGLE_THREADED"),
             "the Direct2D factory is single-threaded: its bitmaps must stay on the render thread"
         );
-        let core = struct_body(source, "struct SourceCore {\n");
+        let core = struct_body(&source, "struct SourceCore {\n");
         for forbidden in ["ID2D1", "ID3D11Texture2D", "IDXGISurface", "bitmap", "copy"] {
             assert!(
                 !core.contains(forbidden),
@@ -12446,11 +12447,11 @@ mod source_retirement_tests {
         assert!(
             source[reaper..].starts_with("static CAPTURE_REAPER: OnceLock<DropReaper<SourceCore>>")
         );
-        let owned = struct_body(source, "struct Source {\n");
+        let owned = struct_body(&source, "struct Source {\n");
         assert!(owned.contains("bitmap: Option<ID2D1Bitmap1>"));
         assert!(owned.contains("copy: Option<ID3D11Texture2D>"));
         assert!(owned.contains("ManuallyDrop<SourceCore>"));
-        let drop = struct_body(source, "impl Drop for Source {\n");
+        let drop = struct_body(&source, "impl Drop for Source {\n");
         let bitmap = drop.find("self.bitmap.take()").expect("bitmap taken out");
         let copy = drop.find("self.copy.take()").expect("copy taken out");
         let core = drop
