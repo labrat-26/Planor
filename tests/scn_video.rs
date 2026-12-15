@@ -2039,6 +2039,24 @@ fn parked_video_keeps_painting_with_default_region_park() {
     d.stop();
 }
 
+/// Unique browser-class test window class (`Chrome_WidgetWin` prefix).
+fn browser_class() -> String {
+    format!("Chrome_WidgetWin_PlanorTest_p{}", std::process::id())
+}
+
+/// Add a tile rule for the browser-class test window to the isolated test daemon.
+fn tile_browser_class(d: &Daemon) {
+    let path = d.dir.join("planor/planor.toml");
+    let cfg = fs::read_to_string(&path).unwrap();
+    let catch_all = "[[rules]]\nclass=\"*\"\naction=\"ignore\"\n";
+    assert!(
+        cfg.contains(catch_all),
+        "test config has no catch-all ignore rule"
+    );
+    let rule = format!("[[rules]]\nclass={:?}\naction=\"tile\"\n", browser_class());
+    fs::write(&path, cfg.replacen(catch_all, &(rule + catch_all), 1)).unwrap();
+}
+
 /// A real browser-class top-level window (Chrome_WidgetWin prefix) that does not pump messages for
 /// `stall_ms` after showing, then pumps normally. Used for live hung-window placement tests.
 struct BrowserClassWindow {
@@ -2050,10 +2068,8 @@ impl BrowserClassWindow {
     fn spawn(x: i32, y: i32, w: i32, h: i32, stall_ms: u64) -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
         let join = thread::spawn(move || unsafe {
-            let name = wide(&format!(
-                "Chrome_WidgetWin_PlanorTest_p{}",
-                std::process::id()
-            ));
+            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let name = wide(&browser_class());
             let inst = GetModuleHandleW(null());
             let brush = CreateSolidBrush(0x00ff00);
             RegisterClassW(&WNDCLASSW {
@@ -2131,6 +2147,7 @@ fn hung_browser_class_window_parks_and_restores_without_blocking_daemon() {
     let browser = BrowserClassWindow::spawn(320, 80, 640, 480, 1500);
     let s2 = Sentinel::at(2, 0, 200, 120);
     let mut d = Daemon::new_animated("hung-browser-park");
+    tile_browser_class(&d);
     d.start();
     let started = Instant::now();
     let out = d.call_output(&["state", "--json"]);
