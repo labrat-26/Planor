@@ -3,7 +3,7 @@ members=["tools/planor-rec"]
 
 [package]
 name="planor"
-version="0.14.3"
+version="0.15.0"
 edition="2024"
 [lib]
 path="src/core.rs"

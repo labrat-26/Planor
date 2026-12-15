@@ -3,6 +3,21 @@
 All notable changes to Planor and its developer tooling harness are documented here.
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-15
+
+Known limits: parked browsers keep playing through a hiding region that other apps can overwrite in a tiny gap; Win+W reports live only in the local planor.db; three-screen, portrait and touchpad behavior is untested on real hardware; Chrome windows were seen hidden after the real-browser live tests (cause not found).
+
+### Added
+- Blended settings UI: section pages plus cross-section search, saved/default comparison, narrow-window editor with Back, per-key numeric draft guard, recording-toggle warnings (#175, #178).
+- Theme-aware startup placeholder (light/dark/high contrast) over an unpainted app frame (#179).
+- `planor --version`; `planor repair-regions [--confirm]`.
+
+### Fixed
+- Black or unpainted capture frames no longer used as opening sprites; WGC capture cleanup moved off the render thread; stale parked hiding regions handled; slot-bar crash on a very narrow work area.
+
+### Removed
+- The JSON notes tracker (`docs/notes.json`, `docs/NOTES_OPEN.md`); Win+W reports are local-only in `planor.db`.
+
 Milestone 4.8 (#111-#117).
 
 ### Security / parking (PR #181)
