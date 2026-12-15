@@ -1211,6 +1211,233 @@ fn aspect_locked_window_shrinks_its_column_to_the_real_frame_and_the_neighbour_f
     }
 }
 
+#[test]
+fn aspect_locked_window_alone_keeps_its_real_frame_on_landscape_and_frames_the_real_width_on_portrait()
+ {
+    // Landscape single column: `fill_gaps` must not stretch the adopted column back to the strip length
+    // (that asked the app for the refused size again and looped the adoption).
+    {
+        let mut h = SimHarness::with_setup(primary_only_rig(), anim_cfg(), |sim| {
+            let mut phone = SimWindow::new(
+                102,
+                Rect {
+                    x: 100,
+                    y: 100,
+                    w: 513,
+                    h: 1147,
+                },
+            );
+            phone.aspect_w_per_h = 0.5;
+            sim.add_window(phone);
+            sim.foreground = 102;
+        });
+        h.settle();
+        let key = key_of(&h, "MON0");
+        let area = h.engine.strips[&key].area;
+        let want_w = (area.h as f64 * 0.5).round() as i32;
+        let r = h.engine.strips[&key].rects(96)[0].1;
+        assert_eq!(
+            r.w, want_w,
+            "a single aspect-locked window must keep its real width, not the strip length"
+        );
+        assert_eq!(r.h, area.h, "its tile keeps the full work height");
+        assert_eq!(h.rect(102).w, want_w, "the real window matches its tile");
+        let scenes = scene_count(&h);
+        for _ in 0..4 {
+            h.engine.tick().unwrap();
+            h.settle();
+        }
+        assert_eq!(
+            scene_count(&h),
+            scenes,
+            "no adoption loop: repeated ticks must not re-scene the layout"
+        );
+        // A second window arrives and takes the remaining strip length; the phone keeps its width.
+        let id = {
+            let mut g = h.desktop.0.lock().unwrap();
+            g.add_window(SimWindow::new(
+                103,
+                Rect {
+                    x: 200,
+                    y: 120,
+                    w: 500,
+                    h: 400,
+                },
+            ))
+        };
+        h.engine.event(Event::Window(EVENT_OBJECT_SHOW, id));
+        h.settle();
+        let gap = h.engine.strips[&key].gap;
+        let rs = h.engine.strips[&key].rects(96);
+        let phone = rs.iter().find(|(w, _)| *w == 102).unwrap().1;
+        assert_eq!(
+            phone.w, want_w,
+            "the phone keeps its adopted width beside a neighbour"
+        );
+        let other = rs.iter().find(|(w, _)| *w == id).unwrap().1;
+        assert_eq!(
+            other.w,
+            area.w - gap - want_w,
+            "the neighbour takes the length the phone refused"
+        );
+        h.stop_clean();
+    }
+    // Portrait monitor: the phone keeps the full work height and is narrower than the work area. Its
+    // tile rect must be clamped to the real width (cross axis) so the expected/border frame is the real window.
+    {
+        let portrait = vec![three_monitor_rig()[2].clone()];
+        let mut h = SimHarness::with_setup(portrait, anim_cfg(), |sim| {
+            let mut phone = SimWindow::new(
+                302,
+                Rect {
+                    x: -1300,
+                    y: 100,
+                    w: 513,
+                    h: 1147,
+                },
+            );
+            phone.aspect_w_per_h = 0.5;
+            sim.add_window(phone);
+            sim.foreground = 302;
+        });
+        h.settle();
+        let key = key_of(&h, "MON2");
+        let area = h.engine.strips[&key].area;
+        let want_w = (area.h as f64 * 0.5).round() as i32;
+        assert!(
+            want_w < area.w,
+            "precondition: the phone is narrower than the portrait work area"
+        );
+        let st = h.state();
+        let tile = st["tiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"].as_i64() == Some(302))
+            .expect("phone tile in state");
+        let e = &tile["expected_rect"];
+        let r = Rect {
+            x: e["x"].as_i64().unwrap() as i32,
+            y: e["y"].as_i64().unwrap() as i32,
+            w: e["w"].as_i64().unwrap() as i32,
+            h: e["h"].as_i64().unwrap() as i32,
+        };
+        assert_eq!(r.h, area.h, "portrait tile keeps the full work height");
+        assert_eq!(
+            r.w, want_w,
+            "portrait tile width must be clamped to the app's real width"
+        );
+        assert_eq!(
+            h.rect(302),
+            r,
+            "the real portrait window matches its clamped tile"
+        );
+        let scenes = scene_count(&h);
+        for _ in 0..4 {
+            h.engine.tick().unwrap();
+            h.settle();
+        }
+        assert_eq!(scene_count(&h), scenes, "portrait layout stays settled");
+        h.stop_clean();
+    }
+}
+
+#[test]
+fn a_tool_palette_sticking_out_past_an_aspect_locked_window_is_reserved_before_its_neighbour() {
+    // The Android emulator's side toolbar is an owned tool window that sticks out ~53 px past the
+    // phone window's right edge. The column must reserve that space so the neighbour tile never
+    // covers the palette, while the phone's own tile rect stays its real frame width.
+    let reserve = 53;
+    let mut h = SimHarness::with_setup(primary_only_rig(), anim_cfg(), move |sim| {
+        let mut phone = SimWindow::new(
+            102,
+            Rect {
+                x: 100,
+                y: 100,
+                w: 513,
+                h: 1147,
+            },
+        );
+        phone.aspect_w_per_h = 0.5;
+        phone.owned_right = reserve;
+        sim.add_window(phone);
+        sim.add_window(SimWindow::new(
+            101,
+            Rect {
+                x: 800,
+                y: 100,
+                w: 600,
+                h: 400,
+            },
+        ));
+        sim.foreground = 102;
+    });
+    h.settle();
+    let key = key_of(&h, "MON0");
+    let gap = h.engine.strips[&key].gap;
+    let area = h.engine.strips[&key].area;
+    let phone_w = (area.h as f64 * 0.5).round() as i32;
+    let st = h.state();
+    let tile = |id: i64| {
+        st["tiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"].as_i64() == Some(id))
+            .unwrap_or_else(|| panic!("tile {id} in state: {st}"))
+            .clone()
+    };
+    let rect = |t: &serde_json::Value, k: &str| -> [i32; 4] {
+        let o = &t[k];
+        let x = o["x"].as_i64().unwrap() as i32;
+        let y = o["y"].as_i64().unwrap() as i32;
+        let w = o["w"].as_i64().unwrap() as i32;
+        let hh = o["h"].as_i64().unwrap() as i32;
+        [x, y, x + w, y + hh]
+    };
+    let phone_tile = tile(102);
+    let phone_exp = rect(&phone_tile, "expected_rect");
+    let phone_os = rect(&phone_tile, "os_rect");
+    assert_eq!(
+        phone_exp[2] - phone_exp[0],
+        phone_w,
+        "the phone's tile stays its real frame width, not the reserved column length"
+    );
+    assert_eq!(
+        phone_os, phone_exp,
+        "the real phone window must match its expected tile rect"
+    );
+    let plain = tile(101);
+    let plain_exp = rect(&plain, "expected_rect");
+    let palette_right = phone_exp[0] + phone_w + reserve;
+    assert_eq!(
+        plain_exp[0],
+        palette_right + gap,
+        "the neighbour starts after the phone column plus the reserved palette space: phone {phone_exp:?} palette right {palette_right}, neighbour {plain_exp:?}"
+    );
+    assert_eq!(
+        plain_exp[2] - plain_exp[0],
+        area.w - gap - (phone_w + reserve),
+        "the neighbour fills the rest of the strip"
+    );
+    assert_eq!(
+        palette_right + gap + (plain_exp[2] - plain_exp[0]),
+        area.x + area.w,
+        "the strip fills the work area exactly with the palette reservation"
+    );
+    let scenes = scene_count(&h);
+    for _ in 0..4 {
+        h.engine.tick().unwrap();
+        h.settle();
+    }
+    assert_eq!(
+        scene_count(&h),
+        scenes,
+        "no adopt loop with a palette reservation"
+    );
+    h.stop_clean();
+}
+
 // ---- N-044: scroll/focus/swipe symmetry and free scroll (no movement after the fingers lift) ----
 
 fn three_h(x: f64, y: f64) -> Vec<(f64, f64)> {

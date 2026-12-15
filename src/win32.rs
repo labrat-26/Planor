@@ -1168,6 +1168,51 @@ pub fn maximum_size(id: isize) -> (i32, i32) {
         )
     }
 }
+/// How far the visible top-level windows owned by `id` (tool palettes such as the Android
+/// emulator's side toolbar) extend past `main`'s right and bottom edges, in pixels. Only visible,
+/// non-minimized owned windows count; zero when there is none or they stay inside the frame.
+pub fn owned_extent(id: isize, main: Rect) -> (i32, i32) {
+    struct Scan {
+        owner: isize,
+        right: i32,
+        bottom: i32,
+    }
+    unsafe extern "system" fn cb(h: HWND, l: isize) -> i32 {
+        unsafe {
+            let scan = &mut *(l as *mut Scan);
+            if h as isize == scan.owner || IsWindowVisible(h) == 0 || IsIconic(h) != 0 {
+                return 1;
+            }
+            if GetWindow(h, GW_OWNER) as isize != scan.owner {
+                return 1;
+            }
+            let mut r = RECT::default();
+            if DwmGetWindowAttribute(
+                h,
+                DWMWA_EXTENDED_FRAME_BOUNDS as _,
+                (&mut r as *mut RECT).cast(),
+                size_of::<RECT>() as _,
+            ) < 0
+                && GetWindowRect(h, &mut r) == 0
+            {
+                return 1;
+            }
+            scan.right = scan.right.max(r.right);
+            scan.bottom = scan.bottom.max(r.bottom);
+        }
+        1
+    }
+    let mut scan = Scan {
+        owner: id,
+        right: main.x + main.w,
+        bottom: main.y + main.h,
+    };
+    unsafe { EnumWindows(Some(cb), &mut scan as *mut Scan as isize) };
+    (
+        (scan.right - (main.x + main.w)).max(0),
+        (scan.bottom - (main.y + main.h)).max(0),
+    )
+}
 /// DWORD settings Planor forces to 0 while it runs: Snap assist / layouts / bar / joint resize, and the
 /// precision-touchpad three- and four-finger gestures (Planor reads the raw touchpad contacts itself).
 // The touchpad gesture values are deliberately NOT managed any more: writing them from outside the

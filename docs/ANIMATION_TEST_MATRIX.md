@@ -64,9 +64,41 @@ GPU/render handoff and frame checks: `src/render.rs` unit tests and live `tests/
   to the neighbour when the columns fill the monitor. Guarded by
   `animation_matrix::aspect_locked_window_shrinks_its_column_to_the_real_frame_and_the_neighbour_fills_the_strip`,
   `render::tests::verify_shrink_accepts_one_axis_pinned_with_the_other_axis_matching` and the live
-  `scn_apps::android_emulator_window_matches_its_tile_and_survives_hotplug`. Limit: on a portrait
-  monitor the strip axis is the height, so a phone-aspect window pinned narrower than the full
-  work-area width still leaves space beside its tile (documented residual gap).
+  `scn_apps::android_emulator_window_matches_its_tile_and_survives_hotplug`. Limit (as first found):
+  on a portrait monitor the strip axis is the height, so a phone-aspect window pinned narrower than
+  the full work-area width left space beside its tile; part 2 below clamps the tile to the real frame.
+- **Aspect lock, part 2 (2026-12-14 second pass):** three follow-ups found live and fixed in
+  `src/core.rs` / `src/daemon.rs`: (a) `fill_gaps` stretched an adopted single/last column back to the
+  strip length, which re-asked the emulator for the refused size in an endless ADOPT loop; columns
+  now carry a `fit` flag and are not stretched. (b) On a portrait monitor the phone window is pinned
+  narrower than the work area (cross axis); the daemon now clamps the tile rect's cross extent to
+  the accepted frame (`fit_cross`), so the expected rect, border frame and settled check describe
+  the real window instead of empty desktop beside it. (c) The emulator's owned side toolbar
+  (`Qt653QWindowToolSaveBits`, owner = the phone window) sticks out ~53 px past the phone frame and
+  was covered by the neighbour tile; the column now reserves that trailing owned-window extent
+  (`fit_axis` + `WindowBackend::owned_extent`), while the tile rect stays the real frame width.
+  Guarded by `animation_matrix::aspect_locked_window_alone_keeps_its_real_frame_on_landscape_and_frames_the_real_width_on_portrait`,
+  `animation_matrix::a_tool_palette_sticking_out_past_an_aspect_locked_window_is_reserved_before_its_neighbour`
+  and the live `scn_apps::android_emulator_window_matches_its_tile_and_survives_hotplug` (neighbour
+  tile must not intersect the owned toolbar; portrait tile width equals the real frame width).
+- **Restore from minimize on another monitor (live 3-screen pass):** when `MINIMIZEEND` arrived while
+  Windows still reported the off-screen iconic rectangle, the window was matched to no monitor and
+  followed the active monitor instead of returning to the one it was minimized on. `Engine::min_home`
+  remembers the minimize monitor. Guarded by
+  `animation_matrix::a_window_restored_from_minimize_returns_to_the_monitor_it_was_minimized_on` and
+  `scn_multiscreen::every_monitor_tiles_and_animates_its_own_windows`.
+- **Real app windows (live 3-screen pass, `scn_apps`):** disposable Chrome profile tab tear-out dragged
+  to the second monitor (tab reparented into a new tiled window; the torn window is held until the
+  mouse button is up; the primary browser and sentinel neighbour tiles never move; 30+ captured DXGI
+  frames with the neighbour colour visible in every frame, no blank frame), Edge disposable windows
+  (open, tile, hotplug round trip, close), a native Explorer folder window, VS Code (Electron, isolated
+  temp profile/extensions/scratch project) and IntelliJ IDEA (isolated copied config, system, log and
+  plugins dirs, scratch project): tiled on the second monitor, minimize/restore, hotplug removal and
+  return to the same monitor, then re-tiled on the portrait monitor. Constraint: synthetic caption
+  drags do not move Electron/JBR custom-title-bar windows in this automated desktop (the Chrome tab
+  strip and sentinel captions do drag), so cross-monitor placement for VS Code and IntelliJ is
+  exercised by pre-positioning the window before the daemon scan and by the hotplug return, not by a
+  live caption drag; live window dragging for them remains a manual/visual check.
 - **Live three-screen pass (2026-12-14, Windows desktop with three physical displays: primary
   1920x1200 at 125% DPI, 2560x1440 landscape above it, 1440x2560 portrait at negative X):**
   `scn_display` (5 tests: offline 15 s, 3 s blip, stop while offline, kill + recover, topology

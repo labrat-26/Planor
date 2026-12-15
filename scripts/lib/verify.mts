@@ -227,6 +227,9 @@ export const EXCLUSIVE_LIVE_TESTS: Readonly<Record<string, readonly string[]>> =
   scn_apps: [
     "android_emulator_window_matches_its_tile_and_survives_hotplug",
     "browser_disposable_windows_are_tiled_animated_and_closed_cleanly",
+    "browser_tab_tear_out_reparents_without_blanking_or_neighbour_jump",
+    "vscode_electron_window_tiles_animates_and_survives_hotplug",
+    "intellij_idea_window_tiles_animates_and_survives_hotplug",
     "native_explorer_window_opens_tiled_and_closes_cleanly",
   ],
   scn_taskbar: ["clicking_a_peek_reveals_that_window"],

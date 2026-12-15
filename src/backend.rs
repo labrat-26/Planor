@@ -49,6 +49,12 @@ pub(crate) trait WindowBackend {
     fn maximum_size(&self, _id: isize) -> (i32, i32) {
         (i32::MAX, i32::MAX)
     }
+    /// How far the visible top-level windows owned by `id` (tool palettes such as the Android
+    /// emulator's side toolbar) stick out past `main`'s right and bottom edges, in pixels. The tile
+    /// reserves this space so a neighbour never covers the palette; `(0, 0)` when there is none.
+    fn owned_extent(&self, _id: isize, _main: Rect) -> (i32, i32) {
+        (0, 0)
+    }
     fn owner(&self, id: isize) -> isize;
     fn root_owner(&self, id: isize) -> isize;
     fn foreground(&self) -> isize;
@@ -293,6 +299,10 @@ impl WindowBackend for Win32Backend {
 
     fn maximum_size(&self, id: isize) -> (i32, i32) {
         win32::maximum_size(id)
+    }
+
+    fn owned_extent(&self, id: isize, main: Rect) -> (i32, i32) {
+        win32::owned_extent(id, main)
     }
 
     fn owner(&self, id: isize) -> isize {
@@ -582,6 +592,9 @@ pub(crate) mod sim {
         /// When set, `place` refuses to move this window with that Win32 error code (an elevated app refusing
         /// through UIPI, ERROR_ACCESS_DENIED = 5).
         pub refuse_move_code: Option<i32>,
+        /// Simulates a visible owned tool palette sticking out past the window's right edge by this
+        /// many pixels (the Android emulator's side toolbar).
+        pub owned_right: i32,
     }
 
     impl SimWindow {
@@ -601,6 +614,7 @@ pub(crate) mod sim {
                 min_enforced_w: 0,
                 min_enforced_h: 0,
                 aspect_w_per_h: 0.0,
+                owned_right: 0,
                 visible: true,
                 iconic: false,
                 zoomed: false,
@@ -1070,6 +1084,14 @@ pub(crate) mod sim {
             };
             let cap = |v: i32| if v > 0 { v } else { i32::MAX };
             (cap(w.max_w), cap(w.max_h))
+        }
+
+        fn owned_extent(&self, id: isize, _main: Rect) -> (i32, i32) {
+            let g = self.0.lock().unwrap();
+            g.windows
+                .get(&id)
+                .map(|w| (w.owned_right.max(0), 0))
+                .unwrap_or((0, 0))
         }
 
         fn minimum(&self, id: isize, horizontal: bool) -> i32 {

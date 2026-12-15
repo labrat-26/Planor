@@ -570,6 +570,15 @@ pub(crate) struct Engine<B: WindowBackend> {
     /// finished, so a window restored from the taskbar would otherwise be matched to no monitor and follow
     /// the active monitor instead of returning to the one it was minimized on.
     pub min_home: HashMap<isize, String>,
+    /// Cross-axis size (height on a landscape strip, width on a portrait one) an app really accepted
+    /// when it is smaller than the monitor's cross extent (an aspect-ratio-locked phone window on a
+    /// portrait monitor): the tile rect is clamped to it so the border frame and the expected rect
+    /// match the real window instead of framing empty desktop beside it.
+    pub fit_cross: HashMap<isize, i32>,
+    /// Real frame length along the strip axis when the column length also reserves space for an
+    /// owned tool palette that sticks out past the window (the Android emulator's side toolbar).
+    /// The tile rect is clamped to this real length so the app is not asked for the reserved space.
+    pub fit_axis: HashMap<isize, i32>,
     pub skipped: HashSet<isize>,
     pub paused: bool,
     pub locked: bool,
@@ -714,6 +723,8 @@ impl<B: WindowBackend> Engine<B> {
             orphans: Default::default(),
             homes: Default::default(),
             min_home: Default::default(),
+            fit_cross: Default::default(),
+            fit_axis: Default::default(),
             skipped: Default::default(),
             paused: false,
             locked: false,
@@ -901,6 +912,31 @@ impl<B: WindowBackend> Engine<B> {
     }
     fn blocked(&self) -> bool {
         self.paused || self.locked || self.deadline.is_some() || self.desktop.is_none()
+    }
+    /// The expected tile rect of `id` in column `ci`: clamped on the cross axis to the real extent an
+    /// aspect-ratio-locked or maximum-size app accepted (`fit_cross`), so the expected rect, the border
+    /// frame and the settled-state check all describe the real window instead of empty desktop beside it.
+    fn fitted_rect(&self, strip: &Strip, id: isize, ci: usize, mut rect: Rect) -> Rect {
+        let single = strip.columns.get(ci).is_some_and(|c| c.members.len() == 1);
+        if single && let Some(&len) = self.fit_axis.get(&id) {
+            if strip.area.horizontal() {
+                if len > 0 && len < rect.w {
+                    rect.w = len;
+                }
+            } else if len > 0 && len < rect.h {
+                rect.h = len;
+            }
+        }
+        if single && let Some(&cross) = self.fit_cross.get(&id) {
+            if strip.area.horizontal() {
+                if cross > 0 && cross < rect.h {
+                    rect.h = cross;
+                }
+            } else if cross > 0 && cross < rect.w {
+                rect.w = cross;
+            }
+        }
+        rect
     }
     fn reveal(&mut self) {
         let width = self.hot.reveal_peek_px();
@@ -1701,6 +1737,8 @@ impl<B: WindowBackend> Engine<B> {
                     // A full-screen tile is the whole monitor (taskbar included), on landscape and
                     // portrait alike; the strip layout may have scrolled it by the taskbar offset.
                     rect = mon_bounds;
+                } else {
+                    rect = self.fitted_rect(strip, id, ci, rect);
                 }
                 let bound = if fullscreen { mon_bounds } else { strip.area };
                 let preview = strip.columns[ci].members[strip.columns[ci].active] != id;
@@ -2223,6 +2261,8 @@ impl<B: WindowBackend> Engine<B> {
                     // A full-screen tile is the whole monitor (taskbar included), on landscape and
                     // portrait alike; the strip layout may have scrolled it by the taskbar offset.
                     rect = mon_bounds;
+                } else {
+                    rect = self.fitted_rect(strip, id, ci, rect);
                 }
                 let bound = if fullscreen { mon_bounds } else { strip.area };
                 let preview = strip.columns[ci].members[strip.columns[ci].active] != id;
@@ -2724,6 +2764,8 @@ impl<B: WindowBackend> Engine<B> {
                 .unwrap_or_default()
         }
         self.placed.clear();
+        self.fit_cross.clear();
+        self.fit_axis.clear();
         self.last_tile_geometry.clear();
         self.force_place = true;
         self.dirty = true;
@@ -3267,6 +3309,8 @@ impl<B: WindowBackend> Engine<B> {
                         // A full-screen tile is the whole monitor (taskbar included), on landscape and
                         // portrait alike; the strip layout may have scrolled it by the taskbar offset.
                         rect = *b;
+                    } else {
+                        rect = self.fitted_rect(strip, id, i, rect);
                     }
                     let c = if fullscreen {
                         None
@@ -6100,6 +6144,7 @@ impl<B: WindowBackend> Engine<B> {
                             if s.area.horizontal() { r.w } else { r.h }.min(s.area.length());
                         if length > s.columns[i].length {
                             s.resize(i, length, false);
+                            self.fit_axis.remove(&id);
                             self.force_place = true;
                             self.dirty = true;
                             grown = true;
@@ -6107,16 +6152,40 @@ impl<B: WindowBackend> Engine<B> {
                             // The app stably accepted only a smaller frame (aspect-ratio lock or a
                             // maximum size, e.g. the Android emulator phone window): give the freed
                             // strip length to the neighbour instead of leaving an empty tile. A
-                            // single column simply becomes as long as the window really is.
+                            // single column simply becomes as long as the window really is. Space its
+                            // visible owned tool palettes stick out past the frame is reserved in the
+                            // column so a neighbour never covers them; the tile rect itself stays the
+                            // app's real frame.
+                            let extra = self.backend.owned_extent(id, r);
+                            let axis_extra = if s.area.horizontal() {
+                                extra.0
+                            } else {
+                                extra.1
+                            };
+                            let column = (length + axis_extra.max(0)).min(s.area.length());
                             let before = s.columns[i].length;
-                            s.resize(i, length, false);
+                            s.adopt_length(i, column);
+                            self.fit_axis.insert(id, length);
                             if self.diag.enabled || crate::obs::active() {
                                 diag::trace(format!(
-                                    "ADOPT {id} column {before} -> {length} (app kept its real frame)"
+                                    "ADOPT {id} column {before} -> {column} (app kept its real frame {length}, palette reserve {axis_extra})"
                                 ));
                             }
                             self.force_place = true;
                             self.dirty = true;
+                        }
+                        // Cross axis (height on a landscape strip, width on a portrait one): an app that
+                        // stably accepts a smaller cross extent (the Android emulator's phone window on a
+                        // portrait monitor) gets its tile clamped to the real frame.
+                        let horizontal = s.area.horizontal();
+                        let cross_area = if horizontal { s.area.h } else { s.area.w };
+                        let cross_got = if horizontal { r.h } else { r.w };
+                        if cross_got >= 1 && cross_got + 1 < cross_area {
+                            self.fit_cross.insert(id, cross_got);
+                            self.force_place = true;
+                            self.dirty = true;
+                        } else {
+                            self.fit_cross.remove(&id);
                         }
                     }
                 }
@@ -6424,6 +6493,8 @@ impl<B: WindowBackend> Engine<B> {
                                 self.backend.set_topmost(id, false);
                             }
                             self.placed.remove(&id);
+                            self.fit_cross.remove(&id);
+                            self.fit_axis.remove(&id);
                             self.action = if e == EVENT_SYSTEM_MINIMIZESTART {
                                 "minimize"
                             } else {
@@ -6888,6 +6959,8 @@ pub fn run() -> Result<()> {
         orphans: Default::default(),
         homes: Default::default(),
         min_home: Default::default(),
+        fit_cross: Default::default(),
+        fit_axis: Default::default(),
         skipped: Default::default(),
         paused: false,
         locked: false,
