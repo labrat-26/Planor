@@ -1864,7 +1864,12 @@ impl<B: WindowBackend> Engine<B> {
             Command::Key { name } if name == "panic_exit" => {
                 self.paused = true;
                 self.clear()?;
-                self.journal.restore(&self.backend)?;
+                if self.journal.restore(&self.backend).is_err() {
+                    let kept = self.journal.entries.len();
+                    return Ok(format!(
+                        "exit; {kept} window(s) could not be restored and stay in the recovery journal"
+                    ));
+                }
             }
             Command::Key { name } if !self.blocked() => {
                 let valid = matches!(
@@ -7441,7 +7446,11 @@ pub fn run() -> Result<()> {
     crate::db::install_panic_hook();
     let db_path = crate::db::resolve_db_path()?;
     let mut journal = Journal::open(db_path.clone())?;
-    journal.restore(&backend)?;
+    if let Err(e) = journal.restore(&backend) {
+        // Hung apps keep their recovery entries; the daemon still starts and a later stop/start
+        // retries restoration (the journal stays on disk with the recovery cookie attached).
+        diag::trace(format!("startup journal restore incomplete: {e}"));
+    }
     win32::tweak_system(&db_path);
     let cfg = config()?;
     let diag_cfg = crate::db::DiagnosticsConfig::from_toml(&cfg);
@@ -7645,7 +7654,12 @@ pub fn run() -> Result<()> {
     win32::restore_system(&db_path);
     crate::db::stop_live_writer("clean");
     win32::SHUTDOWN_DONE.store(true, std::sync::atomic::Ordering::Release);
-    restored?;
+    if let Err(e) = restored {
+        // Retained entries are intentional when a window could not be restored (hung app or an
+        // unconfirmed region clear): keep them for the next stop/start instead of turning a
+        // successful stop into a non-zero exit (#133).
+        diag::trace(format!("shutdown journal restore incomplete: {e}"));
+    }
     result
 }
 /// Rescue path for `planor stop` when no daemon is running: restore every window recorded by a

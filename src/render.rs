@@ -232,6 +232,33 @@ static CAPTURE_REAPER: OnceLock<DropReaper<SourceCore>> = OnceLock::new();
 fn capture_reaper() -> &'static DropReaper<SourceCore> {
     CAPTURE_REAPER.get_or_init(|| DropReaper::new(2, "Planor.CaptureReap"))
 }
+/// Wraps a value whose drop must happen on `reaper` instead of the thread that discards it. Used
+/// for capture source results travelling through channels: a queued or failed delivery dropped by
+/// receiver disconnect, send failure or render-state teardown retires its WGC core through
+/// `CAPTURE_REAPER`; it is never closed on the render thread. Generic so the drop paths are tested.
+struct ReapOnDrop<T: Send + 'static> {
+    value: Option<T>,
+    reaper: &'static DropReaper<T>,
+}
+impl<T: Send + 'static> ReapOnDrop<T> {
+    fn new(value: T, reaper: &'static DropReaper<T>) -> Self {
+        Self {
+            value: Some(value),
+            reaper,
+        }
+    }
+    /// Claim the value for the current thread; dropping the wrapper afterwards does not reap it.
+    fn take(&mut self) -> Option<T> {
+        self.value.take()
+    }
+}
+impl<T: Send + 'static> Drop for ReapOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(value) = self.value.take() {
+            self.reaper.retire(value);
+        }
+    }
+}
 /// WGC handles of one capture source: the only part whose destruction can block, so the only part
 /// handed to `CAPTURE_REAPER`. It must hold no Direct2D or D3D resource (see `Source`).
 struct SourceCore {
@@ -3703,13 +3730,50 @@ struct VerifyState {
 const VERIFY_POLL_MS: [u64; 5] = [250, 400, 700, 1000, 1300];
 type SourceKey = (isize, usize);
 type SourceJob = (String, u64, SourceKey, SendDevice);
-type SourceDone = (
-    String,
-    u64,
-    SourceKey,
-    std::result::Result<SourceCore, String>,
-    u128,
-);
+
+/// One capture creation result from the capture worker to the render thread. While unclaimed it
+/// owns the WGC core through `ReapOnDrop`, so a dropped delivery (receiver disconnected, channel
+/// send failed, render state torn down) retires the core through `CAPTURE_REAPER` instead of
+/// closing it on the dropping thread.
+struct SourceDelivery {
+    mon: String,
+    generation: u64,
+    key: SourceKey,
+    ms: u128,
+    made: Option<std::result::Result<ReapOnDrop<SourceCore>, String>>,
+}
+impl SourceDelivery {
+    fn new(
+        mon: String,
+        generation: u64,
+        key: SourceKey,
+        made: std::result::Result<SourceCore, String>,
+        ms: u128,
+    ) -> Self {
+        let made = match made {
+            Ok(core) => Ok(ReapOnDrop::new(core, capture_reaper())),
+            Err(e) => Err(e),
+        };
+        Self {
+            mon,
+            generation,
+            key,
+            ms,
+            made: Some(made),
+        }
+    }
+    /// Claim the result on the render thread. The wrapper no longer owns a core afterwards.
+    fn take_result(&mut self) -> std::result::Result<SourceCore, String> {
+        match self.made.take() {
+            Some(Ok(mut wrapped)) => wrapped
+                .take()
+                .ok_or_else(|| "capture core missing after delivery claim".to_string()),
+            Some(Err(e)) => Err(e),
+            None => Err("capture result already claimed".to_string()),
+        }
+    }
+}
+type SourceDone = SourceDelivery;
 
 fn warm_hosts(
     monitors: Vec<(String, Rect)>,
@@ -4438,34 +4502,39 @@ impl RenderState {
                     self.open_landing = None;
                 }
             }
-            while let Ok((mon, generation, key, made, ms)) = self.source_done.try_recv() {
+            while let Ok(mut delivery) = self.source_done.try_recv() {
                 let delivered = self
                     .hosts
-                    .get_mut(&mon)
-                    .filter(|h| accept_source_delivery(h.generation, generation));
+                    .get_mut(&delivery.mon)
+                    .filter(|h| accept_source_delivery(h.generation, delivery.generation));
                 let Some(host) = delivered else {
-                    // Host gone (monitor removed or resized): retire the WGC core on the reaper; it
-                    // must never be closed on the render thread.
-                    if let Ok(core) = made {
-                        capture_reaper().retire(core);
-                    }
+                    // Host gone (monitor removed or resized): do not claim the core. Dropping the
+                    // unclaimed delivery hands it to CAPTURE_REAPER via ReapOnDrop; it must never
+                    // be closed on the render thread.
                     continue;
                 };
-                host.pending_sources.remove(&key);
-                if ms >= 100 {
+                host.pending_sources.remove(&delivery.key);
+                if delivery.ms >= 100 {
                     diag::trace(format!(
-                        "capture source for {} took {ms} ms (worker thread, render not blocked)",
-                        key.0
+                        "capture source for {} took {} ms (worker thread, render not blocked)",
+                        delivery.key.0, delivery.ms
                     ));
                 }
-                match made {
+                match delivery.take_result() {
                     Ok(core) => {
-                        host.failed_sources.remove(&key);
-                        host.pictures.insert(key, Source::from_core(core));
+                        host.failed_sources.remove(&delivery.key);
+                        host.pictures.insert(delivery.key, Source::from_core(core));
                     }
                     Err(e) => {
-                        if host.failed_sources.insert(key, Instant::now()).is_none() {
-                            diag::trace(format!("WGC source creation failed for {}: {e}", key.0));
+                        if host
+                            .failed_sources
+                            .insert(delivery.key, Instant::now())
+                            .is_none()
+                        {
+                            diag::trace(format!(
+                                "WGC source creation failed for {}: {e}",
+                                delivery.key.0
+                            ));
                         }
                     }
                 }
@@ -7254,10 +7323,14 @@ pub fn start() -> crossbeam_channel::Sender<Message> {
                 for (mon, generation, key, device) in source_jobs {
                     let t = Instant::now();
                     let made = SourceCore::new(key.0, &device.0).map_err(|e| e.to_string());
-                    if source_done_tx
-                        .send((mon, generation, key, made, t.elapsed().as_millis()))
-                        .is_err()
+                    let delivery =
+                        SourceDelivery::new(mon, generation, key, made, t.elapsed().as_millis());
+                    if let Err(crossbeam_channel::SendError(delivery)) =
+                        source_done_tx.send(delivery)
                     {
+                        // Receiver gone (render exited): dropping the unclaimed delivery retires
+                        // any WGC core through CAPTURE_REAPER, never on this thread.
+                        drop(delivery);
                         break;
                     }
                 }
@@ -12349,7 +12422,7 @@ mod placement_throttle_tests {
 
 #[cfg(test)]
 mod source_retirement_tests {
-    use super::{DropReaper, retire_source};
+    use super::{DropReaper, ReapOnDrop, retire_source};
     use std::{
         sync::{Arc, Mutex, mpsc},
         thread::{self, ThreadId},
@@ -12413,6 +12486,128 @@ mod source_retirement_tests {
         assert_ne!(
             events[2].1, caller,
             "WGC core must close off the render thread in the reaper"
+        );
+    }
+
+    fn leaked_reaper(name: &'static str) -> &'static DropReaper<LoggedDrop> {
+        Box::leak(Box::new(DropReaper::new(1, name)))
+    }
+
+    fn wait_log_len(log: &Log, n: usize) {
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while log.lock().unwrap().len() < n {
+            assert!(
+                std::time::Instant::now() < until,
+                "expected {n} retired drops, saw {:?}",
+                log.lock().unwrap()
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn unclaimed_capture_deliveries_retire_cores_on_disconnect_and_send_failure() {
+        let log: Log = Arc::default();
+        let reaper = leaked_reaper("Planor.TestDeliveryReap");
+        let caller = thread::current().id();
+
+        // Receiver disconnect (render thread exits) with queued deliveries: whatever thread drops
+        // the queued values, the cores must be retired through the reaper, never closed inline.
+        let (tx, rx) = crossbeam_channel::unbounded::<ReapOnDrop<LoggedDrop>>();
+        for name in ["queued1", "queued2"] {
+            tx.send(ReapOnDrop::new(
+                LoggedDrop {
+                    name,
+                    log: log.clone(),
+                    done: None,
+                },
+                reaper,
+            ))
+            .unwrap();
+        }
+        drop(rx);
+        drop(tx);
+        wait_log_len(&log, 2);
+
+        // Channel send failure after receiver disconnect: SendError owns the delivery until it is
+        // dropped; that drop must retire the core through the reaper too.
+        let (tx2, rx2) = crossbeam_channel::unbounded::<ReapOnDrop<LoggedDrop>>();
+        drop(rx2);
+        let err = tx2
+            .send(ReapOnDrop::new(
+                LoggedDrop {
+                    name: "send_failed",
+                    log: log.clone(),
+                    done: None,
+                },
+                reaper,
+            ))
+            .unwrap_err();
+        drop(err);
+        wait_log_len(&log, 3);
+
+        let events = log.lock().unwrap();
+        let names: Vec<&str> = events.iter().map(|(name, _)| *name).collect();
+        assert_eq!(
+            names,
+            ["queued1", "queued2", "send_failed"],
+            "all unclaimed deliveries must be dropped by reaper workers"
+        );
+        for (name, thread_id) in events.iter() {
+            assert_ne!(
+                *thread_id, caller,
+                "unclaimed delivery {name} was dropped on the posting thread instead of the reaper"
+            );
+        }
+    }
+
+    #[test]
+    fn claimed_capture_delivery_is_released_on_the_owner_thread() {
+        let log: Log = Arc::default();
+        let reaper = leaked_reaper("Planor.TestClaimReap");
+        let caller = thread::current().id();
+        let mut wrapper = ReapOnDrop::new(
+            LoggedDrop {
+                name: "claimed",
+                log: log.clone(),
+                done: None,
+            },
+            reaper,
+        );
+        let claimed = wrapper.take().expect("claimed value");
+        drop(wrapper);
+        assert!(
+            log.lock().unwrap().is_empty(),
+            "a claimed delivery must not be handed to the reaper"
+        );
+        drop(claimed);
+        let events = log.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, "claimed");
+        assert_eq!(events[0].1, caller, "the owner drops the claimed value");
+    }
+
+    #[test]
+    fn source_done_channel_wraps_pending_cores_in_reap_on_drop() {
+        let source = include_str!("render.rs").replace("\r\n", "\n");
+        assert!(
+            source.contains("type SourceDone = SourceDelivery;"),
+            "the capture completion channel must carry SourceDelivery wrappers"
+        );
+        let delivery = struct_body(&source, "struct SourceDelivery {\n");
+        assert!(
+            delivery.contains("ReapOnDrop<SourceCore>"),
+            "SourceDelivery must own an unclaimed core through ReapOnDrop<SourceCore>"
+        );
+        let capture_thread = source
+            .find("for (mon, generation, key, device) in source_jobs")
+            .expect("capture worker loop");
+        let send = &source[capture_thread..];
+        assert!(
+            send.starts_with("for (mon, generation, key, device) in source_jobs")
+                && send.contains("SourceDelivery::new(")
+                && send.contains("source_done_tx.send(delivery)"),
+            "the capture worker must wrap a source before sending and drop it on send failure"
         );
     }
 

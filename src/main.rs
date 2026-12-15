@@ -15,6 +15,7 @@ mod note;
 mod obs;
 mod perf;
 mod recorder;
+mod region;
 mod render;
 mod settings_model;
 mod settings_ui;

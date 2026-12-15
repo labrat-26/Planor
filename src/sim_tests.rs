@@ -13928,6 +13928,74 @@ fn scrolling_a_portrait_strip_never_resizes_edge_windows() {
     h.stop_clean();
 }
 
+/// The recovery journal entry is removed only after restoration (placement and hiding-region clear)
+/// is confirmed: an unconfirmed region clear keeps the entry and recovery cookie so a process exit
+/// or forced kill cannot leave a clipped window with no recovery record.
+#[test]
+fn journal_entry_stays_until_region_clear_is_confirmed() {
+    let mut h =
+        SimHarness::with_setup(three_monitor_rig(), test_cfg(), setup_multi_monitor_windows);
+    h.settle();
+    assert!(
+        h.engine.journal.entries.contains_key(&102),
+        "precondition: window 102 is captured"
+    );
+    h.desktop
+        .0
+        .lock()
+        .unwrap()
+        .windows
+        .get_mut(&102)
+        .unwrap()
+        .region_unconfirmed = true;
+    let reply = h
+        .engine
+        .command(Command::Stop, &h.reload_tx)
+        .expect("stop must still succeed while the region clear is unconfirmed");
+    h.stopped = true;
+    assert!(
+        reply.contains("1 window"),
+        "the reply reports the retained recovery entry: {reply:?}"
+    );
+    assert!(
+        h.engine.journal.entries.contains_key(&102),
+        "the journal entry is retained until the region clear is confirmed"
+    );
+    assert_ne!(
+        h.desktop.0.lock().unwrap().windows[&102].cookie,
+        0,
+        "the recovery cookie stays attached while the entry is pending"
+    );
+    let journal_path = h.engine.journal.path.clone();
+    assert!(
+        journal_path.exists(),
+        "the recovery journal stays on disk for a later stop/start"
+    );
+
+    h.desktop
+        .0
+        .lock()
+        .unwrap()
+        .windows
+        .get_mut(&102)
+        .unwrap()
+        .region_unconfirmed = false;
+    h.engine.journal.restore(&h.engine.backend).unwrap();
+    assert!(
+        !h.engine.journal.entries.contains_key(&102),
+        "the entry is removed once the region clear is confirmed"
+    );
+    assert_eq!(
+        h.desktop.0.lock().unwrap().windows[&102].cookie,
+        0,
+        "the recovery cookie is removed after confirmed restoration"
+    );
+    assert!(
+        !journal_path.exists(),
+        "the recovery journal file is removed after confirmed restoration"
+    );
+}
+
 /// #133: `planor stop` left the daemon running when one window could not be restored (a hung app, or one that refuses
 /// SetWindowPlacement): `Journal::restore` returned "restoration incomplete", `Command::Stop` failed, and the pipe server
 /// only exits on a successful stop. Stop must restore every other window, keep the failed one in the recovery journal

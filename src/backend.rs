@@ -192,7 +192,12 @@ impl WindowBackend for Win32Backend {
         if win32::is_hung(id) {
             return false;
         }
-        win32::unpark(id);
+        // Do not report restoration (and let the journal entry go) until the hiding region is
+        // actually cleared off-thread: the journal is the only recovery record on process exit.
+        // A timeout keeps the entry for a later stop/start.
+        if !win32::unpark_confirmed(id, win32::RESTORE_REGION_CONFIRM_TIMEOUT) {
+            return false;
+        }
         unsafe {
             let h = id as HWND;
             let [left, top, right, bottom] = s.normal;
@@ -595,6 +600,10 @@ pub(crate) mod sim {
         pub in_movesize: Option<bool>,
         /// Simulates a hung app (IsHungAppWindow): synchronous placement calls on it would block the caller.
         pub hung: bool,
+        /// Simulates a parked hiding region whose off-thread clear is not confirmed yet:
+        /// `restore_window_placement` restores the placement but reports false, like the real
+        /// backend when the region-clear confirmation times out.
+        pub region_unconfirmed: bool,
         /// When set, `place` refuses to move this window with that Win32 error code (an elevated app refusing
         /// through UIPI, ERROR_ACCESS_DENIED = 5).
         pub refuse_move_code: Option<i32>,
@@ -636,6 +645,7 @@ pub(crate) mod sim {
                 elevated: false,
                 in_movesize: None,
                 hung: false,
+                region_unconfirmed: false,
                 refuse_move_code: None,
             }
         }
@@ -959,7 +969,7 @@ pub(crate) mod sim {
                 || s.show == SW_MINIMIZE as u32;
             w.zoomed = s.show == SW_SHOWMAXIMIZED as u32;
             w.topmost = s.topmost;
-            true
+            !w.region_unconfirmed
         }
 
         fn monitors(&self) -> Vec<(String, Rect, Rect)> {
