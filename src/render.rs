@@ -12664,3 +12664,354 @@ mod source_retirement_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod open_gate_and_theme_refresh_tests {
+    use super::{
+        AppearingFrame, OPEN_NATIVE_PLACEHOLDER_MAX_MS, open_native_placeholder,
+        validate_appearing_frame,
+    };
+    use planor::Rect;
+    use planor::anim::Effect;
+
+    /// The blank probe runs before the dimension check: a frame that would confirm a paint and is
+    /// both pure black and wrong-size is reported as blank and confirms nothing, so the next
+    /// full-size black frame is still probed.
+    #[test]
+    fn appearing_frame_gate_probes_blank_before_size_and_confirms_only_a_passing_frame() {
+        assert_eq!(
+            validate_appearing_frame(true, true, true),
+            AppearingFrame::Blank,
+            "the blank probe runs first for a frame that would confirm a paint"
+        );
+        assert_eq!(
+            validate_appearing_frame(true, true, false),
+            AppearingFrame::Blank
+        );
+        assert_eq!(
+            validate_appearing_frame(true, false, true),
+            AppearingFrame::WrongSize
+        );
+        // A frame that would not confirm a paint still cannot be drawn at the wrong size.
+        assert_eq!(
+            validate_appearing_frame(false, true, true),
+            AppearingFrame::WrongSize
+        );
+        assert_eq!(
+            validate_appearing_frame(false, true, false),
+            AppearingFrame::Draw {
+                confirm_paint: false
+            },
+            "a confirmed window keeps showing later black frames"
+        );
+        assert_eq!(
+            validate_appearing_frame(false, false, false),
+            AppearingFrame::Draw {
+                confirm_paint: false
+            }
+        );
+        for (blank, wrong_size) in [(false, false)] {
+            assert_eq!(
+                validate_appearing_frame(true, blank, wrong_size),
+                AppearingFrame::Draw {
+                    confirm_paint: true
+                },
+                "only a nonblank, right-size frame confirms the first paint"
+            );
+        }
+    }
+
+    #[test]
+    fn open_placeholder_tolerates_a_grazing_staging_rect_and_clips_negative_origins() {
+        let host = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1200,
+        };
+        let native = Rect {
+            x: 133,
+            y: 100,
+            w: 1602,
+            h: 1026,
+        };
+        let staged = Rect {
+            x: 6,
+            y: 0,
+            w: 957,
+            h: 1200,
+        };
+        // The window is only near its staging rect (within 2 px), not exactly on it: it already
+        // hides behind a covering stand-in, so no card is painted.
+        let near = Rect {
+            x: staged.x + 2,
+            ..staged
+        };
+        assert_eq!(
+            open_native_placeholder(Effect::Open, false, Some(staged), Some(near), host, 40),
+            None
+        );
+        // Three pixels off the staging rect is a different placement: the native frame shows.
+        let off = Rect {
+            x: staged.x + 3,
+            ..staged
+        };
+        assert_eq!(
+            open_native_placeholder(Effect::Open, false, Some(staged), Some(off), host, 40),
+            Some(off)
+        );
+        // A negative-origin monitor clips the card on its leading and top edges too.
+        let left_host = Rect {
+            x: -1440,
+            y: -1859,
+            w: 1440,
+            h: 2560,
+        };
+        let spilling_left = Rect {
+            x: -1500,
+            y: -1800,
+            w: 600,
+            h: 400,
+        };
+        assert_eq!(
+            open_native_placeholder(
+                Effect::Open,
+                false,
+                None,
+                Some(spilling_left),
+                left_host,
+                40
+            ),
+            Some(Rect {
+                x: -1440,
+                y: -1800,
+                w: 540,
+                h: 400
+            })
+        );
+        // One millisecond past the 600 ms bound the card is gone for good.
+        assert_eq!(
+            open_native_placeholder(
+                Effect::Open,
+                false,
+                None,
+                Some(native),
+                host,
+                OPEN_NATIVE_PLACEHOLDER_MAX_MS + 1
+            ),
+            None
+        );
+    }
+
+    /// The placeholder card palette is cached on the surface and refreshed at most once a second
+    /// while drawing, together with the theme and accent, so a theme switch reaches the next
+    /// card or cue without a registry read on every frame.
+    #[test]
+    fn surface_caches_theme_and_refreshes_palette_at_most_once_a_second() {
+        let source = include_str!("render.rs").replace("\r\n", "\n");
+        let new = source
+            .find("cover_palette: crate::theme::system_cover_palette(),")
+            .expect("Surface::new caches the placeholder palette");
+        let new_head = &source[new.saturating_sub(400)..new + 120];
+        assert!(
+            new_head.contains("dark: crate::theme::system_is_dark(),")
+                && new_head.contains("accent: crate::theme::accent_color(),")
+                && new_head.contains("dark_at: Instant::now(),"),
+            "Surface::new caches dark, accent, cover_palette and the refresh instant together"
+        );
+        let gate = "if self.dark_at.elapsed() >= Duration::from_secs(1) {";
+        let at = source
+            .find(gate)
+            .expect("the theme refresh is gated to at most once a second");
+        let close = source[at..]
+            .find("\n                }\n")
+            .expect("unterminated refresh block");
+        let block = &source[at..at + close];
+        for needed in [
+            "self.dark = crate::theme::system_is_dark();",
+            "self.accent = crate::theme::accent_color();",
+            "self.cover_palette = crate::theme::system_cover_palette();",
+            "self.dark_at = Instant::now();",
+        ] {
+            assert!(block.contains(needed), "refresh block misses `{needed}`");
+        }
+        assert!(
+            block.matches("system_cover_palette()").count() == 1,
+            "the palette is read once per refresh, not per frame"
+        );
+        let after = &source[at + close..];
+        assert!(
+            after[..after.len().min(120)].contains("let cover_palette = self.cover_palette;"),
+            "the draw uses the cached palette after the refresh"
+        );
+    }
+}
+
+#[cfg(test)]
+mod source_delivery_claim_tests {
+    use super::SourceDelivery;
+
+    fn delivery(
+        made: Option<std::result::Result<super::ReapOnDrop<super::SourceCore>, String>>,
+    ) -> SourceDelivery {
+        SourceDelivery {
+            mon: "MON0".into(),
+            generation: 7,
+            key: (42, 0),
+            ms: 12,
+            made,
+        }
+    }
+
+    /// A failed capture creation travels as an error, and a delivery can be claimed only once.
+    #[test]
+    fn source_delivery_reports_creation_failure_and_rejects_a_second_claim() {
+        let mut failed =
+            SourceDelivery::new("MON0".into(), 7, (42, 0), Err("no device".into()), 12);
+        assert_eq!(failed.mon, "MON0");
+        assert_eq!(failed.generation, 7);
+        assert_eq!(failed.key, (42, 0));
+        assert_eq!(failed.take_result().err().as_deref(), Some("no device"));
+        assert_eq!(
+            failed.take_result().err().as_deref(),
+            Some("capture result already claimed"),
+            "an error delivery is claimed once"
+        );
+        let mut none = delivery(None);
+        assert_eq!(
+            none.take_result().err().as_deref(),
+            Some("capture result already claimed")
+        );
+        // A delivery whose wrapper was taken before the claim owns nothing to retire.
+        let mut empty_ok = delivery(Some(Err("worker error".into())));
+        assert_eq!(
+            empty_ok.take_result().err().as_deref(),
+            Some("worker error")
+        );
+        assert!(empty_ok.made.is_none());
+    }
+}
+
+#[cfg(test)]
+mod reaper_resilience_tests {
+    use super::{DropReaper, ReapOnDrop};
+    use std::{
+        sync::{Arc, Mutex, mpsc},
+        thread::{self, ThreadId},
+        time::Duration,
+    };
+
+    type Log = Arc<Mutex<Vec<(&'static str, ThreadId)>>>;
+
+    struct LoggedDrop {
+        name: &'static str,
+        log: Log,
+        done: Option<mpsc::Sender<()>>,
+    }
+    impl Drop for LoggedDrop {
+        fn drop(&mut self) {
+            self.log
+                .lock()
+                .unwrap()
+                .push((self.name, thread::current().id()));
+            if let Some(done) = self.done.take() {
+                let _ = done.send(());
+            }
+        }
+    }
+
+    enum ReaperItem {
+        Panic,
+        Mark(mpsc::Sender<ThreadId>),
+    }
+    impl Drop for ReaperItem {
+        fn drop(&mut self) {
+            match self {
+                ReaperItem::Panic => panic!("drop panics in the reaper"),
+                ReaperItem::Mark(tx) => {
+                    let _ = tx.send(thread::current().id());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reaper_worker_survives_a_panicking_drop_and_continues_with_later_handles() {
+        let (tx, rx) = mpsc::channel();
+        let reaper = DropReaper::new(1, "Planor.TestPanicReap");
+        let caller = thread::current().id();
+        reaper.retire(ReaperItem::Panic);
+        reaper.retire(ReaperItem::Mark(tx));
+        let worker = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the worker must drop later handles after a panicking drop");
+        assert_ne!(
+            worker, caller,
+            "the later handle is still retired off the calling thread"
+        );
+    }
+
+    #[test]
+    fn reaper_with_zero_requested_threads_still_reaps_off_the_caller() {
+        let log: Log = Arc::default();
+        let (tx, rx) = mpsc::channel();
+        let reaper = DropReaper::new(0, "Planor.TestZeroReap");
+        let caller = thread::current().id();
+        reaper.retire(LoggedDrop {
+            name: "zero",
+            log: log.clone(),
+            done: Some(tx),
+        });
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("at least one reaper worker must exist");
+        let events = log.lock().unwrap();
+        assert_eq!(events[0].0, "zero");
+        assert_ne!(events[0].1, caller);
+    }
+
+    /// A reaper whose receiver is gone must forget the handle instead of closing a blocking WGC
+    /// object on the calling thread.
+    #[test]
+    fn closed_reaper_channel_forgets_the_handle_instead_of_dropping_it_inline() {
+        let (tx, rx) = crossbeam_channel::unbounded::<LoggedDrop>();
+        drop(rx);
+        let reaper = DropReaper { tx };
+        let log: Log = Arc::default();
+        reaper.retire(LoggedDrop {
+            name: "forgotten",
+            log: log.clone(),
+            done: None,
+        });
+        assert!(
+            log.lock().unwrap().is_empty(),
+            "retire must not drop the handle on the calling thread when no worker takes it"
+        );
+    }
+
+    #[test]
+    fn reap_on_drop_leaves_a_claimed_value_to_its_owner() {
+        let log: Log = Arc::default();
+        let reaper: &'static DropReaper<LoggedDrop> =
+            Box::leak(Box::new(DropReaper::new(1, "Planor.TestOwnerReap")));
+        let caller = thread::current().id();
+        let mut wrapper = ReapOnDrop::new(
+            LoggedDrop {
+                name: "owner",
+                log: log.clone(),
+                done: None,
+            },
+            reaper,
+        );
+        let owned = wrapper.take().expect("value");
+        // The wrapper now owns nothing: dropping it after the value was claimed is a no-op.
+        drop(wrapper);
+        assert!(log.lock().unwrap().is_empty());
+        drop(owned);
+        let events = log.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].1, caller,
+            "the owner thread drops the claimed core"
+        );
+    }
+}
