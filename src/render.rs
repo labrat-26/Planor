@@ -2,6 +2,8 @@ use super::*;
 use planor::Rect;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    ops::{Deref, DerefMut},
+    sync::OnceLock,
     time::{Duration, Instant},
 };
 use windows::{
@@ -177,7 +179,60 @@ use windows::{
     },
     Win32::System::WinRT::{Direct3D11::*, Graphics::Capture::*},
 };
-struct Source {
+/// Off-thread destructor for native handles whose `Drop` can block. `GraphicsCaptureSession::Close()`
+/// and `Direct3D11CaptureFramePool::Close()` are synchronous WinRT calls; called on the render thread
+/// (an STA, unlike the MTA capture worker that created them) they blocked for minutes in session 150
+/// (incidents 244-248: `STALL render ... span=render.hosts` growing to 241 s while the render thread
+/// sat in `host.pictures.retain`). `retire` only sends on an unbounded channel; workers block on
+/// `recv` when idle. Two workers keep one wedged drop from starving the rest of the cleanup.
+struct DropReaper<T: Send + 'static> {
+    tx: crossbeam_channel::Sender<T>,
+}
+impl<T: Send + 'static> DropReaper<T> {
+    fn new(threads: usize, name: &'static str) -> Self {
+        let (tx, rx) = crossbeam_channel::unbounded::<T>();
+        for i in 0..threads.max(1) {
+            let rx = rx.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("{name}{i}"))
+                .spawn(move || {
+                    // The WGC objects were created on the MTA capture worker; close them on MTA too.
+                    let _ = unsafe {
+                        windows::Win32::System::Com::CoInitializeEx(
+                            None,
+                            windows::Win32::System::Com::COINIT_MULTITHREADED,
+                        )
+                    };
+                    while let Ok(item) = rx.recv() {
+                        let started = Instant::now();
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                            drop(item);
+                        }));
+                        let ms = started.elapsed().as_millis();
+                        if ms >= 250 {
+                            crate::diag::trace(format!(
+                                "SLOW {name} drop: {ms} ms (worker thread, render not blocked)"
+                            ));
+                        }
+                    }
+                })
+                .ok();
+        }
+        Self { tx }
+    }
+    fn retire(&self, item: T) {
+        if let Err(crossbeam_channel::SendError(item)) = self.tx.send(item) {
+            // No worker could be started: never drop blocking handles on the caller (render) thread.
+            crate::diag::trace("drop reaper unavailable; retired handle left to process exit");
+            std::mem::forget(item);
+        }
+    }
+}
+static CAPTURE_REAPER: OnceLock<DropReaper<SourceCore>> = OnceLock::new();
+fn capture_reaper() -> &'static DropReaper<SourceCore> {
+    CAPTURE_REAPER.get_or_init(|| DropReaper::new(2, "Planor.CaptureReap"))
+}
+struct SourceCore {
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     winrt: IDirect3DDevice,
@@ -187,10 +242,33 @@ struct Source {
     /// The GPU texture `bitmap` wraps; live frames are copied into it in place.
     copy: Option<ID3D11Texture2D>,
 }
-impl Drop for Source {
+// The frame pool is free-threaded and the capture session is agile (same contract as `SendSource`).
+unsafe impl Send for SourceCore {}
+impl Drop for SourceCore {
     fn drop(&mut self) {
         let _ = self.session.Close();
         let _ = self.pool.Close();
+    }
+}
+struct Source {
+    core: std::mem::ManuallyDrop<SourceCore>,
+}
+impl Drop for Source {
+    fn drop(&mut self) {
+        // Never close WGC on the render thread: hand the handles to the reaper (non-blocking send).
+        let core = unsafe { std::mem::ManuallyDrop::take(&mut self.core) };
+        capture_reaper().retire(core);
+    }
+}
+impl Deref for Source {
+    type Target = SourceCore;
+    fn deref(&self) -> &SourceCore {
+        &self.core
+    }
+}
+impl DerefMut for Source {
+    fn deref_mut(&mut self) -> &mut SourceCore {
+        &mut self.core
     }
 }
 impl Source {
@@ -213,16 +291,20 @@ impl Source {
             let _ = session.SetIsBorderRequired(false);
             session.StartCapture()?;
             Ok(Self {
-                pool,
-                session,
-                winrt,
-                size,
-                hwnd: id,
-                bitmap: None,
-                copy: None,
+                core: std::mem::ManuallyDrop::new(SourceCore {
+                    pool,
+                    session,
+                    winrt,
+                    size,
+                    hwnd: id,
+                    bitmap: None,
+                    copy: None,
+                }),
             })
         }
     }
+}
+impl SourceCore {
     fn update(&mut self, surface: &Surface, after: i64) -> windows::core::Result<()> {
         unsafe {
             let mut newest = None;
@@ -4474,16 +4556,13 @@ impl RenderState {
                     }
                     // A source with no picture yet also takes its first frame while the window is parked off
                     // screen (a drag hover parks the target before a static window ever delivered one).
-                    if (intersect(r, host.b) == Some(r) || source.bitmap.is_none())
+                    let no_bitmap = source.bitmap.is_none();
+                    if (intersect(r, host.b) == Some(r) || no_bitmap)
                         && let Err(e) = source.update(
                             surface,
                             // No picture yet: take any frame. A static window delivers no newer one, so a first frame
                             // older than `settled` must not be thrown away (the stand-in would stay empty).
-                            if stale || source.bitmap.is_none() {
-                                0
-                            } else {
-                                self.settled
-                            },
+                            if stale || no_bitmap { 0 } else { self.settled },
                         )
                         && (is_device_lost_hr(e.code().0)
                             || unsafe { surface.gpu.GetDeviceRemovedReason() }.is_err())
@@ -6854,6 +6933,9 @@ pub fn start() -> crossbeam_channel::Sender<Message> {
         // The GPU devices are built once (~200 ms) on this thread; doing it now overlaps with the daemon's
         // first window scan instead of delaying the first overlay host.
         let _ = shared_devices();
+        // Start the capture-source reaper before the first scene so a Source drop never spawns threads
+        // inside a profiled render span.
+        let _ = capture_reaper();
         let (source_tx, source_jobs) = crossbeam_channel::unbounded::<SourceJob>();
         let (source_done_tx, source_done) = crossbeam_channel::unbounded::<SourceDone>();
         std::thread::Builder::new()
@@ -8402,6 +8484,74 @@ mod tests {
         assert!(!valid);
         assert!(rgn_holes.is_empty());
         assert!(!should_draw_on_recovery(want_visible, &sig));
+    }
+
+    #[test]
+    fn capture_handles_drop_off_the_calling_thread_without_blocking() {
+        use super::DropReaper;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        enum Retired {
+            Blocking {
+                started: crossbeam_channel::Sender<()>,
+                release: crossbeam_channel::Receiver<()>,
+            },
+            Mark(Arc<AtomicUsize>),
+        }
+        impl Drop for Retired {
+            fn drop(&mut self) {
+                match self {
+                    Retired::Blocking { started, release } => {
+                        let _ = started.send(());
+                        let _ = release.recv_timeout(Duration::from_secs(5));
+                    }
+                    Retired::Mark(n) => {
+                        n.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+        let (started_tx, started_rx) = crossbeam_channel::unbounded();
+        let (release_tx, release_rx) = crossbeam_channel::unbounded();
+        let reaper = DropReaper::new(2, "Test.CaptureReap");
+        let t = Instant::now();
+        reaper.retire(Retired::Blocking {
+            started: started_tx,
+            release: release_rx,
+        });
+        assert!(
+            t.elapsed() < Duration::from_millis(100),
+            "retire must return without waiting for the drop"
+        );
+        started_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the first drop starts on a worker");
+        // While worker 1 is wedged in its drop, worker 2 still releases other retired handles.
+        let dropped = Arc::new(AtomicUsize::new(0));
+        reaper.retire(Retired::Mark(Arc::clone(&dropped)));
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while dropped.load(Ordering::Relaxed) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            dropped.load(Ordering::Relaxed),
+            1,
+            "a second worker must drop while the first is blocked"
+        );
+        // Releasing the wedged drop lets the queued handles drain normally.
+        let _ = release_tx.send(());
+        reaper.retire(Retired::Mark(Arc::clone(&dropped)));
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while dropped.load(Ordering::Relaxed) < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            dropped.load(Ordering::Relaxed),
+            2,
+            "all retired drops complete"
+        );
     }
 
     #[test]
