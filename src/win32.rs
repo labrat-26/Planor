@@ -847,6 +847,17 @@ pub fn in_movesize(id: isize) -> Option<bool> {
         Some((info.flags & GUI_INMOVESIZE) != 0)
     }
 }
+/// Set when Planor's own floating UI (Win+W note box) opens or closes: those windows are same-process, so the
+/// WinEvent hook skips their events and the daemon would otherwise keep drawing borders over the box until the
+/// next 200 ms hole poll.
+static HOLES_REFRESH_REQUEST: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+pub fn request_holes_refresh() {
+    HOLES_REFRESH_REQUEST.store(true, std::sync::atomic::Ordering::Release);
+}
+pub fn take_holes_refresh_request() -> bool {
+    HOLES_REFRESH_REQUEST.swap(false, std::sync::atomic::Ordering::AcqRel)
+}
 /// Classes of top-level system flyouts and Planor's own floating UI that the focus-border overlay
 /// must never paint over when visible and uncloaked (Start menu, Search, Quick Settings, tray
 /// overflow, Win+W note box, Settings, Gesture Guide).
@@ -1737,14 +1748,86 @@ pub fn unpark_all() {
         g.drain(..).map(|(id, _)| id).collect()
     };
     for id in ids {
+        note_unparked(id);
         unsafe { SetWindowRgn(id as _, null_mut(), 1) };
     }
+}
+/// When a window's hiding region was last cleared: DWM can keep reporting collapsed frame bounds for a moment
+/// after `SetWindowRgn(null)`, so `frame` treats a raw frame equal to the outer rect as collapsed during this grace.
+static UNPARKED_AT: std::sync::Mutex<Vec<(isize, std::time::Instant)>> =
+    std::sync::Mutex::new(Vec::new());
+const COLLAPSED_GRACE: std::time::Duration = std::time::Duration::from_millis(2000);
+fn note_unparked(id: isize) {
+    let now = std::time::Instant::now();
+    let mut u = UNPARKED_AT.lock().unwrap_or_else(|e| e.into_inner());
+    u.retain(|(i, at)| *i != id && at.elapsed() < COLLAPSED_GRACE);
+    u.push((id, now));
+}
+/// Rescale stored invisible-border insets from the DPI they were measured at to `dpi`.
+pub(crate) fn rescaled_insets(
+    delta: (i32, i32, i32, i32),
+    from_dpi: u32,
+    dpi: u32,
+) -> (i32, i32, i32, i32) {
+    if from_dpi == 0 || dpi == 0 || from_dpi == dpi {
+        return delta;
+    }
+    let s = |v: i32| (v as i64 * dpi.max(1) as i64 / from_dpi.max(1) as i64) as i32;
+    (s(delta.0), s(delta.1), s(delta.2), s(delta.3))
+}
+/// Visible frame for raw DWM bounds that collapsed to the outer window rectangle (DWM does this while a hiding
+/// region is set and for a moment after it is cleared). A collapsed raw frame has the full outer size; subtracting
+/// the stored insets restores the real visible frame so placement checks do not see a phantom 7 px growth.
+pub(crate) fn collapsed_frame_visible(
+    raw: Rect,
+    outer: Rect,
+    delta: (i32, i32, i32, i32),
+    collapsed_possible: bool,
+) -> Rect {
+    if collapsed_possible && delta != (0, 0, 0, 0) && raw == outer {
+        Rect {
+            x: raw.x - delta.0,
+            y: raw.y - delta.1,
+            w: raw.w - delta.2,
+            h: raw.h - delta.3,
+        }
+    } else {
+        raw
+    }
+}
+fn collapsed_correction(id: isize, raw: Rect) -> Option<Rect> {
+    let mut outer_rect = RECT::default();
+    if unsafe { GetWindowRect(id as _, &mut outer_rect) } == 0 {
+        return None;
+    }
+    let outer = rect(outer_rect);
+    if raw != outer {
+        return None;
+    }
+    let (delta, parked_since, stored_dpi) = {
+        let d = DELTAS.lock().unwrap_or_else(|e| e.into_inner());
+        let rec = d.iter().find(|x| x.0 == id)?;
+        (rec.1, rec.2, rec.3)
+    };
+    if delta == (0, 0, 0, 0) {
+        return None;
+    }
+    let recently_unparked = UNPARKED_AT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|(i, at)| *i == id && at.elapsed() < COLLAPSED_GRACE);
+    let possible = parked_since || recently_unparked;
+    let dpi = unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForWindow(id as _) };
+    let delta = rescaled_insets(delta, stored_dpi, dpi);
+    Some(collapsed_frame_visible(raw, outer, delta, possible))
 }
 /// Give the window its normal shape back and forget that it was parked.
 pub fn unpark(id: isize) {
     let mut g = PARKED.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(i) = g.iter().position(|p| p.0 == id) {
         g.swap_remove(i);
+        note_unparked(id);
         unsafe { SetWindowRgn(id as _, null_mut(), 1) };
     }
 }
@@ -1780,8 +1863,13 @@ pub fn frame(id: isize) -> Option<Rect> {
         // disagrees means the app moved itself.
         if g[i].1.since.elapsed() > std::time::Duration::from_millis(1500) {
             g.swap_remove(i);
+            note_unparked(id);
             unsafe { SetWindowRgn(id as _, null_mut(), 1) };
         }
+    }
+    drop(g);
+    if let Some(visible) = collapsed_correction(id, a) {
+        return Some(visible);
     }
     Some(a)
 }
@@ -1822,11 +1910,13 @@ fn prepare_move(id: isize, r: Rect) -> Option<Rect> {
                 // DWM reports collapsed frame bounds while a window region is set (and for a moment after): keep the last
                 // non-zero insets, they are the window's real invisible borders.
                 Some(i) if measured == (0, 0, 0, 0) && d[i].1 != (0, 0, 0, 0) && d[i].2 => {
-                    // Rescale for a window that moved to a monitor of another DPI.
-                    let (a, b) = (dpi.max(1) as i64, d[i].3.max(1) as i64);
-                    let s = |v: i32| (v as i64 * a / b) as i32;
+                    // Rescale for a window that moved to a monitor of another DPI, and keep the stored insets current
+                    // so `frame` compensates collapsed DWM bounds with the same values.
                     let old = d[i].1;
-                    (s(old.0), s(old.1), s(old.2), s(old.3))
+                    let scaled = rescaled_insets(old, d[i].3.max(1), dpi.max(1));
+                    d[i].1 = scaled;
+                    d[i].3 = dpi;
+                    scaled
                 }
                 Some(i) => {
                     d[i].1 = measured;
@@ -2302,6 +2392,43 @@ mod move_capture_tests {
             "the drop must still arrive"
         );
         assert!(!move_swallows(false, WM_MOUSEWHEEL));
+    }
+}
+
+#[cfg(test)]
+mod collapsed_frame_tests {
+    use super::*;
+    fn r(x: i32, y: i32, w: i32, h: i32) -> Rect {
+        Rect { x, y, w, h }
+    }
+    #[test]
+    fn collapsed_dwm_bounds_are_restored_to_the_visible_frame() {
+        // Portrait Chrome tile target (-1440,-1859,1440,1253): DWM returns the outer rect (-1447,-1859,1454,1260),
+        // which looks 14 px wider and 7 px taller than requested and fed the reject/shrink feedback loop.
+        let raw = r(-1447, -1859, 1454, 1260);
+        let outer = raw;
+        let visible = collapsed_frame_visible(raw, outer, (-7, 0, 14, 7), true);
+        assert_eq!(visible, r(-1440, -1859, 1440, 1253));
+        assert_eq!(
+            collapsed_frame_visible(raw, outer, (-7, 0, 14, 7), false),
+            raw,
+            "without a park/clear reason the raw frame is trusted"
+        );
+        let visible_frame = r(-1440, -1859, 1440, 1253);
+        assert_eq!(
+            collapsed_frame_visible(visible_frame, outer, (-7, 0, 14, 7), true),
+            visible_frame,
+            "an already visible frame is never adjusted again"
+        );
+    }
+    #[test]
+    fn collapsed_insets_are_rescaled_across_dpi_and_match_the_outer_delta() {
+        let delta = (-7, 0, 14, 7);
+        assert_eq!(rescaled_insets(delta, 96, 96), delta);
+        assert_eq!(rescaled_insets(delta, 96, 120), (-8, 0, 17, 8));
+        let raw = r(100, 200, 1000, 800);
+        let _ = r(0, 0, 0, 0);
+        assert_ne!(raw, r(0, 0, 0, 0));
     }
 }
 

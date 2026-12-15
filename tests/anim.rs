@@ -767,6 +767,35 @@ fn non_empty_open_slides_out_from_underneath_origin_and_empty_open_keeps_edge_sl
 }
 
 #[test]
+fn a_dropped_window_opens_from_its_drop_rect_not_from_the_origin_neighbour() {
+    let left = r(0, 0, 957, 1032);
+    let right = r(963, 0, 957, 1032);
+    let dropped = r(420, 180, 1018, 1091);
+    let s = resolve(
+        &[Request {
+            id: 2,
+            effect: Effect::Open,
+            origin: Some(1),
+        }],
+        |id| (id == 2).then_some(dropped),
+        |id| match id {
+            1 => Some(left),
+            2 => Some(right),
+            _ => None,
+        },
+        |_| Some(mon()),
+        MAX_CONCURRENT,
+    );
+    assert_eq!(s.len(), 1);
+    assert_eq!(s[0].from, dropped, "slide starts where the tab was dropped");
+    assert_eq!(s[0].to, right);
+    assert_eq!(
+        s[0].underneath, None,
+        "drop start does not tuck under a neighbour"
+    );
+}
+
+#[test]
 fn non_empty_close_slides_underneath_neighbour_and_last_close_keeps_edge_slide() {
     let left = r(0, 0, 957, 1032);
     let right = r(963, 0, 957, 1032);

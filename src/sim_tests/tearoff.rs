@@ -1411,6 +1411,11 @@ fn tearoff_with_the_open_animation_on_off_and_reduced_motion_reaches_the_same_la
             strip_ids(&h, &key)
         );
         assert_clean_layout(&h, &[101, 201], label);
+        assert_eq!(
+            h.desktop.0.lock().unwrap().foreground,
+            201,
+            "{label}: the released torn window must be in the foreground"
+        );
         let sprites = sprites_for(&h, scenes_release, 201);
         let expected_sprites = usize::from(label == "animation on");
         assert_eq!(
@@ -1424,6 +1429,15 @@ fn tearoff_with_the_open_animation_on_off_and_reduced_motion_reaches_the_same_la
                 planor::anim::Effect::Open,
                 "{label}: the sprite for the released torn window must be an Open sprite, got {:?}",
                 sprites[0]
+            );
+            assert_eq!(
+                sprites[0].from, TORN,
+                "{label}: the open slide must start from the dropped rect {TORN:?}, got {:?}",
+                sprites[0].from
+            );
+            assert_eq!(
+                sprites[0].underneath, None,
+                "{label}: a dropped window starts from its carried rect, not tucked under a neighbour"
             );
         }
         results.push((label, h.rect(101), h.rect(201)));

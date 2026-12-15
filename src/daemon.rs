@@ -540,6 +540,10 @@ pub(crate) struct PadDrag {
 }
 /// One tile's placement as last sent to the renderer: id, rect, monitor, pinned, fullscreen, preview, hidden, bound.
 pub(crate) type TileGeom = (isize, Rect, String, bool, bool, bool, bool, Rect);
+/// Manhattan pointer jitter allowed inside a wheel-border resize latch before it releases: small hand or
+/// touchpad jitter keeps resizing; a deliberate move releases it (Win+W 2026-12-14 #173).
+const EDGE_LATCH_JITTER_PX: i32 = 12;
+
 pub(crate) struct Engine<B: WindowBackend> {
     pub backend: B,
     pub pad: Option<PadDrag>,
@@ -959,7 +963,7 @@ impl<B: WindowBackend> Engine<B> {
         if self.birth_held_by_user(id) {
             return;
         }
-        self.add_with_frame(id, None, true, false, effect);
+        self.add_with_frame(id, None, true, false, effect, None);
     }
     /// Longest a new window stays unmanaged because the mouse button is held (a stuck button must not leave it
     /// untiled for good).
@@ -1042,7 +1046,11 @@ impl<B: WindowBackend> Engine<B> {
             if !self.backend.is_window(id) {
                 self.held_births.remove(&id);
             } else if !self.birth_held_by_user(id) {
-                self.add_with_frame(id, None, true, false, planor::anim::Effect::Open);
+                let start = self.backend.frame(id);
+                self.add_with_frame(id, None, true, false, planor::anim::Effect::Open, start);
+                if self.owning(id).is_some() {
+                    self.activate_window(id);
+                }
             }
         }
     }
@@ -1055,6 +1063,7 @@ impl<B: WindowBackend> Engine<B> {
         cover_newborn: bool,
         prechecked: bool,
         effect: planor::anim::Effect,
+        open_start: Option<Rect>,
     ) {
         if self.blocked() || self.owning(id).is_some() || self.skipped.contains(&id) {
             return;
@@ -1117,6 +1126,11 @@ impl<B: WindowBackend> Engine<B> {
         };
         self.suppress_native_animation(effect, id);
         let mut origin = None;
+        if effect == planor::anim::Effect::Open
+            && let Some(start) = open_start
+        {
+            self.anim.keep(id, start);
+        }
         let animated = self.anim_wanted(effect, id);
         if animated {
             // Move the new window off screen at once, before the renderer stages it: until then the real window shows at
@@ -2025,7 +2039,7 @@ impl<B: WindowBackend> Engine<B> {
         }
         if let Some((_, _, _, at0)) = self.edge_latch {
             let now = self.backend.cursor_pos();
-            if (now.0 - at0.0).abs() + (now.1 - at0.1).abs() > 4 {
+            if (now.0 - at0.0).abs() + (now.1 - at0.1).abs() > EDGE_LATCH_JITTER_PX {
                 self.release_edge_latch();
             }
         }
@@ -2102,6 +2116,7 @@ impl<B: WindowBackend> Engine<B> {
         }
         // An unmanaged window appearing, moving or closing changes what the overlay must stay clear of.
         if std::mem::take(&mut self.holes_stale)
+            || crate::win32::take_holes_refresh_request()
             || self.holes_checked.elapsed() >= Duration::from_millis(200)
         {
             self.holes_checked = Instant::now();
@@ -2606,7 +2621,7 @@ impl<B: WindowBackend> Engine<B> {
             if self.birth_held_by_user(id) {
                 continue;
             }
-            self.add_with_frame(id, rect, false, true, planor::anim::Effect::Open)
+            self.add_with_frame(id, rect, false, true, planor::anim::Effect::Open, None)
         }
         if self.journal.end_batch().is_err() {
             let unsaved: Vec<isize> = self
@@ -3861,7 +3876,7 @@ impl<B: WindowBackend> Engine<B> {
         let _ = self.clear();
         if self.pinned.remove(&id) {
             self.backend.set_topmost(id, false);
-            self.add_with_frame(id, None, false, false, planor::anim::Effect::Open)
+            self.add_with_frame(id, None, false, false, planor::anim::Effect::Open, None)
         } else if let Some(k) = self.owning(id) {
             self.backend.set_topmost(id, true);
             self.pinned.insert(id);
@@ -4218,7 +4233,7 @@ impl<B: WindowBackend> Engine<B> {
         // A latched border keeps resizing until the mouse moves.
         if let Some((key, col, leading, at0)) = self.edge_latch.clone() {
             let now = self.backend.cursor_pos();
-            if (now.0 - at0.0).abs() + (now.1 - at0.1).abs() > 4 {
+            if (now.0 - at0.0).abs() + (now.1 - at0.1).abs() > EDGE_LATCH_JITTER_PX {
                 self.release_edge_latch();
             } else {
                 self.wheel_resize(delta, tilt, &key, col, leading);
@@ -5090,7 +5105,7 @@ impl<B: WindowBackend> Engine<B> {
         if !self.backend.is_window(drag_id)
             || !self.backend.is_visible(drag_id)
             || self.backend.is_iconic(drag_id)
-            || self.owning(drag_id) != Some(drag_key)
+            || self.owning(drag_id).as_ref() != Some(&drag_key)
         {
             self.drag = None;
             self.dirty = true;
@@ -5164,6 +5179,38 @@ impl<B: WindowBackend> Engine<B> {
                 d.edge_scroll_since = None;
                 d.edge_scroll_vel = 0.0;
                 self.dirty = true;
+            }
+            // A live mouse edge resize reflows the neighbour and the strip as the pointer moves, just like the
+            // wheel-border resize: otherwise the resized window grows over its neighbour until mouse release
+            // (Win+W 2026-12-14 #172). The final frame is still committed at MOVESIZEEND (min/max/snap-back).
+            let resizing = d.resizing;
+            let original = d.original;
+            let drag_id = d.id;
+            if resizing && let Some(cur) = self.backend.frame(drag_id) {
+                if let Some(s) = self.strips.get_mut(&drag_key) {
+                    if let Some((col, _)) = s.locate(drag_id) {
+                        let horizontal = s.area.horizontal();
+                        let leading = if horizontal {
+                            cur.x != original.x
+                        } else {
+                            cur.y != original.y
+                        };
+                        let len = if horizontal { cur.w } else { cur.h };
+                        let origin_len = if horizontal { original.w } else { original.h };
+                        // Only follow a drag whose start frame matched the tile layout (not an app's own frame
+                        // mismatch): a cancelled resize must leave such a mismatched slot and neighbour untouched.
+                        let aligned = (origin_len - s.columns[col].length).abs() <= 2;
+                        if aligned && len > 0 && s.columns[col].length != len {
+                            s.resize(col, len, leading);
+                            self.active = drag_key.1.clone();
+                            self.action = "resize";
+                            self.instant = true;
+                            self.force_place = true;
+                            self.dirty = true;
+                            self.reveal();
+                        }
+                    }
+                }
             }
             return;
         }
@@ -6278,6 +6325,14 @@ impl<B: WindowBackend> Engine<B> {
                         planor::anim::Effect::Open
                     };
                     self.add_effect(id, effect);
+                    if self.owning(id).is_none()
+                        && !self.pinned.contains(&id)
+                        && self.backend.overlay_occluder(id)
+                    {
+                        // An unmanaged flyout/occluder appeared (tray overflow, Start, a floating app): carve it
+                        // immediately instead of waiting for the 200 ms hole poll, so no border crosses it.
+                        self.holes_stale = true;
+                    }
                     self.spawn_hint = None;
                     if e == EVENT_SYSTEM_MINIMIZEEND {
                         // A restore is never covered, animated or not: with reduced motion on (no Restore sprite) the window
@@ -6421,6 +6476,10 @@ impl<B: WindowBackend> Engine<B> {
                     }
                 }
                 EVENT_OBJECT_DESTROY | EVENT_SYSTEM_MINIMIZESTART | EVENT_OBJECT_HIDE => {
+                    if self.owning(id).is_none() && !self.pinned.contains(&id) {
+                        // A floating occluder hid or closed: drop its hole without waiting for the poll.
+                        self.holes_stale = true;
+                    }
                     if self.drag.as_ref().is_some_and(|d| d.id == id) {
                         self.drag = None;
                         self.dirty = true;

@@ -577,7 +577,11 @@ pub fn resolve(
                 let Some((mon, entry)) = monitor_of(slot) else {
                     continue;
                 };
-                let (from, underneath) = if let Some(anchor) = r.origin.filter(|&a| a != r.id)
+                // A torn-off tab or otherwise dropped window keeps its carried rect in `last_rect` at release: start
+                // the open slide from where the user dropped it, straight to its slot (Win+W 2026-12-14 #177/#188).
+                let (from, underneath) = if let Some(start) = last_rect(r.id) {
+                    (start, None)
+                } else if let Some(anchor) = r.origin.filter(|&a| a != r.id)
                     && let Some(anchor_rect) = slot_of(anchor)
                 {
                     // When the anchor slid away from `slot` (same dimensions, different position,

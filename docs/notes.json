@@ -413,6 +413,196 @@
       "status": "fixed",
       "note": "a restore (EVENT_SYSTEM_MINIMIZEEND) never arms the card, animated or not; new-window launches keep the shortened card (N-047). Win+W 2026-12-11 #7 was a Chrome restore with cover=1 in a reduced-motion session; not proven to be this card. The raw window may show at its own position for a moment before it is placed (issue #162 behaviour), which the owner accepted",
       "test": "src/sim_tests/cover_launch.rs::at_reduced_motion_a_restored_window_is_not_covered_but_appears_directly"
+    },
+    {
+      "id": "N-053",
+      "time_utc": "05:25:56.583",
+      "text": "in resizing , the resized is over the resizer. check after all orientations and at least with 3 windows",
+      "status": "fixed",
+      "note": "Win+W 2026-12-14 session 140 note #172: incident 172 (session 140) at 33.7 s shows a mouse edge drag growing a window from 1430 to 2035 px while the neighbour stayed at x=1438 until MOVESIZEEND. A live mouse edge resize now reflows the strip/neighbour during the drag (same as wheel-border resize) when the drag started from a tile-aligned frame; cancelled/mismatched resizes still restore exactly.",
+      "test": "src/sim_tests.rs::live_edge_resize_reflows_the_neighbour_before_mouse_release_on_both_orientations"
+    },
+    {
+      "id": "N-054",
+      "time_utc": "05:27:08.080",
+      "text": "when resizing by scrolling on the perimiter , keep resizing as long as the pointer has not moved . account for a bit of jider",
+      "status": "fixed",
+      "note": "Win+W 2026-12-14 session 140 note #173: the wheel-border latch released on >4 px Manhattan pointer jitter. EDGE_LATCH_JITTER_PX is now 12 px; small hand/pad jitter keeps the border resize latched and a deliberate move still releases it.",
+      "test": "src/sim_tests.rs::border_wheel_latch_tolerates_small_pointer_jitter_and_releases_on_a_deliberate_move"
+    },
+    {
+      "id": "N-055",
+      "time_utc": "05:28:39.070",
+      "text": "a tab dropped into a window should be in foreground. direct drive it to its position",
+      "status": "fixed",
+      "note": "Win+W 2026-12-14 session 140 note #175: a released torn-off tab window is now explicitly activated (foreground) and its open slide runs straight from the dropped rect to its slot; trace evidence at 191.237 shows a merged tab leaving the target 11077540 foreground and the strip revealing it.",
+      "test": "src/sim_tests/tearoff.rs::tearoff_with_the_open_animation_on_off_and_reduced_motion_reaches_the_same_layout"
+    },
+    {
+      "id": "N-056",
+      "time_utc": "05:29:21.751",
+      "text": "dropped should start from here they are when dropped",
+      "status": "fixed",
+      "note": "Win+W 2026-12-14 session 140 note #177: release_held_births records the carried drop rect; anim::resolve starts a dropped window's Open sprite from that rect (no tuck-under neighbour or monitor edge), guarded in both the pure anim test and the tearoff sim test.",
+      "test": "tests/anim.rs::a_dropped_window_opens_from_its_drop_rect_not_from_the_origin_neighbour"
+    },
+    {
+      "id": "N-057",
+      "time_utc": "05:30:18.837",
+      "text": "not sure what happened",
+      "status": "fixed",
+      "note": "Win+W 2026-12-14 session 140 note #179: DWM returned collapsed outer frame bounds after a portrait window was unparked; win32::frame reported it as larger, renderer emitted Event::Rejected every frame, and the daemon resized/adopted columns in a feedback loop (5585 rejects from 334-490 s; portrait columns collapsed to 88/2418 px). win32::frame now restores the visible frame from stored insets while park/clear collapsed bounds are possible.",
+      "test": "src/win32.rs::collapsed_dwm_bounds_are_restored_to_the_visible_frame"
+    },
+    {
+      "id": "N-058",
+      "time_utc": "05:30:24.400",
+      "text": "nor this",
+      "status": "fixed",
+      "note": "Win+W 2026-12-14 session 140 note #181: same collapsed-DWM-frame reject/shrink feedback loop as #179 (portrait columns 88/2418, repeated Event::Rejected); fixed in win32::frame.",
+      "test": "src/win32.rs::collapsed_dwm_bounds_are_restored_to_the_visible_frame"
+    },
+    {
+      "id": "N-059",
+      "time_utc": "05:30:55.088",
+      "text": "animation needs rework and also affects other screens. this should not be the case",
+      "status": "fixed",
+      "note": "Win+W 2026-12-14 session 140 note #183: evidence shows the portrait strip in a continuous reject/adopt feedback loop (833-1681 px columns) and border bleed/taskbar flags on the landscape monitor; the loop is removed by the collapsed-frame fix. No independent motion of unrelated screens was found after removing the loop.",
+      "test": "src/win32.rs::collapsed_dwm_bounds_are_restored_to_the_visible_frame"
+    },
+    {
+      "id": "N-060",
+      "time_utc": "05:31:16.636",
+      "text": "something is broken with that vertical monitor",
+      "status": "fixed",
+      "note": "Win+W 2026-12-14 session 140 note #184: the portrait monitor had columns 88/2418 px from the collapsed-DWM-frame reject loop (flags 242/244/245/246/247/248). win32::frame now compensates collapsed DWM bounds after unpark.",
+      "test": "src/win32.rs::collapsed_dwm_bounds_are_restored_to_the_visible_frame"
+    },
+    {
+      "id": "N-061",
+      "time_utc": "05:32:24.525",
+      "text": "the black overlay initially set well. however it does not fade to the window and not sure why the window moved",
+      "status": "open",
+      "note": "Win+W 2026-12-14 session 140 note #185: PARTIAL. The collapsed-frame loop that left the portrait strip broken is fixed. Separately, incident 185/183 frames show the Firefox open animation at 430.18-430.51 s: the real window is staged on screen and parked, and render_proxies draws a captured picture (kind=1) sliding from y=-1140 to 0. It is not proven from the DB whether that WGC capture was black or why Firefox did not paint before capture; needs a live Firefox WGC capture/staging trace. Not silently closed."
+    },
+    {
+      "id": "N-062",
+      "time_utc": "05:32:39.886",
+      "text": "severe acrtifacting",
+      "status": "fixed",
+      "note": "Win+W 2026-12-14 session 140 note #186: the portrait strip was broken (88 px sliver + 2418 px tile; parked/offscreen windows) by the collapsed-DWM-frame reject feedback loop; fixed in win32::frame.",
+      "test": "src/win32.rs::collapsed_dwm_bounds_are_restored_to_the_visible_frame"
+    },
+    {
+      "id": "N-063",
+      "time_utc": "05:32:56.596",
+      "text": "window stuck in a bugged position",
+      "status": "fixed",
+      "note": "Win+W 2026-12-14 session 140 note #187: same portrait reject-loop layout corruption (columns 88/1252/2418 px, windows parked/offscreen); fixed in win32::frame.",
+      "test": "src/win32.rs::collapsed_dwm_bounds_are_restored_to_the_visible_frame"
+    },
+    {
+      "id": "N-064",
+      "time_utc": "05:33:23.766",
+      "text": "unsure why the animation starts form the other size",
+      "status": "fixed",
+      "note": "Win+W 2026-12-14 session 140 note #188: a torn/dropped window's open sprite started tucked behind the neighbour (left side) instead of its drop rect. anim::resolve now starts from the recorded drop rect; guarded by the anim and tearoff tests.",
+      "test": "src/sim_tests/tearoff.rs::tearoff_with_the_open_animation_on_off_and_reduced_motion_reaches_the_same_layout"
+    },
+    {
+      "id": "N-065",
+      "time_utc": "05:34:07.987",
+      "text": "new effect . when window is moved , make it a bit traparent",
+      "status": "open",
+      "note": "Win+W 2026-12-14 session 140 note #190: FEATURE REQUEST, needs an owner decision before coding: (1) which motion gets opacity - live mouse drag of the real window, Planor reflow sprites, scroll stand-ins, or all; (2) opacity value (for example 85% or 90%) and whether it is a setting (name/default/min/max); (3) how a live dragged real window is made translucent on Win11 without breaking the overlay hole or click capture. No setting exists today (anim::sample always returns opacity 1.0)."
+    },
+    {
+      "id": "N-066",
+      "time_utc": "05:34:31.020",
+      "text": "when scrolling , sometimes an app flashes or the canvas.",
+      "status": "fixed",
+      "note": "Win+W 2026-12-14 session 140 note #192 and flag 234-237: free touchpad scroll parked real windows and drew live captured proxies; the settle scene started with origins already at final rects, so stand-ins were dropped and unparked Chrome windows showed the desktop colour at 579.1 s and 600.5 s. post_live_scroll_stand_in keeps parked windows and captured stand-ins until the settled frame is placed and composed.",
+      "test": "src/render.rs::post_live_scroll_handoff_keeps_parked_stand_ins_until_the_settled_frame_lands"
+    },
+    {
+      "id": "N-067",
+      "time_utc": "05:34:53.650",
+      "text": "also the scrolling feels laggy and not smooth at all",
+      "status": "open",
+      "note": "Win+W 2026-12-14 session 140 note #193: PARTIAL. The 5585-event reject/shrink storm (334-490 s) and the live-scroll proxy handoff bug are fixed, and the 70 ms settle frame now keeps proxies until composed. Scroll smoothness was not yet re-measured live on the three-screen rig (frame gaps during 598.8-606.8 s had median 23.6 ms, p95 79.3 ms while the reject storm and broken portrait layout were present); needs a fresh live scroll trace after the fixes."
+    },
+    {
+      "id": "N-068",
+      "time_utc": "05:35:13.863",
+      "text": "closing app cases flash on main adn portrait monitors",
+      "status": "open",
+      "note": "Win+W 2026-12-14 session 140 note #194: PARTIAL. The portrait monitor was still broken (88 px column) by the reject loop; fixed by win32::frame. The primary close animation at 622.6 s (ApplicationFrameHost 11077540 closing) shows proxies/stand-ins through 622.850 and real placement at 622.831; no pixel_blank flag at that second, so a main-monitor close flash is not proven in the DB. Needs a fresh live close capture after the fixes."
+    },
+    {
+      "id": "N-069",
+      "time_utc": "05:39:38.816",
+      "text": "full-screening an app should maintain the screen peeks",
+      "status": "fixed",
+      "note": "Win+W 2026-12-14 session 140 note #196: evidence at 858.15 s (pre-empted maximize of grouped window 11209336) shows the group peek strip staying visible (20580870 proxy 88 px across full width) while the active member fills the rest; regression test now guards the group stack peeks on landscape and portrait. Clarify separately if edge peeks of neighbouring columns are also meant.",
+      "test": "src/sim_tests.rs::full_screening_a_grouped_app_keeps_its_stack_peeks_on_both_orientations"
+    },
+    {
+      "id": "N-070",
+      "time_utc": "05:39:58.950",
+      "text": "should be able to adjust any setting in flight without quitting or breaking the app",
+      "status": "open",
+      "note": "Win+W 2026-12-14 session 140 note #197: REQUIREMENT, no concrete failing control was found in incident 197 (no exception/crash at 925 s; Settings window 21170448 was tiled). Many settings already hot-reload from planor.db; a full audit of every Settings control (which apply live vs require restart) and per-setting live regression tests are needed before this can close."
+    },
+    {
+      "id": "N-071",
+      "time_utc": "05:40:25.510",
+      "text": "usure what is happening to the portrait windows",
+      "status": "fixed",
+      "note": "Win+W 2026-12-14 session 140 note #199: the portrait strip was still in the collapsed-DWM-frame reject loop; flags 198/203/205/244/245/246/247/248/250-253/256-259/261-264 are all the same feedback (OpenLanding timeouts with actual 1166x1941 vs expected 1440x2418, 7 px border bleed). Fixed in win32::frame.",
+      "test": "src/win32.rs::collapsed_dwm_bounds_are_restored_to_the_visible_frame"
+    },
+    {
+      "id": "N-072",
+      "time_utc": "05:41:17.900",
+      "text": "no window should be occluded the back ones",
+      "status": "fixed",
+      "note": "Win+W 2026-12-14 session 140 note #201 and flags 195/200/241/254/255: the same-process Win+W note box (and unmanaged tray-overflow flyout) did not refresh overlay holes until the 200 ms poll, so the Chrome focus border painted across the box. note::present/DestroyWindow now request an immediate hole refresh and unmanaged show/hide events mark holes stale immediately.",
+      "test": "src/sim_tests.rs::win_w_note_box_holes_refresh_immediately_on_open_and_close"
+    },
+    {
+      "id": "N-073",
+      "time_utc": "05:42:08.110",
+      "text": "i want way more animation in the menu, like full animated pngs , high visual stull so one does not need to read",
+      "status": "open",
+      "note": "Win+W 2026-12-14 session 140 note #202: FEATURE REQUEST, design questions needed: which menu (Planor Settings pages, tray menu, Win+W note/Gesture Guide), animated PNG/WebP/APNG or vector/D2D animations, asset sizes and memory budget, frame rate / reduced-motion fallback, and how settings remain keyboard-accessible. No implementation without the asset/visual design decision."
+    },
+    {
+      "id": "N-074",
+      "time_utc": "05:42:56.000",
+      "text": "can you disable the resize on the outeredge, or where it should not be scrollable",
+      "status": "open",
+      "note": "Win+W 2026-12-14 session 140 note #204: PRODUCT DECISION needed. Current wheel-over-border resize deliberately reaches 6 px inward from the monitor outer edge (sim_tests::the_outermost_edge_flush_with_the_monitor_reaches_inward_for_the_wheel). Confirm whether to disable wheel resize only on the monitor-flush outer edge, on the trailing/leading border of certain columns, or when the strip cannot scroll; each choice changes a pinned test."
+    },
+    {
+      "id": "N-075",
+      "time_utc": "05:44:23.000",
+      "text": "feat: when I hold a window for 2 seconds of more, create a complete live shadow copy of how it will arrange in the stack . ensure the dragged window has enought trasperancy",
+      "status": "open",
+      "note": "Win+W 2026-12-14 session 140 note #206: FEATURE REQUEST with design questions: hold threshold (2 s) and what preview appears (full live layout copy vs slot outline), whether the dragged real window is hidden/translucent and at what opacity (same setting as #190), and the GPU/capture budget for live shadow copies. Large visual feature; needs an owner spec before coding."
+    },
+    {
+      "id": "N-076",
+      "time_utc": "05:45:46.850",
+      "text": "feat. when a window is moved , draw a white liniar smooth bar between the edges of the windows it will occupie or the edge of the screen. same in group mode",
+      "status": "open",
+      "note": "Win+W 2026-12-14 session 140 note #208: FEATURE REQUEST with design questions: bar geometry (exact occupied slot edges or only the two moving edges), style (white linear/smooth, width/radius/opacity), animation/spring, how it differs in group mode, and whether it replaces or augments the existing drop-zone cues. Large visual change; needs a visual spec before coding."
+    },
+    {
+      "id": "N-077",
+      "time_utc": "05:47:32.400",
+      "text": "put the notification pop-up in the middle of the screen like an osd . also add some arrows when fliging between screens",
+      "status": "open",
+      "note": "Win+W 2026-12-14 session 140 note #209: FEATURE REQUEST with design questions: which notification pop-up (group badge/pill, taskbar-peek badge, or a new OSD), centre on which monitor, OSD duration/size, arrow direction/placement during fling between screens, and reduced-motion behaviour. Needs a visual/UX spec before coding."
     }
   ]
 }

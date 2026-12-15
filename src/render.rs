@@ -2593,6 +2593,20 @@ pub(crate) fn stand_in_rect(origin: Rect, current: Rect, t: f64, open_handoff: b
         current
     }
 }
+/// A free touchpad scroll parks every visible real window and draws live captured pictures. When the gesture
+/// ends the settle scene starts with origins already at the final rects, so the old motion checks think nothing
+/// moved: without this handoff the stand-ins would be dropped on the first frame and the still-parked real windows
+/// would be moved on screen before DWM paints them (the desktop-colour flash in Win+W 2026-12-14 #192/#207).
+/// Returns (keep real windows parked this frame, keep drawing the captured stand-in).
+pub(crate) fn post_live_scroll_stand_in(
+    was_live_proxy: bool,
+    t: f64,
+    open_handoff: bool,
+) -> (bool, bool) {
+    let keep = was_live_proxy && (t < 1. || open_handoff);
+    (keep && t < 1., keep)
+}
+
 /// Separate the drawing stand-in rect (`rs`) and its draw clip from the parking decision, which
 /// must be computed from `final_rect` against `bound`. Otherwise, a shrinking tile at `x > 0`
 /// during `open_handoff` overflows `bound` at its origin width and gets parked off-screen, while
@@ -3221,6 +3235,9 @@ struct RenderState {
     current: HashMap<isize, Rect>,
     origins: HashMap<isize, Rect>,
     live_ids: HashSet<isize>,
+    /// Tiles drawn as live captured proxies in the previous live scroll frame; kept as stand-ins across the
+    /// settle scene until their real windows are placed and composed (see post_live_scroll_stand_in).
+    handoff_ids: HashSet<isize>,
     /// Minimized windows whose capture picture is kept for their unminimize slide (see `anim::KeptSnapshots`).
     kept_snaps: planor::anim::KeptSnapshots,
     last_live_present: Option<Instant>,
@@ -3288,6 +3305,7 @@ impl RenderState {
             current: HashMap::new(),
             origins: HashMap::new(),
             live_ids: HashSet::new(),
+            handoff_ids: HashSet::new(),
             kept_snaps: Default::default(),
             last_live_present: None,
             open_landing: None,
@@ -3624,6 +3642,7 @@ impl RenderState {
         self.scene = None;
         self.last_settled_scene = None;
         self.current.clear();
+        self.handoff_ids.clear();
         self.open_landing = None;
         self.open_landed = None;
         self.open_timed_out = false;
@@ -4008,6 +4027,17 @@ impl RenderState {
                 sources_ms - hosts_ms,
                 handle_start.elapsed().as_millis() - sources_ms
             ))
+        }
+        if s.live {
+            self.handoff_ids.clear();
+        } else if !self.live_ids.is_empty() {
+            // The next non-live scene after live touchpad scrolling owns a handoff for every tile that was drawn
+            // as a live captured proxy: keep its stand-in until the real window arrives and DWM composes it.
+            let mut ids = std::mem::take(&mut self.live_ids);
+            ids.retain(|id| s.tiles.iter().any(|t| t.id == *id));
+            self.handoff_ids = ids;
+        } else {
+            self.handoff_ids.clear();
         }
         if !s.live {
             self.live_ids.clear();
@@ -4800,7 +4830,13 @@ impl RenderState {
                         (orig, cur)
                     };
                     scratch.next.insert(tile.id, r);
-                    let moving = !skip_cover_motion && t < 1. && o != tile.rect;
+                    let was_live_proxy = self.handoff_ids.contains(&tile.id)
+                        && !tile.hidden
+                        && !tile.pinned
+                        && intersect(tile.rect, bound) == Some(tile.rect);
+                    let (post_live_park, post_live_stand_in) =
+                        post_live_scroll_stand_in(was_live_proxy, t, open_handoff);
+                    let moving = (!skip_cover_motion && t < 1. && o != tile.rect) || post_live_park;
                     let live_proxy = s.live
                         && !tile.pinned
                         && (self.live_ids.contains(&tile.id)
@@ -4817,7 +4853,7 @@ impl RenderState {
                     }
                     // Keep the drawing stand-in rect (`rs`) and the parking decision (`tile.rect` vs
                     // `bound`) separate, and restrict `open_handoff` stand-ins to tiles that moved.
-                    let (rs, clip, park_window, proxy) = tile_stand_in_and_park(
+                    let (rs, clip, park_window, proxy_motion) = tile_stand_in_and_park(
                         o,
                         r,
                         tile.rect,
@@ -4830,6 +4866,7 @@ impl RenderState {
                         tile.preview,
                         tile.hidden,
                     );
+                    let proxy = proxy_motion || post_live_stand_in;
                     let resizing_motion = !s.live
                         && !tile.pinned
                         && !tile.hidden
@@ -5876,14 +5913,16 @@ impl RenderState {
                         .flatten()
                         .filter_map(|(id, rect)| {
                             let origin = self.origins.get(&id).copied().unwrap_or(rect);
-                            needs_open_landing(
-                                id,
-                                origin,
-                                rect,
-                                &scratch.async_landing,
-                                win32::frame(id),
-                                sync_sprite_landings.contains(&(id, rect)),
-                            )
+                            let post_live = self.handoff_ids.contains(&id);
+                            (post_live
+                                || needs_open_landing(
+                                    id,
+                                    origin,
+                                    rect,
+                                    &scratch.async_landing,
+                                    win32::frame(id),
+                                    sync_sprite_landings.contains(&(id, rect)),
+                                ))
                             .then_some((id, origin, rect))
                         })
                         .collect()
@@ -6642,6 +6681,36 @@ mod tests {
             last + Duration::from_millis(150)
         ));
         assert!(rescue_retry_due(None, last));
+    }
+
+    #[test]
+    fn post_live_scroll_handoff_keeps_parked_stand_ins_until_the_settled_frame_lands() {
+        use super::post_live_scroll_stand_in as h;
+        assert_eq!(
+            h(true, 0.0, false),
+            (true, true),
+            "settle animation start keeps park + proxy"
+        );
+        assert_eq!(
+            h(true, 0.6, false),
+            (true, true),
+            "mid settle keeps park + proxy"
+        );
+        assert_eq!(
+            h(true, 1.0, true),
+            (false, true),
+            "at t=1 the window may move on screen while the captured stand-in stays until composed"
+        );
+        assert_eq!(
+            h(true, 1.0, false),
+            (false, false),
+            "after landing/compose the real window shows"
+        );
+        assert_eq!(
+            h(false, 0.5, true),
+            (false, false),
+            "an ordinary tile is not held by live handoff"
+        );
     }
 
     #[test]

@@ -3149,6 +3149,85 @@ fn sim_disallowed_resizes_snap_back_on_both_orientations() {
     }
 }
 
+/// Win+W 2026-12-14 #172: a live mouse edge resize reflows the neighbour while the button is still held, so
+/// the resized window never lies over its neighbour. Checks landscape and portrait with three windows.
+#[test]
+fn live_edge_resize_reflows_the_neighbour_before_mouse_release_on_both_orientations() {
+    for (mon, ids, horizontal) in [
+        ("MON0", [101isize, 102, 103], true),
+        ("MON2", [301isize, 302, 303], false),
+    ] {
+        let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+        to_start(&mut h, mon);
+        h.settle();
+        let a = ids[0];
+        let b = ids[1];
+        let ra = h.rect(a);
+        let rb = h.rect(b);
+        let r = h.rect(a);
+        h.desktop.0.lock().unwrap().cursor = (r.x + r.w / 2, r.y + r.h / 2);
+        h.engine.event(Event::Window(EVENT_SYSTEM_MOVESIZESTART, a));
+        h.settle_quiet();
+        let grown = if horizontal {
+            Rect {
+                w: ra.w + 100,
+                ..ra
+            }
+        } else {
+            Rect {
+                h: ra.h + 100,
+                ..ra
+            }
+        };
+        {
+            let mut g = h.desktop.0.lock().unwrap();
+            g.windows.get_mut(&a).unwrap().rect = grown;
+            g.cursor = if horizontal {
+                (grown.x + grown.w - 2, grown.y + grown.h / 2)
+            } else {
+                (grown.x + grown.w / 2, grown.y + grown.h - 2)
+            };
+        }
+        h.engine.tick().unwrap();
+        h.settle_quiet();
+        let a_now = h.rect(a);
+        let b_now = h.rect(b);
+        let a_span = if horizontal {
+            (a_now.x, a_now.w)
+        } else {
+            (a_now.y, a_now.h)
+        };
+        let b_span = if horizontal {
+            (b_now.x, b_now.w)
+        } else {
+            (b_now.y, b_now.h)
+        };
+        assert_eq!(
+            a_span,
+            (
+                if horizontal { grown.x } else { grown.y },
+                if horizontal { grown.w } else { grown.h }
+            ),
+            "{mon}: the resized column must follow the carried size during the drag"
+        );
+        let rb_span = if horizontal {
+            (rb.x, rb.w)
+        } else {
+            (rb.y, rb.h)
+        };
+        assert_eq!(
+            b_span.1, rb_span.1,
+            "{mon}: a scrollable strip keeps the neighbour's length"
+        );
+        assert!(
+            b_span.0 >= a_span.0 + a_span.1,
+            "{mon}: resized window {a_span:?} must not overlap the neighbour at {b_span:?} before release"
+        );
+        h.engine.event(Event::Window(EVENT_SYSTEM_MOVESIZEEND, a));
+        h.settle();
+    }
+}
+
 #[test]
 fn sim_varied_allowed_and_corner_resizes_on_both_orientations() {
     for (mon, ids) in [("MON0", [101, 102, 103]), ("MON2", [301, 302, 303])] {
@@ -5420,6 +5499,151 @@ fn issue_52_task_manager_behind_managed_windows_does_not_erase_highlight() {
         holes_front,
         vec![tm_rect],
         "Task Manager in front of managed tiles cuts its full rect"
+    );
+    h.stop_clean();
+}
+
+/// Win+W 2026-12-14 #201 and flags 195/200: the Win+W note box is a same-process window, so its WinEvents are
+/// skipped. When it opens or closes, the overlay must refresh its holes immediately (not up to 200 ms later), so the
+/// focus border never paints across the box.
+#[test]
+fn win_w_note_box_holes_refresh_immediately_on_open_and_close() {
+    let note_rect = Rect {
+        x: 610,
+        y: 330,
+        w: 700,
+        h: 210,
+    };
+    let mut h = SimHarness::with_setup(primary_only_rig(), test_cfg(), |sim| {
+        sim.add_window(SimWindow::new(
+            101,
+            Rect {
+                x: 0,
+                y: 0,
+                w: 900,
+                h: 1000,
+            },
+        ));
+        let mut note = SimWindow::new(911, note_rect);
+        note.class = "Planor.Note".into();
+        note.toolwindow = true;
+        note.topmost = true;
+        note.visible = false;
+        sim.add_window(note);
+        let mut fly = SimWindow::new(
+            912,
+            Rect {
+                x: 300,
+                y: 500,
+                w: 420,
+                h: 260,
+            },
+        );
+        fly.class = "TopLevelWindowForOverflowXamlIsland".into();
+        fly.topmost = true;
+        fly.visible = false;
+        sim.add_window(fly);
+        sim.foreground = 101;
+    });
+    let _ = crate::win32::take_holes_refresh_request();
+    h.engine.tick().unwrap();
+    h.settle_quiet();
+    assert!(
+        !h.desktop
+            .0
+            .lock()
+            .unwrap()
+            .scenes
+            .last()
+            .unwrap()
+            .holes
+            .contains(&note_rect),
+        "hidden note box must not be carved"
+    );
+    // Open the note box with no WinEvent at all, only the same-process refresh request.
+    h.desktop
+        .0
+        .lock()
+        .unwrap()
+        .windows
+        .get_mut(&911)
+        .unwrap()
+        .visible = true;
+    crate::win32::request_holes_refresh();
+    h.engine.tick().unwrap();
+    h.settle_quiet();
+    let holes = h
+        .desktop
+        .0
+        .lock()
+        .unwrap()
+        .scenes
+        .last()
+        .unwrap()
+        .holes
+        .clone();
+    assert!(
+        holes.contains(&note_rect),
+        "note box must be carved as a hole on the very next tick after it opens: {holes:?}"
+    );
+    // Close it: the hole must disappear on the next tick too.
+    h.desktop
+        .0
+        .lock()
+        .unwrap()
+        .windows
+        .get_mut(&911)
+        .unwrap()
+        .visible = false;
+    crate::win32::request_holes_refresh();
+    h.engine.tick().unwrap();
+    h.settle_quiet();
+    let holes = h
+        .desktop
+        .0
+        .lock()
+        .unwrap()
+        .scenes
+        .last()
+        .unwrap()
+        .holes
+        .clone();
+    assert!(
+        !holes.contains(&note_rect),
+        "closed note box must lose its hole immediately: {holes:?}"
+    );
+    // An unmanaged system flyout appearing (the tray overflow island, flag 241) must also carve immediately on its
+    // show event, without waiting for the 200 ms poll.
+    let fly_rect = Rect {
+        x: 300,
+        y: 500,
+        w: 420,
+        h: 260,
+    };
+    h.desktop
+        .0
+        .lock()
+        .unwrap()
+        .windows
+        .get_mut(&912)
+        .unwrap()
+        .visible = true;
+    h.engine.event(Event::Window(EVENT_OBJECT_SHOW, 912));
+    h.engine.tick().unwrap();
+    h.settle_quiet();
+    let holes = h
+        .desktop
+        .0
+        .lock()
+        .unwrap()
+        .scenes
+        .last()
+        .unwrap()
+        .holes
+        .clone();
+    assert!(
+        holes.contains(&fly_rect),
+        "a shown unmanaged flyout must be carved immediately: {holes:?}"
     );
     h.stop_clean();
 }
@@ -12956,6 +13180,61 @@ fn a_border_wheel_keeps_resizing_until_the_mouse_moves() {
     assert!(h.engine.edge_latch.is_none(), "mouse moved: latch released");
 }
 
+/// Win+W 2026-12-14 #173: a wheel turned over the resize border keeps resizing while the pointer only jitters
+/// a few pixels; a deliberate move releases the latch.
+#[test]
+fn border_wheel_latch_tolerates_small_pointer_jitter_and_releases_on_a_deliberate_move() {
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    to_start(&mut h, "MON0");
+    focus(&mut h, 102);
+    h.settle();
+    let key = (1, "MON0".to_string());
+    let z = h
+        .engine
+        .edge_zones()
+        .into_iter()
+        .find(|z| z.1 == key && !z.3)
+        .expect("trailing border");
+    let c = (z.0.x + z.0.w / 2, z.0.y + z.0.h / 2);
+    h.desktop.0.lock().unwrap().cursor = c;
+    let col = z.2;
+    let wheel = |h: &mut SimHarness| {
+        h.engine.event(Event::Wheel {
+            delta: 120,
+            tilt: false,
+            shift: false,
+            x: c.0,
+            y: c.1,
+        });
+        h.settle_quiet();
+    };
+    let l0 = h.engine.strips[&key].columns[col].length;
+    wheel(&mut h);
+    let l1 = h.engine.strips[&key].columns[col].length;
+    // Jitter +-3 px on each axis around the latched pointer (Manhattan 6): the latch stays and the wheel resizes.
+    for (dx, dy) in [(3, 2), (-2, 3), (1, -3), (-3, -2)] {
+        h.desktop.0.lock().unwrap().cursor = (c.0 + dx, c.1 + dy);
+        h.engine.tick().unwrap();
+        assert!(
+            h.engine.edge_latch.is_some(),
+            "jitter ({dx},{dy}) must not release the border-wheel latch"
+        );
+        wheel(&mut h);
+    }
+    let l2 = h.engine.strips[&key].columns[col].length;
+    assert!(
+        l0 != l1 && l1 != l2,
+        "border-wheel resizing must continue through small pointer jitter: {l0} -> {l1} -> {l2}"
+    );
+    // A real move (beyond the jitter allowance) still releases the latch.
+    h.desktop.0.lock().unwrap().cursor = (c.0 + 40, c.1 - 20);
+    h.engine.tick().unwrap();
+    assert!(
+        h.engine.edge_latch.is_none(),
+        "a deliberate move releases the latch"
+    );
+}
+
 #[test]
 fn border_wheel_zone_is_the_resize_arrow_area_and_respects_minimum_and_maximum() {
     let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
@@ -16798,3 +17077,82 @@ mod multi_scenarios;
 mod owner_decisions;
 mod speed_ops;
 mod tearoff;
+
+/// Win+W 2026-12-14 #196: full-screening (pre-empted maximize of) a grouped app keeps its stack peeks visible
+/// along the strip's cross axis on both landscape and portrait monitors.
+#[test]
+fn full_screening_a_grouped_app_keeps_its_stack_peeks_on_both_orientations() {
+    let peek = crate::daemon::DEFAULT_STACK_PEEK;
+    for (mon, target, sibling) in [("MON0", 102isize, 101isize), ("MON2", 302, 301)] {
+        let mut cfg = anim_cfg();
+        cfg["animation"]["stack_switch"] = toml::Value::Boolean(true);
+        let mut h = SimHarness::with_setup(three_monitor_rig(), cfg, three_per_monitor);
+        let key = (1, mon.to_string());
+        to_start(&mut h, mon);
+        focus(&mut h, target);
+        h.settle();
+        h.engine.event(Event::Key("stack_toggle".into()));
+        h.settle();
+        assert_eq!(
+            h.engine.strips[&key].columns[0].members.len(),
+            2,
+            "{mon}: precondition: {target} is grouped with {sibling}"
+        );
+        h.engine.event(Event::Maximize(target));
+        h.settle();
+        let s = &h.engine.strips[&key];
+        assert_eq!(
+            s.active(),
+            Some(target),
+            "{mon}: the grouped app is full screen"
+        );
+        assert_eq!(
+            s.columns[0].length,
+            s.area.length(),
+            "{mon}: the column fills the screen"
+        );
+        assert_eq!(
+            s.columns[0].members.len(),
+            2,
+            "{mon}: full screening keeps both group members"
+        );
+        let work = s.area;
+        let rects = s.rects(peek);
+        let active = rects
+            .iter()
+            .find(|(id, _)| *id == target)
+            .map(|(_, r)| *r)
+            .unwrap_or_else(|| panic!("{mon}: active tile rect missing"));
+        let sib = rects
+            .iter()
+            .find(|(id, _)| *id == sibling)
+            .map(|(_, r)| *r)
+            .unwrap_or_else(|| panic!("{mon}: sibling peek rect missing"));
+        if work.horizontal() {
+            assert_eq!(
+                active.h,
+                work.h - peek,
+                "{mon}: the active tile leaves the peek strip above/below"
+            );
+            let visible = (sib.y + sib.h).min(work.y + work.h) - sib.y.max(work.y);
+            assert!(
+                visible >= peek - h.engine.hot.gap_px,
+                "{mon}: the sibling peek stays visible ({visible} px of {peek})"
+            );
+            assert!(active.y >= work.y + peek - h.engine.hot.gap_px);
+        } else {
+            assert_eq!(
+                active.w,
+                work.w - peek,
+                "{mon}: the active tile leaves the peek strip left/right"
+            );
+            let visible = (sib.x + sib.w).min(work.x + work.w) - sib.x.max(work.x);
+            assert!(
+                visible >= peek - h.engine.hot.gap_px,
+                "{mon}: the sibling peek stays visible ({visible} px of {peek})"
+            );
+            assert!(active.x >= work.x + peek - h.engine.hot.gap_px);
+        }
+        h.stop_clean();
+    }
+}
