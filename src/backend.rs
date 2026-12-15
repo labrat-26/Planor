@@ -554,18 +554,19 @@ impl WindowBackend for Win32Backend {
 const RESTORE_CLEARS_DEADLINE: std::time::Duration = std::time::Duration::from_millis(750);
 
 #[cfg(test)]
-static RESTORE_TEST_DEADLINE_MS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+thread_local! {
+    static RESTORE_TEST_DEADLINE_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 #[cfg(test)]
 pub(crate) fn set_restore_deadline_for_test(ms: u64) {
-    RESTORE_TEST_DEADLINE_MS.store(ms, std::sync::atomic::Ordering::Relaxed);
+    RESTORE_TEST_DEADLINE_MS.with(|v| v.set(ms));
 }
 
 fn restore_clears_deadline() -> std::time::Duration {
     #[cfg(test)]
     {
-        let over = RESTORE_TEST_DEADLINE_MS.load(std::sync::atomic::Ordering::Relaxed);
+        let over = RESTORE_TEST_DEADLINE_MS.with(|v| v.get());
         if over > 0 {
             return std::time::Duration::from_millis(over);
         }

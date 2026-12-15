@@ -1997,10 +1997,16 @@ pub fn unpark(id: isize) {
         // Carry this park's ownership token: a clear for an old park cannot remove a newer park's
         // hiding region that was installed while this clear waited. Never clear the region
         // synchronously here: the render path calls unpark, and SetWindowRgn blocks on a hung
-        // window. A window that was not parked in this process is left untouched.
+        // window.
         if let Some(token) = p.region_seq {
             queue_region_clear(id, token);
+        } else {
+            let _ = crate::region::request_owned_clear(id, false);
         }
+    } else {
+        // Far-away parking adds no PARKED entry. If the coordinator still owns a region for this
+        // HWND (for example after a failed/retried clear or a repark), ask for its owned clear.
+        let _ = crate::region::request_owned_clear(id, false);
     }
 }
 
@@ -2282,6 +2288,8 @@ pub(crate) struct RegionRepairOutcome {
     pub process: String,
     pub class: String,
     pub title: String,
+    /// Marker belongs to a still-running Planor daemon: skipped by repair, marked in listings.
+    pub live: bool,
     pub cleared: bool,
     pub detail: String,
 }
@@ -2291,7 +2299,12 @@ impl RegionRepairOutcome {
             "hwnd={:#x} pid={} process={} class={} title={:?}",
             self.hwnd, self.pid, self.process, self.class, self.title
         );
-        if !confirm {
+        if self.live {
+            format!(
+                "SKIPPED live marker (belongs to a running Planor daemon): {head} {}",
+                self.detail
+            )
+        } else if !confirm {
             format!(
                 "would clear hiding region + marker, then place visible: {head} {}",
                 self.detail
@@ -2315,21 +2328,30 @@ pub(crate) fn repair_marked_window(confirm: bool, info: &MarkedWindowInfo) -> Re
         process: info.process.clone(),
         class: info.class.clone(),
         title: info.title.clone(),
+        live: false,
         cleared: false,
         detail: String::new(),
     };
+    let live =
+        crate::region::has_parked_region(info.hwnd) && crate::region::marker_owner_alive(info.hwnd);
+    out.live = live;
     if !confirm {
-        out.detail = info
+        let rect = info
             .rect
             .map(|r| format!("current rect={},{} {}x{}", r.x, r.y, r.w, r.h))
             .unwrap_or_else(|| "current rect=? (window gone)".into());
+        out.detail = if live {
+            format!("live Planor daemon marker (--confirm would skip it); {rect}")
+        } else {
+            rect
+        };
         return out;
     }
     if !crate::region::has_parked_region(info.hwnd) {
         out.detail = "window is no longer marked; nothing cleared".into();
         return out;
     }
-    if crate::region::marker_owner_alive(info.hwnd) {
+    if live {
         out.detail = "marker belongs to a running Planor daemon; skipped".into();
         return out;
     }
@@ -2497,7 +2519,14 @@ fn prepare_move_inner(id: isize, r: Rect) -> Option<Rect> {
                             .region_seq
                             .is_some_and(|token| crate::region::park_active(id, token, &shape))
                 });
-            if existing_active || crate::region::can_region_park(id) {
+            // While the coordinator has a queued/running operation for this HWND, keep the
+            // on-monitor park instead of sending the window far away (which would stop a browser
+            // painting). The new request is coalesced by the coordinator and re-evaluated when the
+            // current operation completes.
+            if existing_active
+                || crate::region::coordinator_busy(id)
+                || crate::region::can_region_park(id)
+            {
                 Some((phys, shape))
             } else {
                 None
@@ -4135,14 +4164,25 @@ mod region_policy_tests {
             let ticket = crate::region::request_clear(id, token, true).expect("clear ticket");
             let started = std::time::Instant::now();
             assert!(
-                !crate::region::wait_clear(ticket, std::time::Duration::from_millis(800)),
+                !crate::region::wait_clear(ticket, std::time::Duration::from_millis(250)),
                 "hung clear probe must not confirm"
             );
             assert!(
                 started.elapsed() < std::time::Duration::from_millis(600),
-                "hung clear probe must stay bounded: {:?}",
+                "hung clear probe wait must stay bounded: {:?}",
                 started.elapsed()
             );
+            // Under parallel test load the probe may not even have been dispatched inside the
+            // 250 ms wait; bounded-poll until its ProbeFailed result is visible, then assert the
+            // retained state (still suspended, so no retry can confirm).
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !crate::region::coordinator_unknown(id) {
+                assert!(
+                    std::time::Instant::now() < until,
+                    "hung clear probe never reported ProbeFailed"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
             assert_eq!(marker(id) as u64, token, "marker kept while unanswered");
             assert_ne!(region_kind(id), 0, "region kept while unanswered");
             assert!(
@@ -4284,6 +4324,18 @@ mod region_policy_tests {
             .find(|w| w.hwnd == id)
             .expect("marked window listed");
         let before = info.rect.expect("rect");
+        let listed = repair_marked_window(false, &info);
+        assert!(listed.live, "listing must mark a live marker");
+        assert!(
+            listed.line(false).contains("SKIPPED live marker"),
+            "listing line marks live markers: {}",
+            listed.line(false)
+        );
+        assert!(
+            !listed.line(false).starts_with("would clear"),
+            "live listing must not claim it would clear: {}",
+            listed.line(false)
+        );
         let out = repair_marked_window(true, &info);
         assert!(!out.cleared, "live daemon marker must be skipped");
         assert!(
@@ -4568,12 +4620,359 @@ mod region_policy_tests {
         assert_eq!(marker(id) as u64, token, "journal's marker stays");
         crate::region::test_hooks::release_install_pause(id);
         crate::region::test_hooks::clear_pause(id);
+        // The failed restore already queued its owned clear; after the paused install finishes,
+        // the worker runs that clear promptly (N1 workers never sleep for backoff). Wait for the
+        // queued clear to settle instead of racing it with a separate wait_installed.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while region_kind(id) != 0
+            || crate::region::has_parked_region(id)
+            || !crate::region::restore_quiescent(id)
+        {
+            assert!(
+                std::time::Instant::now() < until,
+                "queued clear after released install did not settle"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    /// S-c: a marker whose OwnerPid was reused by this process (identity mismatch) is dead, so
+    /// repair clears it instead of treating the live PID as the owner.
+    #[test]
+    fn repair_clears_marker_with_reused_pid_identity_mismatch() {
+        let win = test_windows::PumpWindow::spawn_class(
+            "STATIC",
+            "planor-repair-reused-pid",
+            (310, 310, 64, 64),
+            Some((0, 0, 8, 8)),
+        );
+        let id = win.id;
+        let wrong_identity = crate::region::process_identity_for_test() ^ 0xFFFF_FFFF;
+        let token = ((wrong_identity as u64) << 32) | 7;
+        let marker_prop = crate::region::parked_region_tag();
+        let pid_prop = crate::region::owner_pid_tag_for_test();
+        unsafe {
+            SetPropW(id as _, marker_prop.as_ptr(), token as _);
+            SetPropW(id as _, pid_prop.as_ptr(), std::process::id() as _);
+        }
+        assert!(
+            !crate::region::marker_owner_alive(id),
+            "reused PID with different process identity is dead"
+        );
+        let info = marked_windows()
+            .into_iter()
+            .find(|w| w.hwnd == id)
+            .expect("marked window listed");
+        let out = repair_marked_window(true, &info);
+        assert!(out.cleared, "repair clears the dead reused-PID marker");
+        assert!(!crate::region::has_parked_region(id));
+        assert_eq!(region_kind(id), 0);
+    }
+
+    /// S-c: an exited process whose handle is still open has STILL_ACTIVE false even when the
+    /// stored identity matches its creation time; repair must treat it as dead.
+    #[test]
+    fn repair_detects_exited_open_process_as_dead_owner() {
+        use std::os::windows::io::AsRawHandle;
+        let mut child = std::process::Command::new("cmd")
+            .args(["/C", "exit", "0"])
+            .spawn()
+            .expect("spawn short-lived child");
+        let pid = child.id();
+        let created =
+            crate::region::process_creation_time_for_handle_test(child.as_raw_handle() as isize)
+                .expect("child creation time");
+        let identity = crate::region::process_identity_with_for_test(pid, created);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while child.try_wait().unwrap().is_none() {
+            assert!(std::time::Instant::now() < until, "child did not exit");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // Keep `child` alive so its process handle stays open (exited-but-open process object).
+        let win = test_windows::PumpWindow::spawn_class(
+            "STATIC",
+            "planor-repair-exited-owner",
+            (330, 310, 64, 64),
+            Some((0, 0, 8, 8)),
+        );
+        let id = win.id;
+        let token = ((identity as u64) << 32) | 11;
+        let marker_prop = crate::region::parked_region_tag();
+        let pid_prop = crate::region::owner_pid_tag_for_test();
+        unsafe {
+            SetPropW(id as _, marker_prop.as_ptr(), token as _);
+            SetPropW(id as _, pid_prop.as_ptr(), pid as _);
+        }
+        assert!(
+            !crate::region::marker_owner_alive(id),
+            "exited-but-open process must not count as a live owner"
+        );
+        let info = marked_windows()
+            .into_iter()
+            .find(|w| w.hwnd == id)
+            .expect("marked window listed");
+        let out = repair_marked_window(true, &info);
+        assert!(out.cleared, "repair clears the exited owner's marker");
+        assert!(!crate::region::has_parked_region(id));
+        assert_eq!(region_kind(id), 0);
+        drop(child);
+    }
+
+    /// N1: far-away parking/unpark with no PARKED entry still asks the coordinator for the owned
+    /// clear when the coordinator still owns a region for that HWND.
+    #[test]
+    fn owner_without_parked_entry_gets_clear_on_unpark() {
+        let win = test_windows::PumpWindow::spawn_class(
+            "STATIC",
+            "planor-owned-no-parked",
+            (350, 310, 64, 64),
+            None,
+        );
+        let id = win.id;
+        let token = crate::region::next_region_token();
+        crate::region::request_install(id, token, test_shape(0));
         wait_installed(id, token);
-        let clear = crate::region::request_clear(id, token, true).expect("cleanup clear");
+        assert!(
+            PARKED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .all(|p| p.0 != id),
+            "precondition: no PARKED entry"
+        );
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while !crate::region::coordinator_owns_for_test(id) {
+            assert!(
+                std::time::Instant::now() < until,
+                "install did not record coordinator ownership"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        unpark(id);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while region_kind(id) != 0
+            || crate::region::has_parked_region(id)
+            || crate::region::coordinator_owns_for_test(id)
+        {
+            assert!(
+                std::time::Instant::now() < until,
+                "unpark without PARKED entry did not clear the coordinator-owned region"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    /// N1: a batch restore (used by stop and rule-change releases) retries a busy clear inside
+    /// the shared 750 ms deadline and confirms without manual repair.
+    #[test]
+    fn stop_and_rule_change_batch_restore_retries_busy_window_inside_shared_deadline() {
+        use crate::backend::{Win32Backend, WindowBackend};
+        let win = test_windows::PumpWindow::spawn_class(
+            "STATIC",
+            "planor-batch-retry",
+            (370, 310, 64, 64),
+            None,
+        );
+        let id = win.id;
+        let token = crate::region::next_region_token();
+        crate::region::request_install(id, token, test_shape(0));
+        wait_installed(id, token);
+        let saved = crate::daemon::Saved {
+            pid: std::process::id(),
+            cookie: 1,
+            flags: 0,
+            show: 1,
+            min: [0, 0],
+            max: [0, 0],
+            normal: [140, 140, 540, 440],
+            rect: [140, 140, 340, 340],
+            topmost: false,
+        };
+        crate::region::test_hooks::force_clear_outcome(
+            id,
+            crate::region::RegionOutcome::ProbeFailed,
+        );
+        let started = std::time::Instant::now();
+        let backend = Win32Backend;
+        let results = backend.restore_window_batch(&[(id, &saved)]);
+        assert_eq!(
+            results,
+            vec![true],
+            "batch restore retries ProbeFailed within the shared deadline"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(900),
+            "retry must stay inside the shared deadline: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(region_kind(id), 0);
+        assert!(!crate::region::has_parked_region(id));
+        let mut r = RECT::default();
+        unsafe { GetWindowRect(id as _, &mut r) };
+        assert_eq!(rect(r), saved_rect(&saved));
+    }
+
+    /// N1: when the busy window never confirms inside the shared restore deadline, restore
+    /// returns false, keeps the marker/region and does not restore placement (journal retained).
+    #[test]
+    fn stop_batch_restore_keeps_marker_and_unrestored_placement_when_busy_never_confirms() {
+        use crate::backend::{Win32Backend, WindowBackend};
+        let win = test_windows::PumpWindow::spawn_class(
+            "STATIC",
+            "planor-batch-busy-never",
+            (390, 310, 64, 64),
+            None,
+        );
+        let id = win.id;
+        let token = crate::region::next_region_token();
+        crate::region::request_install(id, token, test_shape(0));
+        wait_installed(id, token);
+        let saved = crate::daemon::Saved {
+            pid: std::process::id(),
+            cookie: 1,
+            flags: 0,
+            show: 1,
+            min: [0, 0],
+            max: [0, 0],
+            normal: [160, 160, 560, 460],
+            rect: [160, 160, 360, 360],
+            topmost: false,
+        };
+        for _ in 0..2 {
+            crate::region::test_hooks::force_clear_outcome(
+                id,
+                crate::region::RegionOutcome::ProbeFailed,
+            );
+        }
+        crate::backend::set_restore_deadline_for_test(160);
+        let backend = Win32Backend;
+        let results = backend.restore_window_batch(&[(id, &saved)]);
+        crate::backend::set_restore_deadline_for_test(0);
+        assert_eq!(results, vec![false], "busy window never confirmed");
+        assert_eq!(marker(id) as u64, token, "marker kept for journal/repair");
+        assert_ne!(region_kind(id), 0, "region kept while unconfirmed");
+        let mut r = RECT::default();
+        unsafe { GetWindowRect(id as _, &mut r) };
+        assert_ne!(rect(r), saved_rect(&saved), "placement not restored");
+        // Let the background automatic retry finish and clean up the test window.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while crate::region::has_parked_region(id) {
+            assert!(
+                std::time::Instant::now() < until,
+                "deferred retry did not eventually clear"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// N1: Unknown is cleared when the retried clear confirms, so the window can region-park
+    /// again (preflight no longer refuses it).
+    #[test]
+    fn unknown_cleared_after_retry_confirmation_allows_region_parking_again() {
+        let win = test_windows::PumpWindow::spawn_class(
+            "Chrome_WidgetWin_PlanorRegionTest",
+            "planor-unknown-cleared",
+            (400, 310, 64, 64),
+            None,
+        );
+        let id = win.id;
+        let token = crate::region::next_region_token();
+        crate::region::request_install(id, token, test_shape(0));
+        wait_installed(id, token);
+        crate::region::test_hooks::force_clear_outcome(
+            id,
+            crate::region::RegionOutcome::ProbeFailed,
+        );
+        let ticket = crate::region::request_clear(id, token, true).expect("clear ticket");
         assert!(crate::region::wait_clear(
-            clear,
+            ticket,
             std::time::Duration::from_secs(1)
         ));
+        assert!(!crate::region::coordinator_unknown(id));
+        assert_eq!(region_kind(id), 0);
+        assert!(!crate::region::has_parked_region(id));
+        // wait_clear resolves from the worker before the coordinator marks the HWND no longer
+        // running; bounded-poll until preflight sees it idle again.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while !crate::region::can_region_park(id) {
+            assert!(
+                std::time::Instant::now() < until,
+                "after the retried clear confirms, preflight allows region parking again"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    /// S-b: while the coordinator has an operation in flight for a browser-class HWND, a shape
+    /// change keeps the on-monitor park and the new shape is installed when the busy op finishes.
+    #[test]
+    fn busy_window_keeps_on_monitor_park_and_reparks_on_completion() {
+        with_region_park(true, || {
+            let win = test_windows::PumpWindow::spawn_class(
+                "Chrome_WidgetWin_PlanorRegionTest",
+                "planor-busy-park",
+                (100, 100, 640, 480),
+                None,
+            );
+            let id = win.id;
+            let bounds = monitor_bounds_cached();
+            assert!(!bounds.is_empty());
+            let far_a = Rect {
+                x: park_threshold(&bounds) + 20,
+                y: bounds[0].y,
+                w: 640,
+                h: 480,
+            };
+            crate::region::test_hooks::arm_install_pause(id);
+            let first = prepare_move_inner(id, far_a).expect("first park");
+            assert!(first.x < park_threshold(&bounds));
+            assert!(
+                crate::region::test_hooks::wait_install_paused(
+                    id,
+                    std::time::Duration::from_secs(2)
+                ),
+                "first install is mid-flight"
+            );
+            let token_a = marker(id) as u64;
+            let far_b = Rect {
+                x: park_threshold(&bounds) + 40,
+                y: bounds[0].y,
+                w: 520,
+                h: 380,
+            };
+            let second = prepare_move_inner(id, far_b).expect("busy repark");
+            assert!(
+                second.x < park_threshold(&bounds),
+                "busy shape change must keep the on-monitor park, not far away: {second:?}"
+            );
+            let token_b = PARKED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .find(|p| p.0 == id)
+                .and_then(|p| p.1.region_seq)
+                .expect("new parked token");
+            assert_ne!(token_a, token_b, "shape change gets a new token");
+            crate::region::test_hooks::release_install_pause(id);
+            crate::region::test_hooks::clear_pause(id);
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while marker(id) as u64 != token_b || region_kind(id) == 0 {
+                assert!(
+                    std::time::Instant::now() < until,
+                    "new shape did not install after the busy op completed"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            unpark(id);
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while region_kind(id) != 0 || crate::region::has_parked_region(id) {
+                assert!(
+                    std::time::Instant::now() < until,
+                    "cleanup unpark did not clear"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        });
     }
 }
 

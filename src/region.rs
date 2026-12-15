@@ -29,16 +29,17 @@ use std::collections::{HashMap, HashSet};
 #[cfg(test)]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, FILETIME, RECT as WinRect},
+    Foundation::{CloseHandle, FILETIME, HANDLE, RECT as WinRect, STILL_ACTIVE},
     Graphics::Gdi::{
         CombineRgn, CreateRectRgn, DeleteObject, GetRegionData, GetWindowRgn, RDH_RECTANGLES,
         RGN_DIFF, RGNDATA, RGNDATAHEADER, SetWindowRgn,
     },
     System::Threading::{
-        GetCurrentProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, OpenProcess,
+        PROCESS_QUERY_LIMITED_INFORMATION,
     },
     UI::WindowsAndMessaging::{GetPropW, RemovePropW, SetPropW},
 };
@@ -47,6 +48,11 @@ pub(crate) type RegionToken = u64;
 const PARKED_REGION_PROP: &str = "Planor.Parked.HidingRegion";
 const PARKED_REGION_HASH_PROP: &str = "Planor.Parked.RegionHash";
 const PARKED_REGION_OWNER_PID_PROP: &str = "Planor.Parked.OwnerPid";
+
+// Window properties are pointer-sized and RegionToken packs the 32-bit process identity into
+// the high half and a 32-bit sequence into the low half. This code only supports x64 Windows.
+const _: () = assert!(std::mem::size_of::<usize>() == 8);
+const _: () = assert!(std::mem::size_of::<RegionToken>() == 8);
 
 /// Bounded worker pool size: spawned once per coordinator, never grown for a hung window.
 pub(crate) const REGION_WORKER_LIMIT: usize = 4;
@@ -71,48 +77,44 @@ fn parked_region_owner_pid_tag() -> Vec<u16> {
 
 static REGION_TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
 
+fn mix_process_identity(pid: u32, created: u64) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    for b in pid.to_le_bytes().into_iter().chain(created.to_le_bytes()) {
+        h ^= b as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    if h == 0 { 0x9e37_79b9 } else { h }
+}
+
+fn process_creation_time_handle(handle: HANDLE) -> Option<u64> {
+    let mut creation = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut exit = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut kernel = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut user = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let ok =
+        unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) } != 0;
+    ok.then(|| ((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64)
+}
+
 /// Per-process identity mixed from PID and process creation time. A reused PID gets a different
 /// identity, so a dead process's marker never looks local.
 fn process_identity() -> u32 {
     static IDENTITY: OnceLock<u32> = OnceLock::new();
     *IDENTITY.get_or_init(|| {
-        let mut creation = FILETIME {
-            dwLowDateTime: 0,
-            dwHighDateTime: 0,
-        };
-        let mut exit = FILETIME {
-            dwLowDateTime: 0,
-            dwHighDateTime: 0,
-        };
-        let mut kernel = FILETIME {
-            dwLowDateTime: 0,
-            dwHighDateTime: 0,
-        };
-        let mut user = FILETIME {
-            dwLowDateTime: 0,
-            dwHighDateTime: 0,
-        };
-        let ok = unsafe {
-            GetProcessTimes(
-                GetCurrentProcess(),
-                &mut creation,
-                &mut exit,
-                &mut kernel,
-                &mut user,
-            )
-        } != 0;
-        let created = if ok {
-            ((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64
-        } else {
-            0
-        };
-        let pid = std::process::id();
-        let mut h: u32 = 0x811c_9dc5;
-        for b in pid.to_le_bytes().into_iter().chain(created.to_le_bytes()) {
-            h ^= b as u32;
-            h = h.wrapping_mul(0x0100_0193);
-        }
-        if h == 0 { 0x9e37_79b9 } else { h }
+        let created = process_creation_time_handle(unsafe { GetCurrentProcess() }).unwrap_or(0);
+        mix_process_identity(std::process::id(), created)
     })
 }
 
@@ -155,6 +157,33 @@ fn marker_is_local(id: isize, token: RegionToken) -> bool {
     is_local_token(token) && owner_pid_value(id) == Some(std::process::id())
 }
 
+/// Whether `pid` is a live process with `expected_identity` (PID + process creation time). An
+/// exited process whose handle is still open has a non-STILL_ACTIVE exit code; a reused PID has a
+/// different creation time and therefore a different identity.
+fn process_alive_with_identity(pid: u32, expected_identity: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if pid == std::process::id() {
+        return process_identity() == expected_identity;
+    }
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return false;
+        }
+        let mut code = 0u32;
+        let still_active = GetExitCodeProcess(h, &mut code) != 0 && code == STILL_ACTIVE as u32;
+        let alive = still_active
+            && process_creation_time_handle(h)
+                .is_some_and(|created| mix_process_identity(pid, created) == expected_identity);
+        CloseHandle(h);
+        alive
+    }
+}
+
+/// Legacy/old-format liveness (no identity stored in the marker): check STILL_ACTIVE so an exited
+/// process object that is still open does not look alive.
 fn process_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
@@ -167,14 +196,16 @@ fn process_alive(pid: u32) -> bool {
         if h.is_null() {
             return false;
         }
+        let mut code = 0u32;
+        let alive = GetExitCodeProcess(h, &mut code) != 0 && code == STILL_ACTIVE as u32;
         CloseHandle(h);
-        true
+        alive
     }
 }
 
 fn token_owner_alive(id: isize, token: RegionToken) -> bool {
     if let Some(pid) = owner_pid_value(id) {
-        return process_alive(pid);
+        return process_alive_with_identity(pid, (token >> 32) as u32);
     }
     // Legacy markers have no OwnerPid property: a token generated by this live process (same
     // identity) is live, and an old-format token whose high 32 bits name a running PID is treated
@@ -204,6 +235,16 @@ pub(crate) fn owner_pid_tag_for_test() -> Vec<u16> {
 #[cfg(test)]
 pub(crate) fn process_identity_for_test() -> u32 {
     process_identity()
+}
+
+#[cfg(test)]
+pub(crate) fn process_identity_with_for_test(pid: u32, created: u64) -> u32 {
+    mix_process_identity(pid, created)
+}
+
+#[cfg(test)]
+pub(crate) fn process_creation_time_for_handle_test(handle: isize) -> Option<u64> {
+    process_creation_time_handle(handle as HANDLE)
 }
 
 /// Whether `id` currently carries Planor's parked-hiding-region marker. A property read, not a
@@ -684,6 +725,10 @@ impl RegionBackend for Win32RegionOps {
     }
 
     fn clear_region(&self, id: isize, owned: &OwnedRegion) -> RegionOutcome {
+        #[cfg(test)]
+        if let Some(outcome) = test_hooks::take_forced_clear(id) {
+            return outcome;
+        }
         // A bounded probe before the owned clear keeps a hung window from pinning a worker.
         // This runs on the region worker; failure defers the clear with backoff.
         if !crate::win32::responds_within(id, INSTALL_PROBE_MS) {
@@ -909,6 +954,7 @@ pub(crate) struct ClearTicket {
 pub(crate) struct RegionSystem<B: RegionBackend> {
     backend: B,
     inner: Mutex<Inner>,
+    wake: Condvar,
     work_tx: Sender<isize>,
     workers_spawned: AtomicUsize,
     #[cfg(test)]
@@ -927,6 +973,7 @@ impl<B: RegionBackend> RegionSystem<B> {
                 fenced: HashSet::new(),
                 next_seq: 0,
             }),
+            wake: Condvar::new(),
             work_tx: work_tx.clone(),
             workers_spawned: AtomicUsize::new(0),
             #[cfg(test)]
@@ -947,6 +994,11 @@ impl<B: RegionBackend> RegionSystem<B> {
             }
         }
         drop(work_rx);
+        // One lightweight timer wakes deferred retries/operations without a worker sleeping.
+        let timer_weak = Arc::downgrade(&sys);
+        let _ = std::thread::Builder::new()
+            .name("Planor.DeferredTimer".into())
+            .spawn(move || timer_main(timer_weak));
         sys.workers_spawned.store(spawned, Ordering::Relaxed);
         sys
     }
@@ -1067,6 +1119,7 @@ impl<B: RegionBackend> RegionSystem<B> {
                 return;
             }
             ws.latest_token = Some(token);
+            ws.defer_until = None;
             if let Some(old) = ws.desired.take()
                 && let Some(waiters) = take_waiters(ws, old.seq)
             {
@@ -1203,6 +1256,7 @@ impl<B: RegionBackend> RegionSystem<B> {
                             resolves.push((w.tx, RegionOutcome::Superseded));
                         }
                     }
+                    ws.defer_until = None;
                     ws.desired = Some(Scheduled {
                         seq,
                         op: Op::Clear(kind),
@@ -1274,13 +1328,6 @@ impl<B: RegionBackend> RegionSystem<B> {
         g.fenced.contains(&id)
     }
 
-    fn defer_for_timeout(&self, id: isize) {
-        let mut g = self.lock_inner();
-        if let Some(ws) = g.windows.get_mut(&id) {
-            ws.defer_until = Some(Instant::now() + DEFER_BACKOFF);
-        }
-    }
-
     /// Wait until the clear represented by `ticket` is confirmed and the coordinator is quiescent
     /// for the window (no retained ownership, queued or running install). Bounded by `timeout`;
     /// false means the journal must stay.
@@ -1291,7 +1338,6 @@ impl<B: RegionBackend> RegionSystem<B> {
             Err(_) => false,
         };
         if !confirmed {
-            self.defer_for_timeout(ticket.id);
             return false;
         }
         loop {
@@ -1300,7 +1346,6 @@ impl<B: RegionBackend> RegionSystem<B> {
             }
             let now = Instant::now();
             if now >= deadline {
-                self.defer_for_timeout(ticket.id);
                 return false;
             }
             std::thread::sleep((deadline - now).min(Duration::from_millis(5)));
@@ -1352,9 +1397,7 @@ impl<B: RegionBackend> RegionSystem<B> {
         for (id, _) in pending {
             failed.insert(id);
         }
-        for id in failed {
-            self.defer_for_timeout(id);
-        }
+        let _ = failed;
         confirmed_outcome.retain(|id| self.restore_quiescent(*id));
         confirmed_outcome
     }
@@ -1409,27 +1452,23 @@ impl<B: RegionBackend> RegionSystem<B> {
 
     fn process_window(&self, id: isize) {
         loop {
-            let defer = {
-                let g = self.lock_inner();
-                g.windows
-                    .get(&id)
-                    .and_then(|ws| ws.defer_until)
-                    .map(|t| t.saturating_duration_since(Instant::now()))
-                    .filter(|d| !d.is_zero())
-            };
-            if let Some(d) = defer {
-                std::thread::sleep(d.min(Duration::from_millis(500)));
-                continue;
-            }
             let job = {
                 let mut g = self.lock_inner();
                 let Some(ws) = g.windows.get_mut(&id) else {
                     return;
                 };
-                if let Some(job) = ws.desired.take() {
-                    ws.defer_until = None;
-                    ws.in_flight = Some(job.clone());
-                    Some(job)
+                if ws.desired.is_some() {
+                    if ws.defer_until.is_some_and(|t| t > Instant::now()) {
+                        // Deferred retry: the timer will re-dispatch this HWND when due. Never
+                        // sleep on a worker; other (healthy) windows must keep the pool.
+                        ws.running = false;
+                        None
+                    } else {
+                        ws.defer_until = None;
+                        let job = ws.desired.take().expect("desired checked");
+                        ws.in_flight = Some(job.clone());
+                        Some(job)
+                    }
                 } else {
                     ws.running = false;
                     let empty = ws.owner.is_none()
@@ -1444,6 +1483,7 @@ impl<B: RegionBackend> RegionSystem<B> {
                 }
             };
             let Some(job) = job else {
+                self.wake.notify_all();
                 return;
             };
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1451,8 +1491,14 @@ impl<B: RegionBackend> RegionSystem<B> {
             }))
             .unwrap_or(RegionOutcome::Failed);
             let mut resolves = Vec::new();
+            let mut retry_scheduled = false;
             {
                 let mut g = self.lock_inner();
+                let retry_seq = {
+                    g.next_seq += 1;
+                    g.next_seq
+                };
+                let mut keep_waiters = false;
                 if let Some(ws) = g.windows.get_mut(&id) {
                     ws.in_flight = None;
                     match &job.op {
@@ -1504,9 +1550,24 @@ impl<B: RegionBackend> RegionSystem<B> {
                                 // replaced by a newer request; leave state
                             } else if outcome == RegionOutcome::ProbeFailed {
                                 // Hung/unresponsive clear probe: retain the owner and journal,
-                                // defer the HWND with backoff rather than pin a worker.
+                                // requeue the same owned clear with backoff while ownership/unknown
+                                // remains and no newer operation exists. Waiters stay attached to the
+                                // retry so a restore deadline can see it confirm inside the deadline.
                                 ws.unknown = true;
-                                ws.defer_until = Some(Instant::now() + DEFER_BACKOFF);
+                                if (ws.owner.is_some() || ws.unknown) && ws.desired.is_none() {
+                                    ws.desired = Some(Scheduled {
+                                        seq: retry_seq,
+                                        op: Op::Clear(ClearKind::Owned(*expected)),
+                                    });
+                                    for w in ws.waiters.iter_mut() {
+                                        if w.seq == job.seq {
+                                            w.seq = retry_seq;
+                                        }
+                                    }
+                                    ws.defer_until = Some(Instant::now() + DEFER_BACKOFF);
+                                    keep_waiters = true;
+                                    retry_scheduled = true;
+                                }
                             } else {
                                 // Failed / Unknown / StaleToken: retain ownership, never no owner.
                                 ws.unknown = true;
@@ -1528,7 +1589,7 @@ impl<B: RegionBackend> RegionSystem<B> {
                             }
                         }
                     }
-                    if let Some(waiters) = take_waiters(ws, job.seq) {
+                    if !keep_waiters && let Some(waiters) = take_waiters(ws, job.seq) {
                         for w in waiters {
                             resolves.push((w.tx, outcome));
                         }
@@ -1537,6 +1598,9 @@ impl<B: RegionBackend> RegionSystem<B> {
             }
             for (tx, outcome) in resolves {
                 let _ = tx.send(outcome);
+            }
+            if retry_scheduled {
+                self.wake.notify_all();
             }
         }
     }
@@ -1582,6 +1646,70 @@ fn take_waiters(ws: &mut WindowState, seq: u64) -> Option<Vec<Waiter>> {
         }
     }
     (!found.is_empty()).then_some(found)
+}
+
+/// Timer for deferred retries/operations. It wakes the coordinator when backoff expires and
+/// dispatches at most `REGION_WORKER_LIMIT - running` deferred HWNDs at a time, so a crowd of hung
+/// windows cannot crowd healthy clears out of the worker pool. Workers never sleep for backoff.
+fn timer_main<B: RegionBackend>(weak: Weak<RegionSystem<B>>) {
+    loop {
+        let Some(sys) = weak.upgrade() else {
+            return;
+        };
+        let (ids, wait) = {
+            let mut g = sys.lock_inner();
+            let now = Instant::now();
+            let running = g.windows.values().filter(|ws| ws.running).count();
+            let mut budget = REGION_WORKER_LIMIT.saturating_sub(running);
+            let mut due: Vec<isize> = Vec::new();
+            let mut next: Option<Instant> = None;
+            for (&id, ws) in g.windows.iter() {
+                if ws.running || ws.desired.is_none() {
+                    continue;
+                }
+                if g.fenced.contains(&id) && ws.desired.as_ref().is_some_and(is_install) {
+                    continue;
+                }
+                let at = ws.defer_until.unwrap_or(now);
+                if at <= now {
+                    due.push(id);
+                } else {
+                    next = Some(next.map_or(at, |d| d.min(at)));
+                }
+            }
+            due.sort_unstable();
+            let mut ids = Vec::new();
+            let mut deferred_left = false;
+            for id in due {
+                if budget == 0 {
+                    deferred_left = true;
+                    break;
+                }
+                if let Some(ws) = g.windows.get_mut(&id) {
+                    ws.defer_until = None;
+                    ws.running = true;
+                    ids.push(id);
+                    budget -= 1;
+                }
+            }
+            let wait = if deferred_left {
+                Duration::from_millis(10)
+            } else {
+                match next {
+                    Some(d) => d
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(50)),
+                    None => Duration::from_millis(50),
+                }
+            };
+            (ids, wait.max(Duration::from_millis(1)))
+        };
+        for id in ids {
+            sys.dispatch(id);
+        }
+        let g = sys.lock_inner();
+        let _ = sys.wake.wait_timeout(g, wait);
+    }
 }
 
 fn worker_main<B: RegionBackend>(weak: Weak<RegionSystem<B>>, rx: Receiver<isize>) {
@@ -1658,6 +1786,36 @@ pub(crate) fn restore_clear_token(id: isize) -> Option<RegionToken> {
     win32_regions().restore_clear_token(id)
 }
 
+/// Ask for an owned clear whenever the coordinator still owns `id` (owner or Unknown), using the
+/// newest requested token or the confirmed owner token. Used by far-away parking when no PARKED
+/// entry exists any more.
+pub(crate) fn request_owned_clear(id: isize, want_ticket: bool) -> Option<ClearTicket> {
+    let sys = WIN32_REGION.get()?;
+    let token = {
+        let g = sys.lock_inner();
+        let ws = g.windows.get(&id)?;
+        if ws.owner.is_none() && !ws.unknown {
+            return None;
+        }
+        ws.latest_token
+            .or_else(|| ws.owner.as_ref().map(|o| o.token))?
+    };
+    #[cfg(test)]
+    note_touched(id);
+    sys.request_clear(id, token, want_ticket)
+}
+
+#[cfg(test)]
+pub(crate) fn coordinator_owns_for_test(id: isize) -> bool {
+    let Some(sys) = WIN32_REGION.get() else {
+        return false;
+    };
+    let g = sys.lock_inner();
+    g.windows
+        .get(&id)
+        .is_some_and(|ws| ws.owner.is_some() || ws.unknown)
+}
+
 pub(crate) fn restore_quiescent(id: isize) -> bool {
     win32_regions().restore_quiescent(id)
 }
@@ -1692,6 +1850,7 @@ pub(crate) mod test_hooks {
 
     struct HookState {
         forced_installs: HashMap<isize, Vec<InstallOutcome>>,
+        forced_clears: HashMap<isize, Vec<RegionOutcome>>,
         pauses: HashMap<isize, (bool, bool)>,
     }
 
@@ -1701,6 +1860,7 @@ pub(crate) mod test_hooks {
             (
                 Mutex::new(HookState {
                     forced_installs: HashMap::new(),
+                    forced_clears: HashMap::new(),
                     pauses: HashMap::new(),
                 }),
                 Condvar::new(),
@@ -1725,6 +1885,27 @@ pub(crate) mod test_hooks {
             .lock()
             .unwrap()
             .forced_installs
+            .get_mut(&id)
+            .and_then(|v| v.pop())
+    }
+
+    pub(crate) fn force_clear_outcome(id: isize, outcome: RegionOutcome) {
+        hooks()
+            .0
+            .lock()
+            .unwrap()
+            .forced_clears
+            .entry(id)
+            .or_default()
+            .push(outcome);
+    }
+
+    pub(crate) fn take_forced_clear(id: isize) -> Option<RegionOutcome> {
+        hooks()
+            .0
+            .lock()
+            .unwrap()
+            .forced_clears
             .get_mut(&id)
             .and_then(|v| v.pop())
     }
@@ -3066,7 +3247,7 @@ mod tests {
     }
 
     #[test]
-    fn owned_clear_probe_failure_keeps_owner_and_defers_retry() {
+    fn owned_clear_probe_failure_once_then_success_is_retried_and_confirms() {
         let ops = FakeOps::new();
         let sys = RegionSystem::new(ops.clone());
         let id = 700isize;
@@ -3074,28 +3255,103 @@ mod tests {
         sys.request_install(id, token, shape(0));
         wait_installed(&ops, id, token, &shape(0));
         ops.force_clear_outcome(id, RegionOutcome::ProbeFailed);
-        let failed = sys
+        let ticket = sys
             .request_clear(id, token, true)
             .expect("probe-fail clear");
         let started = Instant::now();
         assert!(
-            !sys.wait_clear(failed, Duration::from_millis(400)),
-            "probe failure must not report clear confirmed"
+            sys.wait_clear(ticket, Duration::from_secs(1)),
+            "a probe failure once must be retried and confirmed"
         );
         assert!(
-            started.elapsed() < Duration::from_millis(300),
-            "probe failure wait is bounded: {:?}",
+            started.elapsed() < Duration::from_millis(700),
+            "automatic retry must stay bounded: {:?}",
             started.elapsed()
+        );
+        assert_eq!(ops.clear_calls(id), 2, "first probe failed, retry cleared");
+        assert!(!sys.coordinator_unknown(id));
+        assert_eq!(sys.owner_token_for_test(id), None);
+        assert_eq!(ops.marker(id), None);
+        assert_eq!(ops.region(id), None);
+        assert!(sys.restore_quiescent(id));
+    }
+
+    #[test]
+    fn owned_clear_repeated_probe_failures_keep_owner_until_a_retry_confirms() {
+        let ops = FakeOps::new();
+        let sys = RegionSystem::new(ops.clone());
+        let id = 701isize;
+        let token = next_region_token();
+        sys.request_install(id, token, shape(0));
+        wait_installed(&ops, id, token, &shape(0));
+        for _ in 0..3 {
+            ops.force_clear_outcome(id, RegionOutcome::ProbeFailed);
+        }
+        let ticket = sys
+            .request_clear(id, token, true)
+            .expect("probe-fail clear");
+        assert!(
+            !sys.wait_clear(ticket, Duration::from_millis(80)),
+            "pending probe failures must not report clear confirmed"
         );
         assert_eq!(sys.owner_token_for_test(id), Some(token));
         assert!(sys.coordinator_unknown(id));
         assert_eq!(ops.marker(id), Some(token));
         assert_eq!(ops.region(id), Some(shape(0)));
-        let retry = sys.request_clear(id, token, true).expect("retry");
-        assert!(sys.wait_clear(retry, Duration::from_secs(1)));
+        let until = Instant::now() + Duration::from_secs(2);
+        while sys.coordinator_unknown(id) || !sys.restore_quiescent(id) {
+            assert!(
+                Instant::now() < until,
+                "automatic retries did not eventually confirm"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert_eq!(ops.marker(id), None);
         assert_eq!(ops.region(id), None);
-        assert!(sys.restore_quiescent(id));
+        assert!(!sys.coordinator_unknown(id));
+    }
+
+    #[test]
+    fn many_hung_probe_failures_do_not_delay_a_healthy_clear() {
+        let ops = FakeOps::new();
+        let sys = RegionSystem::new(ops.clone());
+        let mut hung = Vec::new();
+        for i in 0..12isize {
+            let id = 900 + i;
+            let token = next_region_token();
+            sys.request_install(id, token, shape(0));
+            wait_installed(&ops, id, token, &shape(0));
+            ops.force_clear_outcome(id, RegionOutcome::ProbeFailed);
+            let _ = sys.request_clear(id, token, true);
+            hung.push((id, token));
+        }
+        let healthy = 950isize;
+        let htoken = next_region_token();
+        sys.request_install(healthy, htoken, shape(0));
+        wait_installed(&ops, healthy, htoken, &shape(0));
+        let ticket = sys
+            .request_clear(healthy, htoken, true)
+            .expect("healthy clear");
+        let started = Instant::now();
+        assert!(
+            sys.wait_clear(ticket, Duration::from_secs(1)),
+            "healthy clear must confirm promptly beside 12 hung windows"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(150),
+            "hung probe failures must not sleep workers or delay healthy clears: {:?}",
+            started.elapsed()
+        );
+        // The deferred own-clear retries still finish after backoff, proving no worker slept for
+        // them while the healthy clear ran.
+        let until = Instant::now() + Duration::from_secs(2);
+        while hung.iter().any(|(id, _)| ops.marker(*id).is_some()) {
+            assert!(
+                Instant::now() < until,
+                "hung windows were not retried and cleared after backoff"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]
@@ -3186,7 +3442,12 @@ mod tests {
             wait_installed(&ops, id, token, &shape(0));
             sys.fence(id);
             if i < 6 {
-                ops.force_clear_outcome(id, RegionOutcome::ProbeFailed);
+                // N1: a ProbeFailed clear is retried with backoff inside the shared deadline;
+                // keep these six persistently busy past the 250 ms wait to verify the deadline
+                // still bounds the batch while healthy/destroyed windows confirm.
+                for _ in 0..5 {
+                    ops.force_clear_outcome(id, RegionOutcome::ProbeFailed);
+                }
             } else if i < 12 {
                 ops.force_clear_outcome(id, RegionOutcome::NoMarker);
             }
