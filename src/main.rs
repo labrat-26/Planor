@@ -191,6 +191,7 @@ fn parse(s: &str) -> Result<toml::Value> {
     Ok(cfg)
 }
 #[derive(Parser)]
+#[command(version)]
 struct Cli {
     #[command(subcommand)]
     cmd: Option<Command>,
@@ -1316,6 +1317,16 @@ fn record_gestures(name: String, seconds: u64, out: Option<PathBuf>, passive: bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cli_reports_package_version() {
+        let Err(err) = Cli::try_parse_from(["planor", "--version"]) else {
+            panic!("--version must display the package version");
+        };
+        assert_eq!(err.kind(), clap::error::ErrorKind::DisplayVersion);
+        assert!(err.to_string().contains(env!("CARGO_PKG_VERSION")));
+    }
+
     #[test]
     fn malformed() {
         assert!(parse("[bad").is_err());
