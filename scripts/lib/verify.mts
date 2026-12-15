@@ -483,6 +483,40 @@ export async function runVerify(
       }
     };
     await Promise.all(Array.from({ length: Math.min(concurrency, unitSpecs.length) }, () => worker()));
+
+    // Node built-in tests for scripts/lib (node --test, no npm, no node_modules).
+    const nodeSpecName = "node --test scripts/lib/workflow.test.mts";
+    const runNode = onlyTokens.length === 0 || onlyTokens.some((tok) => nodeSpecName.includes(tok));
+    if (runNode && fs.existsSync(path.join(root, "scripts", "lib", "workflow.test.mts"))) {
+      const nodeLog = path.join(outDir, "unit_node_workflow.log");
+      const t0 = Date.now();
+      const res = spawnSync(process.execPath, ["--test", "scripts/lib/workflow.test.mts"], {
+        cwd: root,
+        encoding: "utf8",
+        windowsHide: true,
+      });
+      const text = `${res.stdout ?? ""}${res.stderr ?? ""}`;
+      fs.writeFileSync(nodeLog, text, "utf8");
+      const passed = Number(/^\s*ℹ pass (\d+)\s*$/m.exec(text)?.[1] ?? 0);
+      const failed = Number(/^\s*ℹ fail (\d+)\s*$/m.exec(text)?.[1] ?? 0);
+      const failedTests = [...text.matchAll(/^\s*✖ (.+?) \(/gm)].map((m) => m[1]);
+      const counts: TestCounts = { passed, failed, ignored: 0, failed_tests: failedTests };
+      const ok = res.status === 0 && passed + failed > 0;
+      const status = ok ? "PASS" : "FAIL";
+      const durationMs = Date.now() - t0;
+      console.log(
+        `${status.padEnd(6)} unit :: ${nodeSpecName} (${(durationMs / 1000).toFixed(2)}s, ${countsLabel(counts)})`,
+      );
+      results.push({
+        name: `unit :: ${nodeSpecName}`,
+        tier: "unit",
+        status,
+        duration_ms: durationMs,
+        runs: 1,
+        log: nodeLog,
+        counts,
+      });
+    }
   }
 
   if (opts.tier === "fast" || opts.tier === "live") {

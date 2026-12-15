@@ -355,6 +355,10 @@ pub fn slot_bar_between(
     let bar = clip(target, area)?;
     let half = SLOT_BAR_PX / 2;
     if strip_horizontal {
+        // A degenerate or transient work area narrower than the bar has no room for it.
+        if area.w < SLOT_BAR_PX {
+            return None;
+        }
         let edge = if trailing {
             target.x + target.w
         } else {
@@ -371,6 +375,9 @@ pub fn slot_bar_between(
             horizontal: false,
         })
     } else {
+        if area.h < SLOT_BAR_PX {
+            return None;
+        }
         let edge = if trailing {
             target.y + target.h
         } else {
@@ -394,6 +401,9 @@ pub fn slot_bar_between(
 pub fn slot_bar_in_gap(gap: Rect, strip_horizontal: bool, area: Rect) -> Option<SlotBar> {
     let g = clip(gap, area)?;
     if strip_horizontal {
+        if area.h < SLOT_BAR_PX {
+            return None;
+        }
         let y = (g.y + g.h / 2 - SLOT_BAR_PX / 2).clamp(area.y, area.y + area.h - SLOT_BAR_PX);
         Some(SlotBar {
             rect: Rect {
@@ -405,6 +415,9 @@ pub fn slot_bar_in_gap(gap: Rect, strip_horizontal: bool, area: Rect) -> Option<
             horizontal: true,
         })
     } else {
+        if area.w < SLOT_BAR_PX {
+            return None;
+        }
         let x = (g.x + g.w / 2 - SLOT_BAR_PX / 2).clamp(area.x, area.x + area.w - SLOT_BAR_PX);
         Some(SlotBar {
             rect: Rect {
@@ -1770,35 +1783,121 @@ mod slot_bar_tests {
         );
     }
 
-    /// A transient zero-sized work area must not panic while a drag computes the insertion bar.
-    /// Bug: `slot_bar_between` and `slot_bar_in_gap` clamp with `min = area.x` and
-    /// `max = area.x + area.w - SLOT_BAR_PX`; when the work area is 1..3 px on the insertion axis
-    /// `min > max`, and `Ord::clamp` panics (src/cue.rs lines 363, 379, 397 and 408).
+    /// A degenerate or transient work area narrower than the bar (0..=SLOT_BAR_PX px on the bar's
+    /// thickness axis) never panics: it draws no bar when the bar cannot fit and a clipped bar that
+    /// stays inside the work area otherwise, on both axes.
     #[test]
-    #[ignore = "bug: src/cue.rs:363,379,397,408 clamp(min > max) panics when the work area is 1..3 px on the insertion axis"]
     fn slot_bar_does_not_panic_on_a_work_area_narrower_than_the_bar() {
-        let tiny = Rect {
-            x: 0,
-            y: 0,
-            w: 2,
-            h: 100,
-        };
-        let target = Rect {
-            x: 0,
-            y: 0,
-            w: 2,
-            h: 100,
-        };
-        assert!(slot_bar_between(target, tiny, true, false).is_none());
-        assert!(slot_bar_between(target, tiny, false, false).is_none());
-        let gap = Rect {
-            x: 0,
-            y: 10,
-            w: 2,
-            h: 20,
-        };
-        assert!(slot_bar_in_gap(gap, true, tiny).is_none());
-        assert!(slot_bar_in_gap(gap, false, tiny).is_none());
+        for size in 0..=SLOT_BAR_PX {
+            // Vertical bar (landscape strip / lateral gap): thickness along x.
+            let area_x = Rect {
+                x: 0,
+                y: 0,
+                w: size,
+                h: 100,
+            };
+            let target_x = Rect {
+                x: 0,
+                y: 0,
+                w: size,
+                h: 100,
+            };
+            let gap_x = Rect {
+                x: 0,
+                y: 10,
+                w: size,
+                h: 20,
+            };
+            for trailing in [false, true] {
+                let bar = slot_bar_between(target_x, area_x, true, trailing);
+                if size < SLOT_BAR_PX {
+                    assert_eq!(
+                        bar, None,
+                        "width {size}: a {SLOT_BAR_PX} px vertical bar cannot fit"
+                    );
+                } else {
+                    let bar = bar.expect("the bar fits at exactly its own thickness");
+                    assert_eq!(
+                        bar.rect,
+                        Rect {
+                            x: 0,
+                            y: 0,
+                            w: SLOT_BAR_PX,
+                            h: 100
+                        },
+                        "width {size}: the bar fills the degenerate work area"
+                    );
+                }
+            }
+            let gap_bar = slot_bar_in_gap(gap_x, false, area_x);
+            if size < SLOT_BAR_PX {
+                assert_eq!(gap_bar, None, "lateral gap in a {size} px wide work area");
+            } else {
+                assert_eq!(
+                    gap_bar.map(|b| b.rect),
+                    Some(Rect {
+                        x: 0,
+                        y: 10,
+                        w: SLOT_BAR_PX,
+                        h: 20
+                    })
+                );
+            }
+            // Horizontal bar (portrait strip / stacked gap): thickness along y.
+            let area_y = Rect {
+                x: 0,
+                y: 0,
+                w: 100,
+                h: size,
+            };
+            let target_y = Rect {
+                x: 0,
+                y: 0,
+                w: 100,
+                h: size,
+            };
+            let gap_y = Rect {
+                x: 10,
+                y: 0,
+                w: 20,
+                h: size,
+            };
+            for trailing in [false, true] {
+                let bar = slot_bar_between(target_y, area_y, false, trailing);
+                if size < SLOT_BAR_PX {
+                    assert_eq!(
+                        bar, None,
+                        "height {size}: a {SLOT_BAR_PX} px horizontal bar cannot fit"
+                    );
+                } else {
+                    let bar = bar.expect("the bar fits at exactly its own thickness");
+                    assert_eq!(
+                        bar.rect,
+                        Rect {
+                            x: 0,
+                            y: 0,
+                            w: 100,
+                            h: SLOT_BAR_PX
+                        },
+                        "height {size}: the bar fills the degenerate work area"
+                    );
+                }
+            }
+            let gap_bar = slot_bar_in_gap(gap_y, true, area_y);
+            if size < SLOT_BAR_PX {
+                assert_eq!(gap_bar, None, "stack gap in a {size} px tall work area");
+            } else {
+                assert_eq!(
+                    gap_bar.map(|b| b.rect),
+                    Some(Rect {
+                        x: 10,
+                        y: 0,
+                        w: 20,
+                        h: SLOT_BAR_PX
+                    })
+                );
+            }
+        }
     }
 }
 

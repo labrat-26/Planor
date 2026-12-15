@@ -213,6 +213,9 @@ cargo test --test prop_core --quiet
 cargo test --test anim --quiet
 cargo test --bin planor sim_tests --quiet
 
+echo "[pre-commit] running Node script tests (node --test scripts/lib/workflow.test.mts)..."
+node --test --test-reporter=dot scripts/lib/workflow.test.mts
+
 echo "[pre-commit] checking local SQLite notes and no JSON tracker..."
 node scripts/planor.mts notes check
 `;
