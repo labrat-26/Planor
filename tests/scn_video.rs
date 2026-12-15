@@ -1977,18 +1977,20 @@ fn parked_video_keeps_painting_with_default_region_park() {
     aware();
     let mon = primary_monitor_bounds();
     let s0 = Sentinel::at(0, 0, 40, 40);
-    let video = VideoWindow::new(120, 80, 640, 480);
+    let s1 = Sentinel::at(1, 0, 120, 160);
+    let video = VideoWindow::new(320, 80, 640, 480);
     let s2 = Sentinel::at(2, 0, 200, 120);
     let mut d = Daemon::new_animated("video-parked-paint-default");
     tile_video_class(&d);
     d.start();
     assert!(
-        wait_settled(&d, 3, Duration::from_secs(6)),
-        "the three windows did not settle"
+        wait_settled(&d, 4, Duration::from_secs(6)),
+        "the four windows did not settle"
     );
+    // The video is the last column, so focusing the first window parks it behind its hiding region.
     claim_fg(s0.hwnd);
     assert!(
-        wait_settled(&d, 3, Duration::from_secs(4)),
+        wait_settled(&d, 4, Duration::from_secs(4)),
         "layout did not settle after focusing the first window"
     );
     assert!(
@@ -2022,7 +2024,7 @@ fn parked_video_keeps_painting_with_default_region_park() {
     assert_eq!(video.present_errors(), 0, "no present errors while parked");
     claim_fg(video.hwnd);
     assert!(
-        wait_settled(&d, 3, Duration::from_secs(4)),
+        wait_settled(&d, 4, Duration::from_secs(4)),
         "layout did not settle after focusing the video"
     );
     assert_eq!(
@@ -2032,6 +2034,7 @@ fn parked_video_keeps_painting_with_default_region_park() {
     );
     assert!(!has_park_marker(video.hwnd) && !has_park_hash(video.hwnd));
     drop(s0);
+    drop(s1);
     drop(s2);
     d.stop();
 }
