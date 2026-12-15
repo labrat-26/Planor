@@ -417,7 +417,7 @@ impl SourceCore {
             // Live updates (every drawn frame while windows move): copy into the texture the bitmap
             // already wraps when the size still matches, so a frame costs one GPU copy and no
             // allocation. The bitmap shows the new pixels without being recreated.
-            if let (Some(copy), Some(_)) = (&self.copy, &self.bitmap) {
+            if let Some(copy) = &self.copy {
                 let mut have = D3D11_TEXTURE2D_DESC::default();
                 copy.GetDesc(&mut have);
                 if have.Width == desc.Width
@@ -426,6 +426,11 @@ impl SourceCore {
                 {
                     surface.gpu.GetImmediateContext()?.CopyResource(copy, &tex);
                     frame.Close()?;
+                    if self.bitmap.is_none() {
+                        // The picture was dropped (stale or rejected blank capture): wrap the same texture again.
+                        let dx: IDXGISurface = copy.cast()?;
+                        self.bitmap = Some(surface.context.CreateBitmapFromDxgiSurface(&dx, None)?);
+                    }
                     return Ok(());
                 }
             }
@@ -443,6 +448,91 @@ impl SourceCore {
             self.bitmap = Some(surface.context.CreateBitmapFromDxgiSurface(&dx, None)?);
             self.copy = Some(copy);
             Ok(())
+        }
+    }
+    /// True when every probe pixel of `texture` is pure black (R=G=B=0): an uninitialized or
+    /// unpainted capture surface, the frame WGC can deliver first for a window parked off-screen
+    /// before it has painted (N-082, incident 366). One 1x1 copy per probe point into a tiny
+    /// staging texture, read back once; only used for an opening sprite that is not confirmed
+    /// painted yet, so no per-frame cost on settled windows.
+    fn picture_is_blank_black(gpu: &ID3D11Device, texture: &ID3D11Texture2D) -> bool {
+        unsafe {
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            texture.GetDesc(&mut desc);
+            if desc.Width < 2 || desc.Height < 2 || desc.SampleDesc.Count != 1 {
+                return false;
+            }
+            let axis = BLANK_PROBE_AXIS as u32;
+            let staging_desc = D3D11_TEXTURE2D_DESC {
+                Width: axis,
+                Height: axis,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: desc.Format,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut staging = None;
+            if gpu
+                .CreateTexture2D(&staging_desc, None, Some(&mut staging))
+                .is_err()
+            {
+                return false;
+            }
+            let Some(staging) = staging else {
+                return false;
+            };
+            let Ok(ctx) = gpu.GetImmediateContext() else {
+                return false;
+            };
+            for (i, (x, y)) in blank_probe_points(desc.Width as i32, desc.Height as i32)
+                .into_iter()
+                .enumerate()
+            {
+                let src = D3D11_BOX {
+                    left: x as u32,
+                    top: y as u32,
+                    front: 0,
+                    right: x as u32 + 1,
+                    bottom: y as u32 + 1,
+                    back: 1,
+                };
+                ctx.CopySubresourceRegion(
+                    &staging,
+                    0,
+                    (i as u32) % axis,
+                    (i as u32) / axis,
+                    0,
+                    texture,
+                    0,
+                    Some(&src),
+                );
+            }
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            if ctx
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .is_err()
+            {
+                return false;
+            }
+            let mut all_black = true;
+            for gy in 0..axis as usize {
+                let row = (mapped.pData as *const u8).add(gy * mapped.RowPitch as usize);
+                for gx in 0..axis as usize {
+                    let px = row.add(gx * 4);
+                    if *px != 0 || *px.add(1) != 0 || *px.add(2) != 0 {
+                        all_black = false;
+                    }
+                }
+            }
+            ctx.Unmap(&staging, 0);
+            all_black
         }
     }
 }
@@ -2225,6 +2315,31 @@ pub(crate) fn is_capture_stale(
         drawn_size
     };
     (capture_size.0 - target.0).abs() > 24 || (capture_size.1 - target.1).abs() > 24
+}
+
+/// Axis length of the grid sampled from a capture to tell an unpainted (pure black) surface
+/// from real window content.
+pub(crate) const BLANK_PROBE_AXIS: usize = 4;
+/// Sample points of the blank-capture probe on a `w` x `h` capture: a 4x4 grid at the centres of
+/// eighths, clamped inside the picture.
+pub(crate) fn blank_probe_points(w: i32, h: i32) -> Vec<(i32, i32)> {
+    let axis = BLANK_PROBE_AXIS as i32;
+    let mut pts = Vec::with_capacity(BLANK_PROBE_AXIS * BLANK_PROBE_AXIS);
+    for gy in 0..axis {
+        for gx in 0..axis {
+            let x = (w * (2 * gx + 1) / (2 * axis)).clamp(0, w.max(1) - 1);
+            let y = (h * (2 * gy + 1) / (2 * axis)).clamp(0, h.max(1) - 1);
+            pts.push((x, y));
+        }
+    }
+    pts
+}
+/// Whether a newborn opening window's captured picture may be drawn as its sprite. A window
+/// confirmed painted on screen at full size is always trusted; without that confirmation a
+/// capture whose probe pixels are all pure black is the uninitialized surface WGC delivers for a
+/// window parked off-screen before it has painted (N-082, incident 366) and must never be shown.
+pub(crate) fn open_capture_usable(confirmed_on_screen: bool, capture_blank: bool) -> bool {
+    confirmed_on_screen || !capture_blank
 }
 
 /// Compute the off-screen parked placement rectangle for a proxy window.
@@ -4588,6 +4703,8 @@ impl RenderState {
         visible: Rect,
         t: f64,
         moving_opacity: f32,
+        confirm_painted: bool,
+        painted_now: &mut bool,
     ) -> Option<SpriteDraw> {
         unsafe {
             let origin = (host.b.x, host.b.y);
@@ -4637,6 +4754,31 @@ impl RenderState {
                 };
                 if let Err(e) = live {
                     eprintln!("sprite frame: {e}");
+                }
+                if confirm_painted && source.bitmap.is_some() {
+                    // A newborn window that was never confirmed painted on screen (no covering
+                    // stand-in to stage it behind, e.g. the first window on an empty monitor)
+                    // can get a pure-black uninitialized surface from WGC while it waits parked
+                    // (N-082, incident 366). Never draw that picture: drop it and ask the window
+                    // for a paint, so a later painted frame is shown (or the window simply lands
+                    // at its slot when the animation ends).
+                    let blank = source
+                        .copy
+                        .as_ref()
+                        .is_none_or(|copy| SourceCore::picture_is_blank_black(&surface.gpu, copy));
+                    if !open_capture_usable(false, blank) {
+                        source.bitmap = None;
+                        source.copy = None;
+                        windows_sys::Win32::Graphics::Gdi::RedrawWindow(
+                            sp.id as _,
+                            std::ptr::null(),
+                            std::ptr::null_mut(),
+                            windows_sys::Win32::Graphics::Gdi::RDW_INVALIDATE
+                                | windows_sys::Win32::Graphics::Gdi::RDW_ALLCHILDREN,
+                        );
+                        return None;
+                    }
+                    *painted_now = true;
                 }
             } else if matches!(sp.effect, planor::anim::Effect::Restore) {
                 // Keep a crisp pre-minimize snapshot intact for the restore slide; only capture if missing/stale.
@@ -5142,7 +5284,26 @@ impl RenderState {
                         ) {
                             None
                         } else {
-                            Self::sprite_draw(host, sp, key, tile.rect, t.min(1.), scene_opacity)
+                            // An opening window's picture is trusted only after an on-screen paint
+                            // confirmation (staging) or a previous capture of the same window.
+                            let confirm_painted = matches!(sp.effect, planor::anim::Effect::Open)
+                                && !self.open_painted.contains(&tile.id)
+                                && key.1 == tile.cookie;
+                            let mut painted_now = false;
+                            let draw = Self::sprite_draw(
+                                host,
+                                sp,
+                                key,
+                                tile.rect,
+                                t.min(1.),
+                                scene_opacity,
+                                confirm_painted,
+                                &mut painted_now,
+                            );
+                            if painted_now {
+                                self.open_painted.insert(tile.id);
+                            }
+                            draw
                         };
                         let fullscreen_effect = matches!(
                             sp.effect,
@@ -5725,9 +5886,18 @@ impl RenderState {
                             continue;
                         }
                         let key = host.pictures.keys().find(|k| k.0 == sp.id).copied();
+                        let mut painted_now = false;
                         if let Some(key) = key
-                            && let Some(draw) =
-                                Self::sprite_draw(host, sp, key, sp.from, t, scene_opacity)
+                            && let Some(draw) = Self::sprite_draw(
+                                host,
+                                sp,
+                                key,
+                                sp.from,
+                                t,
+                                scene_opacity,
+                                false,
+                                &mut painted_now,
+                            )
                         {
                             let dst_rect = Rect {
                                 x: draw.dst.x as i32,
@@ -7267,10 +7437,11 @@ pub fn start() -> crossbeam_channel::Sender<Message> {
 mod tests {
     use super::thumbnail_clear_of_holes;
     use super::{
-        async_place_jitter_ms, choose_proxy_backing, is_capture_stale, open_landing_items,
-        parked_target_rect, partition_landing_placements, proxy_blit_rects,
-        refresh_thumb_props_if_resized, rescue_retry_due, resolve_underneath_sprite_clip,
-        should_draw_backing, snap_growing_tile_for_handoff, wgc_capture_insets,
+        BLANK_PROBE_AXIS, async_place_jitter_ms, blank_probe_points, choose_proxy_backing,
+        is_capture_stale, open_capture_usable, open_landing_items, parked_target_rect,
+        partition_landing_placements, proxy_blit_rects, refresh_thumb_props_if_resized,
+        rescue_retry_due, resolve_underneath_sprite_clip, should_draw_backing,
+        snap_growing_tile_for_handoff, wgc_capture_insets,
     };
     use super::{holes_intersecting_rects, holes_needed_before_showing};
     use planor::Rect;
@@ -7903,6 +8074,48 @@ mod tests {
             !thumbnail_clear_of_holes(right_clip, &[peek_hole]),
             "a hole at the edge of the clip disables the thumbnail too"
         );
+    }
+
+    #[test]
+    fn blank_probe_points_cover_an_even_grid_inside_the_picture() {
+        let (w, h) = (1920, 1140);
+        let pts = blank_probe_points(w, h);
+        assert_eq!(pts.len(), BLANK_PROBE_AXIS * BLANK_PROBE_AXIS);
+        assert!(
+            pts.iter()
+                .all(|&(x, y)| (0..w).contains(&x) && (0..h).contains(&y))
+        );
+        let unique: HashSet<(i32, i32)> = pts.iter().copied().collect();
+        assert_eq!(unique.len(), pts.len(), "probe points must be distinct");
+        let min_x = pts.iter().map(|p| p.0).min().unwrap();
+        let max_x = pts.iter().map(|p| p.0).max().unwrap();
+        let min_y = pts.iter().map(|p| p.1).min().unwrap();
+        let max_y = pts.iter().map(|p| p.1).max().unwrap();
+        assert!(
+            min_x <= w / 8 && max_x >= w * 7 / 8,
+            "x should span the picture: {min_x}..{max_x}"
+        );
+        assert!(
+            min_y <= h / 8 && max_y >= h * 7 / 8,
+            "y should span the picture: {min_y}..{max_y}"
+        );
+        // A tiny picture clamps to its only pixel instead of producing out-of-range copies.
+        assert_eq!(
+            blank_probe_points(1, 1),
+            vec![(0, 0); BLANK_PROBE_AXIS * BLANK_PROBE_AXIS]
+        );
+    }
+
+    #[test]
+    fn a_blank_open_capture_is_only_shown_after_an_on_screen_paint_or_real_content() {
+        // N-082 / incident 366: WGC first delivers a pure-black surface for a parked newborn
+        // window. That picture must never be drawn while the window is unconfirmed.
+        assert!(!open_capture_usable(false, true));
+        // Real (non-black) content is enough even without staging (first window on an empty monitor).
+        assert!(open_capture_usable(false, false));
+        // A window confirmed painted on screen at full size is trusted either way.
+        assert!(open_capture_usable(true, true));
+        assert!(open_capture_usable(true, false));
     }
 
     #[test]
