@@ -232,17 +232,17 @@ static CAPTURE_REAPER: OnceLock<DropReaper<SourceCore>> = OnceLock::new();
 fn capture_reaper() -> &'static DropReaper<SourceCore> {
     CAPTURE_REAPER.get_or_init(|| DropReaper::new(2, "Planor.CaptureReap"))
 }
+/// WGC handles of one capture source: the only part whose destruction can block, so the only part
+/// handed to `CAPTURE_REAPER`. It must hold no Direct2D or D3D resource (see `Source`).
 struct SourceCore {
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     winrt: IDirect3DDevice,
     size: windows::Graphics::SizeInt32,
     hwnd: isize,
-    bitmap: Option<ID2D1Bitmap1>,
-    /// The GPU texture `bitmap` wraps; live frames are copied into it in place.
-    copy: Option<ID3D11Texture2D>,
 }
-// The frame pool is free-threaded and the capture session is agile (same contract as `SendSource`).
+// The frame pool is free-threaded and the capture session is agile, so the core can cross from the
+// MTA capture worker to the render thread and on to the reaper.
 unsafe impl Send for SourceCore {}
 impl Drop for SourceCore {
     fn drop(&mut self) {
@@ -250,14 +250,35 @@ impl Drop for SourceCore {
         let _ = self.pool.Close();
     }
 }
+/// Render-thread-owned picture of a capture source. `bitmap` is created from the render thread's
+/// single-threaded Direct2D device context (`D2D1_FACTORY_TYPE_SINGLE_THREADED`) and wraps `copy`,
+/// which live frames are copied into in place. Both belong to that render thread: `bitmap` must be
+/// released before `copy`, and both before `SourceCore` goes to the background WGC reaper.
 struct Source {
     core: std::mem::ManuallyDrop<SourceCore>,
+    bitmap: Option<ID2D1Bitmap1>,
+    /// The GPU texture `bitmap` wraps; live frames are copied into it in place.
+    copy: Option<ID3D11Texture2D>,
+    /// `Source` owns a Direct2D bitmap on the single-threaded render context: never send it across
+    /// threads. Only `SourceCore` crosses to the render thread from the capture worker.
+    _render_thread_only: std::marker::PhantomData<*const ()>,
+}
+/// Release the render-thread-owned picture on this thread, then hand the WGC core to the reaper
+/// (non-blocking send). Generic so the ordering and drop threads are tested without GPU objects.
+fn retire_source<P, C>(picture: P, core: C, reaper: &DropReaper<C>)
+where
+    C: Send + 'static,
+{
+    drop(picture);
+    reaper.retire(core);
 }
 impl Drop for Source {
     fn drop(&mut self) {
-        // Never close WGC on the render thread: hand the handles to the reaper (non-blocking send).
+        // Direct2D release must stay on the render thread; only the WGC handles go to the reaper.
+        // A tuple drops left to right: `bitmap` (which wraps `copy`) before its texture.
+        let picture = (self.bitmap.take(), self.copy.take());
         let core = unsafe { std::mem::ManuallyDrop::take(&mut self.core) };
-        capture_reaper().retire(core);
+        retire_source(picture, core, capture_reaper());
     }
 }
 impl Deref for Source {
@@ -271,7 +292,9 @@ impl DerefMut for Source {
         &mut self.core
     }
 }
-impl Source {
+impl SourceCore {
+    /// Create the WGC frame pool and capture session. Called on the MTA capture worker; the core is
+    /// handed to the render thread, which owns its Direct2D picture.
     fn new(id: isize, gpu: &ID3D11Device) -> windows::core::Result<Self> {
         unsafe {
             let factory: IGraphicsCaptureItemInterop =
@@ -290,21 +313,27 @@ impl Source {
             let _ = session.SetIsCursorCaptureEnabled(false);
             let _ = session.SetIsBorderRequired(false);
             session.StartCapture()?;
-            Ok(Self {
-                core: std::mem::ManuallyDrop::new(SourceCore {
-                    pool,
-                    session,
-                    winrt,
-                    size,
-                    hwnd: id,
-                    bitmap: None,
-                    copy: None,
-                }),
+            Ok(SourceCore {
+                pool,
+                session,
+                winrt,
+                size,
+                hwnd: id,
             })
         }
     }
 }
-impl SourceCore {
+impl Source {
+    /// Wrap a core built on the capture worker. Only the render thread builds a `Source`, so every
+    /// `bitmap`/`copy` it allocates is released on that same thread in `Drop`.
+    fn from_core(core: SourceCore) -> Self {
+        Self {
+            core: std::mem::ManuallyDrop::new(core),
+            bitmap: None,
+            copy: None,
+            _render_thread_only: std::marker::PhantomData,
+        }
+    }
     fn update(&mut self, surface: &Surface, after: i64) -> windows::core::Result<()> {
         unsafe {
             let mut newest = None;
@@ -787,9 +816,6 @@ fn shared_devices() -> Result<(u64, ID3D11Device, IDCompositionDevice, ID2D1Devi
 /// D3D11 devices are free-threaded; the capture worker only uses this one to create its capture source.
 struct SendDevice(ID3D11Device);
 unsafe impl Send for SendDevice {}
-/// A capture source made on the worker (its frame pool is free-threaded, its session agile); handed over once.
-struct SendSource(Source);
-unsafe impl Send for SendSource {}
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct CardDraw {
     rect: Rect,
@@ -2347,6 +2373,34 @@ pub(crate) fn blank_probe_points(w: i32, h: i32) -> Vec<(i32, i32)> {
 pub(crate) fn open_capture_usable(confirmed_on_screen: bool, capture_blank: bool) -> bool {
     confirmed_on_screen || !capture_blank
 }
+/// What to do with a freshly captured picture of an appearing window. The checks run in order: the
+/// blank probe first (only for a frame that would confirm a paint), then the dimension check. A
+/// picture that fails the dimension check is never drawn and never confirms a paint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AppearingFrame {
+    Draw { confirm_paint: bool },
+    Blank,
+    WrongSize,
+}
+/// Validate an appearing window's captured frame before it is drawn. `blank` is the black-frame
+/// probe result and `wrong_size` the dimension check against the window's visible size. Paint is
+/// confirmed only when both checks pass: a nonblack wrong-size capture must not mark the window
+/// painted, or the next full-size black frame would bypass the blank probe.
+pub(crate) fn validate_appearing_frame(
+    confirm_painted: bool,
+    blank: bool,
+    wrong_size: bool,
+) -> AppearingFrame {
+    if confirm_painted && !open_capture_usable(false, blank) {
+        AppearingFrame::Blank
+    } else if wrong_size {
+        AppearingFrame::WrongSize
+    } else {
+        AppearingFrame::Draw {
+            confirm_paint: confirm_painted,
+        }
+    }
+}
 
 /// Compute the off-screen parked placement rectangle for a proxy window.
 /// While `in_live_motion` (`s.live || moving`), anchor `y` to `bound.y` so rolling a group
@@ -3653,7 +3707,7 @@ type SourceDone = (
     String,
     u64,
     SourceKey,
-    std::result::Result<SendSource, String>,
+    std::result::Result<SourceCore, String>,
     u128,
 );
 
@@ -4385,11 +4439,16 @@ impl RenderState {
                 }
             }
             while let Ok((mon, generation, key, made, ms)) = self.source_done.try_recv() {
-                let Some(host) = self
+                let delivered = self
                     .hosts
                     .get_mut(&mon)
-                    .filter(|h| accept_source_delivery(h.generation, generation))
-                else {
+                    .filter(|h| accept_source_delivery(h.generation, generation));
+                let Some(host) = delivered else {
+                    // Host gone (monitor removed or resized): retire the WGC core on the reaper; it
+                    // must never be closed on the render thread.
+                    if let Ok(core) = made {
+                        capture_reaper().retire(core);
+                    }
                     continue;
                 };
                 host.pending_sources.remove(&key);
@@ -4400,9 +4459,9 @@ impl RenderState {
                     ));
                 }
                 match made {
-                    Ok(src) => {
+                    Ok(core) => {
                         host.failed_sources.remove(&key);
-                        host.pictures.insert(key, src.0);
+                        host.pictures.insert(key, Source::from_core(core));
                     }
                     Err(e) => {
                         if host.failed_sources.insert(key, Instant::now()).is_none() {
@@ -4767,6 +4826,7 @@ impl RenderState {
             if fullscreen && source.bitmap.is_none() {
                 let _ = source.update(surface, 0);
             }
+            let mut blank_capture = false;
             if matches!(sp.effect, planor::anim::Effect::Open) {
                 // Drop a pre-resize newborn capture (e.g. 340x200) before updating so `update` allocates
                 // the full-size texture rather than `update_live` freezing on the small frame and stretching
@@ -4798,23 +4858,10 @@ impl RenderState {
                     // (N-082, incident 366). Never draw that picture: drop it and ask the window
                     // for a paint, so a later painted frame is shown (or the window simply lands
                     // at its slot when the animation ends).
-                    let blank = source
+                    blank_capture = source
                         .copy
                         .as_ref()
-                        .is_none_or(|copy| SourceCore::picture_is_blank_black(&surface.gpu, copy));
-                    if !open_capture_usable(false, blank) {
-                        source.bitmap = None;
-                        source.copy = None;
-                        windows_sys::Win32::Graphics::Gdi::RedrawWindow(
-                            sp.id as _,
-                            std::ptr::null(),
-                            std::ptr::null_mut(),
-                            windows_sys::Win32::Graphics::Gdi::RDW_INVALIDATE
-                                | windows_sys::Win32::Graphics::Gdi::RDW_ALLCHILDREN,
-                        );
-                        return None;
-                    }
-                    *painted_now = true;
+                        .is_none_or(|copy| Source::picture_is_blank_black(&surface.gpu, copy));
                 }
             } else if matches!(sp.effect, planor::anim::Effect::Restore) {
                 // Keep a crisp pre-minimize snapshot intact for the restore slide; only capture if missing/stale.
@@ -4837,12 +4884,29 @@ impl RenderState {
             let bitmap = source.bitmap.clone()?;
             let px = bitmap.GetPixelSize();
             let size = (px.width as i32, px.height as i32);
-            // Never stretch a wrong-size (pre-resize or iconic) capture onto a full-size slide.
-            if !fullscreen
+            let wrong_size = !fullscreen
                 && sp.effect.appears()
-                && is_capture_stale(size, (visible.w, visible.h), None, true)
-            {
-                return None;
+                && is_capture_stale(size, (visible.w, visible.h), None, true);
+            match validate_appearing_frame(confirm_painted, blank_capture, wrong_size) {
+                AppearingFrame::Blank => {
+                    source.bitmap = None;
+                    source.copy = None;
+                    windows_sys::Win32::Graphics::Gdi::RedrawWindow(
+                        sp.id as _,
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        windows_sys::Win32::Graphics::Gdi::RDW_INVALIDATE
+                            | windows_sys::Win32::Graphics::Gdi::RDW_ALLCHILDREN,
+                    );
+                    return None;
+                }
+                // Never stretch a wrong-size (pre-resize or iconic) capture onto a full-size slide.
+                AppearingFrame::WrongSize => return None,
+                AppearingFrame::Draw { confirm_paint } => {
+                    if confirm_paint {
+                        *painted_now = true;
+                    }
+                }
             }
             let mut wr = RECT::default();
             let window_rect = (GetWindowRect(sp.id as _, &mut wr) != 0).then(|| win32::rect(wr));
@@ -7189,9 +7253,7 @@ pub fn start() -> crossbeam_channel::Sender<Message> {
                 );
                 for (mon, generation, key, device) in source_jobs {
                     let t = Instant::now();
-                    let made = Source::new(key.0, &device.0)
-                        .map(SendSource)
-                        .map_err(|e| e.to_string());
+                    let made = SourceCore::new(key.0, &device.0).map_err(|e| e.to_string());
                     if source_done_tx
                         .send((mon, generation, key, made, t.elapsed().as_millis()))
                         .is_err()
@@ -8295,6 +8357,44 @@ mod tests {
         // A window confirmed painted on screen at full size is trusted either way.
         assert!(open_capture_usable(true, true));
         assert!(open_capture_usable(true, false));
+    }
+
+    #[test]
+    fn a_wrong_size_nonblack_open_capture_does_not_confirm_paint_so_the_next_black_frame_is_probed()
+    {
+        use super::{AppearingFrame, validate_appearing_frame};
+        // Frame 1: nonblack but wrong-size (pre-resize/iconic) -> rejected without confirming paint.
+        let first = validate_appearing_frame(true, false, true);
+        assert_eq!(first, AppearingFrame::WrongSize);
+        let confirmed_after_first = matches!(
+            first,
+            AppearingFrame::Draw {
+                confirm_paint: true
+            }
+        );
+        assert!(
+            !confirmed_after_first,
+            "a wrong-size capture must not mark the window painted"
+        );
+        // Frame 2: the first full-size picture is pure black. Because frame 1 confirmed nothing,
+        // the blank probe still runs and rejects it (it would bypass the probe if frame 1 had
+        // set `open_painted`).
+        let second = validate_appearing_frame(!confirmed_after_first, true, false);
+        assert_eq!(second, AppearingFrame::Blank);
+        // A nonblack full-size frame is drawn and confirms the paint.
+        assert_eq!(
+            validate_appearing_frame(true, false, false),
+            AppearingFrame::Draw {
+                confirm_paint: true
+            }
+        );
+        // Once confirmed, a later full-size black frame is trusted (existing behaviour).
+        assert_eq!(
+            validate_appearing_frame(false, true, false),
+            AppearingFrame::Draw {
+                confirm_paint: false
+            }
+        );
     }
 
     #[test]
@@ -12243,6 +12343,128 @@ mod placement_throttle_tests {
             ),
             vec![(11, at120)],
             "clear_state resets the throttle (stop/start or device loss)"
+        );
+    }
+}
+
+#[cfg(test)]
+mod source_retirement_tests {
+    use super::{DropReaper, retire_source};
+    use std::{
+        sync::{Arc, Mutex, mpsc},
+        thread::{self, ThreadId},
+        time::Duration,
+    };
+
+    type Log = Arc<Mutex<Vec<(&'static str, ThreadId)>>>;
+
+    struct LoggedDrop {
+        name: &'static str,
+        log: Log,
+        done: Option<mpsc::Sender<()>>,
+    }
+    impl Drop for LoggedDrop {
+        fn drop(&mut self) {
+            self.log
+                .lock()
+                .unwrap()
+                .push((self.name, thread::current().id()));
+            if let Some(done) = self.done.take() {
+                let _ = done.send(());
+            }
+        }
+    }
+
+    #[test]
+    fn retire_source_releases_picture_on_caller_thread_before_reaping_core() {
+        let log: Log = Arc::default();
+        let (tx, rx) = mpsc::channel();
+        let reaper = DropReaper::new(1, "Planor.TestReap");
+        let picture = (
+            LoggedDrop {
+                name: "bitmap",
+                log: log.clone(),
+                done: None,
+            },
+            LoggedDrop {
+                name: "copy",
+                log: log.clone(),
+                done: None,
+            },
+        );
+        let core = LoggedDrop {
+            name: "core",
+            log: log.clone(),
+            done: Some(tx),
+        };
+        let caller = thread::current().id();
+        retire_source(picture, core, &reaper);
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("retired core must be dropped by a reaper worker");
+        let events = log.lock().unwrap();
+        let names: Vec<&str> = events.iter().map(|(name, _)| *name).collect();
+        assert_eq!(
+            names,
+            ["bitmap", "copy", "core"],
+            "the render-thread picture must be released, bitmap before its texture, before the core is reaped"
+        );
+        assert_eq!(events[0].1, caller, "bitmap must drop on the render thread");
+        assert_eq!(events[1].1, caller, "copy must drop on the render thread");
+        assert_ne!(
+            events[2].1, caller,
+            "WGC core must close off the render thread in the reaper"
+        );
+    }
+
+    fn struct_body<'a>(source: &'a str, header: &str) -> &'a str {
+        let start = source
+            .find(header)
+            .unwrap_or_else(|| panic!("missing `{header}`"))
+            + header.len();
+        let rest = &source[start..];
+        let end = rest.find("\n}").expect("unterminated struct");
+        &rest[..end]
+    }
+
+    #[test]
+    fn source_core_holds_no_direct2d_or_texture_and_source_retires_picture_first() {
+        let source = include_str!("render.rs");
+        assert!(
+            source.contains("D2D1_FACTORY_TYPE_SINGLE_THREADED"),
+            "the Direct2D factory is single-threaded: its bitmaps must stay on the render thread"
+        );
+        let core = struct_body(source, "struct SourceCore {\n");
+        for forbidden in ["ID2D1", "ID3D11Texture2D", "IDXGISurface", "bitmap", "copy"] {
+            assert!(
+                !core.contains(forbidden),
+                "SourceCore is reaped off the render thread and must not own `{forbidden}`"
+            );
+        }
+        let reaper = source
+            .find("static CAPTURE_REAPER: OnceLock<DropReaper<SourceCore>>")
+            .expect("the capture reaper takes SourceCore only");
+        assert!(
+            source[reaper..].starts_with("static CAPTURE_REAPER: OnceLock<DropReaper<SourceCore>>")
+        );
+        let owned = struct_body(source, "struct Source {\n");
+        assert!(owned.contains("bitmap: Option<ID2D1Bitmap1>"));
+        assert!(owned.contains("copy: Option<ID3D11Texture2D>"));
+        assert!(owned.contains("ManuallyDrop<SourceCore>"));
+        let drop = struct_body(source, "impl Drop for Source {\n");
+        let bitmap = drop.find("self.bitmap.take()").expect("bitmap taken out");
+        let copy = drop.find("self.copy.take()").expect("copy taken out");
+        let core = drop
+            .find("ManuallyDrop::take(&mut self.core)")
+            .expect("core taken out");
+        let retire = drop.find("retire_source(").expect("retire_source used");
+        assert!(
+            bitmap < copy && copy < core && core < retire,
+            "Drop for Source must take bitmap and copy before the core, then retire the picture before the core"
+        );
+        assert_eq!(
+            drop.matches("capture_reaper()").count(),
+            1,
+            "the core is handed to the capture reaper once, after the picture is released"
         );
     }
 }
