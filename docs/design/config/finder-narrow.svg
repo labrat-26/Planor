@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="390" height="844" viewBox="0 0 390 844" role="img" aria-labelledby="title desc">
+<title id="title">Planor Settings · Finder — Narrow editor</title>
+<desc id="desc">Back returns to the filtered list. Edge scroll has an unsaved 45% edit. Restore brings back the saved 10%.</desc>
+<style>text{font-family:"Segoe UI",Arial,sans-serif;font-variant-numeric:tabular-nums}</style>
+<g id="window">
+<rect x="0" y="0" width="390" height="844" fill="#191d24"/>
+<g transform="translate(16 10) scale(0.625)">
+<rect x="0" y="0" width="32" height="32" rx="7" fill="#3b82f6"/>
+<rect x="7" y="7" width="9" height="18" rx="2" fill="white"/>
+<rect x="18" y="7" width="8" height="8" rx="2" fill="white"/>
+<rect x="18" y="17" width="8" height="8" rx="2" fill="white"/>
+</g>
+<text x="46" y="25" font-size="14" fill="#f5f7fb" font-weight="600">Planor Settings</text>
+<path d="M270 20h10m36 -5h10v10h-10z m46 0l10 10m-10 0l10 -10" stroke="#f5f7fb" stroke-width="1.15" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="0" y="39" width="390" height="1" fill="#414856"/>
+</g>
+<g id="toolbar">
+<rect x="0" y="40" width="390" height="56" fill="#191d24"/>
+<path d="M9 4L3 10L9 16 M3 10H17" stroke="#8ccaff" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" transform="translate(16 58) scale(1)"/>
+<text x="46" y="73" font-size="14" fill="#8ccaff" font-weight="600">Settings</text>
+<text x="186" y="73" font-size="14" fill="#8ccaff" font-weight="600">Diagnostics</text>
+<path d="M4 2H16V13L11 18H4Z M11 18V13H16 M7 6H13 M7 9H11" stroke="#8ccaff" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" transform="translate(304 58) scale(1)"/>
+<text x="330" y="73" font-size="14" fill="#8ccaff" font-weight="600">Notes</text>
+<rect x="0" y="95" width="390" height="1" fill="#414856"/>
+</g>
+<rect x="0" y="96" width="390" height="686" fill="#252a33"/>
+<g id="setting-details">
+<path d="M3 3H17V17H3Z M9 3V17 M9 10H17" stroke="#8ccaff" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" transform="translate(20 120) scale(1)"/>
+<text x="48" y="136" font-size="14" fill="#8ccaff" font-weight="600">Layout</text>
+<text x="20" y="184" font-size="28" fill="#f5f7fb" font-weight="600">Edge scroll zone</text>
+<text x="20" y="214" font-size="14" fill="#bdc6d2">drag_edge_scroll_percent</text>
+<text x="20" y="258" font-size="16" fill="#f5f7fb">Drag a window into either edge zone to scroll</text>
+<text x="20" y="282" font-size="16" fill="#f5f7fb">the strip. Use the mouse or four fingers.</text>
+<text x="20" y="306" font-size="16" fill="#f5f7fb">Set to 0 to turn off.</text>
+<g id="saved-example">
+<g transform="translate(20 336) scale(0.97)">
+<rect x="0" y="0" width="360" height="144" rx="9" fill="#121925" stroke="#414856" stroke-width="1"/>
+<rect x="14" y="16" width="332" height="96" rx="4" fill="#232e40"/>
+<rect x="18" y="20" width="154" height="88" rx="4" fill="#3f5068"/>
+<rect x="178" y="20" width="163" height="88" rx="4" fill="#3f5068"/>
+<rect x="14" y="16" width="33" height="96" rx="3" fill="#26527a"/>
+<rect x="313" y="16" width="33" height="96" rx="3" fill="#26527a"/>
+<path stroke-dasharray="4 4" d="M47 16V112M313 16V112" stroke="#8ccaff" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M35 56L26 64L35 72M325 56L334 64L325 72" stroke="#8ccaff" stroke-width="2.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="146" y="34" width="136" height="64" rx="5" fill="#19395a" stroke="#8ccaff" stroke-width="2"/>
+<rect x="158" y="46" width="58" height="6" rx="3" fill="#8ccaff"/>
+<rect x="158" y="60" width="104" height="4" rx="2" fill="#6185aa"/>
+<rect x="158" y="70" width="86" height="4" rx="2" fill="#6185aa"/>
+<rect x="158" y="80" width="96" height="4" rx="2" fill="#6185aa"/>
+<path d="M285 66H304M298 60L304 66L298 72" stroke="#8ccaff" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M263 83L269 108L274 101L281 112L286 109L279 98L288 97Z" stroke="#0e1727" stroke-width="1.5" fill="white" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="31" y="134" font-size="14" fill="#8ccaff" font-weight="600" text-anchor="middle">10%</text>
+<text x="180" y="134" font-size="14" fill="#bdc6d2" text-anchor="middle">No scrolling</text>
+<text x="329" y="134" font-size="14" fill="#8ccaff" font-weight="600" text-anchor="middle">10%</text>
+</g>
+</g>
+<text x="20" y="508" font-size="14" fill="#8ccaff" font-weight="600">Saved: 10%</text>
+<text x="370" y="508" font-size="14" fill="#bdc6d2" text-anchor="end">Default: 10%</text>
+<rect x="20" y="532" width="350" height="1" fill="#414856"/>
+<g id="edit-zone">
+<text x="20" y="596" font-size="16" fill="#f5f7fb" font-weight="600">Zone width</text>
+<rect x="258" y="564" width="116" height="52" rx="9" fill="none" stroke="#8ccaff" stroke-width="2"/>
+<rect x="262" y="568" width="108" height="44" rx="5" fill="#1c2028" stroke="#ffacac" stroke-width="2"/>
+<text x="275" y="595" font-size="14" fill="#f5f7fb" font-weight="500">45</text>
+<rect x="293" y="581" width="1.5" height="19" fill="#f5f7fb"/>
+<text x="358" y="595" font-size="14" fill="#bdc6d2" text-anchor="end">%</text>
+<path d="M10 2L19 18H1Z M10 8V12 M10 15V15.1" stroke="#ffacac" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" transform="translate(20 631) scale(0.9)"/>
+<text x="46" y="646" font-size="14" fill="#ffacac" font-weight="600">Enter a whole number from 0 to 40.</text>
+<text x="46" y="670" font-size="14" fill="#bdc6d2">45% was not saved.</text>
+<rect x="20" y="696" width="168" height="44" rx="6" fill="#1c2028" stroke="#818b9b" stroke-width="1"/>
+<text x="104" y="723" font-size="14" fill="#f5f7fb" font-weight="600" text-anchor="middle">Restore 10%</text>
+</g>
+</g>
+<g id="note-access">
+<rect x="0" y="782" width="390" height="1" fill="#414856"/>
+<rect x="20" y="801" width="66" height="24" rx="4" fill="#1c2028" stroke="#818b9b" stroke-width="1"/>
+<text x="53" y="818" font-size="12" fill="#f5f7fb" font-weight="600" text-anchor="middle">Win + W</text>
+<text x="100" y="818" font-size="14" fill="#bdc6d2">New diagnostic note</text>
+</g>
+</svg>
