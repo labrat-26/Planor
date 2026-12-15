@@ -1779,6 +1779,135 @@ fn a_video_scrolled_out_of_view_keeps_playing_and_is_there_when_it_returns() {
     d.stop();
 }
 
+/// Window region kind of `hwnd`: 0 (ERROR) when the window has no region, NULL/SIMPLE/COMPLEX region otherwise.
+fn window_region_kind(hwnd: isize) -> i32 {
+    unsafe {
+        let rgn = windows_sys::Win32::Graphics::Gdi::CreateRectRgn(0, 0, 1, 1);
+        let kind = windows_sys::Win32::Graphics::Gdi::GetWindowRgn(hwnd as _, rgn);
+        windows_sys::Win32::Graphics::Gdi::DeleteObject(rgn as _);
+        kind
+    }
+}
+
+/// Plant on `hwnd` the hiding region marker a dead Planor process leaves behind when it is killed while the
+/// window is parked (window region plus the marker property Planor sets with it).
+fn plant_stale_park_region(hwnd: isize) {
+    unsafe {
+        let rgn = windows_sys::Win32::Graphics::Gdi::CreateRectRgn(0, 0, 8, 8);
+        windows_sys::Win32::Graphics::Gdi::SetWindowRgn(hwnd as _, rgn, 0);
+        let prop: Vec<u16> = "Planor.Parked.HidingRegion\0".encode_utf16().collect();
+        windows_sys::Win32::UI::WindowsAndMessaging::SetPropW(hwnd as _, prop.as_ptr(), 1 as _);
+    }
+}
+
+/// #177: a browser-class window parked behind Planor's hiding region must come back visible after a clean
+/// stop and after a restart that adopts it: no stale window region may survive the dead daemon process.
+/// A forced kill while parked leaves the hiding region behind; the next daemon must clear it when it restores
+/// and adopts the window.
+#[test]
+#[ignore]
+fn parked_video_restores_visible_after_clean_stop_and_restart_adoption() {
+    aware();
+    let mon = primary_monitor_bounds();
+    let (ml, mt, mr, mb) = (mon.left, mon.top, mon.right, mon.bottom);
+    let s0 = Sentinel::at(0, 0, 40, 40);
+    let s1 = Sentinel::at(1, 0, 120, 160);
+    let video = VideoWindow::new(320, 80, 640, 480);
+    let s2 = Sentinel::at(2, 0, 200, 120);
+    let mut d = Daemon::new_animated("video-park-restart");
+    tile_video_class(&d);
+    d.start();
+    assert!(
+        wait_settled(&d, 4, Duration::from_secs(6)),
+        "the three windows did not settle"
+    );
+    // The video is the last column, so focusing the first window parks it behind its hiding region.
+    claim_fg(s0.hwnd);
+    assert!(
+        wait_settled(&d, 4, Duration::from_secs(4)),
+        "layout did not settle after focusing the first window"
+    );
+    assert!(
+        tile_of(&daemon_state(&d), video.hwnd).is_some_and(|t| t["parked"].as_bool() == Some(true)),
+        "setup: the video never got parked"
+    );
+    // Clean stop restores the parked window to its original visible place without a hiding region.
+    d.stop();
+    let r = video.rect();
+    assert!(
+        r.left >= ml && r.right <= mr && r.top >= mt && r.bottom <= mb,
+        "clean stop must restore the parked video inside the monitor: {:?} vs {:?}",
+        (r.left, r.top, r.right, r.bottom),
+        (ml, mt, mr, mb)
+    );
+    assert_eq!(
+        window_region_kind(video.hwnd),
+        0,
+        "clean stop must clear the parked window's hiding region"
+    );
+    // Restart adoption tiles the restored window again and leaves no hidden region.
+    d.start();
+    assert!(
+        wait_settled(&d, 4, Duration::from_secs(6)),
+        "the three windows did not settle after the restart"
+    );
+    claim_fg(video.hwnd);
+    assert!(
+        wait_settled(&d, 4, Duration::from_secs(4)),
+        "layout did not settle after focusing the video"
+    );
+    assert_eq!(
+        window_region_kind(video.hwnd),
+        0,
+        "restart adoption must leave no hiding region on the video"
+    );
+    // Force-kill with the hiding region a dead Planor process leaves behind. Drop the extra sentinels
+    // first so the video is a visible tile after the restart (no new daemon park can hide the stale region).
+    drop(s1);
+    drop(s2);
+    claim_fg(video.hwnd);
+    assert!(
+        wait_settled(&d, 2, Duration::from_secs(4)),
+        "the two remaining windows did not settle"
+    );
+    plant_stale_park_region(video.hwnd);
+    assert_ne!(
+        window_region_kind(video.hwnd),
+        0,
+        "precondition: the stale hiding region is set on the video"
+    );
+    d.kill();
+    assert_ne!(
+        window_region_kind(video.hwnd),
+        0,
+        "precondition: a forced kill leaves the parked window's hiding region set"
+    );
+    d.start();
+    assert!(
+        wait_settled(&d, 2, Duration::from_secs(6)),
+        "the two windows did not settle after the forced-kill restart"
+    );
+    claim_fg(video.hwnd);
+    assert!(
+        wait_settled(&d, 2, Duration::from_secs(4)),
+        "layout did not settle after focusing the video post-restart"
+    );
+    assert_eq!(
+        window_region_kind(video.hwnd),
+        0,
+        "restart after a forced kill must clear the stale park region"
+    );
+    let r = video.rect();
+    assert!(
+        r.left >= ml && r.right <= mr && r.top >= mt && r.bottom <= mb,
+        "the adopted video must be back on the monitor: {:?} vs {:?}",
+        (r.left, r.top, r.right, r.bottom),
+        (ml, mt, mr, mb)
+    );
+    drop(s0);
+    d.stop();
+}
+
 // ---- Real browsers ---------------------------------------------------------------------------------------------
 
 /// A current parent map. A failed snapshot must not authorize a window or a cleanup operation.

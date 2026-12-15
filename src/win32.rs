@@ -1780,8 +1780,29 @@ pub(crate) fn physical_park_rect(logical: Rect, bounds: &[Rect]) -> Option<Rect>
         only_own.then_some(c)
     })
 }
+/// Window property marking a window region that Planor set as a parked-window hiding region.
+/// A new Planor process cannot see the old process's `PARKED` map, so this marker lets it clear a
+/// region the dead process left behind instead of leaving the window clipped invisible (#177).
+const PARKED_REGION_PROP: &str = "Planor.Parked.HidingRegion";
+fn parked_region_tag() -> Vec<u16> {
+    wide(PARKED_REGION_PROP)
+}
+/// Clear a parked-window hiding region another Planor process left on `id` (crash, forced kill or a
+/// stop that could not restore the window). Only a region marked by Planor is cleared, so an app's
+/// own window shape is never touched.
+pub fn clear_stale_parked_region(id: isize) {
+    unsafe {
+        let tag = parked_region_tag();
+        if GetPropW(id as _, tag.as_ptr()).is_null() {
+            return;
+        }
+        SetWindowRgn(id as _, null_mut(), 1);
+        RemovePropW(id as _, tag.as_ptr());
+    }
+}
 /// The window region of a parked window: the whole window minus every pixel that lies on a monitor, so it is
-/// invisible and click-through while its rectangle still touches a screen.
+/// invisible and click-through while its rectangle still touches a screen. A window that does not answer
+/// promptly keeps its hiding region until it pumps (`skip_region`).
 fn set_parked_region(id: isize, outer: Rect, bounds: &[Rect]) {
     unsafe {
         let rgn = CreateRectRgn(0, 0, outer.w.max(1), outer.h.max(1));
@@ -1797,6 +1818,9 @@ fn set_parked_region(id: isize, outer: Rect, bounds: &[Rect]) {
         }
         if SetWindowRgn(id as _, rgn, 0) == 0 {
             DeleteObject(rgn as _);
+        } else {
+            let tag = parked_region_tag();
+            SetPropW(id as _, tag.as_ptr(), 1 as _);
         }
     }
 }
@@ -1811,6 +1835,7 @@ pub fn unpark_all() {
     for id in ids {
         note_unparked(id);
         unsafe { SetWindowRgn(id as _, null_mut(), 1) };
+        unsafe { RemovePropW(id as _, parked_region_tag().as_ptr()) };
     }
 }
 /// When a window's hiding region was last cleared: DWM can keep reporting collapsed frame bounds for a moment
@@ -1883,14 +1908,18 @@ fn collapsed_correction(id: isize, raw: Rect) -> Option<Rect> {
     let delta = rescaled_insets(delta, stored_dpi, dpi);
     Some(collapsed_frame_visible(raw, outer, delta, possible))
 }
-/// Give the window its normal shape back and forget that it was parked.
+/// Give the window its normal shape back and forget that it was parked. Also clears a hiding region a
+/// previous Planor process left on the window, which this process's `PARKED` map does not know.
 pub fn unpark(id: isize) {
     let mut g = PARKED.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(i) = g.iter().position(|p| p.0 == id) {
         g.swap_remove(i);
         note_unparked(id);
         unsafe { SetWindowRgn(id as _, null_mut(), 1) };
+        unsafe { RemovePropW(id as _, parked_region_tag().as_ptr()) };
     }
+    drop(g);
+    clear_stale_parked_region(id);
 }
 pub fn frame(id: isize) -> Option<Rect> {
     let a = raw_frame(id)?;
@@ -1926,6 +1955,7 @@ pub fn frame(id: isize) -> Option<Rect> {
             g.swap_remove(i);
             note_unparked(id);
             unsafe { SetWindowRgn(id as _, null_mut(), 1) };
+            unsafe { RemovePropW(id as _, parked_region_tag().as_ptr()) };
         }
     }
     drop(g);
@@ -1956,6 +1986,16 @@ fn prepare_move_inner(id: isize, r: Rect, skip_region: bool) -> Option<Rect> {
         // First, so a changed monitor layout drops the hiding regions before any border inset is measured.
         let bounds = monitor_bounds_cached();
         let r = fault_shift(r);
+        // A window adopted after a previous Planor process died while it was parked still carries that
+        // process's hiding region. Clear it before measuring insets or leaving the window on screen.
+        let parked_here = PARKED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|p| p.0 == id);
+        if !parked_here {
+            clear_stale_parked_region(id);
+        }
         let mut outer = RECT::default();
         if GetWindowRect(id as _, &mut outer) == 0 {
             let mut g = PARKED.lock().unwrap_or_else(|e| e.into_inner());
@@ -2689,6 +2729,55 @@ mod animation_fallback_live {
             "nothing left to restore the second time"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #177: a hiding region that a previous Planor process marked before it died is cleared on
+    /// adoption/restore, while a window's own (unmarked) shape region is never touched.
+    #[test]
+    fn marked_stale_parked_region_is_cleared_but_an_app_region_is_kept() {
+        unsafe {
+            let hwnd = CreateWindowExW(
+                0,
+                wide("STATIC").as_ptr(),
+                wide("planor-park-region-test").as_ptr(),
+                WS_POPUP,
+                0,
+                0,
+                64,
+                64,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(null()),
+                null(),
+            );
+            assert!(!hwnd.is_null(), "test window");
+            let region = CreateRectRgn(0, 0, 8, 8);
+            assert_ne!(SetWindowRgn(hwnd, region, 0), 0, "set an app region");
+            let probe = CreateRectRgn(0, 0, 1, 1);
+            assert_ne!(GetWindowRgn(hwnd, probe), 0, "region is set");
+            // Without Planor's marker the app's own window shape stays.
+            clear_stale_parked_region(hwnd as isize);
+            assert_ne!(
+                GetWindowRgn(hwnd, probe),
+                0,
+                "an unmarked app region must not be cleared"
+            );
+            // A region marked by Planor as a parked-window hiding region is cleared.
+            let tag = parked_region_tag();
+            SetPropW(hwnd, tag.as_ptr(), 1 as _);
+            clear_stale_parked_region(hwnd as isize);
+            assert_eq!(
+                GetWindowRgn(hwnd, probe),
+                0,
+                "the marked hiding region must be cleared"
+            );
+            assert!(
+                GetPropW(hwnd, tag.as_ptr()).is_null(),
+                "the marker property is removed with the region"
+            );
+            DeleteObject(probe as _);
+            DestroyWindow(hwnd);
+        }
     }
 }
 
