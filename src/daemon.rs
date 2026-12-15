@@ -1292,7 +1292,13 @@ impl<B: WindowBackend> Engine<B> {
         } else {
             "open_close"
         };
-        self.suppress_native_animation(effect, id);
+        // Only a window that really appeared needs the native animation switches: an existing window found by
+        // the startup/topology scan (or a re-pinned one) already finished its native open. Suppressing globally
+        // there called SystemParametersInfo(SPI_SET... SENDCHANGE) for the first existing window of the scan,
+        // and the synchronous broadcast to every top-level window stalled `daemon.scan.manage` by ~330 ms (#221).
+        if cover_newborn {
+            self.suppress_native_animation(effect, id);
+        }
         let mut origin = None;
         if effect == planor::anim::Effect::Open
             && let Some(start) = open_start
@@ -1302,7 +1308,10 @@ impl<B: WindowBackend> Engine<B> {
         let animated = self.anim_wanted(effect, id);
         if animated {
             // Move the new window off screen at once, before the renderer stages it: until then the real window shows at
-            // its native size and place for a compositor frame (#162). Same size, so the renderer still sees a newborn.
+            // its native size and place for a compositor frame (#162/#218: an Explorer tab torn into a full-size window
+            // flashed at 2546x1385). Park synchronously when the app is responsive so the native frame is gone before
+            // the next composition; a hung app uses the async path so the daemon thread never waits on it. Same size,
+            // so the renderer still sees a newborn.
             let park = self
                 .displays
                 .iter()
@@ -1310,7 +1319,13 @@ impl<B: WindowBackend> Engine<B> {
                 .max()
                 .unwrap_or(0)
                 + 1024;
-            if let Err(e) = self.backend.place_async(&[(id, Rect { x: park, ..rect })]) {
+            let park_rect = Rect { x: park, ..rect };
+            let parked = if self.backend.is_hung(id) {
+                self.backend.place_async(&[(id, park_rect)])
+            } else {
+                self.backend.place(&[(id, park_rect)])
+            };
+            if let Err(e) = parked {
                 crate::win32::record_place_error(
                     Some(id),
                     e.as_ref(),
@@ -2467,6 +2482,7 @@ impl<B: WindowBackend> Engine<B> {
         let deep_os = level >= crate::db::FlaggerLevel::Standard;
         let settled = self.drag.is_none()
             && self.pad.is_none()
+            && self.edge_latch.is_none()
             && self.inertia.is_none()
             && self.settle.is_none()
             && !self.dirty

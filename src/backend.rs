@@ -691,6 +691,8 @@ pub(crate) mod sim {
         pub os_animations: bool,
         /// Windows whose native transition Planor switched off through the per-window path.
         pub transitions_disabled: HashSet<isize>,
+        /// Placements sent through `place_async` instead of the synchronous `place` path.
+        pub async_places: Vec<(isize, Rect)>,
         /// Planor fell back to switching the native animations off system-wide.
         pub global_animations_disabled: bool,
     }
@@ -718,6 +720,7 @@ pub(crate) mod sim {
                 next_id: 100,
                 os_animations: true,
                 transitions_disabled: HashSet::new(),
+                async_places: Vec::new(),
                 global_animations_disabled: false,
             }
         }
@@ -1262,6 +1265,11 @@ pub(crate) mod sim {
                 Some(e) => Err(e.into()),
                 None => Ok(()),
             }
+        }
+
+        fn place_async(&self, items: &[(isize, Rect)]) -> Result<()> {
+            self.0.lock().unwrap().async_places.extend_from_slice(items);
+            self.place(items)
         }
 
         fn show_no_activate(&self, id: isize) {

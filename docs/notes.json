@@ -483,7 +483,7 @@
       "time_utc": "05:32:24.525",
       "text": "the black overlay initially set well. however it does not fade to the window and not sure why the window moved",
       "status": "open",
-      "note": "Win+W 2026-12-14 session 140 note #185: PARTIAL. The collapsed-frame loop that left the portrait strip broken is fixed. Separately, incident 185/183 frames show the Firefox open animation at 430.18-430.51 s: the real window is staged on screen and parked, and render_proxies draws a captured picture (kind=1) sliding from y=-1140 to 0. It is not proven from the DB whether that WGC capture was black or why Firefox did not paint before capture; needs a live Firefox WGC capture/staging trace. Not silently closed."
+      "note": "Win+W 2026-12-14 session 140 note #185 (fresh probe capture 2026-12-15, current build): OPEN/PARTIAL with new evidence. Single-screen disposable Firefox open recorded with planor-rec record at 30 fps (build/probe-capture/firefox-open/frames): the first captured frames of the new window show an unpainted dark (#202020) native-sized window (~1614x1102) for about 400 ms before Firefox paints its New Tab UI; the later open scene then shows the Firefox splash full-tile. No 3-screen WGC trace yet; the black/blank snapshot during Firefox open is still not closed."
     },
     {
       "id": "N-062",
@@ -530,14 +530,14 @@
       "time_utc": "05:34:53.650",
       "text": "also the scrolling feels laggy and not smooth at all",
       "status": "open",
-      "note": "Win+W 2026-12-14 session 140 note #193: PARTIAL. The 5585-event reject/shrink storm (334-490 s) and the live-scroll proxy handoff bug are fixed, and the 70 ms settle frame now keeps proxies until composed. Scroll smoothness was not yet re-measured live on the three-screen rig (frame gaps during 598.8-606.8 s had median 23.6 ms, p95 79.3 ms while the reject storm and broken portrait layout were present); needs a fresh live scroll trace after the fixes."
+      "note": "Win+W 2026-12-14 session 140 note #193 (fresh probe measurement 2026-12-15, current build): OPEN/PARTIAL. Single-display live tests pass: scroll_frames_stay_inside_the_budget_with_ten_tiles PASS (dwm_flush p99 < 26 ms, gesture.to_place max < 26 ms) and perf_spans_and_budgets PASS (all_pass true, render_scene p99 2.121 ms, tick p99 0.868 ms, startup_first_place 106.5 ms). Three-screen smoothness re-measure is blocked because only the laptop display is present; real three-finger touchpad hardware evidence still missing."
     },
     {
       "id": "N-068",
       "time_utc": "05:35:13.863",
       "text": "closing app cases flash on main adn portrait monitors",
       "status": "open",
-      "note": "Win+W 2026-12-14 session 140 note #194: PARTIAL. The portrait monitor was still broken (88 px column) by the reject loop; fixed by win32::frame. The primary close animation at 622.6 s (ApplicationFrameHost 11077540 closing) shows proxies/stand-ins through 622.850 and real placement at 622.831; no pixel_blank flag at that second, so a main-monitor close flash is not proven in the DB. Needs a fresh live close capture after the fixes."
+      "note": "Win+W 2026-12-14 session 140 note #194 (fresh probe capture 2026-12-15, current build): OPEN with new evidence. Single-screen disposable two-Explorer close captured with planor-rec record at 30 fps (build/probe-capture/explorer-close/frames): closing the right window removes it while the remaining left window stays at its old 957 px width with the dark #191919 resized-tile matte filling the freed right half for about 180 ms, then the real window snaps to the full 1920 px work area at landing. That is a visible main-monitor close fill gap; it is not a desktop-colour pixel_blank frame. Portrait close capture is blocked until the external displays return."
     },
     {
       "id": "N-069",
@@ -616,14 +616,15 @@
       "time_utc": "08:03:52.000",
       "text": "dropping a new window from a tab in file explorer causes a brif flash of the window in full screen i think",
       "status": "open",
-      "note": "Win+W 2026-12-15 session 143 note #218 (current 0e4e667 build): PARTIAL / unresolved. Incident 218 has no video; screenshot shows the two Explorer windows tiled on the portrait-adjacent landscape monitor. Traces at +5.1 s show the new Explorer window 21301478 appears at its own 2546x1385 frame 3 ms before the async park to 3584, then enters the open animation (SCENE seq=26 tiles=3, animate_ms=180); the 1 px work-area frame mismatch explains the old flagger border_bleed false positive (fixed in flagger BorderSnap -> tile rect), but a live recording is still needed to measure the native show flash and the pixel_tile_blank frame over neighbour 7211274."
+      "note": "Win+W 2026-12-15 session 143 note #218 (current 0e4e667 build, probe follow-up): PARTIAL / unresolved. Responsive newborn windows are now parked synchronously in add_with_frame before the next composition (hung apps keep the async path; sim test a_newborn_window_is_parked_synchronously_unless_the_app_is_hung), and the synthetic full-monitor Sentinel capture test a_full_monitor_new_window_never_shows_its_native_frame_before_tiling passes. Single-screen disposable-Explorer captures with planor-rec recorded new-window open and close frames (build/probe-capture): opening the second Explorer window showed it entering directly at the tile with the Working on it placeholder, not at native full-monitor size, but two attempts to drag an Explorer tab out (1 and 2 tabs) on the single present display did not create a torn-off window, so the actual tab tear-off native full-frame flash is not reproduced or proven eliminated here. #217 pixel_tile_blank during a new Explorer open also needs a fresh 3-screen capture. External DELL monitors are phantom in this pass (only LEN403A present); 3-screen capture blocked."
     },
     {
       "id": "N-079",
       "time_utc": "08:04:14.000",
       "text": "not sure why the resining feels so laggy",
-      "status": "open",
-      "note": "Win+W 2026-12-15 session 143 note #219 (current 0e4e667 build): OPEN. The traces show a wheel-over-inner-border resize of two Explorer windows on the 2560x1440 monitor: each 30 px step re-places both windows, Explorer takes ~80 ms to accept each resize, and every overlay-only refresh of the settled scene retries placement (up to 4 identical PLACE lines per SCENE, JANK action=resize 41-44 ms, DWM skipped 1 composition). Not caused by the 0e4e667 visual delta (wheel_resize/placement unchanged); needs a live capture and a placement throttle/coalescing design before changing."
+      "status": "fixed",
+      "note": "Win+W 2026-12-15 session 143 note #219 (fixed on 6e19019+): root cause was the renderer re-issuing the same synchronous win32::place on every overlay-only re-render / landing wait frame while Explorer took ~80 ms to apply each 30 px wheel-border step (up to 4 identical PLACE lines per SCENE), plus the frame-delta check flagging rect_drift while the wheel edge latch was still resizing. Fixed: PlacementThrottle coalesces an identical window+target placement within 90 ms across epochs (a new target or return to an earlier target is always sent immediately; retries after 90 ms and open/close timeout rescues still happen), a landing already in flight for the scene epoch skips duplicate synchronous placements, and the auto-flagger only treats the daemon as settled when edge_latch is None. Live disposable-Explorer wheel test on the single present monitor after the fix: 10 notches in 231 ms, both windows match expected rects 54 ms after the burst, 14 distinct PLACE lines and zero repeated identical targets; unit tests cover slow/fast apps, interrupted drag, negative-X portrait DPI targets and landing-in-flight skip. Three-display re-measure blocked: only the laptop display is present (external monitors phantom).",
+      "test": "src/render.rs::slow_app_identical_retry_is_coalesced_while_new_targets_and_interrupted_drags_are_immediate"
     }
   ]
 }

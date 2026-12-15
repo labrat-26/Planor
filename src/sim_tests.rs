@@ -17926,3 +17926,70 @@ fn isolated_test_daemons_do_not_raise_foreign_windows_above_their_test_tiles() {
     );
     assert!(!crate::daemon::raise_unmanaged_in_front(true, None, 7));
 }
+
+/// #218: a responsive newborn is parked synchronously before the next composition; only a hung app takes the
+/// asynchronous park path (so the daemon thread never blocks on it).
+#[test]
+fn a_newborn_window_is_parked_synchronously_unless_the_app_is_hung() {
+    let mut h = anim_rig(anim_cfg());
+    let w = anim_new_window(&mut h, 102);
+    let initial = h.desktop.0.lock().unwrap().windows[&w].rect;
+    h.engine.event(Event::Window(EVENT_OBJECT_SHOW, w));
+    {
+        let g = h.desktop.0.lock().unwrap();
+        assert!(
+            g.async_places.is_empty(),
+            "responsive newborn must park synchronously: {:?}",
+            g.async_places
+        );
+        let r = g.windows[&w].rect;
+        assert!(
+            r.x >= 1920 + 1024,
+            "newborn is already at the park column before the first frame: {r:?}"
+        );
+    }
+    h.settle();
+    h.stop_clean();
+
+    let mut h = anim_rig(anim_cfg());
+    let w = anim_new_window(&mut h, 103);
+    let initial_before = initial;
+    let _ = initial_before;
+    {
+        let mut g = h.desktop.0.lock().unwrap();
+        g.windows.get_mut(&w).unwrap().hung = true;
+    }
+    h.engine.event(Event::Window(EVENT_OBJECT_SHOW, w));
+    {
+        let g = h.desktop.0.lock().unwrap();
+        assert!(
+            g.async_places
+                .iter()
+                .any(|&(id, r)| id == w && r.x >= 1920 + 1024),
+            "a hung app uses the async park path: {:?}",
+            g.async_places
+        );
+    }
+    {
+        let mut g = h.desktop.0.lock().unwrap();
+        g.windows.get_mut(&w).unwrap().hung = false;
+    }
+    h.stop_clean();
+}
+
+/// #221: the startup/topology scan managing windows that already existed must not suppress native animations
+/// globally (the real call broadcasts `SPI_SET... SENDCHANGE` synchronously and stalled `daemon.scan.manage`).
+#[test]
+fn startup_scan_does_not_broadcast_native_animation_changes_for_existing_windows() {
+    let h = anim_rig(anim_cfg());
+    let g = h.desktop.0.lock().unwrap();
+    assert!(
+        g.transitions_disabled.is_empty(),
+        "existing windows are not marked as newly opened: {:?}",
+        g.transitions_disabled
+    );
+    assert!(
+        !g.global_animations_disabled,
+        "the startup scan does not touch the system animation setting"
+    );
+}

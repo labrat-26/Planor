@@ -2013,3 +2013,41 @@ fn a_fast_open_and_close_burst_at_180_ms_ends_placed_and_never_blanks_the_first_
     let _ = seen;
     d.stop();
 }
+
+/// #218: a new window that appears at full monitor size (an Explorer tab torn into its own window) must never be
+/// captured at that native full-size frame before Planor parks it for the open animation.
+#[test]
+#[ignore]
+fn a_full_monitor_new_window_never_shows_its_native_frame_before_tiling() {
+    let (mut ws, mut d, cap) = two_settled("anim-full-native");
+    let work = primary_work();
+    let (w, h) = (work.right - work.left, work.bottom - work.top);
+    let maker = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(80));
+        Sentinel::at_rect(2, 0, work.left, work.top, w, h)
+    });
+    let seen = frames_area(&cap, 2600);
+    ws.push(maker.join().unwrap());
+    let last = seen.last().expect("no frames captured");
+    let tile_w = bw(last[2]);
+    assert!(
+        tile_w > 100 && tile_w < w * 3 / 4,
+        "precondition: window 2 is tiled, observed width {tile_w} of {w}"
+    );
+    let native: Vec<(usize, i32)> = seen
+        .iter()
+        .enumerate()
+        .filter_map(|(i, f)| {
+            let bw2 = bw(f[2]);
+            (bw2 > tile_w * 5 / 4 && bw2 > 40).then_some((i, bw2))
+        })
+        .collect();
+    assert!(
+        native.is_empty(),
+        "the new window showed its native full-monitor frame in {} of {} frames: {:?}",
+        native.len(),
+        seen.len(),
+        &native[..native.len().min(8)]
+    );
+    d.stop();
+}

@@ -3305,6 +3305,50 @@ fn interpolate(a: Rect, b: Rect, t: f64) -> Rect {
     }
 }
 type Placement = (isize, Rect);
+/// True when an async landing for this exact scene epoch is already in flight: its scene is re-rendered only to
+/// keep the stand-ins visible, and re-issuing synchronous placements would repeat identical `PLACE` calls every
+/// frame for a slow app.
+pub(crate) fn landing_in_flight_for_epoch(
+    open_landing_epoch: Option<u64>,
+    scene_epoch: u64,
+) -> bool {
+    open_landing_epoch == Some(scene_epoch)
+}
+/// How long the same window+target placement is not sent again while an app has not yet shown it in its frame
+/// (slow Chromium/Explorer resizes). A new target, or returning to an earlier target, is always sent at once.
+pub(crate) const PLACEMENT_RETRY: Duration = Duration::from_millis(90);
+/// Coalesces repeated identical placement attempts for slow apps: overlay-only re-renders, duplicate verify
+/// passes and frame-rate re-renders must not flood an app with the same `SetWindowPos` every few milliseconds.
+#[derive(Default)]
+pub(crate) struct PlacementThrottle {
+    last: HashMap<isize, (Rect, Instant)>,
+}
+impl PlacementThrottle {
+    pub(crate) fn filter(
+        &mut self,
+        items: &[Placement],
+        now: Instant,
+        retry: Duration,
+    ) -> Vec<Placement> {
+        self.last
+            .retain(|_, (_, at)| now.saturating_duration_since(*at) < Duration::from_secs(2));
+        let mut out = Vec::with_capacity(items.len());
+        for &(id, rect) in items {
+            if let Some(&(prev, at)) = self.last.get(&id)
+                && prev == rect
+                && now.saturating_duration_since(at) < retry
+            {
+                continue;
+            }
+            self.last.insert(id, (rect, now));
+            out.push((id, rect));
+        }
+        out
+    }
+    pub(crate) fn clear(&mut self) {
+        self.last.clear();
+    }
+}
 struct OpenLanding {
     epoch: u64,
     started: Instant,
@@ -3503,6 +3547,7 @@ struct RenderState {
     parked_checked_epoch: u64,
     scene_moved: (u64, bool),
     verify: Option<VerifyState>,
+    placement_throttle: PlacementThrottle,
     qpc_hz: i64,
     tag: Vec<u16>,
     last_peeks: Option<Vec<(Rect, isize)>>,
@@ -3567,6 +3612,7 @@ impl RenderState {
             parked_checked_epoch: 0,
             scene_moved: (0, false),
             verify: None,
+            placement_throttle: PlacementThrottle::default(),
             qpc_hz,
             tag: wide("Planor.Recovery.Identity"),
             last_peeks: None,
@@ -3875,6 +3921,7 @@ impl RenderState {
         self.open_landing = None;
         self.open_landed = None;
         self.open_timed_out = false;
+        self.placement_throttle.clear();
         self.anim_done = false;
         self.cover_landed.clear();
         self.cover_done.clear();
@@ -6230,9 +6277,14 @@ impl RenderState {
                             }
                         }
                     }
-                    if let Err(e) = win32::place(&to_land) {
+                    let stamped =
+                        self.placement_throttle
+                            .filter(&to_land, Instant::now(), PLACEMENT_RETRY);
+                    if !stamped.is_empty()
+                        && let Err(e) = win32::place(&stamped)
+                    {
                         win32::record_place_error(
-                            to_land.first().map(|p| p.0),
+                            stamped.first().map(|p| p.0),
                             e.as_ref(),
                             "sprite landing placement failed",
                         );
@@ -6267,6 +6319,14 @@ impl RenderState {
                     win32::frame,
                 );
             let scene_moved = update_scene_moved(&mut self.scene_moved, s.epoch, frame_moved);
+            // An async landing for this epoch is already in flight (open/close, resize, fullscreen, drag reflow).
+            // Re-rendering the same scene while waiting (overlay-only updates or the landing wait loop) must not
+            // issue synchronous duplicate placements: that repeated identical `PLACE` lines every frame and made
+            // slow Explorer window resizes feel laggy. `poll_background_work` handles arrival, composition and
+            // the bounded timeout rescue.
+            if landing_in_flight_for_epoch(self.open_landing.as_ref().map(|ol| ol.epoch), s.epoch) {
+                return (0, 0, scene_moved);
+            }
             let mut retries = 0u32;
             let mut place_ok = false;
             scratch.rejected.clear();
@@ -6426,9 +6486,21 @@ impl RenderState {
                 let result =
                     if scratch.landing.is_empty() || (animated_open_landing && retries == 0) {
                         Ok(())
-                    } else {
+                    } else if retries == 0 {
                         // Constraint/rejection handling remains synchronous, as does final placement for
-                        // every non-open/close action. The existing delayed verify corrects a timed-out handoff.
+                        // every non-open/close action. Coalesce identical retries while a slow app has not yet
+                        // applied the previous move; a changed target or a later retry is always sent.
+                        let to_place = self.placement_throttle.filter(
+                            &scratch.landing,
+                            Instant::now(),
+                            PLACEMENT_RETRY,
+                        );
+                        if to_place.is_empty() {
+                            Ok(())
+                        } else {
+                            win32::place(&to_place)
+                        }
+                    } else {
                         win32::place(&scratch.landing)
                     };
                 if placed_at.elapsed().as_millis() >= 100 {
@@ -11348,5 +11420,132 @@ mod moving_opacity_tests {
         assert_eq!(moving_opacity_for_action("idle", 0.85), 1.0);
         assert_eq!(moving_opacity_for_action("drag_reflow", 0.05), 0.2);
         assert_eq!(moving_opacity_for_action("scroll", 2.0), 1.0);
+    }
+}
+
+#[cfg(test)]
+mod placement_throttle_tests {
+    use super::{PLACEMENT_RETRY, PlacementThrottle, landing_in_flight_for_epoch};
+    use planor::Rect;
+    use std::time::{Duration, Instant};
+
+    fn portrait_rect(width: i32, dpi_scale_pct: i32) -> Rect {
+        // Negative-X portrait monitor (1440x2560 at -1440,-1859) with a DPI-scaled visible frame.
+        let w = width * dpi_scale_pct / 100;
+        Rect {
+            x: -1440,
+            y: -1859,
+            w,
+            h: 2512,
+        }
+    }
+
+    #[test]
+    fn slow_app_identical_retry_is_coalesced_while_new_targets_and_interrupted_drags_are_immediate()
+    {
+        let mut throttle = PlacementThrottle::default();
+        let t0 = Instant::now();
+        let a = portrait_rect(720, 96);
+        let b = portrait_rect(780, 96);
+        let want = |items: Vec<(isize, Rect)>| items;
+
+        assert_eq!(
+            throttle.filter(&[(7, a)], t0, PLACEMENT_RETRY),
+            want(vec![(7, a)]),
+            "first target is always sent"
+        );
+        assert!(
+            throttle
+                .filter(&[(7, a)], t0 + Duration::from_millis(30), PLACEMENT_RETRY)
+                .is_empty(),
+            "same target within the retry window is not sent again to a slow app"
+        );
+        assert_eq!(
+            throttle.filter(&[(7, b)], t0 + Duration::from_millis(40), PLACEMENT_RETRY),
+            want(vec![(7, b)]),
+            "a new resize target (next wheel notch or drag step) is sent immediately"
+        );
+        assert!(
+            throttle
+                .filter(&[(7, b)], t0 + Duration::from_millis(45), PLACEMENT_RETRY)
+                .is_empty(),
+            "duplicate overlay re-render for the new target is coalesced"
+        );
+        assert_eq!(
+            throttle.filter(&[(7, a)], t0 + Duration::from_millis(50), PLACEMENT_RETRY),
+            want(vec![(7, a)]),
+            "returning to an earlier target after an interrupted drag/cancel is placed immediately"
+        );
+        assert!(
+            throttle
+                .filter(&[(7, a)], t0 + Duration::from_millis(100), PLACEMENT_RETRY)
+                .is_empty(),
+            "the repeated frame after the return is still coalesced"
+        );
+        assert_eq!(
+            throttle.filter(&[(7, a)], t0 + Duration::from_millis(150), PLACEMENT_RETRY),
+            want(vec![(7, a)]),
+            "after the retry window a still-unmoved slow app gets the target again"
+        );
+    }
+
+    #[test]
+    fn a_landing_already_in_flight_skips_duplicate_sync_placements_for_that_epoch_only() {
+        assert!(landing_in_flight_for_epoch(Some(33), 33));
+        assert!(!landing_in_flight_for_epoch(Some(32), 33));
+        assert!(!landing_in_flight_for_epoch(None, 33));
+    }
+
+    #[test]
+    fn fast_apps_dpi_scaled_portrait_targets_and_distinct_windows_are_never_dropped() {
+        let mut throttle = PlacementThrottle::default();
+        let t0 = Instant::now();
+        let at96 = portrait_rect(720, 96);
+        let at120 = portrait_rect(720, 120);
+        let at125 = portrait_rect(720, 125);
+        // Two windows on the same monitor: per-window tracking keeps both.
+        assert_eq!(
+            throttle.filter(&[(11, at96), (12, at96)], t0, PLACEMENT_RETRY),
+            vec![(11, at96), (12, at96)]
+        );
+        // A fast app answers within one refresh: a later step for one window is sent at once, and other windows
+        // keep their own retry state.
+        assert_eq!(
+            throttle.filter(
+                &[(11, at120)],
+                t0 + Duration::from_millis(16),
+                PLACEMENT_RETRY
+            ),
+            vec![(11, at120)],
+            "a 200% fast step is immediate"
+        );
+        assert_eq!(
+            throttle.filter(
+                &[(12, at125)],
+                t0 + Duration::from_millis(17),
+                PLACEMENT_RETRY
+            ),
+            vec![(12, at125)],
+            "a DPI-scaled target on the other window is independent"
+        );
+        assert!(
+            throttle
+                .filter(
+                    &[(11, at120)],
+                    t0 + Duration::from_millis(18),
+                    PLACEMENT_RETRY
+                )
+                .is_empty()
+        );
+        throttle.clear();
+        assert_eq!(
+            throttle.filter(
+                &[(11, at120)],
+                t0 + Duration::from_millis(19),
+                PLACEMENT_RETRY
+            ),
+            vec![(11, at120)],
+            "clear_state resets the throttle (stop/start or device loss)"
+        );
     }
 }

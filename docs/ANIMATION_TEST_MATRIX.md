@@ -159,3 +159,11 @@ GPU/render handoff and frame checks: `src/render.rs` unit tests and live `tests/
 | OSD per-monitor DPI, negative-X portrait and label arrows | `src/group_badge.rs::the_osd_scales_per_monitor_dpi_and_stays_centred_on_negative_coordinates`, `labels_name_every_mode_and_fling_direction` |
 | Settings reduced motion live re-sync | `src/settings_ui.rs::menu_motion_honours_reduced_motion_and_stays_static` (diagnostics bars frozen) |
 | Live neighbour focus flake | `tests/scn_animation.rs::focus_sentinel_1` (deterministic focus before the open/close neighbour tests) |
+
+## 2026-12-15 follow-up probe tests
+
+| Area | Test / evidence |
+|---|---|
+| Placement coalescing (slow/fast app, interrupted drag, portrait DPI) | `src/render.rs::slow_app_identical_retry_is_coalesced_while_new_targets_and_interrupted_drags_are_immediate`, `fast_apps_dpi_scaled_portrait_targets_and_distinct_windows_are_never_dropped`, `a_landing_already_in_flight_skips_duplicate_sync_placements_for_that_epoch_only` |
+| Newborn synchronous park vs hung async | `src/sim_tests.rs::a_newborn_window_is_parked_synchronously_unless_the_app_is_hung`; live `tests/scn_animation.rs::a_full_monitor_new_window_never_shows_its_native_frame_before_tiling` |
+| Live captures | `build/probe-capture/explorer-close/frames` (close matte, #194); `build/probe-capture/firefox-open/frames` (#185); `build/probe-capture/explorer-tearoff/frames` (tear-off not produced on 1 display) |

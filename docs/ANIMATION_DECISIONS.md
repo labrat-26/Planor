@@ -172,3 +172,30 @@ Decisions made while building:
   bars are frozen under reduced motion and the menu animation timer re-syncs when `follow_reduced_motion` is edited
   or Windows broadcasts a settings change; (8) the centred OSD uses each monitor's own DPI (125% primary next to
   100% displays) and the fling label arrow matches the direction.
+
+## 2026-12-15 follow-up probe (N-078/#218, N-079/#219, close/Firefox captures)
+
+- **Placement coalescing / throttle (#219):** the renderer now tracks the last attempted target per window
+  (`PlacementThrottle`, 90 ms retry window). An identical window+target placement is not re-sent while a slow app
+  (Explorer takes ~80 ms per resize step) has not applied it; a changed target, returning to an earlier target
+  (interrupted drag/cancel), or a retry after 90 ms is always sent. A landing already in flight for the exact scene
+  epoch (`landing_in_flight_for_epoch`) also stops overlay-only re-renders and landing-wait frames from issuing
+  duplicate synchronous `SetWindowPos` calls for every frame. The auto-flagger no longer treats the daemon as settled
+  while the wheel border latch is active. Live single-monitor disposable-Explorer wheel test after the fix: 10 notches
+  in 231 ms, both windows at expected rects 54 ms after the burst, 14 distinct PLACE lines, zero repeated identical
+  targets (the owner incident before the fix had up to 4 identical PLACE lines per scene across 4.5 s).
+- **Newborn parking (#218):** a responsive newborn is parked synchronously in `add_with_frame` before the first
+  composited frame; hung apps use the asynchronous park path. Sim tests check both, plus a full-monitor live Sentinel
+  capture test. Explorer tab tear-off could not be reproduced on the single present display (dragging one or two tab
+  strips did not create a new window); the note stays open pending a 3-screen capture.
+- **Close matte (#194) and Firefox open (#185) captures:** planor-rec 30 fps captures show (a) closing a two-window
+  Explorer strip holds the remaining window at its old 957 px width with the dark `#191919` resize matte over the freed
+  half for ~180 ms before the real window snaps to full width, and (b) a new Firefox window first shows an unpainted
+  dark native-sized frame (~1614x1102) for ~400 ms before its New Tab UI paints and the open scene follows. Both notes
+  stay open; portrait and 3-screen captures are blocked while the external displays are phantom.
+- **Startup scan stall (#221):** suppressing native animations for existing windows found by the startup/topology
+  scan called the global `SystemParametersInfo(SPI_SET... SENDCHANGE)` fallback on the first existing window; the
+  synchronous broadcast to every top-level window stalled `daemon.scan.manage` by ~330 ms. Only genuinely newborn
+  windows (`cover_newborn`) now apply the native-animation switches; existing scanned windows keep their native
+  state. Re-measured latest daemon startup: no STALL mark, scan/SCENE ready in ~110 ms (previously 327-381 ms
+  `daemon.scan.manage`).

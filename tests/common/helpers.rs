@@ -118,6 +118,9 @@ impl Sentinel {
     }
     /// Create a sentinel with its top-left at physical virtual-desktop coordinates (x, y).
     fn at(index: usize, owner: isize, x: i32, y: i32) -> Self {
+        Self::at_rect(index, owner, x, y, 360, 240)
+    }
+    fn at_rect(index: usize, owner: isize, x: i32, y: i32, w: i32, h: i32) -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
         let marker = MARKER_NEXT.load(std::sync::atomic::Ordering::SeqCst);
         let plain = PLAIN_NEXT.load(std::sync::atomic::Ordering::SeqCst);
@@ -144,8 +147,8 @@ impl Sentinel {
                 WS_OVERLAPPEDWINDOW,
                 x,
                 y,
-                360,
-                240,
+                w,
+                h,
                 owner as _,
                 null_mut(),
                 inst,
