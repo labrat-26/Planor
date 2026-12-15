@@ -116,7 +116,7 @@ Every script in `scripts/` is native Node.js TypeScript (`.mts`) — zero compil
 | `scripts/planor.mts` | Single CLI entry point (`rebuild`, `verify`, `compare`, `doctor`, `q`, `sql`, `digest`, `journal`, `notes`, `clean`, `hooks`) |
 | `scripts/lib/db.mts` | Read-only `node:sqlite` query engine (`doctor`, 15 premade `q` presets, `sql`, DB digest) |
 | `scripts/lib/verify.mts` | Daemon rebuild/restart, tiered parallel test runner, run comparison, session cleanup |
-| `scripts/lib/workflow.mts` | AI work journal, tracked notes generator/checker, compact digests, pre-commit hook installer |
+| `scripts/lib/workflow.mts` | AI work journal, SQLite note-schema/no-JSON check, compact digests, pre-commit hook installer |
 | `scripts/scan-frames.mts` | Frame anomaly scanner for recorded video captures |
 | `scripts/lib/frames.mts` | `planor.mts frames --rec <dir>`: every frame of a `planor-rec record` run as a PNG named after the marker (action) it belongs to, for going through by eye |
 | `scripts/test-map.json` | File-to-test map consumed by `node scripts/planor.mts verify --changed` |
@@ -128,4 +128,4 @@ Every script in `scripts/` is native Node.js TypeScript (`.mts`) — zero compil
 1. Never add `.ps1`, `.bat`, `.cmd`, `.py`, or `node_modules` scripts — extend `scripts/planor.mts` / `scripts/lib/*.mts`.
 2. Never add new loose runtime files (`.toml`, `.json`, `.log`, bundle directories) — add tables/columns to `docs/DB_SCHEMA.sql` and `src/db.rs`.
 3. Never dump raw logs into context — start with `doctor`, `digest --db`, or `q <preset>`.
-4. Always run `node scripts/planor.mts verify --tier unit --parallel`, `cargo fmt --all -- --check`, and `node scripts/planor.mts notes check` before finishing.
+4. Always run `node scripts/planor.mts verify --tier unit --parallel`, `cargo fmt --all -- --check`, and `node scripts/planor.mts notes check` before finishing. The last check ensures Win+W reports use SQLite and no JSON tracker exists; it does not inspect live incident content.

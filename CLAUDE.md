@@ -50,8 +50,7 @@ node scripts/planor.mts digest --db [path]              # <=60-line LLM summary 
 # Work journal, tracked notes, cleanup & hooks
 node scripts/planor.mts journal show                    # run first when resuming or picking up dirty work
 node scripts/planor.mts journal log --step "..." --status working|done|blocked|handoff --agent pi --details "..." --verified "..."
-node scripts/planor.mts notes check                     # verify docs/notes.json <-> docs/NOTES_OPEN.md & regression links
-node scripts/planor.mts notes generate                  # regenerate docs/NOTES_OPEN.md
+node scripts/planor.mts notes check                     # verify SQLite notes schema and no JSON tracker; local Win+W reports live only in planor.db
 node scripts/planor.mts clean --keep-verify 3           # prune stale build/verify runs & temp test dirs
 node scripts/planor.mts hooks install                   # install .git/hooks/pre-commit
 ```
@@ -68,7 +67,7 @@ The Rust binary exposes the exact same portable DB interface without Node:
 - **Report only what you ran**: "Not verified" is valid and required. Give exact pass/fail counts.
 - **Headless daemon logging**: Put debugging output behind `diag::trace` (flows into SQLite `traces`), panics into the `exceptions` table via `db::install_panic_hook`, and Win32/placement failures, D3D device loss and UIPI (access-denied) refusals via `db::record_error` (rate-limited per error; `q crashes` lists them); never add `println!` to daemon/runtime modules (enforced by pre-commit hook).
 - **No LLM in visual verifier**: `tools/planor-rec` must never call an LLM. Wallpaper stays `RGB(0,0,90)`.
-- **Pre-commit hook** (`node scripts/planor.mts hooks install`): enforces `cargo fmt --all -- --check`, blocks `.ps1` additions, blocks `println!` in runtime modules, runs `core`, `prop_core`, `anim`, `sim_tests`, and runs `node scripts/planor.mts notes check`.
+- **Pre-commit hook** (`node scripts/planor.mts hooks install`): enforces `cargo fmt --all -- --check`, blocks `.ps1` additions, blocks `println!` in runtime modules, runs `core`, `prop_core`, `anim`, `sim_tests`, and checks that Win+W reports use SQLite without a JSON tracker.
 
 ## Diagnostics, Embedded Video Recorder & Export/Import
 
