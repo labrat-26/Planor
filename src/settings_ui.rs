@@ -7429,4 +7429,117 @@ mod tests {
         unsafe { GdiplusShutdown(token) };
         println!("SETTINGS_VISUAL_OUT {}", out.display());
     }
+    /// The illustration preview rectangle stays inside its panel and is taller beside the results.
+    #[test]
+    fn preview_rect_stays_inside_the_panel_and_scales_with_dpi() {
+        let panel = rect(20, 100, 420, 500);
+        let narrow = preview_rect_for(panel, true, 96);
+        assert_eq!(
+            (narrow.left, narrow.top, narrow.right, narrow.bottom),
+            (38, 196, 402, 336)
+        );
+        let desktop = preview_rect_for(panel, false, 96);
+        assert_eq!(
+            (desktop.left, desktop.top, desktop.right, desktop.bottom),
+            (38, 184, 402, 344)
+        );
+        // 200% DPI doubles every inset and height.
+        let hi = preview_rect_for(rect(0, 0, 1000, 1000), false, 192);
+        assert_eq!(
+            (hi.left, hi.top, hi.right, hi.bottom),
+            (36, 168, 964, 488),
+            "the inset scales with dpi inside a panel of the same physical size"
+        );
+        // A very narrow panel still leaves room for the illustration.
+        let tiny = preview_rect_for(rect(0, 0, 90, 300), false, 96);
+        assert_eq!(
+            (tiny.left, tiny.right),
+            (18, 78),
+            "the right edge keeps a minimum 60 px inner width"
+        );
+    }
+
+    #[test]
+    fn colour_helpers_mix_channels_and_swap_red_and_blue() {
+        assert_eq!(mix_color(0x112233, 0xFFFFFF, 0.0), 0x112233);
+        assert_eq!(mix_color(0x112233, 0xFFFFFF, 2.0), 0xFFFFFF);
+        assert_eq!(mix_color(0x000000, 0xFFFFFF, 0.5), 0x808080);
+        assert_eq!(
+            argb(theme::rgb(0x12, 0x34, 0x56)),
+            0xFF12_3456,
+            "a GDI colour becomes an opaque 0xAARRGGBB value"
+        );
+        assert_eq!(hi(0x1234_5678), 0x1234);
+    }
+
+    #[test]
+    fn rule_editor_names_match_the_model_enums() {
+        use crate::settings_model::{RuleAction, RuleMatch};
+        assert_eq!(matcher_names(), ["Process", "Class"]);
+        assert_eq!(matcher_at(0), RuleMatch::Process);
+        assert_eq!(matcher_at(1), RuleMatch::Class);
+        assert_eq!(matcher_at(0).key(), "process");
+        assert_eq!(matcher_at(1).key(), "class");
+        assert_eq!(action_names(), ["Ignore", "Float", "Tile"]);
+        for (n, action) in RuleAction::ALL.iter().enumerate() {
+            assert!(
+                action.word().eq_ignore_ascii_case(action_names()[n]),
+                "{} vs {}",
+                action.word(),
+                action_names()[n]
+            );
+        }
+    }
+
+    #[test]
+    fn description_for_empty_help_is_only_the_restart_note() {
+        let startup = Entry {
+            section: "layout".into(),
+            key: "tile_existing_on_startup".into(),
+            default: toml::Value::Boolean(true),
+            help: String::new(),
+        };
+        assert_eq!(
+            description_for(&startup),
+            restart_note("tile_existing_on_startup").unwrap()
+        );
+        let live = Entry {
+            key: "gap_px".into(),
+            default: toml::Value::Integer(6),
+            help: "Space between tiles.".into(),
+            ..startup.clone()
+        };
+        assert_eq!(description_for(&live), "Space between tiles.");
+        let note_with_help = Entry {
+            help: "Tile windows that already exist.".into(),
+            ..startup
+        };
+        let text = description_for(&note_with_help);
+        assert!(text.starts_with("Tile windows that already exist."));
+        assert!(text.contains("Restart: "));
+    }
+
+    #[test]
+    fn save_scheduler_reports_pending_until_due() {
+        let t0 = Instant::now();
+        let mut s = SaveScheduler::new(Duration::from_millis(100));
+        assert!(!s.pending());
+        assert!(!s.take_due(t0), "nothing touched, nothing to save");
+        s.touch(t0);
+        assert!(s.pending());
+        assert!(!s.take_due(t0 + Duration::from_millis(99)));
+        assert!(s.pending(), "the burst is still waiting");
+        assert!(s.take_due(t0 + Duration::from_millis(100)));
+        assert!(!s.pending());
+        assert!(!s.take_due(t0 + Duration::from_millis(101)));
+    }
+
+    #[test]
+    fn model_bool_returns_none_for_non_boolean_and_missing_keys() {
+        let m = Model::from_text(Path::new("planor.toml"), crate::EXAMPLE).unwrap();
+        assert_eq!(model_bool(&m, "layout", "peek_enabled"), Some(true));
+        assert_eq!(model_bool(&m, "layout", "gap_px"), None);
+        assert_eq!(model_bool(&m, "layout", "missing"), None);
+        assert_eq!(model_bool(&m, "missing", "peek_enabled"), None);
+    }
 }

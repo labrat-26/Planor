@@ -1036,4 +1036,203 @@ mod tests {
         assert_eq!(label_for("gap_px"), "Gap (px)");
         assert_eq!(label_for("focused_color"), "Focused color");
     }
+
+    #[test]
+    fn stepped_clamps_numbers_and_wraps_choices() {
+        let mut m = model();
+        let gap = idx(&m, "layout", "gap_px");
+        let hold = idx(&m, "animation", "hold_preview_ms");
+        let gain = idx(&m, "touchpad", "swipe_drag_gain");
+        let opacity = idx(&m, "animation", "drag_opacity");
+        let curve = idx(&m, "animation", "curve");
+        let color = idx(&m, "borders", "focused_color");
+        // A whole number steps by one below 100, by 10 below 1000 and stays inside 0..=max.
+        assert_eq!(m.stepped(gap, 1).unwrap(), toml::Value::Integer(7));
+        m.set(gap, toml::Value::Integer(0)).unwrap();
+        assert_eq!(
+            m.stepped(gap, -1).unwrap(),
+            toml::Value::Integer(0),
+            "a whole number never steps below zero"
+        );
+        m.set(hold, toml::Value::Integer(500)).unwrap();
+        assert_eq!(
+            m.stepped(hold, 1).unwrap(),
+            toml::Value::Integer(510),
+            "hundreds step by ten"
+        );
+        m.set(hold, toml::Value::Integer(10000)).unwrap();
+        assert_eq!(
+            m.stepped(hold, 1).unwrap(),
+            toml::Value::Integer(10000),
+            "capped at the setting maximum"
+        );
+        // Decimals step by 0.05 at or below 1 and by 0.5 above 1, never below 0.05.
+        assert_eq!(m.stepped(opacity, 1).unwrap(), toml::Value::Float(0.9));
+        assert_eq!(m.stepped(gain, 1).unwrap(), toml::Value::Float(7.5));
+        assert_eq!(m.stepped(gain, -1).unwrap(), toml::Value::Float(6.5));
+        m.set(gain, toml::Value::Float(0.05)).unwrap();
+        assert_eq!(
+            m.stepped(gain, -1).unwrap(),
+            toml::Value::Float(0.05),
+            "a decimal stops at 0.05"
+        );
+        // A choice wraps around in both directions.
+        assert_eq!(
+            m.stepped(curve, 1).unwrap(),
+            toml::Value::String("spring".into())
+        );
+        assert_eq!(
+            m.stepped(curve, 1).unwrap(),
+            toml::Value::String("spring".into()),
+            "stepping only previews: the value did not move"
+        );
+        m.set(curve, toml::Value::String("ease_out_cubic".into()))
+            .unwrap();
+        assert_eq!(
+            m.stepped(curve, -1).unwrap(),
+            toml::Value::String("spring".into()),
+            "the first choice wraps to the last"
+        );
+        // Free text and colours have no stepper: the field asks for typing instead.
+        assert_eq!(
+            m.stepped(color, 1),
+            Err("type a new value with Enter".to_string())
+        );
+    }
+
+    #[test]
+    fn reject_and_restore_report_false_when_no_draft_waits() {
+        let p = temp("restore-none", "[layout]\ngap_px = 12\n");
+        let mut m = Model::load(&p).unwrap();
+        let gap = idx(&m, "layout", "gap_px");
+        assert!(!m.reject_draft(gap));
+        assert!(!m.restore_saved(gap));
+        assert!(!m.dirty);
+        // Esc restores the saved 12, never the factory default 6.
+        m.set(gap, toml::Value::Integer(20)).unwrap();
+        assert!(m.restore_saved(gap));
+        assert_eq!(m.value(gap), toml::Value::Integer(12));
+        assert_eq!(m.saved_value(gap), toml::Value::Integer(12));
+        assert!(!m.is_pending(gap));
+        assert!(!m.dirty);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn set_same_draft_is_a_no_op_and_returning_to_saved_cancels_only_that_key() {
+        let p = temp(
+            "draft-cancel",
+            "[layout]\ngap_px = 12\n[touchpad]\nswipe_drag_gain = 8.0\n",
+        );
+        let mut m = Model::load(&p).unwrap();
+        let gap = idx(&m, "layout", "gap_px");
+        let width = idx(&m, "borders", "width_px");
+        let gain = idx(&m, "touchpad", "swipe_drag_gain");
+        // Setting the same pending value again keeps one pending edit.
+        m.set(gap, toml::Value::Integer(20)).unwrap();
+        m.set(gap, toml::Value::Integer(20)).unwrap();
+        assert!(m.is_pending(gap));
+        assert_eq!(m.pending_count(), 1);
+        // Typing the saved value back cancels the pending edit of that key only.
+        m.set(width, toml::Value::Integer(4)).unwrap();
+        m.set(gap, toml::Value::Integer(12)).unwrap();
+        assert!(!m.is_pending(gap));
+        assert_eq!(m.value(gap), toml::Value::Integer(12));
+        assert!(m.is_pending(width), "the other key keeps its pending edit");
+        assert!(m.dirty);
+        // The last pending edit cancelled leaves nothing dirty.
+        m.set(width, toml::Value::Integer(2)).unwrap();
+        assert!(!m.is_pending(width));
+        assert!(!m.dirty);
+        // A whole number typed for a decimal setting that equals the saved value is a no-op.
+        m.set(gain, toml::Value::Integer(8)).unwrap();
+        assert_eq!(m.value(gain), toml::Value::Float(8.0));
+        assert!(!m.is_pending(gain));
+        assert!(!m.dirty, "no save is owed for an unchanged value");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn non_finite_and_out_of_range_numbers_are_rejected() {
+        let mut m = model();
+        let opacity = idx(&m, "animation", "drag_opacity");
+        let gain = idx(&m, "touchpad", "swipe_drag_gain");
+        let share = idx(&m, "layout", "default_tile_share");
+        let hold = idx(&m, "animation", "hold_preview_ms");
+        assert!(m.set(opacity, toml::Value::Float(f64::NAN)).is_err());
+        assert!(m.set(opacity, toml::Value::Float(f64::INFINITY)).is_err());
+        assert!(m.set(opacity, toml::Value::Float(0.1)).is_err());
+        assert!(m.set(opacity, toml::Value::Float(1.1)).is_err());
+        assert!(m.set(gain, toml::Value::Float(0.0)).is_err());
+        assert!(m.set(share, toml::Value::Float(1.5)).is_err());
+        assert!(m.set(hold, toml::Value::Integer(10001)).is_err());
+        assert!(m.set(hold, toml::Value::Integer(-1)).is_err());
+        assert_eq!(
+            m.set(opacity, toml::Value::Float(0.1)).unwrap_err(),
+            "Enter a number (0.2 to 1.0)."
+        );
+        let gap = idx(&m, "layout", "gap_px");
+        let colour = idx(&m, "borders", "focused_color");
+        assert_eq!(
+            m.set(gap, toml::Value::Integer(-4)).unwrap_err(),
+            "Enter a whole number from 0 to 100000."
+        );
+        assert_eq!(
+            m.set(colour, toml::Value::String("blue".into()))
+                .unwrap_err(),
+            "Enter a colour like #3B82F6."
+        );
+        assert!(!m.dirty, "a rejected edit dirties nothing");
+    }
+
+    #[test]
+    fn search_requires_every_token_case_insensitively_and_labels_units() {
+        let m = model();
+        let hits = m.search("GAP px", false);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(m.entries[hits[0]].key, "gap_px");
+        assert!(
+            m.search("gap zzz", false).is_empty(),
+            "every token must match"
+        );
+        assert_eq!(
+            label_for("drag_edge_scroll_percent"),
+            "Drag edge scroll (%)"
+        );
+        assert_eq!(label_for("hold_preview_ms"), "Hold preview (ms)");
+        assert_eq!(label_for("max_db_mb"), "Max db (MB)");
+        assert_eq!(unit_for("focused_color"), "");
+    }
+
+    #[test]
+    fn parse_input_accepts_what_the_daemon_accepts_and_explains_bad_text() {
+        let m = model();
+        let peek = idx(&m, "layout", "peek_enabled");
+        let gap = idx(&m, "layout", "gap_px");
+        let gain = idx(&m, "touchpad", "swipe_drag_gain");
+        let curve = idx(&m, "animation", "curve");
+        for (text, want) in [("yes", true), ("NO", false), ("on", true), ("0", false)] {
+            assert_eq!(
+                m.parse_input(peek, text).unwrap(),
+                toml::Value::Boolean(want),
+                "{text:?}"
+            );
+        }
+        assert_eq!(m.parse_input(peek, "maybe").unwrap_err(), "type yes or no");
+        assert_eq!(
+            m.parse_input(gap, " 12 ").unwrap(),
+            toml::Value::Integer(12)
+        );
+        assert_eq!(
+            m.parse_input(gap, "wide").unwrap_err(),
+            "type a whole number"
+        );
+        assert_eq!(m.parse_input(gain, "7.5").unwrap(), toml::Value::Float(7.5));
+        assert_eq!(m.parse_input(gain, "x").unwrap_err(), "type a number");
+        assert_eq!(
+            m.parse_input(curve, "\"spring\"").unwrap(),
+            toml::Value::String("spring".into()),
+            "quotes are optional for words"
+        );
+    }
 }

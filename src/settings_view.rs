@@ -737,4 +737,224 @@ mod tests {
         assert!(banner.contains("recording is on"), "{banner}");
         assert!(diagnostics_video_banner(&example(), None).is_none());
     }
+
+    #[test]
+    fn results_summary_counts_saved_changes_results_and_sections() {
+        let m = model("[layout]\ngap_px = 8\npeek_width_px = 60\n");
+        assert_eq!(results_summary(&m, "zzzz", false, &[]), "0 results");
+        let peek = m.search("peek_enabled", false);
+        assert_eq!(peek.len(), 1);
+        assert_eq!(
+            results_summary(&m, "peek_enabled", false, &peek),
+            "1 result in 1 section"
+        );
+        let peek_all = m.search("peek", false);
+        assert_eq!(peek_all.len(), 3, "peek matches 3 layout settings");
+        assert_eq!(
+            results_summary(&m, "peek", false, &peek_all),
+            "3 results in 1 section"
+        );
+        // Empty query with Non-default lists every saved change.
+        let saved = m.search("", true);
+        assert_eq!(saved.len(), 2);
+        assert_eq!(results_summary(&m, "", true, &saved), "2 saved changes");
+        let one = model("[layout]\ngap_px = 8\n");
+        let saved = one.search("", true);
+        assert_eq!(results_summary(&one, "", true, &saved), "1 saved change");
+        // Non-default with a query: report how many of the matches are saved changes. Only when
+        // every match is a saved change does it become a plain section summary.
+        let mixed = model("[layout]\ngap_px = 8\n");
+        let non = mixed.search("peek", true);
+        assert_eq!(non.len(), 0);
+        let two_of_three = model("[layout]\npeek_enabled = false\npeek_width_px = 60\n");
+        let non = two_of_three.search("peek", true);
+        assert_eq!(non.len(), 2);
+        assert_eq!(
+            results_summary(&two_of_three, "peek", true, &non),
+            "2 of 3 matches"
+        );
+        let all_matches = model("[layout]\ngap_px = 8\n");
+        let non = all_matches.search("gap", true);
+        let total = all_matches.search("gap", false);
+        assert_eq!((non.len(), total.len()), (1, 1));
+        assert_eq!(
+            results_summary(&all_matches, "gap", true, &non),
+            "1 result in 1 section",
+            "one match and it is non-default: still one result in one section"
+        );
+    }
+
+    #[test]
+    fn save_status_failure_wins_over_unsaved_fields_saving_and_reload() {
+        let failed = save_status(2, true, Some("disk full"), &ReloadState::Reloaded);
+        assert_eq!(failed.phase, SavePhase::Failed);
+        assert_eq!(failed.main, "Not saved");
+        assert_eq!(failed.detail, "Could not save planor.db: disk full");
+        assert!(failed.is_error());
+        assert!(!failed.is_busy(), "a failed write is not still saving");
+        // One key is invalid while another key saves: the status stays an unsaved-field error.
+        let one = save_status(1, true, None, &ReloadState::Reloading);
+        assert_eq!(one.phase, SavePhase::Unsaved(1));
+        assert_eq!(one.main, "1 unsaved field");
+        assert_eq!(one.detail, "Saving other fields…");
+        assert!(one.is_error() && one.is_busy());
+        // Saved, committed and idle: neither busy nor an error, whatever the reload state.
+        let saved = save_status(0, false, None, &ReloadState::Reloaded);
+        assert_eq!(saved.phase, SavePhase::Saved);
+        assert_eq!(saved.detail, "Planor reloaded");
+        assert!(!saved.is_error() && !saved.is_busy());
+    }
+
+    #[test]
+    fn select_entry_drafts_and_errors_report_only_their_own_changes() {
+        let m = model("[layout]\ngap_px = 8\n");
+        let gap = idx(&m, "layout", "gap_px");
+        let mut b = BrowserState::new();
+        assert!(b.select_entry(gap), "selecting a new entry changes it");
+        assert!(
+            !b.select_entry(gap),
+            "selecting the same entry is no change"
+        );
+        b.record_draft(gap, "9".into());
+        b.errors.insert(gap, "range".into());
+        assert_eq!(b.unsaved_field_count(m.entries.len()), 1);
+        // A key that is not an entry (for example the rule editor's error slot) is not counted.
+        b.errors.insert(m.entries.len() + 7, "rule error".into());
+        assert_eq!(b.unsaved_field_count(m.entries.len()), 1);
+        b.clear_draft(gap);
+        b.clear_error(gap);
+        b.clear_error(m.entries.len() + 7);
+        assert!(b.drafts.is_empty() && b.errors.is_empty());
+        assert_eq!(b.unsaved_field_count(m.entries.len()), 0);
+    }
+
+    #[test]
+    fn draft_diff_trims_text_against_the_saved_value_never_the_default() {
+        let m = model("[layout]\npeek_enabled = false\ngap_px = 8\n");
+        let peek = idx(&m, "layout", "peek_enabled");
+        let gap = idx(&m, "layout", "gap_px");
+        let mut b = BrowserState::new();
+        assert!(
+            !b.has_draft_diff(&m, peek),
+            "no draft is no diff, even when the saved value differs from the default"
+        );
+        assert_eq!(input_text(&m.saved_value(peek)), "false");
+        b.record_draft(peek, " false ".into());
+        assert!(!b.has_draft_diff(&m, peek), "whitespace is trimmed");
+        b.record_draft(peek, "true".into());
+        assert!(
+            b.has_draft_diff(&m, peek),
+            "the factory default true is a diff from the saved false"
+        );
+        b.record_draft(gap, " 8 ".into());
+        assert!(!b.has_draft_diff(&m, gap));
+        assert_eq!(input_text(&toml::Value::Boolean(true)), "true");
+        assert_eq!(input_text(&toml::Value::Integer(8)), "8");
+        assert_eq!(input_text(&toml::Value::Float(0.85)), "0.85");
+        assert_eq!(input_text(&toml::Value::String("spring".into())), "spring");
+    }
+
+    #[test]
+    fn desktop_editor_keeps_the_sidebar_and_narrow_back_uses_the_remembered_scroll_once() {
+        let m = model("[layout]\ngap_px = 8\n");
+        let gap = idx(&m, "layout", "gap_px");
+        let mut b = BrowserState::new();
+        b.set_query(&m, "gap".into(), 0);
+        assert_eq!(b.selected, Some(gap), "the first result is selected");
+        // Desktop: the list stays beside the editor at its current scroll offset.
+        assert_eq!(b.enter_editor(gap, false, 120), 120);
+        assert_eq!(b.mode, ViewMode::Results);
+        assert_eq!(b.editing, Some(gap));
+        assert_eq!(b.saved_results_scroll, 0);
+        assert_eq!(b.back_to_results(false, 150), 150);
+        assert_eq!(b.mode, ViewMode::Results);
+        assert_eq!(b.editing, None);
+        // Narrow: the editor is alone, and Back returns the remembered scroll offset once.
+        assert_eq!(b.enter_editor(gap, true, 240), 0);
+        assert_eq!(b.mode, ViewMode::Editor);
+        assert_eq!(b.saved_results_scroll, 240);
+        assert_eq!(b.back_to_results(true, 999), 240);
+        assert_eq!(b.mode, ViewMode::Results);
+        assert_eq!(b.saved_results_scroll, 0);
+        assert_eq!(
+            b.back_to_results(true, 999),
+            0,
+            "the saved scroll offset is consumed by the first Back"
+        );
+        assert_eq!(b.query, "gap");
+        assert_eq!(b.selected, Some(gap));
+    }
+
+    #[test]
+    fn refresh_results_drops_a_selection_that_left_the_results() {
+        let m = model("[layout]\ngap_px = 8\ndrag_edge_scroll_percent = 12\n");
+        let gap = idx(&m, "layout", "gap_px");
+        let drag = idx(&m, "layout", "drag_edge_scroll_percent");
+        let mut b = BrowserState::new();
+        b.set_query(&m, "drag".into(), 0);
+        b.selected = Some(drag);
+        // A new query that no longer contains the selected entry selects its first result.
+        b.set_query(&m, "gap".into(), 0);
+        assert_eq!(b.results, vec![gap]);
+        assert_eq!(b.selected, Some(gap));
+        // A selection that is still in the results survives a refresh (filter toggle).
+        b.set_filter(&m, true, 0);
+        assert_eq!(b.results, vec![gap]);
+        assert_eq!(b.selected, Some(gap));
+    }
+
+    #[test]
+    fn refresh_results_after_commit_keeps_a_selection_that_stays_and_closes_a_gone_editor() {
+        let p =
+            std::env::temp_dir().join(format!("planor-view-commit-{}.toml", std::process::id()));
+        std::fs::write(&p, "[layout]\ngap_px = 8\npeek_width_px = 60\n").unwrap();
+        let mut m = SettingsModel::load(&p).unwrap();
+        let gap = idx(&m, "layout", "gap_px");
+        let peek = idx(&m, "layout", "peek_width_px");
+        let mut b = BrowserState::new();
+        b.set_filter(&m, true, 0);
+        assert_eq!(b.results, vec![gap, peek]);
+        b.selected = Some(gap);
+        b.editing = Some(peek);
+        // Reset peek_width_px to its default 48 and commit: the row leaves Non-default.
+        m.set(peek, toml::Value::Integer(48)).unwrap();
+        m.save().unwrap();
+        b.refresh_results_after_commit(&m);
+        assert_eq!(b.results, vec![gap]);
+        assert_eq!(b.selected, Some(gap), "the kept selection does not move");
+        assert_eq!(b.editing, None, "the editor of the removed row closes");
+        // An editor on a row that stays open stays attached.
+        b.editing = Some(gap);
+        b.refresh_results_after_commit(&m);
+        assert_eq!(b.selected, Some(gap));
+        assert_eq!(b.editing, Some(gap));
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn video_helpers_default_the_master_to_on_and_ignore_empty_notes() {
+        // Saved video preference is off: turning the master on resumes nothing, so no warning.
+        let off = model("[diagnostics]\nenabled = true\nvideo_recorder_enabled = false\n");
+        let master = idx(&off, "diagnostics", "enabled");
+        assert_eq!(
+            video_warning_for_change(&off, master, &toml::Value::Boolean(true)),
+            None
+        );
+        // Without an `enabled` key the master defaults to On: the banner reports active recording.
+        let video_only = model("[diagnostics]\nvideo_recorder_enabled = true\n");
+        let banner = diagnostics_video_banner(&video_only, None).expect("recording banner");
+        assert!(banner.contains("recording is on"), "{banner}");
+        // An empty transient note falls through to the persistent state.
+        let paused = model("[diagnostics]\nenabled = false\nvideo_recorder_enabled = true\n");
+        assert!(
+            diagnostics_video_banner(&paused, Some(""))
+                .expect("paused banner")
+                .contains("paused")
+        );
+        // model_bool_opt reads the working value and returns None for missing or non-boolean keys.
+        assert_eq!(model_bool_opt(&off, "diagnostics", "enabled"), Some(true));
+        assert_eq!(model_bool_opt(&off, "diagnostics", "missing"), None);
+        assert_eq!(model_bool_opt(&off, "missing", "enabled"), None);
+        assert_eq!(model_bool_opt(&off, "layout", "gap_px"), None);
+    }
 }
