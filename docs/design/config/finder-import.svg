@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="390" height="844" viewBox="0 0 390 844" role="img" aria-labelledby="title desc">
+<title id="title">Planor Settings · Finder — Import confirmation</title>
+<desc id="desc">Import would replace the active database. A modal shows the chosen source, impact and recovery advice. Cancel has keyboard focus.</desc>
+<style>text{font-family:"Segoe UI",Arial,sans-serif;font-variant-numeric:tabular-nums}</style>
+<g id="window">
+<rect x="0" y="0" width="390" height="844" fill="#191d24"/>
+<g transform="translate(16 10) scale(0.625)">
+<rect x="0" y="0" width="32" height="32" rx="7" fill="#3b82f6"/>
+<rect x="7" y="7" width="9" height="18" rx="2" fill="white"/>
+<rect x="18" y="7" width="8" height="8" rx="2" fill="white"/>
+<rect x="18" y="17" width="8" height="8" rx="2" fill="white"/>
+</g>
+<text x="46" y="25" font-size="14" fill="#f5f7fb" font-weight="600">Planor Settings</text>
+<path d="M270 20h10m36 -5h10v10h-10z m46 0l10 10m-10 0l10 -10" stroke="#f5f7fb" stroke-width="1.15" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="0" y="39" width="390" height="1" fill="#414856"/>
+</g>
+<g id="toolbar">
+<rect x="0" y="40" width="390" height="56" fill="#191d24"/>
+<path d="M9 4L3 10L9 16 M3 10H17" stroke="#8ccaff" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" transform="translate(16 58) scale(1)"/>
+<text x="46" y="73" font-size="14" fill="#8ccaff" font-weight="600">Settings</text>
+<text x="186" y="73" font-size="14" fill="#8ccaff" font-weight="600">Diagnostics</text>
+<path d="M4 2H16V13L11 18H4Z M11 18V13H16 M7 6H13 M7 9H11" stroke="#8ccaff" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" transform="translate(304 58) scale(1)"/>
+<text x="330" y="73" font-size="14" fill="#8ccaff" font-weight="600">Notes</text>
+<rect x="0" y="95" width="390" height="1" fill="#414856"/>
+</g>
+<rect x="0" y="96" width="390" height="748" fill="#252a33"/>
+<g id="database">
+<path d="M1 10H5L8 3L12 17L15 10H19" stroke="#8ccaff" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" transform="translate(20 122) scale(1)"/>
+<text x="48" y="138" font-size="14" fill="#8ccaff" font-weight="600">Diagnostics</text>
+<text x="20" y="184" font-size="28" fill="#f5f7fb" font-weight="600">Database</text>
+<text x="20" y="214" font-size="16" fill="#bdc6d2">planor.db</text>
+<rect x="20" y="686" width="164" height="44" rx="6" fill="#1c2028" stroke="#818b9b" stroke-width="1"/>
+<text x="102" y="713" font-size="14" fill="#f5f7fb" font-weight="600" text-anchor="middle">Export DB…</text>
+<rect x="202" y="686" width="164" height="44" rx="6" fill="#1c2028" stroke="#818b9b" stroke-width="1"/>
+<text x="284" y="713" font-size="14" fill="#f5f7fb" font-weight="600" text-anchor="middle">Import DB…</text>
+<text x="20" y="776" font-size="14" fill="#bdc6d2">Exports can include screenshots, traces and</text>
+<text x="20" y="796" font-size="14" fill="#bdc6d2">video. Share only with people you trust.</text>
+</g>
+<rect x="0" y="0" width="390" height="844" opacity=".57" fill="#000000"/>
+<g id="confirmation">
+<rect x="16" y="214" width="358" height="412" rx="12" fill="#252a33" stroke="#818b9b" stroke-width="1"/>
+<path d="M10 2L19 18H1Z M10 8V12 M10 15V15.1" stroke="#ffacac" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" transform="translate(38 244) scale(1.25)"/>
+<text x="76" y="265" font-size="20" fill="#f5f7fb" font-weight="600">Replace planor.db?</text>
+<text x="38" y="310" font-size="14" fill="#bdc6d2">Import from</text>
+<text x="38" y="336" font-size="16" fill="#f5f7fb" font-weight="600">D:\Backups\Friday.db</text>
+<rect x="38" y="356" width="314" height="1" fill="#414856"/>
+<text x="38" y="388" font-size="16" fill="#f5f7fb">This replaces your settings, rules, notes,</text>
+<text x="38" y="412" font-size="16" fill="#f5f7fb">screenshots, traces and video. Planor</text>
+<text x="38" y="436" font-size="16" fill="#f5f7fb">will reload the imported settings.</text>
+<text x="38" y="480" font-size="16" fill="#bdc6d2">To keep a copy, cancel and export the</text>
+<text x="38" y="504" font-size="16" fill="#bdc6d2">current database first.</text>
+<rect x="38" y="534" width="314" height="1" fill="#414856"/>
+<rect x="34" y="550" width="132" height="54" rx="9" fill="none" stroke="#8ccaff" stroke-width="2"/>
+<rect x="38" y="554" width="124" height="46" rx="6" fill="#1c2028" stroke="#818b9b" stroke-width="1"/>
+<text x="100" y="582" font-size="14" fill="#f5f7fb" font-weight="600" text-anchor="middle">Cancel</text>
+<rect x="176" y="554" width="176" height="46" rx="6" fill="#ffacac"/>
+<text x="264" y="582" font-size="14" fill="#191d24" font-weight="600" text-anchor="middle">Replace database</text>
+</g>
+</svg>

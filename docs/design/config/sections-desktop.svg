@@ -1,0 +1,145 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="800" viewBox="0 0 1120 800" role="img" aria-labelledby="title desc">
+<title id="title">Planor Settings · Layout — Section view</title>
+<desc id="desc">The gap is 8 px. The focused edge scroll field has an invalid 45%. The saved value is 10%. Tiling existing windows applies at the next start.</desc>
+<style>text{font-family:"Segoe UI",Arial,sans-serif;font-variant-numeric:tabular-nums}</style>
+<g id="window">
+<rect x="0" y="0" width="1120" height="800" fill="#f4f6f9"/>
+<g transform="translate(16 10) scale(0.625)">
+<rect x="0" y="0" width="32" height="32" rx="7" fill="#3b82f6"/>
+<rect x="7" y="7" width="9" height="18" rx="2" fill="white"/>
+<rect x="18" y="7" width="8" height="8" rx="2" fill="white"/>
+<rect x="18" y="17" width="8" height="8" rx="2" fill="white"/>
+</g>
+<text x="46" y="25" font-size="14" fill="#192437" font-weight="600">Planor Settings</text>
+<path d="M1000 20h10m36 -5h10v10h-10z m46 0l10 10m-10 0l10 -10" stroke="#192437" stroke-width="1.15" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="0" y="39" width="1120" height="1" fill="#dce2ea"/>
+</g>
+<g id="navigation">
+<rect x="0" y="40" width="228" height="760" fill="#edf1f7"/>
+<rect x="227" y="40" width="1" height="760" fill="#dce2ea"/>
+<text x="28" y="80" font-size="14" fill="#536175" font-weight="600">Workspace</text>
+<text x="28" y="328" font-size="14" fill="#536175" font-weight="600">Input</text>
+<text x="28" y="524" font-size="14" fill="#536175" font-weight="600">Planor</text>
+<rect x="12" y="96" width="204" height="44" rx="7" fill="#d9e8ff"/>
+<rect x="12" y="106" width="4" height="24" rx="2" fill="#075db5"/>
+<path d="M3 3H17V17H3Z M9 3V17 M9 10H17" stroke="#075db5" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" transform="translate(28 108) scale(1)"/>
+<text x="64" y="123" font-size="16" fill="#075db5" font-weight="600">Layout</text>
+<path d="M3 6V3H6 M14 3H17V6 M17 14V17H14 M6 17H3V14 M6 6H14V14H6Z" stroke="#536175" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" transform="translate(28 156) scale(1)"/>
+<text x="64" y="171" font-size="16" fill="#192437">Borders</text>
+<path d="M3 5H6 M1 10H6 M3 15H6 M10 4L18 10L10 16Z" stroke="#536175" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" transform="translate(28 204) scale(1)"/>
+<text x="64" y="219" font-size="16" fill="#192437">Animation</text>
+<path d="M3 4H5V6H3Z M9 5H17 M3 13H5V15H3Z M9 14H17" stroke="#536175" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" transform="translate(28 252) scale(1)"/>
+<text x="64" y="267" font-size="16" fill="#192437">Rules</text>
+<path d="M2 4H18V16H2Z M2 12H18 M10 12V16" stroke="#536175" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" transform="translate(28 356) scale(1)"/>
+<text x="64" y="371" font-size="16" fill="#192437">Touchpad</text>
+<path d="M4 7A6 6 0 0 1 16 7V13A6 6 0 0 1 4 13Z M10 5V8" stroke="#536175" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" transform="translate(28 404) scale(1)"/>
+<text x="64" y="419" font-size="16" fill="#192437">Mouse</text>
+<path d="M2 4H18V16H2Z M5 8H5.3 M8 8H8.3 M11 8H11.3 M14 8H14.3 M6 12H14" stroke="#536175" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" transform="translate(28 452) scale(1)"/>
+<text x="64" y="467" font-size="16" fill="#192437">Hotkeys</text>
+<path d="M1 10H5L8 3L12 17L15 10H19" stroke="#536175" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" transform="translate(28 552) scale(1)"/>
+<text x="64" y="567" font-size="16" fill="#192437">Diagnostics</text>
+<path d="M4 2H16V13L11 18H4Z M11 18V13H16 M7 6H13 M7 9H11" stroke="#536175" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" transform="translate(28 600) scale(1)"/>
+<text x="64" y="615" font-size="16" fill="#192437">Notes</text>
+<path d="M10 2V12 M6 8L10 12L14 8 M3 12V17H17V12" stroke="#536175" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" transform="translate(28 648) scale(1)"/>
+<text x="64" y="663" font-size="16" fill="#192437">Install</text>
+<rect x="24" y="704" width="180" height="1" fill="#d3dbe7"/>
+<text x="28" y="735" font-size="14" fill="#536175">New diagnostic note</text>
+<rect x="28" y="749" width="44" height="24" rx="4" fill="#ffffff" stroke="#768396" stroke-width="1"/>
+<text x="50" y="766" font-size="12" fill="#192437" font-weight="600" text-anchor="middle">Win</text>
+<text x="78" y="766" font-size="14" fill="#536175">+</text>
+<rect x="94" y="749" width="28" height="24" rx="4" fill="#ffffff" stroke="#768396" stroke-width="1"/>
+<text x="108" y="766" font-size="12" fill="#192437" font-weight="600" text-anchor="middle">W</text>
+</g>
+<g id="header">
+<text x="260" y="94" font-size="28" fill="#192437" font-weight="600">Layout</text>
+</g>
+<g id="validation-summary">
+<path d="M10 2L19 18H1Z M10 8V12 M10 15V15.1" stroke="#b1262e" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" transform="translate(924 74) scale(0.9)"/>
+<text x="950" y="89" font-size="14" fill="#b1262e" font-weight="600">1 unsaved field</text>
+</g>
+<g id="layout-preview">
+<defs>
+<linearGradient id="sky" x2="1" y2="0.9">
+<stop stop-color="#dbe9fd"/>
+<stop offset="1" stop-color="#b4d3f7"/>
+</linearGradient>
+<pattern id="dots" patternUnits="userSpaceOnUse" width="12" height="12">
+<circle cx="1" cy="1" r="1" fill="#99bcec"/>
+</pattern>
+</defs>
+<rect x="260" y="116" width="828" height="144" rx="10" fill="#e5effe"/>
+<g transform="translate(280 136) scale(1)">
+<rect x="0" y="0" width="360" height="104" rx="8" fill="url(#sky)"/>
+<rect x="0" y="0" width="360" height="104" rx="8" fill="url(#dots)"/>
+<rect x="10" y="10" width="140" height="84" rx="5" fill="white" stroke="#90acd1" stroke-width="1"/>
+<rect x="18" y="18" width="124" height="8" rx="2" fill="#ebeff6"/>
+<rect x="18" y="33" width="36" height="52" rx="3" fill="#d8e2ef"/>
+<rect x="62" y="34" width="78" height="8" rx="2" fill="#b1c5e2"/>
+<rect x="62" y="49" width="72" height="4" rx="2" fill="#d8e2ef"/>
+<rect x="62" y="57" width="60" height="4" rx="2" fill="#d8e2ef"/>
+<rect x="62" y="65" width="72" height="4" rx="2" fill="#d8e2ef"/>
+<rect x="62" y="73" width="54" height="4" rx="2" fill="#d8e2ef"/>
+<rect x="158" y="10" width="144" height="84" rx="5" fill="#fff" stroke="#075db5" stroke-width="2"/>
+<circle cx="169" cy="20" r="2" fill="#6998d3"/>
+<circle cx="176" cy="20" r="2" fill="#9dbfe6"/>
+<circle cx="183" cy="20" r="2" fill="#c4d8f4"/>
+<rect x="168" y="30" width="124" height="54" rx="3" fill="#d8eafe"/>
+<circle cx="266" cy="44" r="8" fill="#fff"/>
+<path d="M168 76L205 41L247 84H168Z" stroke="none" stroke-width="0" fill="#7caef0" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M188 84L226 52L248 68L263 57L292 78V84Z" stroke="none" stroke-width="0" fill="#236ec4" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="310" y="10" width="50" height="84" rx="5" fill="white" stroke="#90acd1" stroke-width="1"/>
+<rect x="318" y="18" width="36" height="8" rx="2" fill="#ebeff6"/>
+<rect x="318" y="32" width="36" height="22" rx="3" fill="#bed5f5"/>
+<rect x="318" y="60" width="36" height="22" rx="3" fill="#d6e3f5"/>
+</g>
+<text x="672" y="164" font-size="20" fill="#192437" font-weight="600">Tile spacing</text>
+<text x="672" y="190" font-size="14" fill="#536175">Leave a gap between tiles and show a strip</text>
+<text x="672" y="210" font-size="14" fill="#536175">of the next window at the edge of the screen.</text>
+<text x="672" y="238" font-size="14" fill="#075db5" font-weight="600">Example   ·   8 px gap   /   48 px peek</text>
+</g>
+<g id="spacing">
+<rect x="260" y="272" width="828" height="128" rx="9" fill="#ffffff" stroke="#dce2ea" stroke-width="1"/>
+<text x="280" y="310" font-size="16" fill="#192437" font-weight="600">Gap between tiles</text>
+<text x="860" y="310" font-size="14" fill="#075db5" font-weight="600">Reset to 6 px</text>
+<rect x="968" y="286" width="100" height="36" rx="5" fill="#ffffff" stroke="#768396" stroke-width="1"/>
+<text x="981" y="309" font-size="14" fill="#192437" font-weight="500">8</text>
+<text x="1056" y="309" font-size="14" fill="#536175" text-anchor="end">px</text>
+<rect x="280" y="336" width="788" height="1" fill="#dce2ea"/>
+<text x="280" y="374" font-size="16" fill="#192437" font-weight="600">Show adjacent windows</text>
+<text x="556" y="373" font-size="14" fill="#192437" text-anchor="end">On</text>
+<rect x="566" y="356" width="44" height="24" rx="12" fill="#075db5"/>
+<circle cx="598" cy="368" r="8" fill="white"/>
+<text x="952" y="374" font-size="14" fill="#536175" text-anchor="end">Peek width</text>
+<rect x="968" y="350" width="100" height="36" rx="5" fill="#ffffff" stroke="#768396" stroke-width="1"/>
+<text x="981" y="373" font-size="14" fill="#192437" font-weight="500">48</text>
+<text x="1056" y="373" font-size="14" fill="#536175" text-anchor="end">px</text>
+</g>
+<text x="260" y="446" font-size="20" fill="#192437" font-weight="600">Dragging</text>
+<g id="dragging">
+<rect x="260" y="462" width="828" height="156" rx="9" fill="#ffffff" stroke="#dce2ea" stroke-width="1"/>
+<text x="280" y="492" font-size="16" fill="#192437" font-weight="600">Edge scroll zone</text>
+<text x="280" y="514" font-size="14" fill="#536175">Scroll when a dragged window enters either edge. Set to 0 to turn off.</text>
+<path d="M10 2L19 18H1Z M10 8V12 M10 15V15.1" stroke="#b1262e" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" transform="translate(280 524) scale(0.9)"/>
+<text x="306" y="539" font-size="14" fill="#b1262e" font-weight="600">Enter 0–40%. Saved value: 10%.</text>
+<rect x="964" y="485" width="108" height="44" rx="9" fill="none" stroke="#075db5" stroke-width="2"/>
+<rect x="968" y="489" width="100" height="36" rx="5" fill="#ffffff" stroke="#b1262e" stroke-width="2"/>
+<text x="981" y="512" font-size="14" fill="#192437" font-weight="500">45</text>
+<rect x="999" y="498" width="1.5" height="19" fill="#192437"/>
+<text x="1056" y="512" font-size="14" fill="#536175" text-anchor="end">%</text>
+<rect x="280" y="556" width="788" height="1" fill="#dce2ea"/>
+<text x="280" y="594" font-size="16" fill="#192437" font-weight="600">Group modifier for mouse drags</text>
+<rect x="932" y="569" width="136" height="36" rx="5" fill="#ffffff" stroke="#768396" stroke-width="1"/>
+<text x="945" y="592" font-size="14" fill="#192437" font-weight="500">Shift</text>
+<path d="M5 8L10 13L15 8" stroke="#536175" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" transform="translate(1040 577) scale(1)"/>
+</g>
+<text x="260" y="664" font-size="20" fill="#192437" font-weight="600">Startup</text>
+<g id="startup">
+<rect x="260" y="680" width="828" height="88" rx="9" fill="#ffffff" stroke="#dce2ea" stroke-width="1"/>
+<text x="280" y="716" font-size="16" fill="#192437" font-weight="600">Tile existing windows</text>
+<text x="280" y="738" font-size="14" fill="#536175">Applies the next time Planor starts. Current tiles stay as they are.</text>
+<text x="1014" y="729" font-size="14" fill="#192437" text-anchor="end">On</text>
+<rect x="1024" y="712" width="44" height="24" rx="12" fill="#075db5"/>
+<circle cx="1056" cy="724" r="8" fill="white"/>
+</g>
+<rect x="1110" y="64" width="5" height="368" rx="2.5" fill="#a1acbc"/>
+</svg>

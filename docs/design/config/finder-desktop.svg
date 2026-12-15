@@ -1,0 +1,141 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="800" viewBox="0 0 1120 800" role="img" aria-labelledby="title desc">
+<title id="title">Planor Settings · Finder — Layout</title>
+<desc id="desc">Searchable settings list and single editor. The selected setting keeps its saved value in the list even with an invalid draft in the editor.</desc>
+<style>text{font-family:"Segoe UI",Arial,sans-serif;font-variant-numeric:tabular-nums}</style>
+<g id="window">
+<rect x="0" y="0" width="1120" height="800" fill="#191d24"/>
+<g transform="translate(16 10) scale(0.625)">
+<rect x="0" y="0" width="32" height="32" rx="7" fill="#3b82f6"/>
+<rect x="7" y="7" width="9" height="18" rx="2" fill="white"/>
+<rect x="18" y="7" width="8" height="8" rx="2" fill="white"/>
+<rect x="18" y="17" width="8" height="8" rx="2" fill="white"/>
+</g>
+<text x="46" y="25" font-size="14" fill="#f5f7fb" font-weight="600">Planor Settings</text>
+<path d="M1000 20h10m36 -5h10v10h-10z m46 0l10 10m-10 0l10 -10" stroke="#f5f7fb" stroke-width="1.15" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="0" y="39" width="1120" height="1" fill="#414856"/>
+</g>
+<g id="toolbar">
+<rect x="0" y="40" width="1120" height="80" fill="#252a33"/>
+<rect x="0" y="119" width="1120" height="1" fill="#414856"/>
+<rect x="24" y="60" width="164" height="40" rx="5" fill="#1c2028" stroke="#818b9b" stroke-width="1"/>
+<text x="37" y="85" font-size="14" fill="#f5f7fb" font-weight="500">All sections</text>
+<path d="M5 8L10 13L15 8" stroke="#bdc6d2" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" transform="translate(160 70) scale(1)"/>
+<rect x="200" y="60" width="396" height="40" rx="6" fill="#1c2028" stroke="#818b9b" stroke-width="1"/>
+<path d="M14 8A6 6 0 1 1 2 8A6 6 0 1 1 14 8 M13 13L18 18" stroke="#bdc6d2" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" transform="translate(214 70) scale(1)"/>
+<text x="244" y="85" font-size="14" fill="#bdc6d2">Find a setting or key</text>
+<rect x="520" y="68" width="62" height="24" rx="4" fill="#1c2028" stroke="#818b9b" stroke-width="1"/>
+<text x="551" y="85" font-size="12" fill="#f5f7fb" font-weight="600" text-anchor="middle">Ctrl + F</text>
+<path d="M1 10H5L8 3L12 17L15 10H19" stroke="#8ccaff" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" transform="translate(674 70) scale(1)"/>
+<text x="702" y="85" font-size="14" fill="#8ccaff" font-weight="600">Diagnostics</text>
+<path d="M4 2H16V13L11 18H4Z M11 18V13H16 M7 6H13 M7 9H11" stroke="#8ccaff" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" transform="translate(830 70) scale(1)"/>
+<text x="858" y="85" font-size="14" fill="#8ccaff" font-weight="600">Notes</text>
+<rect x="931" y="66" width="1" height="28" fill="#414856"/>
+<rect x="958" y="68" width="66" height="24" rx="4" fill="#1c2028" stroke="#818b9b" stroke-width="1"/>
+<text x="991" y="85" font-size="12" fill="#f5f7fb" font-weight="600" text-anchor="middle">Win + W</text>
+<text x="1034" y="85" font-size="14" fill="#bdc6d2">New note</text>
+</g>
+<g id="settings-list">
+<text x="28" y="164" font-size="20" fill="#f5f7fb" font-weight="600">Settings</text>
+<rect x="372" y="136" width="224" height="38" rx="6" fill="#1c2028" stroke="#818b9b" stroke-width="1"/>
+<rect x="376" y="140" width="76" height="30" rx="4" fill="#243e59"/>
+<text x="414" y="160" font-size="14" fill="#8ccaff" font-weight="600" text-anchor="middle">All</text>
+<text x="524" y="160" font-size="14" fill="#bdc6d2" font-weight="600" text-anchor="middle">Non-default</text>
+<rect x="0" y="194" width="619" height="36" fill="#2a303b"/>
+<path d="M5 8L10 13L15 8" stroke="#bdc6d2" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" transform="translate(24 202) scale(1)"/>
+<text x="56" y="217" font-size="14" fill="#f5f7fb" font-weight="600">Layout</text>
+<text x="588" y="217" font-size="14" fill="#bdc6d2" font-weight="600" text-anchor="end">Saved value</text>
+<rect x="24" y="272" width="572" height="1" fill="#414856"/>
+<text x="56" y="257" font-size="14" fill="#f5f7fb">Tile existing on startup</text>
+<text x="444" y="257" font-size="14" fill="#bdc6d2" text-anchor="end">Next start</text>
+<text x="588" y="257" font-size="14" fill="#f5f7fb" font-weight="600" text-anchor="end">On</text>
+<rect x="24" y="315" width="572" height="1" fill="#414856"/>
+<text x="56" y="300" font-size="14" fill="#f5f7fb">First pair split</text>
+<text x="588" y="300" font-size="14" fill="#f5f7fb" font-weight="600" text-anchor="end">On</text>
+<rect x="24" y="358" width="572" height="1" fill="#414856"/>
+<text x="56" y="343" font-size="14" fill="#f5f7fb">Default tile share</text>
+<text x="588" y="343" font-size="14" fill="#f5f7fb" font-weight="600" text-anchor="end">0.5</text>
+<rect x="24" y="401" width="572" height="1" fill="#414856"/>
+<text x="56" y="386" font-size="14" fill="#f5f7fb">Gap between tiles</text>
+<text x="444" y="386" font-size="14" fill="#bdc6d2" text-anchor="end">Default: 6 px</text>
+<text x="588" y="386" font-size="14" fill="#f5f7fb" font-weight="600" text-anchor="end">8 px</text>
+<rect x="24" y="444" width="572" height="1" fill="#414856"/>
+<text x="56" y="429" font-size="14" fill="#f5f7fb">Show adjacent windows</text>
+<text x="588" y="429" font-size="14" fill="#f5f7fb" font-weight="600" text-anchor="end">On</text>
+<rect x="24" y="487" width="572" height="1" fill="#414856"/>
+<text x="56" y="472" font-size="14" fill="#f5f7fb">Peek width</text>
+<text x="588" y="472" font-size="14" fill="#f5f7fb" font-weight="600" text-anchor="end">48 px</text>
+<rect x="24" y="530" width="572" height="1" fill="#414856"/>
+<text x="56" y="515" font-size="14" fill="#f5f7fb">Stack peek</text>
+<text x="588" y="515" font-size="14" fill="#f5f7fb" font-weight="600" text-anchor="end">96 px</text>
+<rect x="0" y="531" width="619" height="43" fill="#243e59"/>
+<rect x="0" y="531" width="4" height="43" fill="#8ccaff"/>
+<text x="56" y="558" font-size="14" fill="#8ccaff" font-weight="600">Edge scroll zone</text>
+<text x="444" y="558" font-size="14" fill="#ffacac" text-anchor="end">Invalid edit</text>
+<path d="M10 2L19 18H1Z M10 8V12 M10 15V15.1" stroke="#ffacac" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" transform="translate(344 544) scale(0.82)"/>
+<text x="588" y="558" font-size="14" fill="#8ccaff" font-weight="600" text-anchor="end">10%</text>
+<rect x="24" y="616" width="572" height="1" fill="#414856"/>
+<text x="56" y="601" font-size="14" fill="#f5f7fb">Open on cursor monitor</text>
+<text x="588" y="601" font-size="14" fill="#f5f7fb" font-weight="600" text-anchor="end">On</text>
+<rect x="24" y="659" width="572" height="1" fill="#414856"/>
+<text x="56" y="644" font-size="14" fill="#f5f7fb">Group modifier</text>
+<text x="588" y="644" font-size="14" fill="#f5f7fb" font-weight="600" text-anchor="end">Shift</text>
+<rect x="24" y="702" width="572" height="1" fill="#414856"/>
+<text x="56" y="687" font-size="14" fill="#f5f7fb">Focus follows mouse</text>
+<text x="588" y="687" font-size="14" fill="#f5f7fb" font-weight="600" text-anchor="end">Off</text>
+<rect x="24" y="745" width="572" height="1" fill="#414856"/>
+<text x="56" y="730" font-size="14" fill="#f5f7fb">Move cursor to focus</text>
+<text x="588" y="730" font-size="14" fill="#f5f7fb" font-weight="600" text-anchor="end">Off</text>
+<rect x="24" y="788" width="572" height="1" fill="#414856"/>
+<text x="56" y="773" font-size="14" fill="#f5f7fb">Reveal on focus</text>
+<text x="588" y="773" font-size="14" fill="#f5f7fb" font-weight="600" text-anchor="end">On</text>
+<rect x="608" y="232" width="4" height="124" rx="2" fill="#818b9b"/>
+<rect x="619" y="120" width="1" height="680" fill="#414856"/>
+</g>
+<rect x="620" y="120" width="500" height="680" fill="#252a33"/>
+<g id="setting-details">
+<path d="M3 3H17V17H3Z M9 3V17 M9 10H17" stroke="#8ccaff" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" transform="translate(652 152) scale(1)"/>
+<text x="680" y="168" font-size="14" fill="#8ccaff" font-weight="600">Layout</text>
+<text x="652" y="212" font-size="28" fill="#f5f7fb" font-weight="600">Edge scroll zone</text>
+<text x="652" y="244" font-size="14" fill="#bdc6d2">drag_edge_scroll_percent</text>
+<text x="652" y="284" font-size="14" fill="#f5f7fb">Drag a window into either edge zone to scroll the strip.</text>
+<text x="652" y="306" font-size="14" fill="#f5f7fb">Use the mouse or four fingers. Set to 0 to turn off.</text>
+<g id="saved-example">
+<g transform="translate(652 334) scale(1.2)">
+<rect x="0" y="0" width="360" height="144" rx="9" fill="#121925" stroke="#414856" stroke-width="1"/>
+<rect x="14" y="16" width="332" height="96" rx="4" fill="#232e40"/>
+<rect x="18" y="20" width="154" height="88" rx="4" fill="#3f5068"/>
+<rect x="178" y="20" width="163" height="88" rx="4" fill="#3f5068"/>
+<rect x="14" y="16" width="33" height="96" rx="3" fill="#26527a"/>
+<rect x="313" y="16" width="33" height="96" rx="3" fill="#26527a"/>
+<path stroke-dasharray="4 4" d="M47 16V112M313 16V112" stroke="#8ccaff" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M35 56L26 64L35 72M325 56L334 64L325 72" stroke="#8ccaff" stroke-width="2.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="146" y="34" width="136" height="64" rx="5" fill="#19395a" stroke="#8ccaff" stroke-width="2"/>
+<rect x="158" y="46" width="58" height="6" rx="3" fill="#8ccaff"/>
+<rect x="158" y="60" width="104" height="4" rx="2" fill="#6185aa"/>
+<rect x="158" y="70" width="86" height="4" rx="2" fill="#6185aa"/>
+<rect x="158" y="80" width="96" height="4" rx="2" fill="#6185aa"/>
+<path d="M285 66H304M298 60L304 66L298 72" stroke="#8ccaff" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M263 83L269 108L274 101L281 112L286 109L279 98L288 97Z" stroke="#0e1727" stroke-width="1.5" fill="white" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="31" y="134" font-size="14" fill="#8ccaff" font-weight="600" text-anchor="middle">10%</text>
+<text x="180" y="134" font-size="14" fill="#bdc6d2" text-anchor="middle">No scrolling</text>
+<text x="329" y="134" font-size="14" fill="#8ccaff" font-weight="600" text-anchor="middle">10%</text>
+</g>
+</g>
+<text x="652" y="536" font-size="14" fill="#8ccaff" font-weight="600">Saved: 10%</text>
+<text x="1084" y="536" font-size="14" fill="#bdc6d2" text-anchor="end">Default: 10%</text>
+<rect x="652" y="558" width="432" height="1" fill="#414856"/>
+<g id="edit-zone">
+<text x="652" y="612" font-size="16" fill="#f5f7fb" font-weight="600">Zone width</text>
+<rect x="972" y="580" width="116" height="52" rx="9" fill="none" stroke="#8ccaff" stroke-width="2"/>
+<rect x="976" y="584" width="108" height="44" rx="5" fill="#1c2028" stroke="#ffacac" stroke-width="2"/>
+<text x="989" y="611" font-size="14" fill="#f5f7fb" font-weight="500">45</text>
+<rect x="1007" y="597" width="1.5" height="19" fill="#f5f7fb"/>
+<text x="1072" y="611" font-size="14" fill="#bdc6d2" text-anchor="end">%</text>
+<path d="M10 2L19 18H1Z M10 8V12 M10 15V15.1" stroke="#ffacac" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" transform="translate(652 647) scale(0.9)"/>
+<text x="678" y="662" font-size="14" fill="#ffacac" font-weight="600">Enter a whole number from 0 to 40.</text>
+<text x="678" y="686" font-size="14" fill="#bdc6d2">45% was not saved.</text>
+<rect x="652" y="712" width="168" height="38" rx="6" fill="#1c2028" stroke="#818b9b" stroke-width="1"/>
+<text x="736" y="736" font-size="14" fill="#f5f7fb" font-weight="600" text-anchor="middle">Restore 10%</text>
+</g>
+</g>
+</svg>
