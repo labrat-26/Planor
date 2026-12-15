@@ -2078,6 +2078,93 @@ mod tests {
         assert!(flags.iter().any(|f| f.rule_code == "border_on_taskbar"));
     }
 
+    #[test]
+    fn a_tile_border_inside_its_monitor_does_not_bleed_onto_an_adjacent_offset_monitor() {
+        // Win+W 2026-12-15 auto-flag 216: the border was checked against the app's real frame (1 px left of
+        // the work area) instead of the tile rect the overlay paints; the overlay clips it to the monitor.
+        let mon1_bounds = Rect {
+            x: 0,
+            y: -1440,
+            w: 2560,
+            h: 1440,
+        };
+        let mon1_work = Rect {
+            x: 0,
+            y: -1440,
+            w: 2560,
+            h: 1392,
+        };
+        let mon2_bounds = Rect {
+            x: -1440,
+            y: -1859,
+            w: 1440,
+            h: 2560,
+        };
+        let mon2_work = Rect {
+            x: -1440,
+            y: -1859,
+            w: 1440,
+            h: 2512,
+        };
+        let tile = Rect {
+            x: 0,
+            y: -1440,
+            w: 2560,
+            h: 1392,
+        };
+        let snap = |border_rect: Rect| SceneSnapshot {
+            qpc_us: 1,
+            seq: 1,
+            settled: true,
+            monitors: vec![
+                MonitorSnap {
+                    index: 0,
+                    name: "MON2".into(),
+                    bounds: mon2_bounds,
+                    work: mon2_work,
+                    taskbar_rects: taskbar_rects_for_monitor(mon2_bounds, mon2_work),
+                },
+                MonitorSnap {
+                    index: 1,
+                    name: "MON1".into(),
+                    bounds: mon1_bounds,
+                    work: mon1_work,
+                    taskbar_rects: taskbar_rects_for_monitor(mon1_bounds, mon1_work),
+                },
+            ],
+            tiles: vec![TileSnap {
+                monitor_index: 1,
+                monitor_name: "MON1".into(),
+                focused: true,
+                ..base_tile(7211274, tile)
+            }],
+            borders: vec![BorderSnap {
+                hwnd: 7211274,
+                monitor_index: 1,
+                rect: border_rect,
+                stroke_px: 2,
+                rgb: [0x3B, 0x82, 0xF6],
+            }],
+            holes: vec![],
+            unmanaged_above: vec![],
+        };
+        let clean = evaluate_light(&snap(tile));
+        assert!(
+            !clean
+                .iter()
+                .any(|f| f.rule_code == "border_bleed_other_monitor"
+                    || f.rule_code == "border_on_taskbar"),
+            "a border on the computed tile rect is clipped to its monitor: {clean:?}"
+        );
+        let real_bleed = evaluate_light(&snap(Rect { x: -1, ..tile }));
+        assert!(
+            real_bleed
+                .iter()
+                .any(|f| f.rule_code == "border_bleed_other_monitor"),
+            "a border rect that really crosses the boundary is still flagged: {real_bleed:?}"
+        );
+    }
+
     const FW: u32 = 960;
     const FH: u32 = 570;
 

@@ -144,3 +144,31 @@ Decisions made while building:
   `[[rules]]` live (ignore/float releases a managed window to its saved placement; removing the rule tiles it
   again). Only `layout.tile_existing_on_startup` is startup-only and now carries an explicit restart note in its
   Settings card.
+
+## 2026-12-15 independent post-implementation probe
+
+- **#190 raw native OS-dragged window stays opaque (feasibility):** rendering the dragged real window at alpha from
+  outside is not safe with the current overlay/hole/capture contract. Windows has no per-window alpha API that does
+  not require changing the target window: `SetLayeredWindowAttributes(..., LWA_ALPHA)` needs `WS_EX_LAYERED` on the
+  app's own window, which Planor can set cross-process only at the same integrity level (UIPI refuses elevated apps)
+  and only by mutating another process's style mid-drag (`WM_STYLECHANGING/CHANGED`), where Chromium/Electron and
+  DirectComposition windows commonly repaint black or re-create their swap chain, and a daemon crash or killed drag
+  would leave the style changed. Hiding the real dragged window and drawing a translucent captured proxy instead
+  would remove the window the OS move loop, input capture (`MOVE_CAPTURE`) and WGC/thumbnails are reading from, so it
+  breaks the exact input and capture guarantees the drag relies on. The safe scope therefore stays what Planor owns:
+  direct-manipulation sprites/proxies in `drag_reflow` and `scroll` (including live DWM thumbnails), the carried
+  window's border, and the hold shadow copy of the dragged window at `animation.drag_opacity`; the raw OS frame
+  remains native while it is being moved.
+- **Probe fixes:** (1) `diagnostics.win_w_enabled` now gates the Win+W hook flag (`win32::note_hotkey_enabled`), not
+  only `diagnostics.enabled`; (2) a reload that turns `animation.native_replacement` off restores every per-window
+  `DWMWA_TRANSITIONS_FORCEDISABLED` switch Planor set, not only the global fallback; (3) `[[rules]]` edits that arrive
+  while paused/locked/desktop-locked stay pending and apply on resume/unlock, release a hung window without dropping
+  its recovery journal entry, and cancel an active drag/topmost lift cleanly; (4) hold-preview shadow copies of the
+  non-dragged tiles stay softer at the 0.2 `drag_opacity` floor, and the previewed strip scrolls to the dragged
+  window like the real drop so its shadow is not clipped off-screen; (5) the white slot bar and hold preview were
+  checked on the negative-X portrait monitor; (6) the auto-flagger checks `BorderSnap` against the computed tile rect
+  the overlay actually paints (clipped to the work area), not the app's real frame (a 1 px DWM frame outside the work
+  area produced false `border_bleed_other_monitor` flags on adjacent monitors); (7) the Settings diagnostics vignette
+  bars are frozen under reduced motion and the menu animation timer re-syncs when `follow_reduced_motion` is edited
+  or Windows broadcasts a settings change; (8) the centred OSD uses each monitor's own DPI (125% primary next to
+  100% displays) and the fling label arrow matches the direction.

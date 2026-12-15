@@ -146,3 +146,16 @@ GPU/render handoff and frame checks: `src/render.rs` unit tests and live `tests/
 | #206 hold shadow preview | `src/sim_tests.rs::a_two_second_hold_shows_the_live_stack_shadow_preview_with_dragged_transparency`; live `scn_drag::capture_visual_notes_for_review` (all three displays, hold-preview frames) |
 | #208 white slot bar | `src/sim_tests.rs::the_white_slot_bar_follows_the_target_edge_in_drag_and_group_modes`, `cue::slot_bar_*` helpers; live review frames |
 | #209 centered OSD + fling arrows | `src/group_badge.rs::tests`, `src/sim_tests.rs::fling_between_screens_shows_directional_arrows_on_the_destination_monitor_then_hides`, `cross_axis_swipe_hop_shows_fling_arrows_on_the_entered_monitor`; live review frames show the centered OSD on all three displays (fling arrows simulated: no touchpad hardware) |
+
+## 2026-12-15 independent probe regression tests
+
+| Area | Test / evidence |
+|---|---|
+| Win+W hotkey hot-apply | `src/win32.rs::win_w_note_hotkey_follows_both_diagnostics_enabled_and_win_w_enabled` |
+| Native transition hot-off restore | `src/sim_tests.rs::native_replacement_hot_off_restores_per_window_transitions` |
+| Rules paused / hung / mid-drag | `src/sim_tests.rs::rules_reload_while_paused_applies_on_resume`, `rules_reload_releases_a_hung_window_but_keeps_its_recovery_entry`, `rules_reload_mid_drag_and_repeated_reloads_stay_stable` |
+| Hold preview opacity floor / portrait / concurrent close + hotplug | `src/sim_tests.rs::hold_preview_shadows_stay_softer_at_the_minimum_drag_opacity`, `hold_preview_and_slot_bar_follow_a_negative_x_portrait_monitor`, `hold_preview_handles_a_neighbour_close_and_a_hotplug_mid_hold` |
+| Border false positive on adjacent monitors | `src/flagger.rs::a_tile_border_inside_its_monitor_does_not_bleed_onto_an_adjacent_offset_monitor` |
+| OSD per-monitor DPI, negative-X portrait and label arrows | `src/group_badge.rs::the_osd_scales_per_monitor_dpi_and_stays_centred_on_negative_coordinates`, `labels_name_every_mode_and_fling_direction` |
+| Settings reduced motion live re-sync | `src/settings_ui.rs::menu_motion_honours_reduced_motion_and_stays_static` (diagnostics bars frozen) |
+| Live neighbour focus flake | `tests/scn_animation.rs::focus_sentinel_1` (deterministic focus before the open/close neighbour tests) |

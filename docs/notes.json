@@ -610,6 +610,20 @@
       "status": "fixed",
       "note": "Win+W 2026-12-14 session 140 note #209: the notification pop-up is now a centered OSD card (group_badge::osd_rect dead-center on the monitor) with animated stack icon and clear accessible text/title labels; flings between screens show animated directional chevrons on the destination monitor for 900 ms (window fling and cross-axis swipe hop), static under reduced motion. Guarded by group_badge::tests and sim fling/OSD tests.",
       "test": "src/sim_tests.rs::fling_between_screens_shows_directional_arrows_on_the_destination_monitor_then_hides"
+    },
+    {
+      "id": "N-078",
+      "time_utc": "08:03:52.000",
+      "text": "dropping a new window from a tab in file explorer causes a brif flash of the window in full screen i think",
+      "status": "open",
+      "note": "Win+W 2026-12-15 session 143 note #218 (current 0e4e667 build): PARTIAL / unresolved. Incident 218 has no video; screenshot shows the two Explorer windows tiled on the portrait-adjacent landscape monitor. Traces at +5.1 s show the new Explorer window 21301478 appears at its own 2546x1385 frame 3 ms before the async park to 3584, then enters the open animation (SCENE seq=26 tiles=3, animate_ms=180); the 1 px work-area frame mismatch explains the old flagger border_bleed false positive (fixed in flagger BorderSnap -> tile rect), but a live recording is still needed to measure the native show flash and the pixel_tile_blank frame over neighbour 7211274."
+    },
+    {
+      "id": "N-079",
+      "time_utc": "08:04:14.000",
+      "text": "not sure why the resining feels so laggy",
+      "status": "open",
+      "note": "Win+W 2026-12-15 session 143 note #219 (current 0e4e667 build): OPEN. The traces show a wheel-over-inner-border resize of two Explorer windows on the 2560x1440 monitor: each 30 px step re-places both windows, Explorer takes ~80 ms to accept each resize, and every overlay-only refresh of the settled scene retries placement (up to 4 identical PLACE lines per SCENE, JANK action=resize 41-44 ms, DWM skipped 1 composition). Not caused by the 0e4e667 visual delta (wheel_resize/placement unchanged); needs a live capture and a placement throttle/coalescing design before changing."
     }
   ]
 }

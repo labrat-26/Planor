@@ -627,6 +627,11 @@ pub(crate) struct Engine<B: WindowBackend> {
     pub anim: AnimState,
     /// The global (per-user) native-animation fallback was applied this session.
     pub anim_global_applied: bool,
+    /// Windows whose per-window native transitions Planor switched off (`DWMWA_TRANSITIONS_FORCEDISABLED`), so a
+    /// hot reload that turns native replacement off can give every one of them back, not only the global fallback.
+    pub anim_transitions_disabled: HashSet<isize>,
+    /// A `[[rules]]` edit arrived while paused/locked/blocked: apply it as soon as the daemon can act again.
+    pub rules_pending: bool,
     /// Whether Windows' animation effects were on before the fallback above switched them off (the fallback turns
     /// the very setting that reads as the user's reduced motion off, so it has to be remembered, not re-read).
     pub anim_user_motion: bool,
@@ -771,6 +776,8 @@ impl<B: WindowBackend> Engine<B> {
             last_cursor: None,
             anim: AnimState::default(),
             anim_global_applied: false,
+            anim_transitions_disabled: HashSet::new(),
+            rules_pending: false,
             anim_user_motion: true,
             self_activated: None,
             holes_checked: Instant::now(),
@@ -911,9 +918,14 @@ impl<B: WindowBackend> Engine<B> {
             DragPhase::StackExit { trailing } => preview.ungroup_to_side(d.id, trailing),
             DragPhase::BeforeQuarter { .. } | DragPhase::None => return Vec::new(),
         }
-        preview.scroll(0);
+        // Scroll the previewed strip to the dragged window like the drop will: otherwise a slot that
+        // lands past the current viewport clips its own shadow copy away and the preview misses it.
+        preview.select(d.id);
+        preview.reveal(peek);
         let held_opacity = self.hot.drag_opacity.clamp(0.2, 1.0);
-        let other_opacity = (held_opacity * 0.65).clamp(0.2, 1.0);
+        // The other copies are always softer than the dragged one, also at the 0.2 floor of `drag_opacity`
+        // (clamping them to 0.2 there made every shadow equal the dragged one).
+        let other_opacity = (held_opacity * 0.65).clamp(0.05, 1.0);
         preview
             .rects(peek)
             .into_iter()
@@ -1406,14 +1418,23 @@ impl<B: WindowBackend> Engine<B> {
             return;
         }
         let per_window = self.backend.set_transitions_disabled(id, true);
+        if per_window {
+            self.anim_transitions_disabled.insert(id);
+        }
         if !self.anim_global_applied && (!per_window || self.hot.anim_open_close) {
             self.anim_user_motion = self.backend.os_animations_enabled();
             self.anim_global_applied = true;
             self.backend.disable_native_animations_globally();
         }
     }
-    /// Give the user's native animation settings back (stop, pause). The next open applies the fallback again.
+    /// Give the user's native animation settings back (stop, pause, or a reload that turns `native_replacement`
+    /// off). The next open applies the switches again. Both the global fallback and every per-window
+    /// `TRANSITIONS_FORCEDISABLED` this session set are restored.
     fn restore_native_animations(&mut self) {
+        let windows: Vec<isize> = self.anim_transitions_disabled.drain().collect();
+        for id in windows {
+            self.backend.set_transitions_disabled(id, false);
+        }
         if self.anim_global_applied {
             self.backend.restore_native_animations_globally();
             self.anim_global_applied = false;
@@ -1425,6 +1446,7 @@ impl<B: WindowBackend> Engine<B> {
         if self.blocked() || self.paused || self.locked {
             return;
         }
+        self.rules_pending = false;
         let managed: Vec<isize> = self
             .strips
             .values()
@@ -1432,17 +1454,32 @@ impl<B: WindowBackend> Engine<B> {
             .collect();
         let mut released = false;
         for id in managed {
-            let proc_name = self.backend.process_name(id);
+            let proc_name = {
+                let p = self.backend.process_name(id);
+                if p.is_empty() { None } else { Some(p) }
+            };
             if matches!(
-                self.matching_rule_action(id, Some(&proc_name)).as_deref(),
+                self.matching_rule_action(id, proc_name.as_deref())
+                    .as_deref(),
                 Some("ignore" | "float")
             ) {
+                if self.drag.as_ref().is_some_and(|d| d.id == id) {
+                    self.drag = None;
+                    self.dirty = true;
+                }
+                if self.lifted == Some(id) {
+                    self.drop_lift();
+                }
                 if let Some(k) = self.owning(id) {
                     self.strips.get_mut(&k).unwrap().remove(id);
                 }
                 if let Some(saved) = self.journal.entries.remove(&id) {
-                    let _ = self.backend.restore_window_placement(id, &saved);
-                    self.backend.remove_recovery_cookie(id);
+                    if self.backend.restore_window_placement(id, &saved) {
+                        self.backend.remove_recovery_cookie(id);
+                    } else {
+                        // A hung app keeps its saved placement so a later stop or start can restore it.
+                        self.journal.entries.insert(id, saved);
+                    }
                 }
                 self.covering.remove(&id);
                 released = true;
@@ -1709,6 +1746,9 @@ impl<B: WindowBackend> Engine<B> {
                 }
                 win32::apply_window_shadows(&self.journal.path, self.hot.disable_window_shadows);
                 if old_rules.as_ref() != self.cfg.get("rules") {
+                    self.rules_pending = true;
+                }
+                if self.rules_pending {
                     self.apply_rule_changes();
                 }
                 self.force_place = true;
@@ -1724,6 +1764,9 @@ impl<B: WindowBackend> Engine<B> {
             }
             Command::Resume => {
                 self.paused = false;
+                if self.rules_pending {
+                    self.apply_rule_changes();
+                }
                 self.scan()
             }
             Command::Pin if !self.blocked() => self.pin(),
@@ -2195,6 +2238,8 @@ impl<B: WindowBackend> Engine<B> {
         if self.drag.is_some() || self.pad.is_some() {
             return;
         }
+        let isolated = !crate::instance().is_empty();
+        let own_pid = std::process::id();
         let mut seen_tile = false;
         let mut behind: Vec<isize> = Vec::new();
         for w in self.backend.windows() {
@@ -2210,6 +2255,7 @@ impl<B: WindowBackend> Engine<B> {
                 && self.owning(w).is_none()
                 && !self.pinned.contains(&w)
                 && self.backend.overlay_occluder(w)
+                && raise_unmanaged_in_front(isolated, self.backend.get_window_pid(w), own_pid)
             {
                 // Never wait for a hung app on the daemon thread: the raise would block until it recovers.
                 if self.backend.is_hung(w) {
@@ -2344,7 +2390,10 @@ impl<B: WindowBackend> Engine<B> {
                 diag::trace("TOPOLOGY rescan (work areas or monitors changed)");
             }
             self.topology();
-            self.scan()
+            self.scan();
+            if self.rules_pending {
+                self.apply_rule_changes();
+            }
         }
         if self.desktop_checked.elapsed() >= Duration::from_millis(150) {
             self.desktop_checked = Instant::now();
@@ -2363,7 +2412,10 @@ impl<B: WindowBackend> Engine<B> {
                 self.desktop = d;
                 self.placed.clear();
                 self.instant = true;
-                self.scan()
+                self.scan();
+                if self.rules_pending {
+                    self.apply_rule_changes();
+                }
             }
         }
         self.refresh();
@@ -2525,10 +2577,13 @@ impl<B: WindowBackend> Engine<B> {
                         None
                     };
                     if let Some(rgb) = b_rgb {
+                        // The overlay draws the border on the computed tile rect (clipped to the work area),
+                        // not on the app's real frame: a window frame that reports 1 px outside the work area
+                        // (DWM invisible borders) must not be reported as a border bleeding onto a neighbour.
                         borders.push(crate::flagger::BorderSnap {
                             hwnd: id,
                             monitor_index: mon_idx,
-                            rect: actual_os.unwrap_or(rect),
+                            rect,
                             stroke_px,
                             rgb,
                         });
@@ -6927,6 +6982,16 @@ impl<B: WindowBackend> Engine<B> {
         }
     }
 }
+/// An isolated test daemon must never raise the owner's real windows above its own test windows: doing so
+/// made the open/close neighbour checks flake when a real Explorer window was behind them. A real daemon
+/// (empty instance) keeps the no-window-behind-a-tile rule for every unmanaged window.
+pub(crate) fn raise_unmanaged_in_front(
+    isolated: bool,
+    window_pid: Option<u32>,
+    own_pid: u32,
+) -> bool {
+    !isolated || window_pid == Some(own_pid)
+}
 /// A window carried by a four-finger drag stays on its own monitor: any part of it that would land on another
 /// monitor is pushed back (the smallest move that clears that monitor). Only a fling crosses monitors.
 pub(crate) fn keep_off_other_monitors(win: Rect, others: &[Rect]) -> (i32, i32) {
@@ -7382,6 +7447,8 @@ pub fn run() -> Result<()> {
         last_cursor: None,
         anim: AnimState::default(),
         anim_global_applied: false,
+        anim_transitions_disabled: HashSet::new(),
+        rules_pending: false,
         anim_user_motion: true,
         self_activated: None,
         holes_checked: Instant::now(),

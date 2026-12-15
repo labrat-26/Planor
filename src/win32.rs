@@ -378,8 +378,14 @@ mod injected_key_tests {
 }
 /// Win+W (diagnostics builds only): open the note box instead of the Widgets panel. Runs in a low-level
 /// hook, so it only spawns a thread and returns.
-/// Whether the Win+W note hotkey is enabled (`diagnostics.enabled`): the keyboard hook is always installed for Win+Up and move-capture, the note hotkey only with diagnostics on.
+/// Whether the Win+W note hotkey is enabled (`diagnostics.enabled` and `diagnostics.win_w_enabled`): the keyboard
+/// hook is always installed for Win+Up and move-capture, the note hotkey only when both switches are on.
 static NOTE_HOTKEY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) fn note_hotkey_enabled(cfg: &toml::Value) -> bool {
+    let d = cfg.get("diagnostics");
+    let flag = |k: &str| d.and_then(|d| d.get(k)).and_then(|v| v.as_bool());
+    flag("enabled") == Some(true) && flag("win_w_enabled") != Some(false)
+}
 unsafe extern "system" fn keyboard(code: i32, w: usize, l: isize) -> isize {
     let _span = crate::perf::SpanGuard::new(crate::perf::SpanKind::HookKeyboard);
     if code >= 0 && (w == WM_KEYDOWN as usize || w == WM_SYSKEYDOWN as usize) {
@@ -473,7 +479,7 @@ pub fn events(
     reload: crossbeam_channel::Receiver<toml::Value>,
 ) {
     let _ = BUS.set(tx);
-    let note_hotkey = cfg["diagnostics"]["enabled"].as_bool() == Some(true);
+    let note_hotkey = note_hotkey_enabled(&cfg);
     NOTE_HOTKEY.store(note_hotkey, std::sync::atomic::Ordering::Relaxed);
     let test_mode = crate::test_mode();
     std::thread::spawn(move || unsafe {
@@ -609,7 +615,7 @@ pub fn events(
                 && let Ok(cfg) = reload.try_recv()
             {
                 NOTE_HOTKEY.store(
-                    cfg["diagnostics"]["enabled"].as_bool() == Some(true),
+                    note_hotkey_enabled(&cfg),
                     std::sync::atomic::Ordering::Relaxed,
                 );
                 if !test_mode {
@@ -2804,5 +2810,27 @@ mod planor_class_tests {
                 "{foreign} is an ordinary window to the real daemon"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod note_hotkey_tests {
+    use super::note_hotkey_enabled;
+
+    #[test]
+    fn win_w_note_hotkey_follows_both_diagnostics_enabled_and_win_w_enabled() {
+        let parse = |t: &str| toml::from_str::<toml::Value>(t).unwrap();
+        assert!(note_hotkey_enabled(&parse(
+            "[diagnostics]\nenabled = true\nwin_w_enabled = true\n"
+        )));
+        assert!(note_hotkey_enabled(&parse(
+            "[diagnostics]\nenabled = true\n"
+        )));
+        assert!(!note_hotkey_enabled(&parse(
+            "[diagnostics]\nenabled = true\nwin_w_enabled = false\n"
+        )));
+        assert!(!note_hotkey_enabled(&parse(
+            "[diagnostics]\nenabled = false\nwin_w_enabled = true\n"
+        )));
     }
 }

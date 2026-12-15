@@ -109,6 +109,40 @@ fn two_settled_ms(label: &str, ms: &str) -> (Vec<Sentinel>, Daemon, Capture) {
     two_settled_with(animated_daemon_ms(label, ms))
 }
 
+/// Make sentinel window 1 the focused tile deterministically. The startup order of the two sentinel windows
+/// decides which one Windows reports as foreground first; a new window opens right of the focused tile, so
+/// with window 0 focused it would insert between the tiles and push window 1 off screen, making the "a
+/// window that only moves" checks fail intermittently when both open/close neighbour tests run in one process.
+fn focus_sentinel_1(d: &Daemon, ws: &[Sentinel]) {
+    let (hwnd0, hwnd1) = (ws[0].hwnd, ws[1].hwnd);
+    // Force a real foreground transition to window 1 even if Windows already reports it as foreground.
+    assert!(take_foreground(hwnd0), "could not focus sentinel 0");
+    assert!(take_foreground(hwnd1), "could not focus sentinel 1");
+    let focused = || {
+        let out = d.call_output(&["state", "--json"]);
+        if !out.status.success() {
+            return false;
+        }
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+            return false;
+        };
+        v["strips"].as_array().is_some_and(|strips| {
+            strips.iter().any(|s| {
+                let columns = s["columns"].as_array();
+                let focus = s["focus"].as_u64();
+                columns
+                    .and_then(|c| c.get(focus? as usize))
+                    .and_then(|c| c["active_id"].as_i64())
+                    == Some(hwnd1 as i64)
+            })
+        })
+    };
+    assert!(
+        wait_until(Duration::from_secs(2), || fg() == hwnd1 && focused()),
+        "the daemon did not focus the neighbour window before the animation"
+    );
+}
+
 /// Start an already configured animated daemon with two sentinels and open the primary capture.
 fn two_settled_with(mut d: Daemon) -> (Vec<Sentinel>, Daemon, Capture) {
     aware();
@@ -129,6 +163,8 @@ fn two_settled_with(mut d: Daemon) -> (Vec<Sentinel>, Daemon, Capture) {
         "animation daemon did not settle within 2.5 s"
     );
     thread::sleep(Duration::from_millis(300));
+    focus_sentinel_1(&d, &ws);
+    thread::sleep(Duration::from_millis(150));
     let cap = Capture::open_primary_auto().expect("DXGI duplication of the primary monitor");
     (ws, d, cap)
 }

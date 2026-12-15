@@ -12,7 +12,10 @@ use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
     Graphics::Gdi::*,
     System::LibraryLoader::GetModuleHandleW,
-    UI::{HiDpi::GetDpiForSystem, WindowsAndMessaging::*},
+    UI::{
+        HiDpi::{GetDpiForMonitor, GetDpiForSystem, MDT_EFFECTIVE_DPI},
+        WindowsAndMessaging::*,
+    },
 };
 
 pub const TEXT: &str = "Group mode";
@@ -32,6 +35,13 @@ pub fn osd_rect(monitor: Rect, w: i32, h: i32) -> Rect {
     }
 }
 
+/// Physical OSD card rect on `monitor` for that monitor's own DPI (`osd_rect_for_dpi(monitor, dpi)`): a 125%
+/// primary next to a 100% display gets the same apparent card size on both.
+pub fn osd_rect_for_dpi(monitor: Rect, dpi: i32) -> Rect {
+    let d = dpi.max(96);
+    osd_rect(monitor, OSD_W * d / 96, OSD_H * d / 96)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     Group,
@@ -43,6 +53,7 @@ struct RenderState {
     mode: Mode,
     started: Instant,
     reduced: bool,
+    dpi: i32,
 }
 
 fn mode_label(mode: Mode) -> String {
@@ -56,7 +67,14 @@ fn mode_label(mode: Mode) -> String {
             } else {
                 "Fling up"
             };
-            format!("{dir}  \u{2192}") // direction word plus a right arrow glyph as text
+            let arrow = if dx.abs() >= dy.abs() {
+                if dx > 0 { '\u{2192}' } else { '\u{2190}' }
+            } else if dy > 0 {
+                '\u{2193}'
+            } else {
+                '\u{2191}'
+            };
+            format!("{dir}  {arrow}")
         }
     }
 }
@@ -112,6 +130,27 @@ fn dpi() -> i32 {
     unsafe { GetDpiForSystem() }.max(96) as i32
 }
 
+fn monitor_dpi(mon: Rect) -> i32 {
+    unsafe {
+        let rc = RECT {
+            left: mon.x,
+            top: mon.y,
+            right: mon.x + mon.w,
+            bottom: mon.y + mon.h,
+        };
+        let hmon = MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST);
+        let (mut dx, mut dy) = (96u32, 96u32);
+        if !hmon.is_null()
+            && GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) == 0
+            && dx >= 96
+        {
+            dx as i32
+        } else {
+            dpi()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -141,8 +180,34 @@ mod tests {
         assert!(mode_label(Mode::Fling(-1, 0)).starts_with("Fling left"));
         assert!(mode_label(Mode::Fling(0, 1)).starts_with("Fling down"));
         assert!(mode_label(Mode::Fling(0, -1)).starts_with("Fling up"));
+        assert!(mode_label(Mode::Fling(-1, 0)).ends_with('\u{2190}'));
+        assert!(mode_label(Mode::Fling(0, 1)).ends_with('\u{2193}'));
+        assert!(mode_label(Mode::Fling(0, -1)).ends_with('\u{2191}'));
         assert!(!fling_subtitle(Mode::Group).is_empty());
         assert!(!fling_subtitle(Mode::Fling(1, 0)).is_empty());
+    }
+
+    #[test]
+    fn the_osd_scales_per_monitor_dpi_and_stays_centred_on_negative_coordinates() {
+        let portrait = Rect {
+            x: -1440,
+            y: -1859,
+            w: 1440,
+            h: 2560,
+        };
+        let at96 = osd_rect_for_dpi(portrait, 96);
+        let at120 = osd_rect_for_dpi(portrait, 120);
+        assert_eq!((at96.w, at96.h), (OSD_W, OSD_H));
+        assert_eq!((at120.w, at120.h), (OSD_W * 120 / 96, OSD_H * 120 / 96));
+        for r in [at96, at120] {
+            assert!((r.x + r.w / 2 - (portrait.x + portrait.w / 2)).abs() <= 1);
+            assert!((r.y + r.h / 2 - (portrait.y + portrait.h / 2)).abs() <= 1);
+        }
+        assert_eq!(
+            osd_rect_for_dpi(portrait, 48),
+            at96,
+            "below 96 dpi is clamped to 96"
+        );
     }
 }
 
@@ -191,7 +256,7 @@ unsafe fn paint(h: HWND, state: RenderState) {
         let dc = BeginPaint(h, &mut ps);
         let mut rc: RECT = std::mem::zeroed();
         GetClientRect(h, &mut rc);
-        let dpi = dpi();
+        let dpi = state.dpi.max(96);
         let s = |v: i32| v * dpi / 96;
         // Dark translucent OSD card, independent of app theme, high contrast and readable.
         let card = theme::rgb(0x1E, 0x28, 0x36);
@@ -359,6 +424,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                         mode: Mode::Group,
                         started: Instant::now(),
                         reduced: true,
+                        dpi: 96,
                     });
                 paint(h, state);
                 0
@@ -444,8 +510,8 @@ fn run(rx: mpsc::Receiver<Cmd>) {
             if changed || active != shown || (animating && phase != last_phase) {
                 match active {
                     Some((mon, mode)) => {
-                        let d = dpi();
-                        let r = osd_rect(mon, OSD_W * d / 96, OSD_H * d / 96);
+                        let d = monitor_dpi(mon);
+                        let r = osd_rect_for_dpi(mon, d);
                         let label = mode_label(mode);
                         let title = wide(&label);
                         SetWindowTextW(hwnd, title.as_ptr());
@@ -479,6 +545,7 @@ fn run(rx: mpsc::Receiver<Cmd>) {
                                 mode,
                                 started: paint_mark,
                                 reduced,
+                                dpi: d,
                             });
                         InvalidateRect(hwnd, std::ptr::null(), 0);
                         if !reduced {

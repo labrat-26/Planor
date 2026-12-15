@@ -1355,12 +1355,44 @@ fn set_banner(st: &mut State, text: &str) {
     }
 }
 
+/// Re-read the motion switches the menu vignettes follow (the saved setting and Windows' animation effects),
+/// starting or stopping the 40 ms timer and repainting the vignettes when the answer changed.
+fn sync_animations(st: &mut State) {
+    let animations = ui_motion_enabled(
+        model_bool(&st.model, "animation", "follow_reduced_motion").unwrap_or(true),
+        crate::win32::os_animations_enabled(),
+    );
+    if animations == st.animations {
+        return;
+    }
+    st.animations = animations;
+    unsafe {
+        if animations {
+            if GetForegroundWindow() == st.hwnd {
+                SetTimer(st.hwnd, TIMER_ANIM, 40, None);
+            }
+        } else {
+            KillTimer(st.hwnd, TIMER_ANIM);
+        }
+        InvalidateRect(st.nav, std::ptr::null(), 0);
+        let dpi = st.dpi;
+        let vr = rect(
+            st.page_w - mul(196, dpi),
+            mul(16, dpi),
+            st.page_w,
+            mul(72, dpi),
+        );
+        InvalidateRect(st.page, &vr, 0);
+    }
+}
+
 fn refresh_from_disk(st: &mut State) {
     st.blocked = Model::load_error(&st.model.path);
     if st.blocked.is_none() && !st.model.dirty {
         let _ = st.model.reload_from_disk(); // a missing file keeps the in-memory defaults
     }
     st.stamp = stamp_of(&st.model.path);
+    sync_animations(st);
     let banner = st
         .blocked
         .as_ref()
@@ -1368,6 +1400,16 @@ fn refresh_from_disk(st: &mut State) {
         .unwrap_or_default();
     st.banner_text = String::from("\u{0}"); // force the rebuild below
     set_banner(st, &banner);
+}
+
+/// Clock for the vignettes: 0 (a frozen, still picture) while reduced motion is on.
+pub fn vignette_clock(elapsed: f32, reduced: bool) -> f32 {
+    if reduced { 0.0 } else { elapsed }
+}
+
+/// Height fraction (0.25..0.70) of a diagnostics bar; static under reduced motion.
+pub fn diagnostic_bar_height(i: usize, t: f32, reduced: bool) -> f32 {
+    0.25 + 0.45 * nav_wave(vignette_clock(t, reduced), i as f32 * 0.7)
 }
 
 fn start_save_timer(st: &mut State) {
@@ -1432,6 +1474,7 @@ fn change(st: &mut State, i: usize, v: toml::Value) {
         Ok(()) => {
             set_error(st, i, None);
             refresh_reset(st, i);
+            sync_animations(st);
             start_save_timer(st);
         }
         Err(e) => set_error(st, i, Some(e)),
@@ -2143,8 +2186,8 @@ fn paint_vignette(st: &State, c: &Canvas, page: &str, r: RECT) {
     if w < 18.0 || h < 12.0 {
         return;
     }
-    let t = st.ambient.elapsed().as_secs_f32();
     let reduced = !st.animations;
+    let t = vignette_clock(st.ambient.elapsed().as_secs_f32(), reduced);
     let shift = vignette_shift(page, t, reduced);
     let rr = |x0: f32, y0: f32, x1: f32, y1: f32| {
         rect(
@@ -2231,8 +2274,7 @@ fn paint_vignette(st: &State, c: &Canvas, page: &str, r: RECT) {
         "diagnostics" => {
             for i in 0..5 {
                 let x = 0.10 + i as f32 * 0.17;
-                let hgt =
-                    0.25 + 0.45 * nav_wave(t, i as f32 * 0.7 + if reduced { 0.0 } else { 0.0 });
+                let hgt = diagnostic_bar_height(i, t, reduced);
                 c.rrect(
                     rr(x, 0.86 - hgt * 0.64, x + 0.10, 0.86),
                     rad * 0.5,
@@ -3111,6 +3153,8 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 if lp != 0 && wstr(lp as *const u16) == "ImmersiveColorSet" {
                     retheme(s);
                 }
+                // Windows' animation-effects switch can change while the window is open.
+                sync_animations(s);
                 0
             }
             WM_DPICHANGED => {
@@ -3143,6 +3187,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     }
                 }
                 // Pause the ambient menu animation while another app has focus (budgeted for slow laptops).
+                sync_animations(s);
                 if s.animations {
                     if lo(wp) != 0 {
                         SetTimer(hwnd, TIMER_ANIM, 40, None);
@@ -3801,6 +3846,18 @@ mod tests {
             );
         }
         assert!((0.0..=1.0).contains(&nav_wave(0.33, 1.2)));
+        assert_eq!(vignette_clock(3.5, true), 0.0);
+        assert_eq!(vignette_clock(3.5, false), 3.5);
+        for i in 0..5 {
+            let a = diagnostic_bar_height(i, 0.2, false);
+            let b = diagnostic_bar_height(i, 0.7, false);
+            assert!((a - b).abs() > 1e-4, "diagnostics bar {i} animates");
+            assert_eq!(
+                diagnostic_bar_height(i, 0.2, true),
+                diagnostic_bar_height(i, 0.7, true),
+                "diagnostics bar {i} is static under reduced motion"
+            );
+        }
     }
 
     #[test]
