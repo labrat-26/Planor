@@ -21,6 +21,22 @@ pub(crate) struct Saved {
 /// Longest the daemon thread waits for the renderer to acknowledge a clear or stop. The renderer can be blocked in a
 /// placement call on a hung window; past this the daemon carries on (and `planor stop` still exits, #133).
 pub(crate) const RENDERER_ACK_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Hint in the `planor stop` reply when journal entries stay after a failed restore. A retained
+/// window that still has a Planor hiding-region marker also names `planor repair-regions`.
+fn retained_restore_hint(entries: &BTreeMap<isize, Saved>) -> String {
+    let marked = entries
+        .keys()
+        .filter(|id| crate::region::has_parked_region(**id))
+        .count();
+    if marked > 0 {
+        format!(
+            "run `planor stop` again to retry; for {marked} marked window(s) run `planor repair-regions --confirm`"
+        )
+    } else {
+        "run `planor stop` again to retry".to_string()
+    }
+}
 pub(crate) struct Journal {
     pub path: PathBuf,
     pub entries: BTreeMap<isize, Saved>,
@@ -637,6 +653,9 @@ pub(crate) struct Engine<B: WindowBackend> {
     /// The tile rect is clamped to this real length so the app is not asked for the reserved space.
     pub fit_axis: HashMap<isize, i32>,
     pub skipped: HashSet<isize>,
+    /// Windows whose durable journal capture timed out/failed: not managed or parked yet; retried
+    /// on the next tick once the DB writer can acknowledge a durable commit.
+    pub capture_retry: HashSet<isize>,
     pub paused: bool,
     pub locked: bool,
     pub deadline: Option<Instant>,
@@ -794,6 +813,7 @@ impl<B: WindowBackend> Engine<B> {
             fit_cross: Default::default(),
             fit_axis: Default::default(),
             skipped: Default::default(),
+            capture_retry: Default::default(),
             paused: false,
             locked: false,
             deadline: None,
@@ -1363,11 +1383,13 @@ impl<B: WindowBackend> Engine<B> {
                 None,
                 Some(id),
                 None,
-                format!("journal capture failed before park; window not managed: {e}"),
+                format!("journal capture failed before park; window not managed yet: {e}"),
             );
             self.skipped.insert(id);
+            self.capture_retry.insert(id);
             return;
         }
+        self.capture_retry.remove(&id);
         self.active = name.clone();
         self.action = if effect == planor::anim::Effect::Restore {
             "minimize"
@@ -1552,6 +1574,7 @@ impl<B: WindowBackend> Engine<B> {
             .flat_map(|s| s.columns.iter().flat_map(|c| c.members.iter().copied()))
             .collect();
         let mut released = false;
+        let mut restores: Vec<(isize, Saved)> = Vec::new();
         for id in managed {
             let proc_name = {
                 let p = self.backend.process_name(id);
@@ -1573,15 +1596,24 @@ impl<B: WindowBackend> Engine<B> {
                     self.strips.get_mut(&k).unwrap().remove(id);
                 }
                 if let Some(saved) = self.journal.entries.remove(&id) {
-                    if self.backend.restore_window_placement(id, &saved) {
-                        self.backend.remove_recovery_cookie(id);
-                    } else {
-                        // A hung app keeps its saved placement so a later stop or start can restore it.
-                        self.journal.entries.insert(id, saved);
-                    }
+                    restores.push((id, saved));
                 }
                 self.covering.remove(&id);
                 released = true;
+            }
+        }
+        if !restores.is_empty() {
+            // One batched restore for all released windows: fences all, requests all clears, and
+            // waits ONCE with one shared deadline instead of a per-window 750 ms wait.
+            let refs: Vec<(isize, &Saved)> = restores.iter().map(|(id, s)| (*id, s)).collect();
+            let results = self.backend.restore_window_batch(&refs);
+            for ((id, saved), ok) in restores.into_iter().zip(results) {
+                if ok {
+                    self.backend.remove_recovery_cookie(id);
+                } else {
+                    // A hung app keeps its saved placement so a later stop or start can restore it.
+                    self.journal.entries.insert(id, saved);
+                }
             }
         }
         if released {
@@ -1826,9 +1858,9 @@ impl<B: WindowBackend> Engine<B> {
                 // stop, so failing here left the daemon running (#133).
                 if self.journal.restore(&self.backend).is_err() {
                     let kept = self.journal.entries.len();
+                    let hint = retained_restore_hint(&self.journal.entries);
                     return Ok(format!(
-                        "stopped; {kept} window(s) could not be restored and stay in the recovery journal \
-                         (run `planor stop` again to retry)"
+                        "stopped; {kept} window(s) could not be restored and stay in the recovery journal ({hint})"
                     ));
                 }
             }
@@ -2419,6 +2451,7 @@ impl<B: WindowBackend> Engine<B> {
         if self.locked {
             return Ok(());
         }
+        self.retry_capture_failures();
         // Own-process windows (Win+W note box, Settings) are skipped by WINEVENT_SKIPOWNPROCESS,
         // so poll foreground changes here to remove/restore the focus highlight promptly.
         // Debounce transient NULL foregrounds (common during window activation) for 2 ticks so
@@ -2949,6 +2982,34 @@ impl<B: WindowBackend> Engine<B> {
             }
         }
     }
+    /// Retry windows whose journal capture was not durable yet. They were never managed or
+    /// parked (no durable record), so retry them on the next tick; the capture path is bounded.
+    fn retry_capture_failures(&mut self) {
+        if self.capture_retry.is_empty() || self.blocked() {
+            return;
+        }
+        let ids: Vec<isize> = self.capture_retry.iter().copied().collect();
+        for id in ids {
+            if !self.backend.is_window(id) {
+                self.capture_retry.remove(&id);
+                self.skipped.remove(&id);
+                continue;
+            }
+            if self.owning(id).is_some()
+                || !self.backend.eligible(id, &self.cfg)
+                || !self.backend.on_current_desktop(id)
+                || self.pinned.contains(&id)
+                || self.orphans.contains(&id)
+                || self.birth_held_by_user(id)
+            {
+                continue;
+            }
+            self.capture_retry.remove(&id);
+            self.skipped.remove(&id);
+            self.add_with_frame(id, None, true, false, planor::anim::Effect::Open, None);
+        }
+    }
+
     pub(crate) fn scan(&mut self) {
         let _span = perf::SpanGuard::new(perf::SpanKind::DaemonScan);
         let mut candidates: Vec<(isize, Option<Rect>)> = {
@@ -3020,6 +3081,7 @@ impl<B: WindowBackend> Engine<B> {
                     self.strips.get_mut(&k).unwrap().remove(id);
                 }
                 self.skipped.insert(id);
+                self.capture_retry.insert(id);
             }
         }
         self.select(self.backend.foreground());
@@ -6798,6 +6860,7 @@ impl<B: WindowBackend> Engine<B> {
                 self.pinned.remove(&id);
                 self.orphans.remove(&id);
                 self.skipped.remove(&id);
+                self.capture_retry.remove(&id);
                 self.covering.remove(&id);
                 self.dirty = true;
             }
@@ -7571,6 +7634,7 @@ pub fn run() -> Result<()> {
         fit_cross: Default::default(),
         fit_axis: Default::default(),
         skipped: Default::default(),
+        capture_retry: Default::default(),
         paused: false,
         locked: false,
         deadline: None,
@@ -7839,6 +7903,43 @@ mod tests {
             ),
             "{line}"
         );
+    }
+
+    #[test]
+    fn stop_hint_names_repair_regions_for_a_marked_window() {
+        let win = crate::win32::test_windows::PumpWindow::spawn_class(
+            "STATIC",
+            "planor-stop-hint",
+            (100, 100, 64, 64),
+            Some((0, 0, 8, 8)),
+        );
+        let tag = crate::region::parked_region_tag();
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::SetPropW(win.id as _, tag.as_ptr(), 1 as _)
+        };
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            win.id,
+            Saved {
+                pid: std::process::id(),
+                cookie: 1,
+                flags: 0,
+                show: 1,
+                min: [0, 0],
+                max: [0, 0],
+                normal: [0, 0, 10, 10],
+                rect: [0, 0, 10, 10],
+                topmost: false,
+            },
+        );
+        let hint = retained_restore_hint(&entries);
+        assert!(
+            hint.contains("planor repair-regions --confirm"),
+            "marked window hint names repair-regions: {hint}"
+        );
+        assert!(hint.contains("1 marked window"), "{hint}");
+        let empty: BTreeMap<isize, Saved> = BTreeMap::new();
+        assert!(!retained_restore_hint(&empty).contains("repair-regions"));
     }
 
     #[test]

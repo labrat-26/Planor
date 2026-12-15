@@ -21,7 +21,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{
-        Mutex, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
@@ -928,6 +928,7 @@ enum ControlMsg {
     ReplaceRecovery {
         entries: Vec<RecoveryRow>,
         reply: Sender<std::result::Result<(), String>>,
+        cancelled: Arc<AtomicBool>,
     },
     #[cfg(test)]
     Flush {
@@ -1470,7 +1471,14 @@ pub fn recovery_load_all(path: &Path) -> Result<Vec<(isize, String)>> {
     Ok(out)
 }
 
-fn recovery_replace_all_conn(conn: &mut Connection, entries: &[RecoveryRow]) -> Result<()> {
+fn recovery_replace_all_conn(
+    conn: &mut Connection,
+    entries: &[RecoveryRow],
+    cancelled: Option<&AtomicBool>,
+) -> Result<()> {
+    if cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err("cancelled after timeout".into());
+    }
     let now = now_unix_ms();
     let tx = conn.transaction()?;
     tx.execute("DELETE FROM recovery_windows", [])?;
@@ -1495,14 +1503,27 @@ fn recovery_replace_all_conn(conn: &mut Connection, entries: &[RecoveryRow]) -> 
             ])?;
         }
     }
+    if cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
+        // Dropping `tx` rolls back; the timed-out caller never manages this window.
+        return Err("cancelled after timeout".into());
+    }
     tx.commit()?;
     Ok(())
 }
 
+/// Short bounded wait for the DB writer to acknowledge a durable recovery commit. Capture must be
+/// durable before a window is managed/parked, but the daemon thread must not stall for seconds on
+/// a busy writer: on timeout the queued commit is cancelled and the window is retried next tick.
+pub const RECOVERY_COMMIT_WAIT: Duration = Duration::from_millis(50);
+
+#[cfg(test)]
+static RECOVERY_TEST_DELAY_MS: AtomicU64 = AtomicU64::new(0);
+
 /// Durable recovery persistence: when the live DB writer owns `path`, queue the replacement on its
-/// open SQLite connection AND wait for the commit result so capture is durable before the first
-/// park of a window. Persistence errors are returned (never ignored). Falls back to a synchronous
-/// write when offline.
+/// open SQLite connection AND wait a SHORT bounded time for the commit result so capture is durable
+/// before the first park of a window. Persistence errors/timeouts are returned (never ignored); a
+/// timed-out queued commit is cancelled so it does not later write an unmanaged window. Falls back
+/// to a synchronous write when offline.
 pub fn recovery_replace_all_async(path: &Path, entries: Vec<RecoveryRow>) -> Result<()> {
     let tx = LIVE_HANDLE.lock().ok().and_then(|g| {
         g.as_ref()
@@ -1511,22 +1532,27 @@ pub fn recovery_replace_all_async(path: &Path, entries: Vec<RecoveryRow>) -> Res
     });
     if let Some(tx) = tx {
         let (reply_tx, reply_rx) = bounded(1);
+        let cancelled = Arc::new(AtomicBool::new(false));
         if tx
             .send(ControlMsg::ReplaceRecovery {
                 entries: entries.clone(),
                 reply: reply_tx,
+                cancelled: cancelled.clone(),
             })
             .is_ok()
         {
-            return match reply_rx.recv_timeout(Duration::from_secs(5)) {
+            return match reply_rx.recv_timeout(RECOVERY_COMMIT_WAIT) {
                 Ok(Ok(())) => Ok(()),
                 Ok(Err(e)) => Err(format!("recovery journal write failed: {e}").into()),
-                Err(_) => Err("recovery journal write timed out".into()),
+                Err(_) => {
+                    cancelled.store(true, Ordering::Release);
+                    Err("recovery journal commit was not acknowledged in time".into())
+                }
             };
         }
     }
     let mut conn = open_or_create(path)?;
-    recovery_replace_all_conn(&mut conn, &entries)
+    recovery_replace_all_conn(&mut conn, &entries, None)
 }
 
 pub fn system_backup_get(path: &Path, key: &str) -> Result<Option<String>> {
@@ -2212,8 +2238,20 @@ fn writer_loop(
                 });
                 let _ = reply.send(res);
             }
-            Ok(ControlMsg::ReplaceRecovery { entries, reply }) => {
-                let res = recovery_replace_all_conn(&mut conn, &entries).map_err(|e| e.to_string());
+            Ok(ControlMsg::ReplaceRecovery {
+                entries,
+                reply,
+                cancelled,
+            }) => {
+                #[cfg(test)]
+                {
+                    let delay = RECOVERY_TEST_DELAY_MS.swap(0, Ordering::Relaxed);
+                    if delay > 0 {
+                        thread::sleep(Duration::from_millis(delay));
+                    }
+                }
+                let res = recovery_replace_all_conn(&mut conn, &entries, Some(&cancelled))
+                    .map_err(|e| e.to_string());
                 let _ = reply.send(res);
             }
             #[cfg(test)]
@@ -4190,6 +4228,59 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
     use super::*;
+
+    #[test]
+    fn recovery_commit_timeout_is_short_cancelled_and_does_not_commit() {
+        let dir = std::env::temp_dir().join(format!(
+            "planor-db-recovery-timeout-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let db = dir.join("planor.db");
+        let _ = open_or_create(&db).unwrap();
+        let baseline: Vec<RecoveryRow> = vec![(
+            101,
+            0,
+            0,
+            960,
+            1080,
+            1,
+            false,
+            None,
+            r#"{"pid":1,"cookie":1,"flags":0,"show":1,"normal":[0,0,960,1080]}"#.to_string(),
+        )];
+        recovery_replace_all_async(&db, baseline).unwrap();
+        let _ = start_live_writer(db.clone(), DiagnosticsConfig::default()).unwrap();
+        RECOVERY_TEST_DELAY_MS.store(300, Ordering::Relaxed);
+        let replacement: Vec<RecoveryRow> = vec![(
+            202,
+            10,
+            20,
+            970,
+            1100,
+            1,
+            false,
+            None,
+            r#"{"pid":2,"cookie":3,"flags":0,"show":1,"normal":[10,20,970,1100]}"#.to_string(),
+        )];
+        let started = Instant::now();
+        let res = recovery_replace_all_async(&db, replacement);
+        assert!(res.is_err(), "slow writer must time out, not stall 5 s");
+        assert!(
+            started.elapsed() < Duration::from_millis(250),
+            "commit wait must be short and bounded: {:?}",
+            started.elapsed()
+        );
+        // The timed-out queued commit is cancelled and must not land later.
+        thread::sleep(Duration::from_millis(380));
+        flush_live();
+        stop_live_writer("test");
+        let loaded = recovery_load_all(&db).unwrap();
+        assert_eq!(loaded.len(), 1, "cancelled commit must not be written");
+        assert_eq!(loaded[0].0, 101);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     fn temp_db(name: &str) -> PathBuf {
         let dir =

@@ -17790,6 +17790,110 @@ fn native_replacement_hot_off_restores_per_window_transitions() {
     h.stop_clean();
 }
 
+/// B4: a rule change that releases many windows restores them all in ONE batched call
+/// (one shared clear deadline), not one singleton restore per window.
+#[test]
+fn rule_change_releases_all_windows_in_one_restore_batch() {
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    h.settle();
+    h.desktop.0.lock().unwrap().restore_batches.clear();
+    {
+        let mut g = h.desktop.0.lock().unwrap();
+        g.config["rules"] = ignore_process_rule("notepad.exe", "ignore");
+    }
+    h.cmd(Command::Reload);
+    h.settle();
+    let batches = h.desktop.0.lock().unwrap().restore_batches.clone();
+    assert_eq!(
+        batches.len(),
+        1,
+        "all released windows must go through one restore_window_batch call: {batches:?}"
+    );
+    let mut ids = batches[0].clone();
+    ids.sort();
+    assert_eq!(
+        ids.len(),
+        9,
+        "three_per_monitor has 9 notepad windows: {ids:?}"
+    );
+    assert!(
+        h.engine.strips.values().all(|s| s.columns.is_empty()),
+        "all ignored windows leave the strips"
+    );
+    assert!(h.engine.journal.entries.is_empty());
+    h.stop_clean();
+}
+
+/// S5: a capture timeout/failure leaves the window unmanaged and unparked (no durable journal
+/// entry), records the error, and the next tick retries capture and then manages it.
+#[test]
+fn capture_durability_failure_leaves_window_unmanaged_unparked_and_retries_next_tick() {
+    let db = std::env::temp_dir().join(format!(
+        "planor-sim-capture-retry-{}.db",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&db);
+    crate::db::open_or_create(&db).unwrap();
+    crate::db::set_test_exception_db(Some(db.clone()));
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), |_| {});
+    let id = {
+        let mut g = h.desktop.0.lock().unwrap();
+        g.add_window(SimWindow::new(
+            150,
+            Rect {
+                x: 100,
+                y: 100,
+                w: 600,
+                h: 400,
+            },
+        ))
+    };
+    let original = h.desktop.frame(id).unwrap();
+    let good = h.dir.join("recovery-good.json");
+    h.engine.journal.path = h.dir.join("missing-parent").join("recovery.json");
+    h.engine.event(Event::Window(EVENT_OBJECT_SHOW, id));
+    assert!(
+        h.engine.owning(id).is_none(),
+        "capture failure must not manage the window"
+    );
+    assert!(
+        h.engine.capture_retry.contains(&id),
+        "window is queued for next-tick capture retry"
+    );
+    assert!(h.engine.skipped.contains(&id));
+    assert_eq!(
+        h.desktop.frame(id).unwrap(),
+        original,
+        "capture failure must not park the window"
+    );
+    assert!(
+        !h.engine.journal.entries.contains_key(&id),
+        "no in-memory journal entry without durable capture"
+    );
+    let out = crate::db::run_premade_query(&db, "crashes", None, 20).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert!(
+        v["rows"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|r| {
+                r["hwnd"].as_i64() == Some(id as i64) && r["location"] == "daemon::journal::capture"
+            })),
+        "capture persistence error must be recorded: {out}"
+    );
+    // Durable storage works again: the next tick retries capture and manages the window.
+    h.engine.journal.path = good.clone();
+    h.tick_now();
+    assert!(
+        h.engine.owning(id).is_some(),
+        "next-tick retry manages the window after durable capture"
+    );
+    assert!(h.engine.journal.entries.contains_key(&id));
+    assert!(good.exists(), "durable journal file exists after retry");
+    h.stop_clean();
+    crate::db::set_test_exception_db(None);
+    let _ = std::fs::remove_file(&db);
+}
+
 /// #197: a rule edit that arrives while the daemon is paused is remembered and applied on resume.
 #[test]
 fn rules_reload_while_paused_applies_on_resume() {
