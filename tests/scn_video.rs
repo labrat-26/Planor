@@ -1789,8 +1789,23 @@ fn window_region_kind(hwnd: isize) -> i32 {
     }
 }
 
-/// Plant on `hwnd` the hiding region marker a dead Planor process leaves behind when it is killed while the
-/// window is parked (window region plus the marker property Planor sets with it).
+fn has_park_marker(hwnd: isize) -> bool {
+    let prop: Vec<u16> = "Planor.Parked.HidingRegion\0".encode_utf16().collect();
+    unsafe {
+        !windows_sys::Win32::UI::WindowsAndMessaging::GetPropW(hwnd as _, prop.as_ptr()).is_null()
+    }
+}
+
+fn has_park_hash(hwnd: isize) -> bool {
+    let prop: Vec<u16> = "Planor.Parked.RegionHash\0".encode_utf16().collect();
+    unsafe {
+        !windows_sys::Win32::UI::WindowsAndMessaging::GetPropW(hwnd as _, prop.as_ptr()).is_null()
+    }
+}
+
+/// Plant on `hwnd` the legacy hiding region marker a dead Planor process leaves behind when it is
+/// killed while parked (window region plus the marker property Planor sets with it, without the
+/// newer region hash property).
 fn plant_stale_park_region(hwnd: isize) {
     unsafe {
         let rgn = windows_sys::Win32::Graphics::Gdi::CreateRectRgn(0, 0, 8, 8);
@@ -1800,10 +1815,11 @@ fn plant_stale_park_region(hwnd: isize) {
     }
 }
 
-/// #177: a browser-class window parked behind Planor's hiding region must come back visible after a clean
-/// stop and after a restart that adopts it: no stale window region may survive the dead daemon process.
-/// A forced kill while parked leaves the hiding region behind; the next daemon must clear it when it restores
-/// and adopts the window.
+/// #177, hardened policy: a browser-class window parked behind Planor's hardened hiding region
+/// (marker + region hash + region) must come back visible after clean stop and after restart
+/// adoption. A legacy marker without an in-process token/hash is NEVER cleared automatically:
+/// the restarted daemon preserves it, reports it in `exceptions` (startup sweep), and only the
+/// user-confirmed `planor repair-regions --confirm` command clears it.
 #[test]
 #[ignore]
 fn parked_video_restores_visible_after_clean_stop_and_restart_adoption() {
@@ -1831,6 +1847,16 @@ fn parked_video_restores_visible_after_clean_stop_and_restart_adoption() {
         tile_of(&daemon_state(&d), video.hwnd).is_some_and(|t| t["parked"].as_bool() == Some(true)),
         "setup: the video never got parked"
     );
+    // Default parking keeps the browser-class video on its monitor's 1 px strip behind the
+    // hardened hiding region (marker + region hash + region), so it keeps painting.
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            window_region_kind(video.hwnd) != 0
+                && has_park_marker(video.hwnd)
+                && has_park_hash(video.hwnd)
+        }),
+        "parked video must have a Planor marker, region hash and hiding region"
+    );
     // Clean stop restores the parked window to its original visible place without a hiding region.
     d.stop();
     let r = video.rect();
@@ -1844,6 +1870,10 @@ fn parked_video_restores_visible_after_clean_stop_and_restart_adoption() {
         window_region_kind(video.hwnd),
         0,
         "clean stop must clear the parked window's hiding region"
+    );
+    assert!(
+        !has_park_marker(video.hwnd) && !has_park_hash(video.hwnd),
+        "clean stop must remove the marker and region hash"
     );
     // Restart adoption tiles the restored window again and leaves no hidden region.
     d.start();
@@ -1861,8 +1891,9 @@ fn parked_video_restores_visible_after_clean_stop_and_restart_adoption() {
         0,
         "restart adoption must leave no hiding region on the video"
     );
-    // Force-kill with the hiding region a dead Planor process leaves behind. Drop the extra sentinels
-    // first so the video is a visible tile after the restart (no new daemon park can hide the stale region).
+    // Force-kill with a legacy hiding-region marker a dead Planor process leaves behind. Drop the
+    // extra sentinels first so the video is a visible tile after the restart (no new daemon park
+    // hides the stale region).
     drop(s1);
     drop(s2);
     claim_fg(video.hwnd);
@@ -1876,6 +1907,7 @@ fn parked_video_restores_visible_after_clean_stop_and_restart_adoption() {
         0,
         "precondition: the stale hiding region is set on the video"
     );
+    assert!(has_park_marker(video.hwnd) && !has_park_hash(video.hwnd));
     d.kill();
     assert_ne!(
         window_region_kind(video.hwnd),
@@ -1892,10 +1924,40 @@ fn parked_video_restores_visible_after_clean_stop_and_restart_adoption() {
         wait_settled(&d, 2, Duration::from_secs(4)),
         "layout did not settle after focusing the video post-restart"
     );
-    assert_eq!(
+    // New policy: a legacy marker without a hash/token is preserved by automatic paths, never
+    // cleared automatically.
+    assert_ne!(
         window_region_kind(video.hwnd),
         0,
-        "restart after a forced kill must clear the stale park region"
+        "restart after a forced kill must preserve the legacy marked region"
+    );
+    assert!(
+        has_park_marker(video.hwnd),
+        "restart after a forced kill must preserve the legacy marker"
+    );
+    assert!(
+        !has_park_hash(video.hwnd),
+        "a legacy marker has no region hash and is never auto-cleared"
+    );
+    // The startup sweep must report the preserved marked HWND in the daemon's exceptions table.
+    let reported = wait_until(Duration::from_secs(8), || {
+        let Ok(c) = rusqlite::Connection::open_with_flags(
+            db_path(&d),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        ) else {
+            return false;
+        };
+        c.query_row(
+            "SELECT COUNT(*) FROM exceptions WHERE hwnd = ?1 AND location = 'win32::region::legacy_marker'",
+            [video.hwnd as i64],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+            > 0
+    });
+    assert!(
+        reported,
+        "restart sweep must report the preserved legacy marker once in exceptions"
     );
     let r = video.rect();
     assert!(
@@ -1905,6 +1967,72 @@ fn parked_video_restores_visible_after_clean_stop_and_restart_adoption() {
         (ml, mt, mr, mb)
     );
     drop(s0);
+    d.kill();
+}
+
+/// The owner decision for PR #181: parked video keeps painting in the default region-park mode.
+#[test]
+#[ignore]
+fn parked_video_keeps_painting_with_default_region_park() {
+    aware();
+    let mon = primary_monitor_bounds();
+    let s0 = Sentinel::at(0, 0, 40, 40);
+    let video = VideoWindow::new(120, 80, 640, 480);
+    let s2 = Sentinel::at(2, 0, 200, 120);
+    let mut d = Daemon::new_animated("video-parked-paint-default");
+    tile_video_class(&d);
+    d.start();
+    assert!(
+        wait_settled(&d, 3, Duration::from_secs(6)),
+        "the three windows did not settle"
+    );
+    claim_fg(s0.hwnd);
+    assert!(
+        wait_settled(&d, 3, Duration::from_secs(4)),
+        "layout did not settle after focusing the first window"
+    );
+    assert!(
+        tile_of(&daemon_state(&d), video.hwnd).is_some_and(|t| t["parked"].as_bool() == Some(true)),
+        "setup: the video never got parked"
+    );
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            window_region_kind(video.hwnd) != 0
+                && has_park_marker(video.hwnd)
+                && has_park_hash(video.hwnd)
+        }),
+        "parked video must have a Planor marker, region hash and hiding region"
+    );
+    let r = video.rect();
+    let strip_w = (r.right.min(mon.right) - r.left.max(mon.left)).max(0);
+    let strip_h = (r.bottom.min(mon.bottom) - r.top.max(mon.top)).max(0);
+    assert!(
+        (strip_w <= 2 || strip_h <= 2) && strip_w > 0 && strip_h > 0,
+        "default region parking keeps only a 1 px strip on its monitor: {:?} vs {:?}",
+        (r.left, r.top, r.right, r.bottom),
+        (mon.left, mon.top, mon.right, mon.bottom)
+    );
+    let before = video.presents();
+    thread::sleep(Duration::from_millis(1500));
+    let during = video.presents() - before;
+    assert!(
+        during >= 40,
+        "a parked video must keep painting in default region-park mode (presents={during})"
+    );
+    assert_eq!(video.present_errors(), 0, "no present errors while parked");
+    claim_fg(video.hwnd);
+    assert!(
+        wait_settled(&d, 3, Duration::from_secs(4)),
+        "layout did not settle after focusing the video"
+    );
+    assert_eq!(
+        window_region_kind(video.hwnd),
+        0,
+        "focusing the video clears its owned hiding region"
+    );
+    assert!(!has_park_marker(video.hwnd) && !has_park_hash(video.hwnd));
+    drop(s0);
+    drop(s2);
     d.stop();
 }
 
