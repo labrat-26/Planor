@@ -87,7 +87,17 @@ impl Journal {
                     ))
                 })
                 .collect();
-            crate::db::recovery_replace_all_async(&self.path, rows)?;
+            if let Err(e) = crate::db::recovery_replace_all_async(&self.path, rows) {
+                crate::db::record_error(
+                    "db_error",
+                    "daemon::journal::save",
+                    None,
+                    None,
+                    None,
+                    format!("recovery journal persistence failed: {e}"),
+                );
+                return Err(e);
+            }
             return Ok(());
         }
         if self.entries.is_empty() {
@@ -120,7 +130,7 @@ impl Journal {
             .duration_since(std::time::UNIX_EPOCH)?
             .as_nanos() as usize)
             | 1;
-        self.entries.insert(
+        let previous = self.entries.insert(
             id,
             Saved {
                 pid: info.pid,
@@ -134,7 +144,23 @@ impl Journal {
                 topmost: info.topmost,
             },
         );
-        self.save()?;
+        // Capture must be durable before the first park of this window: force the write even
+        // inside a scan batch, and roll the in-memory entry back if persistence fails.
+        let was_deferred = self.defer_save;
+        self.defer_save = false;
+        let saved = self.save();
+        self.defer_save = was_deferred;
+        if let Err(e) = saved {
+            match previous {
+                Some(prev) => {
+                    self.entries.insert(id, prev);
+                }
+                None => {
+                    self.entries.remove(&id);
+                }
+            }
+            return Err(e);
+        }
         if crate::db::writer_is_active() && crate::db::current_diag().eff_traces() {
             let (exe_path, is_elevated) = crate::db::query_process_debug_info(info.pid);
             let proc_name = backend.process_name(id);
@@ -176,18 +202,28 @@ impl Journal {
     pub(crate) fn restore(&mut self, backend: &impl WindowBackend) -> Result<()> {
         self.defer_save = false;
         self.dirty_save = false;
-        self.entries.retain(|&id, s| {
-            if backend.get_window_pid(id) != Some(s.pid)
-                || backend.get_recovery_cookie(id) != s.cookie
-            {
-                return false;
+        // Drop entries whose window is gone or whose identity changed.
+        let valid: Vec<(isize, Saved)> = self
+            .entries
+            .iter()
+            .filter(|&(&id, s)| {
+                backend.get_window_pid(id) == Some(s.pid)
+                    && backend.get_recovery_cookie(id) == s.cookie
+            })
+            .map(|(&id, s)| (id, s.clone()))
+            .collect();
+        let valid_ids: HashSet<isize> = valid.iter().map(|(id, _)| *id).collect();
+        self.entries.retain(|id, _| valid_ids.contains(id));
+        let refs: Vec<(isize, &Saved)> = valid.iter().map(|(id, s)| (*id, s)).collect();
+        // One batched restore: fence all windows, request all clears at once, wait once with a
+        // shared deadline, and restore placement only for confirmed windows.
+        let results = backend.restore_window_batch(&refs);
+        for ((id, _), ok) in valid.iter().zip(results) {
+            if ok {
+                backend.remove_recovery_cookie(*id);
+                self.entries.remove(id);
             }
-            if !backend.restore_window_placement(id, s) {
-                return true;
-            }
-            backend.remove_recovery_cookie(id);
-            false
-        });
+        }
         self.save()?;
         if self.entries.is_empty() {
             Ok(())
@@ -1320,7 +1356,15 @@ impl<B: WindowBackend> Engine<B> {
         else {
             return;
         };
-        if self.journal.capture(id, &self.backend).is_err() {
+        if let Err(e) = self.journal.capture(id, &self.backend) {
+            crate::db::record_error(
+                "db_error",
+                "daemon::journal::capture",
+                None,
+                Some(id),
+                None,
+                format!("journal capture failed before park; window not managed: {e}"),
+            );
             self.skipped.insert(id);
             return;
         }
@@ -1544,7 +1588,16 @@ impl<B: WindowBackend> Engine<B> {
             for s in self.strips.values_mut() {
                 s.fill_gaps();
             }
-            let _ = self.journal.save();
+            if let Err(e) = self.journal.save() {
+                crate::db::record_error(
+                    "db_error",
+                    "daemon::journal::save",
+                    None,
+                    None,
+                    None,
+                    format!("journal save after rule change failed: {e}"),
+                );
+            }
         }
         self.scan();
     }
@@ -2944,7 +2997,15 @@ impl<B: WindowBackend> Engine<B> {
             }
             self.add_with_frame(id, rect, false, true, planor::anim::Effect::Open, None)
         }
-        if self.journal.end_batch().is_err() {
+        if let Err(e) = self.journal.end_batch() {
+            crate::db::record_error(
+                "db_error",
+                "daemon::journal::save",
+                None,
+                None,
+                None,
+                format!("journal batch save failed; unmanaging new windows: {e}"),
+            );
             let unsaved: Vec<isize> = self
                 .journal
                 .entries
@@ -6437,8 +6498,18 @@ impl<B: WindowBackend> Engine<B> {
                 let Some(r) = self.backend.frame(dlg) else {
                     return false;
                 };
-                if r.w > area.w || r.h > area.h || self.journal.capture(dlg, &self.backend).is_err()
-                {
+                if r.w > area.w || r.h > area.h {
+                    return false;
+                }
+                if let Err(e) = self.journal.capture(dlg, &self.backend) {
+                    crate::db::record_error(
+                        "db_error",
+                        "daemon::journal::capture",
+                        None,
+                        Some(dlg),
+                        None,
+                        format!("journal capture for owned dialog failed; not moved: {e}"),
+                    );
                     return false;
                 }
                 moves.push((
@@ -7455,6 +7526,8 @@ pub fn run() -> Result<()> {
     let cfg = config()?;
     let diag_cfg = crate::db::DiagnosticsConfig::from_toml(&cfg);
     crate::db::start_live_writer(db_path.clone(), diag_cfg.clone())?;
+    // Report-only sweep of legacy hiding-region markers left by a previous process (never clears).
+    win32::report_legacy_region_markers_at_startup();
     // Learned per-app minimum window sizes: used when an app does not answer WM_GETMINMAXINFO (hung or starting).
     win32::load_learned_min_sizes(crate::db::load_app_min_sizes(&db_path));
     crate::recorder::sync_with_config(&diag_cfg, crate::test_mode());
@@ -7656,8 +7729,8 @@ pub fn run() -> Result<()> {
     win32::SHUTDOWN_DONE.store(true, std::sync::atomic::Ordering::Release);
     if let Err(e) = restored {
         // Retained entries are intentional when a window could not be restored (hung app or an
-        // unconfirmed region clear): keep them for the next stop/start instead of turning a
-        // successful stop into a non-zero exit (#133).
+        // unconfirmed region clear): keep them for the next stop/start instead of
+        // turning a successful stop into a non-zero exit (#133).
         diag::trace(format!("shutdown journal restore incomplete: {e}"));
     }
     result
@@ -7766,6 +7839,36 @@ mod tests {
             ),
             "{line}"
         );
+    }
+
+    #[test]
+    fn journal_capture_failure_rolls_back_before_any_park_or_cookie() {
+        let bad =
+            std::env::temp_dir().join(format!("planor-journal-bad-{}.db", std::process::id()));
+        let _ = fs::remove_dir_all(&bad);
+        fs::create_dir_all(&bad).unwrap();
+        let mut j = Journal {
+            path: bad.clone(),
+            entries: BTreeMap::new(),
+            defer_save: false,
+            dirty_save: false,
+        };
+        let win = crate::win32::test_windows::PumpWindow::spawn(None);
+        let backend = Win32Backend;
+        assert!(
+            j.capture(win.id, &backend).is_err(),
+            "a persistence failure must be returned, not ignored"
+        );
+        assert!(
+            j.entries.is_empty(),
+            "a failed capture rolls back the in-memory journal entry"
+        );
+        assert_eq!(
+            backend.get_recovery_cookie(win.id),
+            0,
+            "the recovery cookie is not attached when capture was not durable"
+        );
+        let _ = fs::remove_dir_all(&bad);
     }
 
     #[test]

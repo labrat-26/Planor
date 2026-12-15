@@ -29,6 +29,15 @@ pub(crate) trait WindowBackend {
     fn get_window_pid(&self, id: isize) -> Option<u32>;
     fn get_window_placement(&self, id: isize) -> Option<WindowPlacementInfo>;
     fn restore_window_placement(&self, id: isize, saved: &Saved) -> bool;
+    /// Restore a batch of saved placements. The default restores each window singly; the Win32
+    /// backend fences all windows, requests all clears at once and waits once with a shared
+    /// deadline before restoring placement only for confirmed windows.
+    fn restore_window_batch(&self, items: &[(isize, &Saved)]) -> Vec<bool> {
+        items
+            .iter()
+            .map(|(id, saved)| self.restore_window_placement(*id, saved))
+            .collect()
+    }
 
     fn monitors(&self) -> Vec<(String, Rect, Rect)>;
     fn current_desktop(&self) -> Option<u128>;
@@ -187,63 +196,46 @@ impl WindowBackend for Win32Backend {
     }
 
     fn restore_window_placement(&self, id: isize, s: &Saved) -> bool {
-        // SetWindowPlacement / SetWindowPos on a hung app's window block until the app pumps messages, which froze
-        // `planor stop` (#133). Leave it in the journal; a later stop or start restores it.
-        if win32::is_hung(id) {
-            return false;
+        self.restore_window_batch(&[(id, s)])[0]
+    }
+
+    fn restore_window_batch(&self, items: &[(isize, &Saved)]) -> Vec<bool> {
+        if items.is_empty() {
+            return Vec::new();
         }
-        // Do not report restoration (and let the journal entry go) until the hiding region is
-        // actually cleared off-thread: the journal is the only recovery record on process exit.
-        // A timeout keeps the entry for a later stop/start.
-        if !win32::unpark_confirmed(id, win32::RESTORE_REGION_CONFIRM_TIMEOUT) {
-            return false;
-        }
-        unsafe {
-            let h = id as HWND;
-            let [left, top, right, bottom] = s.normal;
-            let p = WINDOWPLACEMENT {
-                length: size_of::<WINDOWPLACEMENT>() as _,
-                flags: s.flags,
-                showCmd: s.show,
-                ptMinPosition: POINT {
-                    x: s.min[0],
-                    y: s.min[1],
-                },
-                ptMaxPosition: POINT {
-                    x: s.max[0],
-                    y: s.max[1],
-                },
-                rcNormalPosition: RECT {
-                    left,
-                    top,
-                    right,
-                    bottom,
-                },
-            };
-            if SetWindowPlacement(h, &p) == 0 {
-                return false;
+        // Set per-HWND fences first: no new installs are accepted while restore is in progress.
+        // Collect in-process park tokens and enqueue all clear requests before waiting once.
+        let mut tokens: Vec<(isize, Option<crate::region::RegionToken>)> = Vec::new();
+        let mut tickets: Vec<(isize, crate::region::ClearTicket)> = Vec::new();
+        for &(id, _) in items {
+            let token = win32::restore_fence_start(id);
+            if let Some(t) = token
+                && let Some(ticket) = crate::region::request_clear(id, t, true)
+            {
+                tickets.push((id, ticket));
             }
-            let [x, y, r, b] = s.rect;
-            let flags = SWP_NOACTIVATE
-                | if s.show == SW_SHOWNORMAL as u32 {
-                    0
-                } else {
-                    SWP_NOMOVE | SWP_NOSIZE
-                };
-            SetWindowPos(
-                h,
-                if s.topmost {
-                    HWND_TOPMOST
-                } else {
-                    HWND_NOTOPMOST
-                },
-                x,
-                y,
-                r - x,
-                b - y,
-                flags,
-            ) != 0
+            tokens.push((id, token));
         }
+        let confirmed = crate::region::wait_clear_tickets(tickets, RESTORE_CLEARS_DEADLINE);
+        let mut results = Vec::with_capacity(items.len());
+        for ((id, saved), (_, token)) in items.iter().zip(tokens.iter()) {
+            let id = *id;
+            // Confirmed requires the fenced coordinator to be quiescent AND the marker absent.
+            let clear_ok = token.is_none() || confirmed.contains(&id);
+            let ready = clear_ok && win32::restore_confirmed(id);
+            if ready
+                && !win32::is_hung(id)
+                && win32::responds_within(id, 20)
+                && restore_placement_only(id, saved)
+            {
+                win32::restore_commit(id);
+                results.push(true);
+            } else {
+                // Keep fence, journal entry and recovery cookie for a later retry/repair.
+                results.push(false);
+            }
+        }
+        results
     }
 
     fn monitors(&self) -> Vec<(String, Rect, Rect)> {
@@ -551,6 +543,61 @@ impl WindowBackend for Win32Backend {
 
     fn contact_dpi(&self) -> Option<f64> {
         crate::input::last_contacts_dpi()
+    }
+}
+
+/// Shared deadline for the batched restore clear wait (~750 ms for any number of windows).
+const RESTORE_CLEARS_DEADLINE: std::time::Duration = std::time::Duration::from_millis(750);
+
+/// Restore one window's saved placement without touching its region/fence (the caller confirmed
+/// the region clear and checked the window is not hung). SetWindowPlacement / SetWindowPos on a
+/// hung app's window block until it pumps messages, which froze `planor stop` (#133).
+fn restore_placement_only(id: isize, s: &Saved) -> bool {
+    unsafe {
+        let h = id as HWND;
+        let [left, top, right, bottom] = s.normal;
+        let p = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as _,
+            flags: s.flags,
+            showCmd: s.show,
+            ptMinPosition: POINT {
+                x: s.min[0],
+                y: s.min[1],
+            },
+            ptMaxPosition: POINT {
+                x: s.max[0],
+                y: s.max[1],
+            },
+            rcNormalPosition: RECT {
+                left,
+                top,
+                right,
+                bottom,
+            },
+        };
+        if SetWindowPlacement(h, &p) == 0 {
+            return false;
+        }
+        let [x, y, r, b] = s.rect;
+        let flags = SWP_NOACTIVATE
+            | if s.show == SW_SHOWNORMAL as u32 {
+                0
+            } else {
+                SWP_NOMOVE | SWP_NOSIZE
+            };
+        SetWindowPos(
+            h,
+            if s.topmost {
+                HWND_TOPMOST
+            } else {
+                HWND_NOTOPMOST
+            },
+            x,
+            y,
+            r - x,
+            b - y,
+            flags,
+        ) != 0
     }
 }
 

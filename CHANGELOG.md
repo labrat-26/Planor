@@ -5,6 +5,10 @@ All notable changes to Planor and its developer tooling harness are documented h
 
 Milestone 4.8 (#111-#117).
 
+### Security / parking (PR #181)
+- **Hardened parked-window hiding regions**: browser/video-class windows keep the default on-monitor 1 px park behind a hiding region (hidden `PLANOR_REGION_PARK=0` opt-out forces far-away parking for every window). Ownership uses an in-process marker token plus a 64-bit hash of the normalized region rectangles: install order is hash, marker, `SetWindowRgn` after a bounded 100 ms `WM_NULL` probe; clear order is `SetWindowRgn(NULL)`, marker, hash. Automatic clears require a matching token and region hash; legacy markers or markers without a hash are never cleared automatically. A bounded pool of 4 workers with hung-window backoff replaces per-window threads; restore fences each HWND, requests clears together and waits once (about 750 ms) before restoring placement only for confirmed windows. `planor repair-regions [--confirm]` is the user-confirmed repair path for legacy markers; the daemon startup sweep only reports them. Journal capture is durable before the first park and persistence errors are recorded.
+- **Accepted residual risk**: an app can install its own window region in the microsecond gap between Planor's `GetWindowRgn` check and `SetWindowRgn`, or install an identical region shape; Win32 has no atomic check-and-set for another process's window region.
+
 ### Changed
 - **Gesture-driven grouping (#113)**: the group/ungroup drop zones are gone. Thresholds at 1/4 and 3/4 of the neighbour (from the entry edge), a stationary dwell preview, the group modifier (mouse; latches once pressed) or a perpendicular swipe (four fingers). `drag_stack_modifier` now *activates* grouping instead of cancelling a drop.
 - **Monitor-bound four-finger drags (#111)**: only a fling crosses monitors, and only over a connected boundary.

@@ -925,7 +925,10 @@ enum ControlMsg {
     DeleteAllNotes {
         reply: Sender<std::result::Result<DeleteNotesStats, String>>,
     },
-    ReplaceRecovery(Vec<RecoveryRow>),
+    ReplaceRecovery {
+        entries: Vec<RecoveryRow>,
+        reply: Sender<std::result::Result<(), String>>,
+    },
     #[cfg(test)]
     Flush {
         reply: Sender<()>,
@@ -1496,21 +1499,31 @@ fn recovery_replace_all_conn(conn: &mut Connection, entries: &[RecoveryRow]) -> 
     Ok(())
 }
 
-/// Non-blocking recovery persistence: when the live async DB writer owns `path`, queue the
-/// replacement on its open SQLite connection (avoiding a 20-35 ms open/DDL/fsync stall on the
-/// daemon event loop whenever a window opens). Falls back to synchronous write when offline.
+/// Durable recovery persistence: when the live DB writer owns `path`, queue the replacement on its
+/// open SQLite connection AND wait for the commit result so capture is durable before the first
+/// park of a window. Persistence errors are returned (never ignored). Falls back to a synchronous
+/// write when offline.
 pub fn recovery_replace_all_async(path: &Path, entries: Vec<RecoveryRow>) -> Result<()> {
     let tx = LIVE_HANDLE.lock().ok().and_then(|g| {
         g.as_ref()
             .filter(|h| h.path == path)
             .map(|h| h.ctrl_tx.clone())
     });
-    if let Some(tx) = tx
-        && tx
-            .send(ControlMsg::ReplaceRecovery(entries.clone()))
+    if let Some(tx) = tx {
+        let (reply_tx, reply_rx) = bounded(1);
+        if tx
+            .send(ControlMsg::ReplaceRecovery {
+                entries: entries.clone(),
+                reply: reply_tx,
+            })
             .is_ok()
-    {
-        return Ok(());
+        {
+            return match reply_rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(e)) => Err(format!("recovery journal write failed: {e}").into()),
+                Err(_) => Err("recovery journal write timed out".into()),
+            };
+        }
     }
     let mut conn = open_or_create(path)?;
     recovery_replace_all_conn(&mut conn, &entries)
@@ -2199,8 +2212,9 @@ fn writer_loop(
                 });
                 let _ = reply.send(res);
             }
-            Ok(ControlMsg::ReplaceRecovery(entries)) => {
-                let _ = recovery_replace_all_conn(&mut conn, &entries);
+            Ok(ControlMsg::ReplaceRecovery { entries, reply }) => {
+                let res = recovery_replace_all_conn(&mut conn, &entries).map_err(|e| e.to_string());
+                let _ = reply.send(res);
             }
             #[cfg(test)]
             Ok(ControlMsg::Flush { reply }) => {

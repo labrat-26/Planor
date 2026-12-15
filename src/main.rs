@@ -261,6 +261,13 @@ enum Command {
         #[command(subcommand)]
         action: DbAction,
     },
+    /// List (or with --confirm clear) windows a previous Planor process left with a hiding-region
+    /// marker. Runs locally in this CLI process, not through the daemon.
+    RepairRegions {
+        /// Clear each listed window's hiding region and marker, restoring it to a visible size first.
+        #[arg(long)]
+        confirm: bool,
+    },
 }
 #[derive(Subcommand, Serialize, Deserialize, Debug)]
 enum ObsAction {
@@ -943,6 +950,7 @@ fn main() -> Result<()> {
         }
         Command::Settings | Command::Config => settings_ui::run(&db::resolve_db_path()?),
         Command::Db { action } => handle_db_cli(action),
+        Command::RepairRegions { confirm } => handle_repair_regions(confirm),
         Command::Gestures {
             action:
                 GestureAction::Record {
@@ -1048,6 +1056,26 @@ fn analyze_gestures(file: &std::path::Path) -> Result<()> {
         "\n{} gestures: {ok} as instructed, {off} different from the step (\"--\").",
         segs.len()
     );
+    Ok(())
+}
+
+/// `planor repair-regions [--confirm]`: report-only legacy marker sweep and user-confirmed repair.
+/// Runs locally in the CLI process (never through the daemon) so it works with no daemon running.
+fn handle_repair_regions(confirm: bool) -> Result<()> {
+    let outcomes = win32::repair_marked_regions(confirm);
+    if outcomes.is_empty() {
+        println!("no windows with a Planor hiding-region marker");
+        return Ok(());
+    }
+    for outcome in &outcomes {
+        println!("{}", outcome.line(confirm));
+    }
+    if !confirm {
+        println!(
+            "report only; rerun with --confirm to clear these {} window(s)",
+            outcomes.len()
+        );
+    }
     Ok(())
 }
 
