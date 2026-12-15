@@ -3591,7 +3591,14 @@ mod animation_fallback_live {
         };
         let token = crate::region::next_region_token();
         crate::region::request_install(id, token, shape.clone());
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while crate::region::coordinator_busy(id) || crate::region::install_pending(id) {
+            assert!(
+                std::time::Instant::now() < until,
+                "preserved-app install worker did not settle"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
         let check_app_region = || unsafe {
             let tag = crate::region::parked_region_tag();
             assert!(
@@ -3629,7 +3636,14 @@ mod animation_fallback_live {
             },
         ));
         unpark(id);
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while crate::region::coordinator_busy(id) {
+            assert!(
+                std::time::Instant::now() < until,
+                "unpark clear worker did not settle"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
         check_app_region();
     }
 }
@@ -4136,7 +4150,6 @@ mod region_policy_tests {
                 "ownership retained in Unknown after clear probe failure"
             );
             win.resume();
-            std::thread::sleep(std::time::Duration::from_millis(160));
             let retry = crate::region::request_clear(id, token, true).expect("retry");
             assert!(
                 crate::region::wait_clear(retry, std::time::Duration::from_secs(1)),
@@ -4197,7 +4210,6 @@ mod region_policy_tests {
             for (win, _) in &mut hung {
                 win.resume();
             }
-            std::thread::sleep(std::time::Duration::from_millis(160));
             let mut tickets = Vec::new();
             for (win, token) in &hung {
                 tickets.push((
@@ -4782,11 +4794,14 @@ mod hung_park_region_tests {
             win.has_region(),
             "an unmarked application-owned region must stay, even after the queued clear runs"
         );
-        std::thread::sleep(Duration::from_millis(50));
-        assert!(
-            win.has_region(),
-            "the background clear must not remove an application-owned region"
-        );
+        let observe_until = Instant::now() + Duration::from_millis(50);
+        while Instant::now() < observe_until {
+            assert!(
+                win.has_region(),
+                "the background clear must not remove an application-owned region"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
         // `frame` (render thread) drops a stale self-moved park: that path must not call
         // SetWindowRgn either. The fake physical position disagrees with the real 64x64 window.
         PARKED
@@ -4808,7 +4823,11 @@ mod hung_park_region_tests {
                 .all(|p| p.0 != id),
             "a stale self-moved park is forgotten"
         );
-        std::thread::sleep(Duration::from_millis(50));
+        let observe_until = Instant::now() + Duration::from_millis(50);
+        while Instant::now() < observe_until {
+            assert!(win.has_region(), "the app region is still preserved");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert!(win.has_region(), "the app region is still preserved");
     }
 
@@ -4981,6 +5000,14 @@ mod hung_park_region_tests {
             .push((id, entry(first)));
         crate::region::request_install(id, first, shape.clone());
         wait_marker(first);
+        let until = Instant::now() + Duration::from_secs(2);
+        while !has_region() {
+            assert!(
+                Instant::now() < until,
+                "first park region did not install after its marker"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
         assert!(has_region(), "first park region installed");
         // Remove the old PARKED entry and hold its token, like unpark does before queueing.
         let removed = take_parked(id).expect("removed park entry");
@@ -4993,13 +5020,25 @@ mod hung_park_region_tests {
             .push((id, entry(second)));
         crate::region::request_install(id, second, shape);
         wait_marker(second);
-        queue_region_clear(id, removed.region_seq.expect("removed park token"));
-        std::thread::sleep(Duration::from_millis(30));
+        let until = Instant::now() + Duration::from_secs(2);
+        while crate::region::install_pending(id) || !has_region() {
+            assert!(
+                Instant::now() < until,
+                "newer parked region did not finish installing"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let removed_token = removed.region_seq.expect("removed park token");
+        queue_region_clear(id, removed_token);
+        let stale = crate::region::request_clear(id, removed_token, true).expect("stale ticket");
+        assert!(
+            !crate::region::wait_clear(stale, Duration::from_millis(200)),
+            "the old park's clear is rejected as stale"
+        );
         assert!(
             has_region(),
             "the old park's clear must not remove the newer park's region"
         );
-        wait_marker(second);
 
         let started = Instant::now();
         unpark(id);

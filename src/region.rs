@@ -2217,8 +2217,8 @@ mod tests {
         let t2 = t1 + 1;
         sys.request_install(hung, t1, shape(0));
         sys.request_install(healthy, t2, shape(100));
-        wait_marker(&ops, hung, Some(t1));
-        wait_marker(&ops, healthy, Some(t2));
+        wait_installed(&ops, hung, t1, &shape(0));
+        wait_installed(&ops, healthy, t2, &shape(100));
 
         ops.hang(hung);
         let ticket_a = sys.request_clear(hung, t1, true).expect("ticket a");
@@ -2277,13 +2277,13 @@ mod tests {
         let id = 30isize;
         let first = next_region_token();
         sys.request_install(id, first, shape(0));
-        wait_marker(&ops, id, Some(first));
+        wait_installed(&ops, id, first, &shape(0));
 
         // A repark starts before the old park's clear request reaches the coordinator.
         let second = next_region_token();
         let second_shape = shape(200);
         sys.request_install(id, second, second_shape.clone());
-        wait_marker(&ops, id, Some(second));
+        wait_installed(&ops, id, second, &second_shape);
 
         let stale_ticket = sys.request_clear(id, first, true).expect("stale ticket");
         assert!(
@@ -2305,7 +2305,7 @@ mod tests {
         // A late older install request is also ignored while the newer token owns the window.
         let old_shape = shape(400);
         sys.request_install(id, first, old_shape);
-        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(sys.latest_token_for_test(id), Some(second));
         assert_eq!(ops.marker(id), Some(second));
         assert_eq!(ops.region(id), Some(shape(200)));
 
@@ -2322,7 +2322,7 @@ mod tests {
         let id = 40isize;
         let token = next_region_token();
         sys.request_install(id, token, shape(0));
-        wait_marker(&ops, id, Some(token));
+        wait_installed(&ops, id, token, &shape(0));
 
         ops.hang(id);
         let ticket = sys.request_clear(id, token, true).expect("ticket");
@@ -2356,7 +2356,7 @@ mod tests {
         let id = 60isize;
         let token = next_region_token();
         sys.request_install(id, token, shape(0));
-        wait_marker(&ops, id, Some(token));
+        wait_installed(&ops, id, token, &shape(0));
         ops.fail_next_clear(id);
         let first = sys.request_clear(id, token, true).expect("first");
         assert!(!sys.wait_clear(first, Duration::from_secs(1)));
@@ -2387,7 +2387,7 @@ mod tests {
         let id = 50isize;
         let token = next_region_token();
         sys.request_install(id, token, shape(0));
-        wait_marker(&ops, id, Some(token));
+        wait_installed(&ops, id, token, &shape(0));
         let app = shape(900);
         ops.replace_region_with_app_shape(id, app.clone());
 
@@ -2413,7 +2413,7 @@ mod tests {
         let id = 55isize;
         let first = next_region_token();
         sys.request_install(id, first, shape(0));
-        wait_marker(&ops, id, Some(first));
+        wait_installed(&ops, id, first, &shape(0));
         let app = shape(900);
         ops.replace_region_with_app_shape(id, app.clone());
 
@@ -2590,7 +2590,7 @@ mod tests {
             let id = 110 + i as isize;
             let token = next_region_token();
             sys.request_install(id, token, shape(0));
-            wait_marker(&ops, id, Some(token));
+            wait_installed(&ops, id, token, &shape(0));
             ops.crash_after_step(id, step);
             let ticket = sys.request_clear(id, token, true).expect("clear");
             assert!(
@@ -2637,7 +2637,7 @@ mod tests {
             let id = 200 + i as isize;
             let token = next_region_token();
             sys.request_install(id, token, shape(0));
-            wait_marker(&ops, id, Some(token));
+            wait_installed(&ops, id, token, &shape(0));
             ops.hang(id);
             ids.push((id, token));
         }
@@ -2652,24 +2652,34 @@ mod tests {
             ops.wait_entered_count(REGION_WORKER_LIMIT),
             "the bounded pool workers should enter hung clears"
         );
-        std::thread::sleep(Duration::from_millis(60));
-        assert_eq!(
-            ops.entered_count(),
-            REGION_WORKER_LIMIT,
-            "no fifth worker may spawn for additional hung HWNDs"
-        );
-        assert_eq!(
-            sys.workers_spawned(),
-            REGION_WORKER_LIMIT,
-            "the pool is spawned once with K workers"
-        );
+        let observe_until = Instant::now() + Duration::from_millis(60);
+        while Instant::now() < observe_until {
+            assert_eq!(
+                ops.entered_count(),
+                REGION_WORKER_LIMIT,
+                "no fifth worker may enter for additional hung HWNDs"
+            );
+            assert_eq!(
+                sys.workers_spawned(),
+                REGION_WORKER_LIMIT,
+                "the pool is spawned once with K workers"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let confirmed = sys.wait_clear_tickets(tickets, Duration::from_millis(120));
         assert!(confirmed.is_empty(), "hung clears cannot confirm");
-        for (id, _) in ids {
-            ops.release(id);
+        let ids_only: Vec<isize> = ids.iter().map(|(id, _)| *id).collect();
+        for id in &ids_only {
+            ops.release(*id);
         }
-        // Let the workers finish and exit cleanly.
-        std::thread::sleep(Duration::from_millis(250));
+        let until = Instant::now() + Duration::from_secs(2);
+        while ids_only.iter().any(|id| ops.marker(*id).is_some()) {
+            assert!(
+                Instant::now() < until,
+                "released hung clears did not finish"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 
     #[test]
@@ -2682,7 +2692,7 @@ mod tests {
             let id = 300 + i as isize;
             let token = next_region_token();
             sys.request_install(id, token, shape(0));
-            wait_marker(&ops, id, Some(token));
+            wait_installed(&ops, id, token, &shape(0));
             ops.hang(id);
             sys.fence(id);
             ids.push((id, token));
@@ -2704,10 +2714,18 @@ mod tests {
             elapsed
         );
         assert_eq!(sys.workers_spawned(), REGION_WORKER_LIMIT);
-        for (id, _) in ids {
-            ops.release(id);
+        let ids_only: Vec<isize> = ids.iter().map(|(id, _)| *id).collect();
+        for id in &ids_only {
+            ops.release(*id);
         }
-        std::thread::sleep(Duration::from_millis(250));
+        let until = Instant::now() + Duration::from_secs(2);
+        while ids_only.iter().any(|id| ops.marker(*id).is_some()) {
+            assert!(
+                Instant::now() < until,
+                "released hung clears did not finish"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 
     #[test]
@@ -2718,14 +2736,17 @@ mod tests {
         let first = next_region_token();
         sys.fence(id);
         sys.request_install(id, first, shape(0));
-        std::thread::sleep(Duration::from_millis(30));
-        assert_eq!(ops.install_calls(id), 0, "fenced HWND gets no install");
-        assert_eq!(sys.latest_token_for_test(id), None);
+        let observe_until = Instant::now() + Duration::from_millis(30);
+        while Instant::now() < observe_until {
+            assert_eq!(ops.install_calls(id), 0, "fenced HWND gets no install");
+            assert_eq!(sys.latest_token_for_test(id), None);
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert!(!sys.park_active(id, first, &shape(0)));
         sys.unfence(id);
         let second = next_region_token();
         sys.request_install(id, second, shape(0));
-        wait_marker(&ops, id, Some(second));
+        wait_installed(&ops, id, second, &shape(0));
     }
 
     #[test]
@@ -2738,7 +2759,7 @@ mod tests {
             let id = 500 + i as isize;
             let token = next_region_token();
             sys.request_install(id, token, shape(0));
-            wait_marker(&ops, id, Some(token));
+            wait_installed(&ops, id, token, &shape(0));
             ops.hang(id);
             let _ = sys.request_clear(id, token, true);
             blockers.push((id, token));
@@ -2762,7 +2783,14 @@ mod tests {
         for (id, _) in blockers {
             ops.release(id);
         }
-        std::thread::sleep(Duration::from_millis(200));
+        let until = Instant::now() + Duration::from_secs(2);
+        while sys.coordinator_busy(id) {
+            assert!(
+                Instant::now() < until,
+                "cancelled install queue did not drain"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
         assert_eq!(ops.install_calls(id), 0, "cancelled install never ran");
     }
 
@@ -2774,7 +2802,7 @@ mod tests {
             let id = base + i as isize;
             let token = next_region_token();
             sys.request_install(id, token, shape(0));
-            wait_marker(ops, id, Some(token));
+            wait_installed(ops, id, token, &shape(0));
             ops.hang(id);
             let _ = sys.request_clear(id, token, true);
             blockers.push(id);
@@ -2786,8 +2814,17 @@ mod tests {
         blockers
     }
 
-    fn wait_installed(ops: &FakeOps, id: isize, token: RegionToken) {
-        wait_marker(ops, id, Some(token));
+    fn wait_installed(ops: &FakeOps, id: isize, token: RegionToken, expected: &RegionShape) {
+        let until = Instant::now() + Duration::from_secs(2);
+        while ops.marker(id) != Some(token) || ops.region(id).as_ref() != Some(expected) {
+            assert!(
+                Instant::now() < until,
+                "install for {id} did not reach marker {token:#x} + expected region (marker {:?}, region {:?})",
+                ops.marker(id),
+                ops.region(id)
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 
     #[test]
@@ -2797,7 +2834,7 @@ mod tests {
         let id = 600isize;
         let old = next_region_token();
         sys.request_install(id, old, shape(0));
-        wait_installed(&ops, id, old);
+        wait_installed(&ops, id, old, &shape(0));
         let new = next_region_token();
         ops.force_install_outcome(id, InstallOutcome::ProbeFailed);
         sys.request_install(id, new, shape(20));
@@ -2829,7 +2866,7 @@ mod tests {
         let id = 610isize;
         let old = next_region_token();
         sys.request_install(id, old, shape(0));
-        wait_installed(&ops, id, old);
+        wait_installed(&ops, id, old, &shape(0));
         let new = next_region_token();
         ops.force_install_outcome(id, InstallOutcome::Failed);
         sys.request_install(id, new, shape(20));
@@ -2862,7 +2899,7 @@ mod tests {
         let id = 620isize;
         let old = next_region_token();
         sys.request_install(id, old, shape(0));
-        wait_installed(&ops, id, old);
+        wait_installed(&ops, id, old, &shape(0));
         let blockers = occupy_pool(&ops, &sys, 630);
         let new = next_region_token();
         sys.request_install(id, new, shape(20));
@@ -2893,7 +2930,7 @@ mod tests {
         let id = 640isize;
         let old = next_region_token();
         sys.request_install(id, old, shape(0));
-        wait_installed(&ops, id, old);
+        wait_installed(&ops, id, old, &shape(0));
         let blockers = occupy_pool(&ops, &sys, 650);
         let new = next_region_token();
         sys.request_install(id, new, shape(20));
@@ -2922,7 +2959,7 @@ mod tests {
         let id = 660isize;
         let old = next_region_token();
         sys.request_install(id, old, shape(0));
-        wait_installed(&ops, id, old);
+        wait_installed(&ops, id, old, &shape(0));
         let blockers = occupy_pool(&ops, &sys, 670);
         let clear_ticket = sys.request_clear(id, old, true).expect("clear ticket");
         let new = next_region_token();
@@ -2953,7 +2990,7 @@ mod tests {
         let id = 680isize;
         let old = next_region_token();
         sys.request_install(id, old, shape(0));
-        wait_installed(&ops, id, old);
+        wait_installed(&ops, id, old, &shape(0));
         ops.hang(id);
         let clear_ticket = sys.request_clear(id, old, true).expect("clear ticket");
         assert!(ops.wait_entered(id), "old clear is in flight");
@@ -2988,7 +3025,7 @@ mod tests {
         let id = 695isize;
         let old = next_region_token();
         sys.request_install(id, old, shape(0));
-        wait_installed(&ops, id, old);
+        wait_installed(&ops, id, old, &shape(0));
         let new = next_region_token();
         sys.set_fail_dispatch(true);
         sys.request_install(id, new, shape(20));
@@ -3013,12 +3050,12 @@ mod tests {
         let id = 690isize;
         let first = next_region_token();
         sys.request_install(id, first, shape(0));
-        wait_installed(&ops, id, first);
+        wait_installed(&ops, id, first, &shape(0));
         let t = sys.request_clear(id, first, true).expect("clear first");
         assert!(sys.wait_clear(t, Duration::from_secs(1)));
         let second = next_region_token();
         sys.request_install(id, second, shape(20));
-        wait_installed(&ops, id, second);
+        wait_installed(&ops, id, second, &shape(20));
         let stale = sys.request_clear(id, first, true).expect("stale clear");
         assert!(!sys.wait_clear(stale, Duration::from_millis(100)));
         assert_eq!(ops.marker(id), Some(second));
@@ -3035,7 +3072,7 @@ mod tests {
         let id = 700isize;
         let token = next_region_token();
         sys.request_install(id, token, shape(0));
-        wait_installed(&ops, id, token);
+        wait_installed(&ops, id, token, &shape(0));
         ops.force_clear_outcome(id, RegionOutcome::ProbeFailed);
         let failed = sys
             .request_clear(id, token, true)
@@ -3125,7 +3162,7 @@ mod tests {
         for b in blockers {
             ops.release(b);
         }
-        wait_installed(&ops, id, second);
+        wait_installed(&ops, id, second, &shape(20));
         assert_eq!(
             ops.install_calls(id),
             1,
@@ -3146,7 +3183,7 @@ mod tests {
             let id = 800 + i;
             let token = next_region_token();
             sys.request_install(id, token, shape(0));
-            wait_installed(&ops, id, token);
+            wait_installed(&ops, id, token, &shape(0));
             sys.fence(id);
             if i < 6 {
                 ops.force_clear_outcome(id, RegionOutcome::ProbeFailed);
