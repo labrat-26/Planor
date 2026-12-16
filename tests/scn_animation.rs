@@ -109,6 +109,40 @@ fn two_settled_ms(label: &str, ms: &str) -> (Vec<Sentinel>, Daemon, Capture) {
     two_settled_with(animated_daemon_ms(label, ms))
 }
 
+/// Make sentinel window 1 the focused tile deterministically. The startup order of the two sentinel windows
+/// decides which one Windows reports as foreground first; a new window opens right of the focused tile, so
+/// with window 0 focused it would insert between the tiles and push window 1 off screen, making the "a
+/// window that only moves" checks fail intermittently when both open/close neighbour tests run in one process.
+fn focus_sentinel_1(d: &Daemon, ws: &[Sentinel]) {
+    let (hwnd0, hwnd1) = (ws[0].hwnd, ws[1].hwnd);
+    // Force a real foreground transition to window 1 even if Windows already reports it as foreground.
+    assert!(take_foreground(hwnd0), "could not focus sentinel 0");
+    assert!(take_foreground(hwnd1), "could not focus sentinel 1");
+    let focused = || {
+        let out = d.call_output(&["state", "--json"]);
+        if !out.status.success() {
+            return false;
+        }
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+            return false;
+        };
+        v["strips"].as_array().is_some_and(|strips| {
+            strips.iter().any(|s| {
+                let columns = s["columns"].as_array();
+                let focus = s["focus"].as_u64();
+                columns
+                    .and_then(|c| c.get(focus? as usize))
+                    .and_then(|c| c["active_id"].as_i64())
+                    == Some(hwnd1 as i64)
+            })
+        })
+    };
+    assert!(
+        wait_until(Duration::from_secs(2), || fg() == hwnd1 && focused()),
+        "the daemon did not focus the neighbour window before the animation"
+    );
+}
+
 /// Start an already configured animated daemon with two sentinels and open the primary capture.
 fn two_settled_with(mut d: Daemon) -> (Vec<Sentinel>, Daemon, Capture) {
     aware();
@@ -129,6 +163,8 @@ fn two_settled_with(mut d: Daemon) -> (Vec<Sentinel>, Daemon, Capture) {
         "animation daemon did not settle within 2.5 s"
     );
     thread::sleep(Duration::from_millis(300));
+    focus_sentinel_1(&d, &ws);
+    thread::sleep(Duration::from_millis(150));
     let cap = Capture::open_primary_auto().expect("DXGI duplication of the primary monitor");
     (ws, d, cap)
 }
@@ -361,6 +397,31 @@ fn partial_h(seen: &[Boxes], i: usize, full_h: i32) -> Vec<(i32, i32)> {
         .filter(|&(_, h)| h > full_h / 10 && h < full_h * 95 / 100)
         .collect()
 }
+/// Every frame of window `i` that is visibly mid-slide: on screen but not yet at its settled size
+/// on both axes. Covers an entry from the top/bottom (partial height, full width) and from the
+/// left/right monitor edge (partial width, full height).
+fn partial_slide_boxes(seen: &[Boxes], i: usize, full_w: i32, full_h: i32) -> Vec<(i32, i32)> {
+    seen.iter()
+        .map(|f| (bw(f[i]), bh(f[i])))
+        .filter(|&(w, h)| {
+            w > full_w / 10
+                && h > full_h / 10
+                && ((w - full_w).abs() > 24 || (h - full_h).abs() > 24)
+        })
+        .collect()
+}
+/// A pure 1:1 edge slide keeps the window at full size across the slide axis: an entry from the
+/// top/bottom keeps its full width (only the height is partial), an entry from the left/right
+/// monitor edge keeps its full height (only the width is partial). A resized or deformed sprite
+/// fails on both axes.
+fn assert_pure_edge_slide(part: &[(i32, i32)], full_w: i32, full_h: i32, what: &str) {
+    for &(w, h) in part {
+        assert!(
+            (w - full_w).abs() <= 24 || (h - full_h).abs() <= 24,
+            "{what}: the window resized while sliding ({w}x{h} vs settled {full_w}x{full_h}): {part:?}"
+        );
+    }
+}
 /// Partial-height frames of a slide, without a leading OS-native transition frame if the capture caught one.
 /// `ShowWindow(SW_MINIMIZE)` / `SW_RESTORE` makes Windows draw its own window transition before Planor's overlay
 /// covers the window, and the CPU capture can catch one frame of it at the window's scaled size (the same one-frame
@@ -407,24 +468,21 @@ fn a_new_window_slides_in_from_above_at_full_size() {
             full_w > 100 && full_h > 100,
             "attempt {attempt}: expected window 2 in view when settled, observed {last:?}"
         );
-        let part = partial_h(&seen, 2, full_h);
-        if part.iter().any(|&(w, _)| (w - full_w).abs() > 24) {
-            let first = seen.iter().position(|f| bh(f[2]) > 0).unwrap_or(0);
-            eprintln!("OPEN_FRAMES first visible = {first}");
-            for (n, f) in seen
-                .iter()
-                .enumerate()
-                .skip(first.saturating_sub(1))
-                .take(6)
-            {
-                eprintln!("OPEN_FRAME {n}: w0={:?} w1={:?} w2={:?}", f[0], f[1], f[2]);
-            }
-        }
-        assert_pure_slide(&part, full_w, &format!("open (attempt {attempt})"));
-        let hs: Vec<i32> = seen.iter().map(|f| bh(f[2])).filter(|&h| h > 0).collect();
+        let part = partial_slide_boxes(&seen, 2, full_w, full_h);
+        assert_pure_edge_slide(&part, full_w, full_h, &format!("open (attempt {attempt})"));
+        // The window enters from above (vertical slide, heights grow) when the neighbour did not
+        // vacate its slot, or from the monitor's side edge (full-height horizontal slide, widths
+        // grow) when the neighbour shrank or slid off the slot (N-080). Either way it only ever
+        // moves in, never back out.
+        let side_entry = part.first().is_some_and(|&(w, _)| (w - full_w).abs() > 24);
+        let progress: Vec<i32> = if side_entry {
+            part.iter().map(|&(w, _)| w).collect()
+        } else {
+            part.iter().map(|&(_, h)| h).collect()
+        };
         assert!(
-            hs.windows(2).all(|p| p[1] + 16 >= p[0]),
-            "open (attempt {attempt}): the window must only slide in, never back out: {hs:?}"
+            progress.windows(2).all(|p| p[1] + 16 >= p[0]),
+            "open (attempt {attempt}): the window must only slide in, never back out: {progress:?} (side_entry={side_entry})"
         );
         judged += part.len();
         drop(ws.pop().unwrap());
@@ -627,20 +685,43 @@ fn border_vs_window(cap: &Capture, ms: u64, win: usize, column: (i32, i32)) -> V
 /// For every frame where the window is partly slid (not absent, not settled) a border in its column must not be taller
 /// than the window itself. Returns how many such frames there were: the caller repeats the transition with a fresh
 /// window until at least 2 were judged in total (a 400 ms slide can be sampled only once under load).
-fn assert_border_follows(frames: &[(BBox, BBox)], full_h: i32, what: &str) -> usize {
+fn assert_border_follows(
+    frames: &[(BBox, BBox)],
+    full_w: i32,
+    full_h: i32,
+    column_w: i32,
+    what: &str,
+) -> usize {
     let mut mid_slide = 0;
     for (border, win) in frames {
         let Some(w) = win else { continue };
-        let wh = w.3 - w.1;
-        if wh <= 0 || wh > full_h * 95 / 100 {
+        let (ww, wh) = (w.2 - w.0, w.3 - w.1);
+        if ww <= full_w / 10 || wh <= full_h / 10 {
+            continue;
+        }
+        let vertical_entry =
+            (ww - full_w).abs() <= 24 && (wh - full_h).abs() > 24 && wh < full_h * 95 / 100;
+        let side_entry = (wh - full_h).abs() <= 24 && (ww - full_w).abs() > 24;
+        if !vertical_entry && !side_entry {
             continue;
         }
         mid_slide += 1;
-        if let Some(b) = border {
-            let bh = b.3 - b.1;
+        if vertical_entry {
+            if let Some(b) = border {
+                let bh_ = b.3 - b.1;
+                assert!(
+                    bh_ <= wh + 24,
+                    "{what}: the border ({bh_} px tall, {border:?}) reaches beyond the sliding window ({wh} px tall, {win:?})"
+                );
+            }
+        } else if border.is_some() {
+            // A border row needs 40% of the search column in border colour. A border that stayed
+            // at the final slot would cover it from the first frame on; a border travelling with
+            // the side-sliding window can only qualify once the window itself is that wide.
+            let needed = column_w * 40 / 100;
             assert!(
-                bh <= wh + 24,
-                "{what}: the border ({bh} px tall, {border:?}) reaches beyond the sliding window ({wh} px tall, {win:?})"
+                ww + 24 >= needed,
+                "{what}: the border was detected while the sliding window is only {ww} px wide (a row needs {needed} px of the {column_w} px column): {win:?}"
             );
         }
     }
@@ -782,6 +863,76 @@ fn entering_fullscreen_never_vanishes_on_landing() {
         widths.last().is_some_and(|w| *w >= screen_w - 6),
         "enter fullscreen: the full-size window never landed: {widths:?}"
     );
+}
+
+/// Leaving fullscreen returns the window to the tile rect it had before, never vanishes on the
+/// landing and never lands in the wrong column: the strip had scrolled to show the fullscreen column
+/// at the end, and the exit must restore the view before the landing frame.
+#[test]
+#[ignore]
+fn leaving_fullscreen_returns_the_window_to_its_original_tile() {
+    let (ws, mut d, cap) = two_settled("anim-fs-exit-tile");
+    let (mon, _) = primary_monitor();
+    let screen_w = mon.right - mon.left;
+    let h = ws[1].hwnd as HWND;
+    unsafe {
+        keybd_event_tap();
+        SetForegroundWindow(h);
+    }
+    thread::sleep(Duration::from_millis(400));
+    let before = frames(&cap, 250);
+    let before_box = before
+        .last()
+        .and_then(|b| b[1])
+        .expect("window 1 must be visible before entering fullscreen");
+    let mut orig = RECT::default();
+    assert_ne!(unsafe { GetWindowRect(h, &mut orig) }, 0);
+    unsafe {
+        SetWindowLongPtrW(h, GWL_STYLE, (WS_POPUP | WS_VISIBLE) as isize);
+        SetWindowPos(
+            h,
+            null_mut(),
+            mon.left,
+            mon.top,
+            screen_w,
+            mon.bottom - mon.top,
+            SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOZORDER,
+        );
+    }
+    let entered = frames(&cap, 3000);
+    let entered_widths = widths_of(&entered, 1);
+    assert_never_vanishes(&entered_widths, "enter fullscreen");
+    assert!(
+        entered_widths.last().is_some_and(|w| *w >= screen_w - 6),
+        "enter fullscreen: the full-size window never landed: {entered_widths:?}"
+    );
+    unsafe {
+        SetWindowLongPtrW(h, GWL_STYLE, (WS_OVERLAPPEDWINDOW | WS_VISIBLE) as isize);
+        SetWindowPos(
+            h,
+            null_mut(),
+            orig.left,
+            orig.top,
+            orig.right - orig.left,
+            orig.bottom - orig.top,
+            SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOZORDER,
+        );
+    }
+    let left = frames(&cap, 4000);
+    let widths = widths_of(&left, 1);
+    assert_never_vanishes(&widths, "leave fullscreen");
+    let after_box = left
+        .last()
+        .and_then(|b| b[1])
+        .expect("window 1 must be visible after leaving fullscreen");
+    assert!(
+        (after_box.0 - before_box.0).abs() <= 8
+            && (after_box.1 - before_box.1).abs() <= 8
+            && (after_box.2 - before_box.2).abs() <= 8
+            && (after_box.3 - before_box.3).abs() <= 8,
+        "leaving fullscreen must return window 1 to its original tile {before_box:?}, observed {after_box:?} (widths {widths:?})"
+    );
+    d.stop();
 }
 
 /// Verify that a test worker uses the same physical monitor coordinates as the capture thread.
@@ -973,20 +1124,33 @@ fn the_border_travels_with_a_window_sliding_in() {
             thread::sleep(Duration::from_millis(100));
             Sentinel::new(2, 0)
         });
-        // Window 2 will take the right half: its column is x 960..1920 on a 1920 px work area.
-        let seen = border_vs_window(&cap, 2200, 2, (900, 1930));
+        // Window 2 takes the slot right of the shrinking neighbour (x 963..1920 on a 1920 px work
+        // area). The column starts at 963 so the neighbour's own top border never counts as window
+        // 2's border.
+        let seen = border_vs_window(&cap, 2200, 2, (963, 1930));
         ws.push(maker.join().unwrap());
         let full_h = seen
             .iter()
             .filter_map(|(_, w)| w.map(|w| w.3 - w.1))
             .max()
             .unwrap_or(0);
+        let full_w = seen
+            .iter()
+            .filter_map(|(_, w)| w.map(|w| w.2 - w.0))
+            .max()
+            .unwrap_or(0);
         assert!(
-            full_h > 100,
+            full_h > 100 && full_w > 100,
             "attempt {attempt}: expected window 2 to come into view, observed {:?}",
             seen.last()
         );
-        judged += assert_border_follows(&seen, full_h, &format!("open (attempt {attempt})"));
+        judged += assert_border_follows(
+            &seen,
+            full_w,
+            full_h,
+            1930 - 963,
+            &format!("open (attempt {attempt})"),
+        );
         drop(ws.pop().unwrap());
         if judged >= 2 {
             break;
@@ -1088,6 +1252,43 @@ fn a_window_that_only_moves_never_flashes_blank_when_a_neighbour_closes() {
     drop(ws.pop().unwrap());
     let seen = frames_area(&cap, 2200);
     assert_never_blank(&seen, 1, full_w, "close");
+    d.stop();
+}
+
+#[test]
+#[ignore]
+fn closing_a_window_grows_the_remaining_one_at_once_without_a_dark_matte() {
+    let work = primary_work();
+    let work_w = work.right - work.left;
+    let (mut ws, mut d, cap) = two_settled("anim-close-grow");
+    let before = frames_area(&cap, 150);
+    let last = before.last().expect("settled frame captured");
+    assert!(
+        bw(last[0]) > work_w / 3 && bw(last[1]) > work_w / 3,
+        "precondition: two windows side by side, observed widths {} and {}",
+        bw(last[0]),
+        bw(last[1])
+    );
+    let closing_w = bw(last[1]);
+    drop(ws.pop().unwrap());
+    let seen = frames_area(&cap, 900);
+    // Ignore frames captured before the daemon processed the destroy (both windows still settled).
+    let closing_started = seen.iter().position(|f| (bw(f[1]) - closing_w).abs() > 20);
+    let Some(start) = closing_started else {
+        panic!("no frame captured after the close changed the closing window: {seen:?}");
+    };
+    let widths: Vec<i32> = seen[start..].iter().map(|f| bw(f[0])).collect();
+    let bad: Vec<(usize, i32)> = widths
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|&(_, w)| w < work_w * 85 / 100)
+        .collect();
+    assert!(
+        bad.is_empty(),
+        "closing the right window left the remaining one narrow (dark matte band) in {} frames: {bad:?}\nall widths: {widths:?}",
+        bad.len()
+    );
     d.stop();
 }
 
@@ -1905,5 +2106,138 @@ fn a_fast_open_and_close_burst_at_180_ms_ends_placed_and_never_blanks_the_first_
     frames(&cap, 2500);
     assert_placed_as_expected(&d, &ws, "after a 3-window close burst at 180 ms");
     let _ = seen;
+    d.stop();
+}
+
+/// #218: a new window that appears at full monitor size (an Explorer tab torn into its own window) must never be
+/// captured at that native full-size frame before Planor parks it for the open animation.
+#[test]
+#[ignore]
+fn a_full_monitor_new_window_never_shows_its_native_frame_before_tiling() {
+    let (mut ws, mut d, cap) = two_settled("anim-full-native");
+    let work = primary_work();
+    let (w, h) = (work.right - work.left, work.bottom - work.top);
+    let maker = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(80));
+        Sentinel::at_rect(2, 0, work.left, work.top, w, h)
+    });
+    let seen = frames_area(&cap, 2600);
+    ws.push(maker.join().unwrap());
+    let last = seen.last().expect("no frames captured");
+    let tile_w = bw(last[2]);
+    assert!(
+        tile_w > 100 && tile_w < w * 3 / 4,
+        "precondition: window 2 is tiled, observed width {tile_w} of {w}"
+    );
+    let native: Vec<(usize, i32)> = seen
+        .iter()
+        .enumerate()
+        .filter_map(|(i, f)| {
+            let bw2 = bw(f[2]);
+            (bw2 > tile_w * 5 / 4 && bw2 > 40).then_some((i, bw2))
+        })
+        .collect();
+    assert!(
+        native.is_empty(),
+        "the new window showed its native full-monitor frame in {} of {} frames: {:?}",
+        native.len(),
+        seen.len(),
+        &native[..native.len().min(8)]
+    );
+    d.stop();
+}
+
+/// N-061 (owner-approved 2026-12-15): a starting app that does not pump its message loop keeps its
+/// real window on screen at its own place and size, unpainted, until the queued park reaches it.
+/// Planor covers that frame with its theme-coloured placeholder (white in the light Windows theme,
+/// the dark card in the dark theme); the foreign window is never re-cloaked or hidden and the card
+/// ends as soon as the window parks.
+#[test]
+#[ignore]
+fn a_starting_app_that_does_not_pump_shows_the_light_placeholder_instead_of_its_unpainted_frame() {
+    let d = animated_daemon("anim-open-placeholder-light");
+    // Force the light Windows theme on the test daemon (inherited through the environment): the
+    // placeholder is the white card there, so the check does not depend on the machine's theme.
+    unsafe { std::env::set_var("PLANOR_THEME", "light") };
+    let (mut ws, mut d, cap) = two_settled_with(d);
+    unsafe { std::env::remove_var("PLANOR_THEME") };
+    let work = primary_work();
+    let (mon, _) = primary_monitor();
+    let (nx, ny, nw, nh) = (work.left + 140, work.top + 110, 900, 640);
+    let started = Instant::now();
+    let slow = Sentinel::slow_start(2, 0, nx, ny, nw, nh, 260);
+    // Precondition: the app's window is on screen at its own native rect right after showing.
+    assert_eq!(slow.rect(), [nx, ny, nx + nw, ny + nh], "native frame");
+    let rel_x = nx - mon.left;
+    let rel_y = ny - mon.top;
+    let row = rel_y + nh / 2;
+    let cols: Vec<usize> = (0..12)
+        .map(|i| (rel_x + 80 + i * (nw - 160) / 11) as usize)
+        .collect();
+    let mut samples = 0;
+    let mut placeholder_frames = 0;
+    let mut dark_frames = 0;
+    let mut log: Vec<(u64, usize, usize)> = Vec::new();
+    while started.elapsed() < Duration::from_millis(300) {
+        let px = match cap.row_pixels(row) {
+            Ok(px) => px,
+            Err(_) => continue,
+        };
+        let ms = started.elapsed().as_millis() as u64;
+        // The daemon must first receive the SHOW event and draw a frame: only judge frames after 60 ms.
+        if ms < 60 {
+            continue;
+        }
+        if ms > 240 {
+            break;
+        }
+        samples += 1;
+        let white = cols
+            .iter()
+            .filter(|&&c| {
+                let p = *px.get(c).unwrap_or(&0);
+                let (r, g, b) = ((p >> 16) & 255, (p >> 8) & 255, p & 255);
+                r >= 240 && g >= 240 && b >= 240
+            })
+            .count();
+        let dark = cols
+            .iter()
+            .filter(|&&c| {
+                let p = *px.get(c).unwrap_or(&0);
+                let (r, g, b) = ((p >> 16) & 255, (p >> 8) & 255, p & 255);
+                r <= 16 && g <= 16 && b <= 16
+            })
+            .count();
+        log.push((ms, white, dark));
+        if white * 2 >= cols.len() {
+            placeholder_frames += 1;
+        }
+        if dark * 2 >= cols.len() {
+            dark_frames += 1;
+        }
+    }
+    eprintln!("N-061 slow-start samples (ms, white cols, dark cols): {log:?}");
+    assert!(samples >= 2, "too few frames sampled: {log:?}");
+    assert_eq!(
+        dark_frames, 0,
+        "the unpainted native frame showed dark in {dark_frames} of {samples} frames: {log:?}"
+    );
+    assert!(
+        placeholder_frames >= 2,
+        "the light theme placeholder did not cover the unpainted frame ({placeholder_frames} of {samples} frames): {log:?}"
+    );
+    ws.push(slow);
+    thread::sleep(Duration::from_millis(900));
+    // The placeholder ends: once the app pumps, the window parks and lands on its tile.
+    let landed = ws[2].rect();
+    assert_ne!(
+        landed,
+        [nx, ny, nx + nw, ny + nh],
+        "the window stayed at its native frame after the stall: {landed:?}"
+    );
+    assert!(
+        landed[2] - landed[0] > 400 && landed[3] - landed[1] > 400,
+        "the window did not land visible on its tile after the stall: {landed:?}"
+    );
     d.stop();
 }

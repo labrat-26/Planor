@@ -1779,6 +1779,529 @@ fn a_video_scrolled_out_of_view_keeps_playing_and_is_there_when_it_returns() {
     d.stop();
 }
 
+/// Window region kind of `hwnd`: 0 (ERROR) when the window has no region, NULL/SIMPLE/COMPLEX region otherwise.
+fn window_region_kind(hwnd: isize) -> i32 {
+    unsafe {
+        let rgn = windows_sys::Win32::Graphics::Gdi::CreateRectRgn(0, 0, 1, 1);
+        let kind = windows_sys::Win32::Graphics::Gdi::GetWindowRgn(hwnd as _, rgn);
+        windows_sys::Win32::Graphics::Gdi::DeleteObject(rgn as _);
+        kind
+    }
+}
+
+fn has_park_marker(hwnd: isize) -> bool {
+    let prop: Vec<u16> = "Planor.Parked.HidingRegion\0".encode_utf16().collect();
+    unsafe {
+        !windows_sys::Win32::UI::WindowsAndMessaging::GetPropW(hwnd as _, prop.as_ptr()).is_null()
+    }
+}
+
+fn has_park_hash(hwnd: isize) -> bool {
+    let prop: Vec<u16> = "Planor.Parked.RegionHash\0".encode_utf16().collect();
+    unsafe {
+        !windows_sys::Win32::UI::WindowsAndMessaging::GetPropW(hwnd as _, prop.as_ptr()).is_null()
+    }
+}
+
+/// Plant on `hwnd` the legacy hiding region marker a dead Planor process leaves behind when it is
+/// killed while parked (window region plus the marker property Planor sets with it, without the
+/// newer region hash property).
+fn plant_stale_park_region(hwnd: isize) {
+    unsafe {
+        let rgn = windows_sys::Win32::Graphics::Gdi::CreateRectRgn(0, 0, 8, 8);
+        windows_sys::Win32::Graphics::Gdi::SetWindowRgn(hwnd as _, rgn, 0);
+        let prop: Vec<u16> = "Planor.Parked.HidingRegion\0".encode_utf16().collect();
+        windows_sys::Win32::UI::WindowsAndMessaging::SetPropW(hwnd as _, prop.as_ptr(), 1 as _);
+    }
+}
+
+/// #177, hardened policy: a browser-class window parked behind Planor's hardened hiding region
+/// (marker + region hash + region) must come back visible after clean stop and after restart
+/// adoption. A legacy marker without an in-process token/hash is NEVER cleared automatically:
+/// the restarted daemon preserves it, reports it in `exceptions` (startup sweep), and only the
+/// user-confirmed `planor repair-regions --confirm` command clears it.
+#[test]
+#[ignore]
+fn parked_video_restores_visible_after_clean_stop_and_restart_adoption() {
+    aware();
+    let mon = primary_monitor_bounds();
+    let (ml, mt, mr, mb) = (mon.left, mon.top, mon.right, mon.bottom);
+    let s0 = Sentinel::at(0, 0, 40, 40);
+    let s1 = Sentinel::at(1, 0, 120, 160);
+    let video = VideoWindow::new(320, 80, 640, 480);
+    let s2 = Sentinel::at(2, 0, 200, 120);
+    let mut d = Daemon::new_animated("video-park-restart");
+    tile_video_class(&d);
+    d.start();
+    assert!(
+        wait_settled(&d, 4, Duration::from_secs(6)),
+        "the three windows did not settle"
+    );
+    // The video is the last column, so focusing the first window parks it behind its hiding region.
+    claim_fg(s0.hwnd);
+    assert!(
+        wait_settled(&d, 4, Duration::from_secs(4)),
+        "layout did not settle after focusing the first window"
+    );
+    assert!(
+        tile_of(&daemon_state(&d), video.hwnd).is_some_and(|t| t["parked"].as_bool() == Some(true)),
+        "setup: the video never got parked"
+    );
+    // Default parking keeps the browser-class video on its monitor's 1 px strip behind the
+    // hardened hiding region (marker + region hash + region), so it keeps painting.
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            window_region_kind(video.hwnd) != 0
+                && has_park_marker(video.hwnd)
+                && has_park_hash(video.hwnd)
+        }),
+        "parked video must have a Planor marker, region hash and hiding region"
+    );
+    // Clean stop restores the parked window to its original visible place without a hiding region.
+    d.stop();
+    let r = video.rect();
+    assert!(
+        r.left >= ml && r.right <= mr && r.top >= mt && r.bottom <= mb,
+        "clean stop must restore the parked video inside the monitor: {:?} vs {:?}",
+        (r.left, r.top, r.right, r.bottom),
+        (ml, mt, mr, mb)
+    );
+    assert_eq!(
+        window_region_kind(video.hwnd),
+        0,
+        "clean stop must clear the parked window's hiding region"
+    );
+    assert!(
+        !has_park_marker(video.hwnd) && !has_park_hash(video.hwnd),
+        "clean stop must remove the marker and region hash"
+    );
+    // Restart adoption tiles the restored window again and leaves no hidden region.
+    d.start();
+    assert!(
+        wait_settled(&d, 4, Duration::from_secs(6)),
+        "the three windows did not settle after the restart"
+    );
+    claim_fg(video.hwnd);
+    assert!(
+        wait_settled(&d, 4, Duration::from_secs(4)),
+        "layout did not settle after focusing the video"
+    );
+    assert_eq!(
+        window_region_kind(video.hwnd),
+        0,
+        "restart adoption must leave no hiding region on the video"
+    );
+    // Force-kill with a legacy hiding-region marker a dead Planor process leaves behind. Drop the
+    // extra sentinels first so the video is a visible tile after the restart (no new daemon park
+    // hides the stale region).
+    drop(s1);
+    drop(s2);
+    claim_fg(video.hwnd);
+    assert!(
+        wait_settled(&d, 2, Duration::from_secs(4)),
+        "the two remaining windows did not settle"
+    );
+    plant_stale_park_region(video.hwnd);
+    assert_ne!(
+        window_region_kind(video.hwnd),
+        0,
+        "precondition: the stale hiding region is set on the video"
+    );
+    assert!(has_park_marker(video.hwnd) && !has_park_hash(video.hwnd));
+    d.kill();
+    assert_ne!(
+        window_region_kind(video.hwnd),
+        0,
+        "precondition: a forced kill leaves the parked window's hiding region set"
+    );
+    d.start();
+    assert!(
+        wait_settled(&d, 2, Duration::from_secs(6)),
+        "the two windows did not settle after the forced-kill restart"
+    );
+    claim_fg(video.hwnd);
+    assert!(
+        wait_settled(&d, 2, Duration::from_secs(4)),
+        "layout did not settle after focusing the video post-restart"
+    );
+    // New policy: a legacy marker without a hash/token is preserved by automatic paths, never
+    // cleared automatically.
+    assert_ne!(
+        window_region_kind(video.hwnd),
+        0,
+        "restart after a forced kill must preserve the legacy marked region"
+    );
+    assert!(
+        has_park_marker(video.hwnd),
+        "restart after a forced kill must preserve the legacy marker"
+    );
+    assert!(
+        !has_park_hash(video.hwnd),
+        "a legacy marker has no region hash and is never auto-cleared"
+    );
+    // The startup sweep must report the preserved marked HWND in the daemon's exceptions table.
+    let reported = wait_until(Duration::from_secs(8), || {
+        let Ok(c) = rusqlite::Connection::open_with_flags(
+            db_path(&d),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        ) else {
+            return false;
+        };
+        c.query_row(
+            "SELECT COUNT(*) FROM exceptions WHERE hwnd = ?1 AND location = 'win32::region::legacy_marker'",
+            [video.hwnd as i64],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+            > 0
+    });
+    assert!(
+        reported,
+        "restart sweep must report the preserved legacy marker once in exceptions"
+    );
+    let r = video.rect();
+    assert!(
+        r.left >= ml && r.right <= mr && r.top >= mt && r.bottom <= mb,
+        "the adopted video must be back on the monitor: {:?} vs {:?}",
+        (r.left, r.top, r.right, r.bottom),
+        (ml, mt, mr, mb)
+    );
+    drop(s0);
+    d.kill();
+}
+
+/// The owner decision for PR #181: parked video keeps painting in the default region-park mode.
+#[test]
+#[ignore]
+fn parked_video_keeps_painting_with_default_region_park() {
+    aware();
+    let mon = primary_monitor_bounds();
+    let s0 = Sentinel::at(0, 0, 40, 40);
+    let s1 = Sentinel::at(1, 0, 120, 160);
+    let video = VideoWindow::new(320, 80, 640, 480);
+    let s2 = Sentinel::at(2, 0, 200, 120);
+    let mut d = Daemon::new_animated("video-parked-paint-default");
+    tile_video_class(&d);
+    d.start();
+    assert!(
+        wait_settled(&d, 4, Duration::from_secs(6)),
+        "the four windows did not settle"
+    );
+    // The video is the last column, so focusing the first window parks it behind its hiding region.
+    claim_fg(s0.hwnd);
+    assert!(
+        wait_settled(&d, 4, Duration::from_secs(4)),
+        "layout did not settle after focusing the first window"
+    );
+    assert!(
+        tile_of(&daemon_state(&d), video.hwnd).is_some_and(|t| t["parked"].as_bool() == Some(true)),
+        "setup: the video never got parked"
+    );
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            window_region_kind(video.hwnd) != 0
+                && has_park_marker(video.hwnd)
+                && has_park_hash(video.hwnd)
+        }),
+        "parked video must have a Planor marker, region hash and hiding region"
+    );
+    let r = video.rect();
+    let strip_w = (r.right.min(mon.right) - r.left.max(mon.left)).max(0);
+    let strip_h = (r.bottom.min(mon.bottom) - r.top.max(mon.top)).max(0);
+    assert!(
+        (strip_w <= 2 || strip_h <= 2) && strip_w > 0 && strip_h > 0,
+        "default region parking keeps only a 1 px strip on its monitor: {:?} vs {:?}",
+        (r.left, r.top, r.right, r.bottom),
+        (mon.left, mon.top, mon.right, mon.bottom)
+    );
+    let before = video.presents();
+    thread::sleep(Duration::from_millis(1500));
+    let during = video.presents() - before;
+    assert!(
+        during >= 40,
+        "a parked video must keep painting in default region-park mode (presents={during})"
+    );
+    assert_eq!(video.present_errors(), 0, "no present errors while parked");
+    claim_fg(video.hwnd);
+    assert!(
+        wait_settled(&d, 4, Duration::from_secs(4)),
+        "layout did not settle after focusing the video"
+    );
+    assert_eq!(
+        window_region_kind(video.hwnd),
+        0,
+        "focusing the video clears its owned hiding region"
+    );
+    assert!(!has_park_marker(video.hwnd) && !has_park_hash(video.hwnd));
+    drop(s0);
+    drop(s1);
+    drop(s2);
+    d.stop();
+}
+
+/// Unique browser-class test window class (`Chrome_WidgetWin` prefix).
+fn browser_class() -> String {
+    format!("Chrome_WidgetWin_PlanorTest_p{}", std::process::id())
+}
+
+/// Add a tile rule for the browser-class test window to the isolated test daemon.
+fn tile_browser_class(d: &Daemon) {
+    let path = d.dir.join("planor/planor.toml");
+    let cfg = fs::read_to_string(&path).unwrap();
+    let catch_all = "[[rules]]\nclass=\"*\"\naction=\"ignore\"\n";
+    assert!(
+        cfg.contains(catch_all),
+        "test config has no catch-all ignore rule"
+    );
+    let rule = format!("[[rules]]\nclass={:?}\naction=\"tile\"\n", browser_class());
+    fs::write(&path, cfg.replacen(catch_all, &(rule + catch_all), 1)).unwrap();
+}
+
+/// A real browser-class top-level window (Chrome_WidgetWin prefix) that does not pump messages for
+/// `stall_ms` after showing, then pumps normally. Used for live hung-window placement tests.
+struct BrowserClassWindow {
+    hwnd: isize,
+    thread_id: u32,
+    join: Option<thread::JoinHandle<()>>,
+}
+impl BrowserClassWindow {
+    fn spawn(x: i32, y: i32, w: i32, h: i32, stall_ms: u64) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let join = thread::spawn(move || unsafe {
+            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let name = wide(&browser_class());
+            let inst = GetModuleHandleW(null());
+            let brush = CreateSolidBrush(0x00ff00);
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(DefWindowProcW),
+                hInstance: inst,
+                hbrBackground: brush,
+                lpszClassName: name.as_ptr(),
+                ..Default::default()
+            });
+            let h = CreateWindowExW(
+                0,
+                name.as_ptr(),
+                wide("planor browser-class hung/window test").as_ptr(),
+                WS_OVERLAPPEDWINDOW,
+                x,
+                y,
+                w,
+                h,
+                null_mut(),
+                null_mut(),
+                inst,
+                null(),
+            );
+            ShowWindow(h, SW_SHOW);
+            UpdateWindow(h);
+            let _ = tx.send((
+                h as isize,
+                windows_sys::Win32::System::Threading::GetCurrentThreadId(),
+            ));
+            if stall_ms > 0 {
+                thread::sleep(Duration::from_millis(stall_ms));
+            }
+            let mut m = MSG::default();
+            while !h.is_null() && GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
+                TranslateMessage(&m);
+                DispatchMessageW(&m);
+            }
+            DestroyWindow(h);
+            DeleteObject(brush as _);
+        });
+        let (hwnd, thread_id) = rx.recv().unwrap();
+        assert_ne!(hwnd, 0);
+        if unsafe { GetForegroundWindow() } as isize != hwnd {
+            let _ = take_foreground(hwnd);
+        }
+        Self {
+            hwnd,
+            thread_id,
+            join: Some(join),
+        }
+    }
+    fn rect(&self) -> RECT {
+        let mut r = RECT::default();
+        unsafe { GetWindowRect(self.hwnd as _, &mut r) };
+        r
+    }
+}
+impl Drop for BrowserClassWindow {
+    fn drop(&mut self) {
+        unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0) };
+        join_window_thread(self.join.take());
+    }
+}
+
+/// A hung browser-class window must not block the daemon: state answers promptly while it is
+/// stalled, and after it recovers it parks behind the hardened region and restores visible on stop.
+#[test]
+#[ignore]
+fn hung_browser_class_window_parks_and_restores_without_blocking_daemon() {
+    aware();
+    let mon = primary_monitor_bounds();
+    let (ml, mt, mr, mb) = (mon.left, mon.top, mon.right, mon.bottom);
+    let s0 = Sentinel::at(0, 0, 40, 40);
+    let s1 = Sentinel::at(1, 0, 120, 160);
+    let browser = BrowserClassWindow::spawn(320, 80, 640, 480, 1500);
+    let s2 = Sentinel::at(2, 0, 200, 120);
+    let mut d = Daemon::new_animated("hung-browser-park");
+    tile_browser_class(&d);
+    d.start();
+    let started = Instant::now();
+    let out = d.call_output(&["state", "--json"]);
+    assert!(
+        out.status.success(),
+        "daemon must answer state while a browser-class window is hung"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "state must not wait on the hung browser: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        wait_settled(&d, 4, Duration::from_secs(10)),
+        "four windows must settle once the hung browser pumps again"
+    );
+    claim_fg(s0.hwnd);
+    assert!(
+        wait_settled(&d, 4, Duration::from_secs(4)),
+        "layout did not settle after focusing the first window"
+    );
+    assert!(
+        tile_of(&daemon_state(&d), browser.hwnd)
+            .is_some_and(|t| t["parked"].as_bool() == Some(true)),
+        "setup: the browser-class window never got parked"
+    );
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            window_region_kind(browser.hwnd) != 0
+                && has_park_marker(browser.hwnd)
+                && has_park_hash(browser.hwnd)
+        }),
+        "parked browser-class window must carry marker, hash and hiding region"
+    );
+    let started = Instant::now();
+    let out = d.call_output(&["state", "--json"]);
+    assert!(out.status.success());
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "parking the recovered window must not stall the daemon: {:?}",
+        started.elapsed()
+    );
+    d.stop();
+    let r = browser.rect();
+    assert!(
+        r.left >= ml && r.right <= mr && r.top >= mt && r.bottom <= mb,
+        "clean stop must restore the browser-class window inside the monitor: {:?}",
+        (r.left, r.top, r.right, r.bottom)
+    );
+    assert_eq!(window_region_kind(browser.hwnd), 0);
+    assert!(!has_park_marker(browser.hwnd));
+    assert!(!has_park_hash(browser.hwnd));
+    drop(s0);
+    drop(s1);
+    drop(s2);
+}
+
+fn parse_repair_hwnds(text: &str) -> Vec<isize> {
+    text.lines()
+        .filter(|l| l.starts_with("would clear"))
+        .filter_map(|l| {
+            let rest = l.split("hwnd=0x").nth(1)?;
+            let hex: String = rest.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+            isize::from_str_radix(&hex, 16).ok()
+        })
+        .collect()
+}
+
+/// `repair-regions` acts only on the test's own marked window: it lists it (refusing --confirm if
+/// any unrelated marked window exists), clears its legacy marker/region and restores visible size,
+/// while an unmarked app-region window keeps its region and geometry.
+#[test]
+#[ignore]
+fn repair_regions_command_acts_only_on_test_marked_windows() {
+    aware();
+    let dir = std::env::temp_dir().join(format!("planor-repair-cli-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let mon = primary_monitor_bounds();
+    let (ml, mt, mr, mb) = (mon.left, mon.top, mon.right, mon.bottom);
+    let marked = Sentinel::at(0, 0, 400, 300);
+    plant_stale_park_region(marked.hwnd);
+    assert_ne!(window_region_kind(marked.hwnd), 0);
+    let unmarked = Sentinel::at(1, 0, 500, 300);
+    unsafe {
+        let app = windows_sys::Win32::Graphics::Gdi::CreateRectRgn(0, 0, 20, 20);
+        assert_ne!(
+            windows_sys::Win32::Graphics::Gdi::SetWindowRgn(unmarked.hwnd as _, app, 0),
+            0,
+            "set unmarked app region"
+        );
+    }
+    let unmarked_rect = unmarked.rect();
+    let run = |args: &[&str]| {
+        Command::new(EXE)
+            .args(args)
+            .env("APPDATA", &dir)
+            .env("LOCALAPPDATA", &dir)
+            .output()
+            .expect("run planor repair-regions")
+    };
+    let list = run(&["repair-regions"]);
+    let list_text = String::from_utf8_lossy(&list.stdout).to_string();
+    assert!(
+        list.status.success(),
+        "repair-regions list failed: {list_text} {}",
+        String::from_utf8_lossy(&list.stderr)
+    );
+    let listed = parse_repair_hwnds(&list_text);
+    assert_eq!(
+        listed,
+        vec![marked.hwnd],
+        "only the test's own marked window may be listed; refusing --confirm otherwise: {list_text}"
+    );
+    assert_ne!(window_region_kind(marked.hwnd), 0, "list must not clear");
+    assert!(has_park_marker(marked.hwnd), "list must keep the marker");
+    assert_ne!(
+        window_region_kind(unmarked.hwnd),
+        0,
+        "unmarked app region untouched by list"
+    );
+    let confirm = run(&["repair-regions", "--confirm"]);
+    let confirm_text = String::from_utf8_lossy(&confirm.stdout).to_string();
+    assert!(
+        confirm.status.success(),
+        "repair-regions --confirm failed: {confirm_text} {}",
+        String::from_utf8_lossy(&confirm.stderr)
+    );
+    assert!(
+        confirm_text.contains("cleared hiding region + marker"),
+        "confirm prints per-window cleared result: {confirm_text}"
+    );
+    assert_eq!(window_region_kind(marked.hwnd), 0);
+    assert!(!has_park_marker(marked.hwnd) && !has_park_hash(marked.hwnd));
+    let r = marked.rect();
+    assert!(
+        r[0] >= ml && r[2] <= mr && r[1] >= mt && r[3] <= mb,
+        "repair must restore the marked window to a visible size inside the monitor: {:?}",
+        r
+    );
+    assert_ne!(
+        window_region_kind(unmarked.hwnd),
+        0,
+        "unmarked app region must be kept by repair"
+    );
+    assert!(!has_park_marker(unmarked.hwnd));
+    assert_eq!(
+        unmarked.rect(),
+        unmarked_rect,
+        "unmarked window geometry must not change"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
 // ---- Real browsers ---------------------------------------------------------------------------------------------
 
 /// A current parent map. A failed snapshot must not authorize a window or a cleanup operation.

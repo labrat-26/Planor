@@ -16,20 +16,6 @@ export interface JournalEntry {
   files?: string[];
 }
 
-export interface TrackedNote {
-  id: string;
-  time_utc: string;
-  text: string;
-  status: string;
-  test?: string;
-  commit?: string;
-  note?: string;
-}
-
-export interface NotesDoc {
-  notes: TrackedNote[];
-}
-
 function gitText(root: string, args: string[], fallback = "unknown"): string {
   try {
     return execFileSync("git", args, {
@@ -113,116 +99,24 @@ export function journalLog(
   return `Logged [${entry.status}] (${entry.agent}) ${entry.step}`;
 }
 
-function buildNotesMarkdown(doc: NotesDoc): string {
-  const open = doc.notes.filter((n) => n.status !== "fixed");
-  const fixed = doc.notes.filter((n) => n.status === "fixed");
-  const esc = (s: string): string => s.replace(/\|/g, "/");
-  const lines: string[] = [
-    "# Open Win+W notes",
-    "",
-    "Generated from [notes.json](notes.json) via `node scripts/planor.mts notes generate`. Live Win+W notes and 2-minute evidence windows live in `planor.db` (`notes` + `incidents` tables).",
-    "",
-    "| ID | Time (UTC) | Note | State |",
-    "|---|---|---|---|",
-  ];
-  for (const n of open) {
-    let state = n.note ? `${n.status}: ${n.note}` : n.status;
-    if (n.test) state += ` (\`${n.test}\`)`;
-    lines.push(`| ${n.id} | ${n.time_utc} | ${esc(n.text)} | ${esc(state)} |`);
+// Keep the old command as a pre-commit compatibility check. Local Win+W reports live
+// only in SQLite; GitHub issues track engineering work. No JSON mirror is recreated.
+export function runNotes(root: string, action: string): string {
+  if (action !== "check") {
+    throw new Error("JSON note tracking is retired. Use Win+W for local reports or a GitHub issue for engineering work.");
   }
-  lines.push("", "## Fixed (guarded by regression tests)", "", "| ID | Time (UTC) | Note | Test / Commit |", "|---|---|---|---|");
-  for (const n of fixed) {
-    const proof = n.commit ? `\`${n.test ?? ""}\` (${n.commit})` : `\`${n.test ?? ""}\``;
-    lines.push(`| ${n.id} | ${n.time_utc} | ${esc(n.text)} | ${proof} |`);
-  }
-  return `${lines.join("\n")}\n`;
-}
-
-export function runNotes(
-  root: string,
-  action: string,
-  opts: { id?: string; time?: string; text?: string; test?: string; commit?: string; note?: string },
-): string {
-  const jsonPath = path.join(root, "docs", "notes.json");
-  const mdPath = path.join(root, "docs", "NOTES_OPEN.md");
-  if (!fs.existsSync(jsonPath)) {
-    throw new Error(`Missing ${jsonPath}`);
-  }
-  const doc = JSON.parse(fs.readFileSync(jsonPath, "utf8")) as NotesDoc;
-
-  if (action === "add") {
-    if (!opts.text) throw new Error("notes add requires --text <text>");
-    let maxNum = 0;
-    for (const n of doc.notes) {
-      const m = /^N-(\d+)$/.exec(n.id);
-      if (m) maxNum = Math.max(maxNum, Number(m[1]));
-    }
-    const id = opts.id || `N-${String(maxNum + 1).padStart(3, "0")}`;
-    const nowUtc = new Date().toISOString().slice(11, 19);
-    doc.notes.push({
-      id,
-      time_utc: opts.time || nowUtc,
-      text: opts.text,
-      status: "open",
-      note: opts.note || "",
-    });
-    fs.writeFileSync(jsonPath, `${JSON.stringify(doc, null, 2)}\n`, "utf8");
-    fs.writeFileSync(mdPath, buildNotesMarkdown(doc), "utf8");
-    return `Added ${id} and regenerated docs/NOTES_OPEN.md`;
-  }
-
-  if (action === "close") {
-    if (!opts.id || !opts.test) throw new Error("notes close requires --id <N-xxx> --test <file::fn>");
-    const target = doc.notes.find((n) => n.id === opts.id);
-    if (!target) throw new Error(`Note ${opts.id} not found`);
-    target.status = "fixed";
-    target.test = opts.test;
-    if (opts.commit) target.commit = opts.commit;
-    if (opts.note) target.note = opts.note;
-    fs.writeFileSync(jsonPath, `${JSON.stringify(doc, null, 2)}\n`, "utf8");
-    fs.writeFileSync(mdPath, buildNotesMarkdown(doc), "utf8");
-    return `Closed ${opts.id} and regenerated docs/NOTES_OPEN.md`;
-  }
-
-  if (action === "generate") {
-    fs.writeFileSync(mdPath, buildNotesMarkdown(doc), "utf8");
-    return `Generated docs/NOTES_OPEN.md (${doc.notes.length} notes)`;
-  }
-
-  // Default: check
-  const expected = buildNotesMarkdown(doc).replace(/\r\n/g, "\n").trim();
-  const actual = fs.existsSync(mdPath)
-    ? fs.readFileSync(mdPath, "utf8").replace(/\r\n/g, "\n").trim()
-    : "";
-  if (expected !== actual) {
-    throw new Error(
-      "docs/NOTES_OPEN.md is out of date with docs/notes.json. Run: node scripts/planor.mts notes generate",
-    );
-  }
-  const missingTests: string[] = [];
-  for (const n of doc.notes) {
-    if (n.status !== "fixed") continue;
-    if (!n.test) {
-      missingTests.push(`${n.id}: fixed note missing test reference`);
-      continue;
-    }
-    const [filePart, fnPart] = n.test.split("::");
-    const fullPath = path.join(root, filePart);
-    if (!fs.existsSync(fullPath)) {
-      missingTests.push(`${n.id}: missing test file ${filePart}`);
-      continue;
-    }
-    if (fnPart) {
-      const content = fs.readFileSync(fullPath, "utf8");
-      if (!content.includes(fnPart)) {
-        missingTests.push(`${n.id}: test symbol ${fnPart} not found in ${filePart}`);
-      }
+  for (const name of ["notes.json", "NOTES_OPEN.md"]) {
+    if (fs.existsSync(path.join(root, "docs", name))) {
+      throw new Error(`Legacy tracker docs/${name} still exists; Win+W reports belong only in planor.db`);
     }
   }
-  if (missingTests.length > 0) {
-    throw new Error(`notes check failed:\n  ${missingTests.join("\n  ")}`);
+  const schema = fs.readFileSync(path.join(root, "docs", "DB_SCHEMA.sql"), "utf8");
+  for (const table of ["notes", "incidents"]) {
+    if (!new RegExp(`CREATE TABLE IF NOT EXISTS ${table}\\s*\\(`, "i").test(schema)) {
+      throw new Error(`Missing SQLite ${table} table in docs/DB_SCHEMA.sql`);
+    }
   }
-  return `notes ok: ${doc.notes.length} tracked note(s), all fixed notes linked to valid regression tests`;
+  return "notes ok: Win+W reports use planor.db; no JSON tracker";
 }
 
 export function runDigest(
@@ -319,7 +213,10 @@ cargo test --test prop_core --quiet
 cargo test --test anim --quiet
 cargo test --bin planor sim_tests --quiet
 
-echo "[pre-commit] checking tracked notes (docs/notes.json <-> docs/NOTES_OPEN.md)..."
+echo "[pre-commit] running Node script tests (node --test scripts/lib/workflow.test.mts)..."
+node --test --test-reporter=dot scripts/lib/workflow.test.mts
+
+echo "[pre-commit] checking local SQLite notes and no JSON tracker..."
 node scripts/planor.mts notes check
 `;
   fs.writeFileSync(preCommit, script, { encoding: "utf8", mode: 0o755 });

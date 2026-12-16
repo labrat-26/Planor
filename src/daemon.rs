@@ -3,8 +3,8 @@ use crate::backend::{Win32Backend, WindowBackend};
 use std::collections::BTreeMap;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW,
-    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
-    EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART,
+    EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+    EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART,
 };
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub(crate) struct Saved {
@@ -21,6 +21,31 @@ pub(crate) struct Saved {
 /// Longest the daemon thread waits for the renderer to acknowledge a clear or stop. The renderer can be blocked in a
 /// placement call on a hung window; past this the daemon carries on (and `planor stop` still exits, #133).
 pub(crate) const RENDERER_ACK_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Outcome of capturing one window's recovery placement. `Pending` means the durable snapshot is
+/// queued on the DB writer (or an earlier snapshot is still outstanding); the window must not be
+/// managed or parked yet and the capture is retried on the next tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CaptureOutcome {
+    Captured,
+    Pending,
+}
+
+/// Hint in the `planor stop` reply when journal entries stay after a failed restore. A retained
+/// window that still has a Planor hiding-region marker also names `planor repair-regions`.
+fn retained_restore_hint(entries: &BTreeMap<isize, Saved>) -> String {
+    let marked = entries
+        .keys()
+        .filter(|id| crate::region::has_parked_region(**id))
+        .count();
+    if marked > 0 {
+        format!(
+            "run `planor stop` again to retry; for {marked} marked window(s) run `planor repair-regions --confirm`"
+        )
+    } else {
+        "run `planor stop` again to retry".to_string()
+    }
+}
 pub(crate) struct Journal {
     pub path: PathBuf,
     pub entries: BTreeMap<isize, Saved>,
@@ -61,10 +86,10 @@ impl Journal {
         }
         Ok(())
     }
-    pub(crate) fn save(&mut self) -> Result<()> {
+    pub(crate) fn save(&mut self) -> Result<crate::db::RecoveryWrite> {
         if self.defer_save {
             self.dirty_save = true;
-            return Ok(());
+            return Ok(crate::db::RecoveryWrite::Committed);
         }
         let _span = perf::SpanGuard::new(perf::SpanKind::DaemonJournal);
         if self.path.extension().and_then(|e| e.to_str()) == Some("db") {
@@ -87,14 +112,26 @@ impl Journal {
                     ))
                 })
                 .collect();
-            crate::db::recovery_replace_all_async(&self.path, rows)?;
-            return Ok(());
+            match crate::db::recovery_replace_all_async(&self.path, rows) {
+                Ok(write) => return Ok(write),
+                Err(e) => {
+                    crate::db::record_error(
+                        "db_error",
+                        "daemon::journal::save",
+                        None,
+                        None,
+                        None,
+                        format!("recovery journal persistence failed: {e}"),
+                    );
+                    return Err(e);
+                }
+            }
         }
         if self.entries.is_empty() {
             if self.path.exists() {
                 fs::remove_file(&self.path)?
             }
-            return Ok(());
+            return Ok(crate::db::RecoveryWrite::Committed);
         }
         let tmp = self.path.with_extension("tmp");
         let f = File::create(&tmp)?;
@@ -103,24 +140,48 @@ impl Journal {
         // reboot, so per-save FlushFileBuffers (10-21 ms) only stalls window-open events.
         drop(f);
         fs::rename(tmp, &self.path)?;
-        Ok(())
+        Ok(crate::db::RecoveryWrite::Committed)
     }
-    pub(crate) fn capture(&mut self, id: isize, backend: &impl WindowBackend) -> Result<()> {
+    pub(crate) fn capture(
+        &mut self,
+        id: isize,
+        backend: &impl WindowBackend,
+    ) -> Result<CaptureOutcome> {
         if self
             .entries
             .get(&id)
             .is_some_and(|s| s.cookie == backend.get_recovery_cookie(id))
         {
-            return Ok(());
+            return Ok(CaptureOutcome::Captured);
         }
         let Some(info) = backend.get_window_placement(id) else {
             return Err("GetWindowPlacement / GetWindowRect failed".into());
         };
-        let cookie = (std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos() as usize)
-            | 1;
-        self.entries.insert(
+        // Reuse the cookie/entry of an unacknowledged pending capture for the same placement so
+        // repeated ticks submit/confirm the SAME snapshot instead of generating a new cookie each
+        // time and never converging.
+        let existing_cookie = self
+            .entries
+            .get(&id)
+            .filter(|s| {
+                s.pid == info.pid
+                    && s.flags == info.flags
+                    && s.show == info.show
+                    && s.min == info.min
+                    && s.max == info.max
+                    && s.normal == info.normal
+                    && s.rect == info.rect
+                    && s.topmost == info.topmost
+            })
+            .map(|s| s.cookie);
+        let cookie = existing_cookie.unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as usize)
+                .unwrap_or(0)
+                | 1
+        });
+        let previous = self.entries.insert(
             id,
             Saved {
                 pid: info.pid,
@@ -134,7 +195,30 @@ impl Journal {
                 topmost: info.topmost,
             },
         );
-        self.save()?;
+        // Capture must be durable before the first park of this window: force the write even
+        // inside a scan batch. Pending is not an error: keep the entry in memory without setting
+        // the backend cookie, and retry on the next tick. On persistence error roll back.
+        let was_deferred = self.defer_save;
+        self.defer_save = false;
+        let saved = self.save();
+        self.defer_save = was_deferred;
+        let write = match saved {
+            Ok(write) => write,
+            Err(e) => {
+                match previous {
+                    Some(prev) => {
+                        self.entries.insert(id, prev);
+                    }
+                    None => {
+                        self.entries.remove(&id);
+                    }
+                }
+                return Err(e);
+            }
+        };
+        if write == crate::db::RecoveryWrite::Pending {
+            return Ok(CaptureOutcome::Pending);
+        }
         if crate::db::writer_is_active() && crate::db::current_diag().eff_traces() {
             let (exe_path, is_elevated) = crate::db::query_process_debug_info(info.pid);
             let proc_name = backend.process_name(id);
@@ -171,23 +255,33 @@ impl Journal {
             }));
         }
         backend.set_recovery_cookie(id, cookie)?;
-        Ok(())
+        Ok(CaptureOutcome::Captured)
     }
     pub(crate) fn restore(&mut self, backend: &impl WindowBackend) -> Result<()> {
         self.defer_save = false;
         self.dirty_save = false;
-        self.entries.retain(|&id, s| {
-            if backend.get_window_pid(id) != Some(s.pid)
-                || backend.get_recovery_cookie(id) != s.cookie
-            {
-                return false;
+        // Drop entries whose window is gone or whose identity changed.
+        let valid: Vec<(isize, Saved)> = self
+            .entries
+            .iter()
+            .filter(|&(&id, s)| {
+                backend.get_window_pid(id) == Some(s.pid)
+                    && backend.get_recovery_cookie(id) == s.cookie
+            })
+            .map(|(&id, s)| (id, s.clone()))
+            .collect();
+        let valid_ids: HashSet<isize> = valid.iter().map(|(id, _)| *id).collect();
+        self.entries.retain(|id, _| valid_ids.contains(id));
+        let refs: Vec<(isize, &Saved)> = valid.iter().map(|(id, s)| (*id, s)).collect();
+        // One batched restore: fence all windows, request all clears at once, wait once with a
+        // shared deadline, and restore placement only for confirmed windows.
+        let results = backend.restore_window_batch(&refs);
+        for ((id, _), ok) in valid.iter().zip(results) {
+            if ok {
+                backend.remove_recovery_cookie(*id);
+                self.entries.remove(id);
             }
-            if !backend.restore_window_placement(id, s) {
-                return true;
-            }
-            backend.remove_recovery_cookie(id);
-            false
-        });
+        }
         self.save()?;
         if self.entries.is_empty() {
             Ok(())
@@ -246,6 +340,10 @@ pub(crate) struct HotCfg {
     /// `animation.reduced_motion_scope`: "all" (the default, also for an unknown value) also stops the slides and the scroll
     /// animation under reduced motion; "effects" stops only the window effects.
     pub anim_reduced_motion_all: bool,
+    /// `animation.drag_opacity`: opacity of Planor-drawn moving windows and hold-preview shadow copies (0.2..1).
+    pub drag_opacity: f32,
+    /// `animation.hold_preview_ms`: stationary drag hold time that opens the live stack shadow preview.
+    pub hold_preview_ms: u64,
     pub three_finger_enabled: bool,
     pub axis_lock_deadzone: f64,
     pub swipe_step_px: f64,
@@ -352,6 +450,14 @@ impl HotCfg {
                 != Some(false),
             anim_reduced_motion_all: cfg_get(animation, "reduced_motion_scope").as_str()
                 != Some("effects"),
+            drag_opacity: cfg_get(animation, "drag_opacity")
+                .as_float()
+                .unwrap_or(0.85)
+                .clamp(0.2, 1.0) as f32,
+            hold_preview_ms: cfg_get(animation, "hold_preview_ms")
+                .as_integer()
+                .unwrap_or(2000)
+                .clamp(0, 10000) as u64,
             three_finger_enabled: cfg_get(touchpad, "three_finger_enabled").as_bool() == Some(true),
             axis_lock_deadzone: cfg_get(touchpad, "axis_lock_deadzone")
                 .as_integer()
@@ -499,6 +605,11 @@ pub(crate) struct DragSession {
     /// #67: `WindowBackend::last_release` sequence when the drag began. A newer release is this drag's button-up,
     /// and its hook point is the drop position (the cursor may have moved on before the next tick sampled it).
     pub release_seq: u64,
+    /// #206: stationary-hold tracking for the live stack shadow preview. Moving more than a few pixels
+    /// resets the timer and clears the preview.
+    pub hold_anchor: (i32, i32),
+    pub hold_since: Option<Instant>,
+    pub hold_preview: bool,
 }
 /// A window being carried by a four-finger touchpad swipe. Planor moves it itself (there is no OS move
 /// loop without a mouse button) and moves the cursor with it, so the normal drag logic sees an
@@ -540,6 +651,10 @@ pub(crate) struct PadDrag {
 }
 /// One tile's placement as last sent to the renderer: id, rect, monitor, pinned, fullscreen, preview, hidden, bound.
 pub(crate) type TileGeom = (isize, Rect, String, bool, bool, bool, bool, Rect);
+/// Manhattan pointer jitter allowed inside a wheel-border resize latch before it releases: small hand or
+/// touchpad jitter keeps resizing; a deliberate move releases it (Win+W 2026-12-14 #173).
+const EDGE_LATCH_JITTER_PX: i32 = 12;
+
 pub(crate) struct Engine<B: WindowBackend> {
     pub backend: B,
     pub pad: Option<PadDrag>,
@@ -566,7 +681,23 @@ pub(crate) struct Engine<B: WindowBackend> {
     /// Monitor each orphan lived on before its monitor was detached. `pull-orphans` may move the window onto
     /// another monitor; when its own monitor is attached again it goes back there.
     pub homes: HashMap<isize, String>,
+    /// Monitor a window was minimized on. Windows reports an off-screen iconic frame until the restore has
+    /// finished, so a window restored from the taskbar would otherwise be matched to no monitor and follow
+    /// the active monitor instead of returning to the one it was minimized on.
+    pub min_home: HashMap<isize, String>,
+    /// Cross-axis size (height on a landscape strip, width on a portrait one) an app really accepted
+    /// when it is smaller than the monitor's cross extent (an aspect-ratio-locked phone window on a
+    /// portrait monitor): the tile rect is clamped to it so the border frame and the expected rect
+    /// match the real window instead of framing empty desktop beside it.
+    pub fit_cross: HashMap<isize, i32>,
+    /// Real frame length along the strip axis when the column length also reserves space for an
+    /// owned tool palette that sticks out past the window (the Android emulator's side toolbar).
+    /// The tile rect is clamped to this real length so the app is not asked for the reserved space.
+    pub fit_axis: HashMap<isize, i32>,
     pub skipped: HashSet<isize>,
+    /// Windows whose durable journal capture timed out/failed: not managed or parked yet; retried
+    /// on the next tick once the DB writer can acknowledge a durable commit.
+    pub capture_retry: HashSet<isize>,
     pub paused: bool,
     pub locked: bool,
     pub deadline: Option<Instant>,
@@ -593,6 +724,11 @@ pub(crate) struct Engine<B: WindowBackend> {
     pub anim: AnimState,
     /// The global (per-user) native-animation fallback was applied this session.
     pub anim_global_applied: bool,
+    /// Windows whose per-window native transitions Planor switched off (`DWMWA_TRANSITIONS_FORCEDISABLED`), so a
+    /// hot reload that turns native replacement off can give every one of them back, not only the global fallback.
+    pub anim_transitions_disabled: HashSet<isize>,
+    /// A `[[rules]]` edit arrived while paused/locked/blocked: apply it as soon as the daemon can act again.
+    pub rules_pending: bool,
     /// Whether Windows' animation effects were on before the fallback above switched them off (the fallback turns
     /// the very setting that reads as the user's reduced motion off, so it has to be remembered, not re-read).
     pub anim_user_motion: bool,
@@ -627,6 +763,10 @@ pub(crate) struct Engine<B: WindowBackend> {
     /// managed until the button is released, so the neighbours do not reflow and the window does not park and slide
     /// in while the user still carries it (2026-12-10 note #4).
     pub(crate) held_births: HashMap<isize, Instant>,
+    /// Newborn windows whose SHOW arrived while Windows still had them cloaked (Firefox cloaks its
+    /// window while starting): retried on every tick for a short grace instead of waiting for the 1 s scan,
+    /// so the window is parked as soon as it uncloaks instead of lingering as an unpainted native frame (#185).
+    pub(crate) pending_shows: HashMap<isize, (planor::anim::Effect, Instant)>,
     /// When the left mouse button was last released (`Event::Button`), for the release grace in
     /// `birth_held_by_user` (a torn-off tab window can appear a few ms after the button-up).
     pub last_button_up: Option<Instant>,
@@ -653,8 +793,10 @@ pub(crate) struct Engine<B: WindowBackend> {
     /// Group mode: groups are locked by default; this latches on a four-finger double tap (or three wheel clicks) so a
     /// drop over a group joins it and a member can be pulled out. Ends after the join or the detach.
     pub group_mode: bool,
-    /// Monitor the "Group mode" pill is currently shown on.
+    /// Monitor the "Group mode" OSD is currently shown on.
     pub badge_on: Option<Rect>,
+    /// #209: active directional fling arrows OSD `(monitor, direction, hide_at)`.
+    pub fling_badge: Option<(Rect, (i8, i8), Instant)>,
     /// The window lifted topmost for the running drag (released when the drag ends or is cancelled).
     pub lifted: Option<isize>,
     /// Instant a four-finger tap lifted, to recognise the second tap of a double tap.
@@ -709,7 +851,11 @@ impl<B: WindowBackend> Engine<B> {
             pinned: Default::default(),
             orphans: Default::default(),
             homes: Default::default(),
+            min_home: Default::default(),
+            fit_cross: Default::default(),
+            fit_axis: Default::default(),
             skipped: Default::default(),
+            capture_retry: Default::default(),
             paused: false,
             locked: false,
             deadline: None,
@@ -732,6 +878,8 @@ impl<B: WindowBackend> Engine<B> {
             last_cursor: None,
             anim: AnimState::default(),
             anim_global_applied: false,
+            anim_transitions_disabled: HashSet::new(),
+            rules_pending: false,
             anim_user_motion: true,
             self_activated: None,
             holes_checked: Instant::now(),
@@ -751,6 +899,7 @@ impl<B: WindowBackend> Engine<B> {
             hopped: false,
             born: HashMap::new(),
             held_births: HashMap::new(),
+            pending_shows: HashMap::new(),
             last_button_up: None,
             button_was_down: false,
             unmanaged_fg_seen: HashMap::new(),
@@ -767,6 +916,7 @@ impl<B: WindowBackend> Engine<B> {
             wheel_fingers: 0,
             group_mode: false,
             badge_on: None,
+            fling_badge: None,
             lifted: None,
             last_tap: None,
             tap_start: None,
@@ -797,6 +947,9 @@ impl<B: WindowBackend> Engine<B> {
         self.monitors_checked = past;
         self.desktop_checked = past;
         self.last_scan = past;
+        if let Some((_, _, until)) = self.fling_badge.as_mut() {
+            *until = past;
+        }
     }
     #[cfg(test)]
     pub(crate) fn advance_drag_timers_for_test(&mut self, delta: Duration) {
@@ -810,10 +963,148 @@ impl<B: WindowBackend> Engine<B> {
             if let Some(z) = d.zone_since.as_mut() {
                 *z = z.checked_sub(delta).unwrap_or(*z);
             }
+            if let Some(h) = d.hold_since.as_mut() {
+                *h = h.checked_sub(delta).unwrap_or(*h);
+            }
         }
     }
     fn key(&self) -> Option<Key> {
         Some((self.desktop?, self.active.clone()))
+    }
+    /// #206: the future stack layout while a drag is held still, as translucent live shadow copies.
+    fn hold_preview_tiles(&self) -> Vec<render::ShadowTile> {
+        let Some(d) = self.drag.as_ref() else {
+            return Vec::new();
+        };
+        if !d.hold_preview || !d.moved || d.resizing || d.visuals_cleared {
+            return Vec::new();
+        }
+        let dest_key = d.destination.clone().unwrap_or_else(|| d.key.clone());
+        let Some(strip) = self.strips.get(&dest_key) else {
+            return Vec::new();
+        };
+        let peek = self.hot.stack_peek_px.unwrap_or(DEFAULT_STACK_PEEK);
+        let mut preview = strip.clone();
+        match d.phase {
+            DragPhase::MiddleGroup { target, direction } => {
+                if preview.locate(d.id).is_none() {
+                    preview.insert(d.id, 1);
+                }
+                let others: Vec<isize> = preview
+                    .locate(target)
+                    .map(|(c, _)| {
+                        preview.columns[c]
+                            .members
+                            .iter()
+                            .copied()
+                            .filter(|m| *m != d.id)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let slot = d.group_slot_in(&others, target, direction);
+                preview.group_insert(d.id, target, slot);
+            }
+            DragPhase::PastThreeQuarters { target, after } => {
+                if preview.locate(d.id).is_none() {
+                    preview.insert(d.id, 1);
+                }
+                let in_group = preview
+                    .locate(d.id)
+                    .is_some_and(|(c, _)| preview.columns[c].members.len() > 1);
+                if in_group {
+                    preview.reorder_column(d.id, target, after);
+                } else {
+                    preview.reorder(d.id, target, after);
+                }
+            }
+            DragPhase::SiblingSwap { target } => preview.swap(d.id, target),
+            DragPhase::StackExit { trailing } => preview.ungroup_to_side(d.id, trailing),
+            DragPhase::BeforeQuarter { .. } | DragPhase::None => return Vec::new(),
+        }
+        // Scroll the previewed strip to the dragged window like the drop will: otherwise a slot that
+        // lands past the current viewport clips its own shadow copy away and the preview misses it.
+        preview.select(d.id);
+        preview.reveal(peek);
+        let held_opacity = self.hot.drag_opacity.clamp(0.2, 1.0);
+        // The other copies are always softer than the dragged one, also at the 0.2 floor of `drag_opacity`
+        // (clamping them to 0.2 there made every shadow equal the dragged one).
+        let other_opacity = (held_opacity * 0.65).clamp(0.05, 1.0);
+        preview
+            .rects(peek)
+            .into_iter()
+            .filter_map(|(id, rect)| {
+                let rect = clip(rect, preview.area)?;
+                Some(render::ShadowTile {
+                    id,
+                    cookie: self
+                        .journal
+                        .entries
+                        .get(&id)
+                        .map(|saved| saved.cookie)
+                        .unwrap_or(0),
+                    rect,
+                    opacity: if id == d.id {
+                        held_opacity
+                    } else {
+                        other_opacity
+                    },
+                })
+            })
+            .collect()
+    }
+    /// #208: the white insertion bar between the target's slot edges (or the monitor edge).
+    fn current_slot_bar(
+        &self,
+        cue: Option<&crate::cue::GestureCue>,
+    ) -> Option<crate::cue::SlotBar> {
+        let d = self.drag.as_ref()?;
+        if !(d.moved && !d.resizing && !d.visuals_cleared) {
+            return None;
+        }
+        let dest_key = d.destination.clone().unwrap_or_else(|| d.key.clone());
+        let strip = self.strips.get(&dest_key)?;
+        let peek = self.hot.stack_peek_px.unwrap_or(DEFAULT_STACK_PEEK);
+        let horizontal = strip.area.horizontal();
+        let target_rect = |id: isize| {
+            strip
+                .rects(peek)
+                .into_iter()
+                .find(|(w, _)| *w == id)
+                .map(|(_, r)| r)
+        };
+        match d.phase {
+            DragPhase::MiddleGroup { target, .. } => {
+                if let Some(gap) = cue.and_then(|c| c.slot) {
+                    return crate::cue::slot_bar_in_gap(gap, horizontal, strip.area);
+                }
+                let tr = target_rect(target)?;
+                let trailing = d.drop_after || d.entry_edge == Some(planor::EntryEdge::Trailing);
+                crate::cue::slot_bar_between(tr, strip.area, horizontal, trailing)
+            }
+            DragPhase::PastThreeQuarters { target, after } => {
+                crate::cue::slot_bar_between(target_rect(target)?, strip.area, horizontal, after)
+            }
+            DragPhase::BeforeQuarter { target } => crate::cue::slot_bar_between(
+                target_rect(target)?,
+                strip.area,
+                horizontal,
+                d.entry_edge == Some(planor::EntryEdge::Trailing),
+            ),
+            DragPhase::SiblingSwap { target } => crate::cue::slot_bar_between(
+                target_rect(target)?,
+                strip.area,
+                horizontal,
+                d.drop_after,
+            ),
+            DragPhase::StackExit { trailing } => {
+                let r = target_rect(d.id).or_else(|| strip.rects(peek).first().map(|x| x.1))?;
+                crate::cue::slot_bar_between(r, strip.area, horizontal, trailing)
+            }
+            DragPhase::None => {
+                let z = cue.and_then(|c| c.zones.first().copied())?;
+                crate::cue::slot_bar_between(z, strip.area, horizontal, d.drop_after)
+            }
+        }
     }
     pub(crate) fn owning(&self, id: isize) -> Option<Key> {
         self.strips
@@ -897,6 +1188,31 @@ impl<B: WindowBackend> Engine<B> {
     fn blocked(&self) -> bool {
         self.paused || self.locked || self.deadline.is_some() || self.desktop.is_none()
     }
+    /// The expected tile rect of `id` in column `ci`: clamped on the cross axis to the real extent an
+    /// aspect-ratio-locked or maximum-size app accepted (`fit_cross`), so the expected rect, the border
+    /// frame and the settled-state check all describe the real window instead of empty desktop beside it.
+    fn fitted_rect(&self, strip: &Strip, id: isize, ci: usize, mut rect: Rect) -> Rect {
+        let single = strip.columns.get(ci).is_some_and(|c| c.members.len() == 1);
+        if single && let Some(&len) = self.fit_axis.get(&id) {
+            if strip.area.horizontal() {
+                if len > 0 && len < rect.w {
+                    rect.w = len;
+                }
+            } else if len > 0 && len < rect.h {
+                rect.h = len;
+            }
+        }
+        if single && let Some(&cross) = self.fit_cross.get(&id) {
+            if strip.area.horizontal() {
+                if cross > 0 && cross < rect.h {
+                    rect.h = cross;
+                }
+            } else if cross > 0 && cross < rect.w {
+                rect.w = cross;
+            }
+        }
+        rect
+    }
     fn reveal(&mut self) {
         let width = self.hot.reveal_peek_px();
         if let Some(s) = self.key().and_then(|k| self.strips.get_mut(&k)) {
@@ -910,10 +1226,15 @@ impl<B: WindowBackend> Engine<B> {
         }
     }
     fn add(&mut self, id: isize) {
+        self.add_effect(id, planor::anim::Effect::Open);
+    }
+    /// Manage a window with the animation its appearance means: `Open` for a new window, `Restore` for a
+    /// window coming back from the taskbar (its own per-effect switch is `minimize`).
+    fn add_effect(&mut self, id: isize, effect: planor::anim::Effect) {
         if self.birth_held_by_user(id) {
             return;
         }
-        self.add_with_frame(id, None, true, false)
+        self.add_with_frame(id, None, true, false, effect, None);
     }
     /// Longest a new window stays unmanaged because the mouse button is held (a stuck button must not leave it
     /// untiled for good).
@@ -996,7 +1317,44 @@ impl<B: WindowBackend> Engine<B> {
             if !self.backend.is_window(id) {
                 self.held_births.remove(&id);
             } else if !self.birth_held_by_user(id) {
-                self.add_with_frame(id, None, true, false);
+                let start = self.backend.frame(id);
+                self.add_with_frame(id, None, true, false, planor::anim::Effect::Open, start);
+                if self.owning(id).is_some() {
+                    self.activate_window(id);
+                }
+            }
+        }
+    }
+    /// Retry SHOW events whose window was not yet eligible (Windows cloaks a starting Firefox window for a
+    /// few frames). Runs before the 1 s scan so the window is managed and parked as soon as it uncloaks.
+    fn retry_pending_shows(&mut self) {
+        if self.pending_shows.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let items: Vec<(isize, planor::anim::Effect, Instant)> = self
+            .pending_shows
+            .iter()
+            .map(|(&id, &(effect, at))| (id, effect, at))
+            .collect();
+        for (id, effect, at) in items {
+            if self.owning(id).is_some()
+                || self.skipped.contains(&id)
+                || !self.backend.is_window(id)
+                || now.saturating_duration_since(at) >= Duration::from_secs(2)
+            {
+                self.pending_shows.remove(&id);
+                continue;
+            }
+            self.add_effect(id, effect);
+            if self.owning(id).is_some() {
+                diag::trace(format!(
+                    "NEWBORN {id} managed after {} ms cloaked/starting-app wait",
+                    at.elapsed().as_millis()
+                ));
+            }
+            if self.owning(id).is_some() || self.skipped.contains(&id) {
+                self.pending_shows.remove(&id);
             }
         }
     }
@@ -1008,6 +1366,8 @@ impl<B: WindowBackend> Engine<B> {
         precomputed_rect: Option<Rect>,
         cover_newborn: bool,
         prechecked: bool,
+        effect: planor::anim::Effect,
+        open_start: Option<Rect>,
     ) {
         if self.blocked() || self.owning(id).is_some() || self.skipped.contains(&id) {
             return;
@@ -1032,6 +1392,13 @@ impl<B: WindowBackend> Engine<B> {
         let Some((name, area, _)) = hint
             .and_then(|n| self.displays.iter().find(|m| m.0 == n).cloned())
             .or_else(|| {
+                // A window restored from minimize (or a restore that arrives before Windows has put the window
+                // back) returns to the monitor it was minimized on, not to whichever monitor is active.
+                self.min_home
+                    .remove(&id)
+                    .and_then(|n| self.displays.iter().find(|m| m.0 == n).cloned())
+            })
+            .or_else(|| {
                 let best = self
                     .displays
                     .iter()
@@ -1051,18 +1418,48 @@ impl<B: WindowBackend> Engine<B> {
         else {
             return;
         };
-        if self.journal.capture(id, &self.backend).is_err() {
-            self.skipped.insert(id);
-            return;
+        match self.journal.capture(id, &self.backend) {
+            Ok(CaptureOutcome::Captured) => {}
+            Ok(CaptureOutcome::Pending) => {
+                // Durable commit is still outstanding: never manage/park before it is durable.
+                self.skipped.insert(id);
+                self.capture_retry.insert(id);
+                return;
+            }
+            Err(e) => {
+                crate::db::record_error(
+                    "db_error",
+                    "daemon::journal::capture",
+                    None,
+                    Some(id),
+                    None,
+                    format!("journal capture failed before park; window not managed yet: {e}"),
+                );
+                self.skipped.insert(id);
+                self.capture_retry.insert(id);
+                return;
+            }
         }
+        self.capture_retry.remove(&id);
         self.active = name.clone();
-        self.action = "open_close";
-        self.suppress_native_animation(planor::anim::Effect::Open, id);
+        self.action = if effect == planor::anim::Effect::Restore {
+            "minimize"
+        } else {
+            "open_close"
+        };
         let mut origin = None;
-        let open_animated = self.anim_wanted(planor::anim::Effect::Open, id);
-        if open_animated {
+        if effect == planor::anim::Effect::Open
+            && let Some(start) = open_start
+        {
+            self.anim.keep(id, start);
+        }
+        let animated = self.anim_wanted(effect, id);
+        if animated {
             // Move the new window off screen at once, before the renderer stages it: until then the real window shows at
-            // its native size and place for a compositor frame (#162). Same size, so the renderer still sees a newborn.
+            // its native size and place for a compositor frame (#162/#218: an Explorer tab torn into a full-size window
+            // flashed at 2546x1385). Park synchronously when the app is responsive so the native frame is gone before
+            // the next composition; a hung app uses the async path so the daemon thread never waits on it. Same size,
+            // so the renderer still sees a newborn.
             let park = self
                 .displays
                 .iter()
@@ -1070,7 +1467,13 @@ impl<B: WindowBackend> Engine<B> {
                 .max()
                 .unwrap_or(0)
                 + 1024;
-            if let Err(e) = self.backend.place_async(&[(id, Rect { x: park, ..rect })]) {
+            let park_rect = Rect { x: park, ..rect };
+            let parked = if self.backend.is_hung(id) {
+                self.backend.place_async(&[(id, park_rect)])
+            } else {
+                self.backend.place(&[(id, park_rect)])
+            };
+            if let Err(e) = parked {
                 crate::win32::record_place_error(
                     Some(id),
                     e.as_ref(),
@@ -1080,19 +1483,28 @@ impl<B: WindowBackend> Engine<B> {
                     ),
                 );
             }
-            origin = self.anim_origin(&name);
-            self.anim.request(planor::anim::Request {
-                id,
-                effect: planor::anim::Effect::Open,
-                origin,
-            });
+            if effect == planor::anim::Effect::Open {
+                origin = self.anim_origin(&name);
+            }
+            self.anim
+                .request(planor::anim::Request { id, effect, origin });
+        }
+        // Only a window that really appeared needs the native animation switches: an existing window found by
+        // the startup/topology scan (or a re-pinned one) already finished its native open. Suppressing globally
+        // there called SystemParametersInfo(SPI_SET... SENDCHANGE) for the first existing window of the scan,
+        // and the synchronous broadcast to every top-level window stalled `daemon.scan.manage` by ~330 ms (#221).
+        // Park first: the broadcast (now off-thread) and the per-window transition switch used to run before the
+        // park, leaving Firefox's unpainted native window at its default size for ~400 ms on its first open (#185).
+        if cover_newborn {
+            self.suppress_native_animation(effect, id);
         }
         let s = self
             .strips
             .entry((self.desktop.unwrap(), name))
             .or_insert_with(|| Strip::new(area));
         // The new window opens right of its origin: the tile under the mouse if the mouse moved within 2 s, else the
-        // focused one (which is where the strip inserts anyway).
+        // focused one (which is where the strip inserts anyway). A restored window always lands right of the focused
+        // window (owner decision 2026-12-14), never after the tile under the mouse.
         if let Some(o) = origin {
             s.select(o);
         }
@@ -1123,7 +1535,8 @@ impl<B: WindowBackend> Engine<B> {
             }
             // When the open sprite owns the window, it parks and slides the window in itself: arming
             // the legacy placeholder cover as well flashed a dark card and unparked the real window on screen.
-            if !open_animated {
+            // A restored window is never covered (owner decision 2026-12-14).
+            if effect == planor::anim::Effect::Open && !animated {
                 self.mark_cover(id);
             }
         }
@@ -1177,18 +1590,99 @@ impl<B: WindowBackend> Engine<B> {
             return;
         }
         let per_window = self.backend.set_transitions_disabled(id, true);
+        if per_window {
+            self.anim_transitions_disabled.insert(id);
+        }
         if !self.anim_global_applied && (!per_window || self.hot.anim_open_close) {
             self.anim_user_motion = self.backend.os_animations_enabled();
             self.anim_global_applied = true;
             self.backend.disable_native_animations_globally();
         }
     }
-    /// Give the user's native animation settings back (stop, pause). The next open applies the fallback again.
+    /// Give the user's native animation settings back (stop, pause, or a reload that turns `native_replacement`
+    /// off). The next open applies the switches again. Both the global fallback and every per-window
+    /// `TRANSITIONS_FORCEDISABLED` this session set are restored.
     fn restore_native_animations(&mut self) {
+        let windows: Vec<isize> = self.anim_transitions_disabled.drain().collect();
+        for id in windows {
+            self.backend.set_transitions_disabled(id, false);
+        }
         if self.anim_global_applied {
             self.backend.restore_native_animations_globally();
             self.anim_global_applied = false;
         }
+    }
+    /// Re-apply edited `[[rules]]` to the running daemon: windows that now match ignore/float are released
+    /// back to their saved placement, and eligible windows matched by a new tile rule are tiled.
+    fn apply_rule_changes(&mut self) {
+        if self.blocked() || self.paused || self.locked {
+            return;
+        }
+        self.rules_pending = false;
+        let managed: Vec<isize> = self
+            .strips
+            .values()
+            .flat_map(|s| s.columns.iter().flat_map(|c| c.members.iter().copied()))
+            .collect();
+        let mut released = false;
+        let mut restores: Vec<(isize, Saved)> = Vec::new();
+        for id in managed {
+            let proc_name = {
+                let p = self.backend.process_name(id);
+                if p.is_empty() { None } else { Some(p) }
+            };
+            if matches!(
+                self.matching_rule_action(id, proc_name.as_deref())
+                    .as_deref(),
+                Some("ignore" | "float")
+            ) {
+                if self.drag.as_ref().is_some_and(|d| d.id == id) {
+                    self.drag = None;
+                    self.dirty = true;
+                }
+                if self.lifted == Some(id) {
+                    self.drop_lift();
+                }
+                if let Some(k) = self.owning(id) {
+                    self.strips.get_mut(&k).unwrap().remove(id);
+                }
+                if let Some(saved) = self.journal.entries.remove(&id) {
+                    restores.push((id, saved));
+                }
+                self.covering.remove(&id);
+                released = true;
+            }
+        }
+        if !restores.is_empty() {
+            // One batched restore for all released windows: fences all, requests all clears, and
+            // waits ONCE with one shared deadline instead of a per-window 750 ms wait.
+            let refs: Vec<(isize, &Saved)> = restores.iter().map(|(id, s)| (*id, s)).collect();
+            let results = self.backend.restore_window_batch(&refs);
+            for ((id, saved), ok) in restores.into_iter().zip(results) {
+                if ok {
+                    self.backend.remove_recovery_cookie(id);
+                } else {
+                    // A hung app keeps its saved placement so a later stop or start can restore it.
+                    self.journal.entries.insert(id, saved);
+                }
+            }
+        }
+        if released {
+            for s in self.strips.values_mut() {
+                s.fill_gaps();
+            }
+            if let Err(e) = self.journal.save() {
+                crate::db::record_error(
+                    "db_error",
+                    "daemon::journal::save",
+                    None,
+                    None,
+                    None,
+                    format!("journal save after rule change failed: {e}"),
+                );
+            }
+        }
+        self.scan();
     }
     /// The tile a new window slides out from on monitor `name`: under the mouse (on this monitor) if
     /// it moved within 2 s, else the focused tile on this monitor; `None` when the monitor is empty.
@@ -1415,13 +1909,14 @@ impl<B: WindowBackend> Engine<B> {
                 // stop, so failing here left the daemon running (#133).
                 if self.journal.restore(&self.backend).is_err() {
                     let kept = self.journal.entries.len();
+                    let hint = retained_restore_hint(&self.journal.entries);
                     return Ok(format!(
-                        "stopped; {kept} window(s) could not be restored and stay in the recovery journal \
-                         (run `planor stop` again to retry)"
+                        "stopped; {kept} window(s) could not be restored and stay in the recovery journal ({hint})"
                     ));
                 }
             }
             Command::Reload => {
+                let old_rules = self.cfg.get("rules").cloned();
                 self.cfg = self.backend.load_config()?;
                 self.hot = HotCfg::from_toml(&self.cfg);
                 self.config_version += 1;
@@ -1431,10 +1926,22 @@ impl<B: WindowBackend> Engine<B> {
                 crate::db::update_live_diag(diag_cfg.clone());
                 crate::recorder::sync_with_config(&diag_cfg, crate::test_mode());
                 let _ = reload.send(self.cfg.clone());
+                // Hot-apply the settings whose effect lives in long-lived state, not only in HotCfg.
+                if !(self.hot.anim_enabled && self.hot.anim_native_replacement) {
+                    self.restore_native_animations();
+                }
                 for s in self.strips.values_mut() {
                     s.set_gap(self.hot.gap_px);
+                    s.split = self.hot.first_pair_split;
+                    s.share = self.hot.default_tile_share;
                 }
                 win32::apply_window_shadows(&self.journal.path, self.hot.disable_window_shadows);
+                if old_rules.as_ref() != self.cfg.get("rules") {
+                    self.rules_pending = true;
+                }
+                if self.rules_pending {
+                    self.apply_rule_changes();
+                }
                 self.force_place = true;
                 self.reveal()
             }
@@ -1448,6 +1955,9 @@ impl<B: WindowBackend> Engine<B> {
             }
             Command::Resume => {
                 self.paused = false;
+                if self.rules_pending {
+                    self.apply_rule_changes();
+                }
                 self.scan()
             }
             Command::Pin if !self.blocked() => self.pin(),
@@ -1490,7 +2000,12 @@ impl<B: WindowBackend> Engine<B> {
             Command::Key { name } if name == "panic_exit" => {
                 self.paused = true;
                 self.clear()?;
-                self.journal.restore(&self.backend)?;
+                if self.journal.restore(&self.backend).is_err() {
+                    let kept = self.journal.entries.len();
+                    return Ok(format!(
+                        "exit; {kept} window(s) could not be restored and stay in the recovery journal"
+                    ));
+                }
             }
             Command::Key { name } if !self.blocked() => {
                 let valid = matches!(
@@ -1675,13 +2190,11 @@ impl<B: WindowBackend> Engine<B> {
                 };
                 let fullscreen = strip.fullscreen_id() == Some(id);
                 if fullscreen {
-                    if strip.area.horizontal() {
-                        rect.y = mon_bounds.y;
-                        rect.h = mon_bounds.h;
-                    } else {
-                        rect.x = mon_bounds.x;
-                        rect.w = mon_bounds.w;
-                    }
+                    // A full-screen tile is the whole monitor (taskbar included), on landscape and
+                    // portrait alike; the strip layout may have scrolled it by the taskbar offset.
+                    rect = mon_bounds;
+                } else {
+                    rect = self.fitted_rect(strip, id, ci, rect);
                 }
                 let bound = if fullscreen { mon_bounds } else { strip.area };
                 let preview = strip.columns[ci].members[strip.columns[ci].active] != id;
@@ -1921,6 +2434,8 @@ impl<B: WindowBackend> Engine<B> {
         if self.drag.is_some() || self.pad.is_some() {
             return;
         }
+        let isolated = !crate::instance().is_empty();
+        let own_pid = std::process::id();
         let mut seen_tile = false;
         let mut behind: Vec<isize> = Vec::new();
         for w in self.backend.windows() {
@@ -1936,6 +2451,7 @@ impl<B: WindowBackend> Engine<B> {
                 && self.owning(w).is_none()
                 && !self.pinned.contains(&w)
                 && self.backend.overlay_occluder(w)
+                && raise_unmanaged_in_front(isolated, self.backend.get_window_pid(w), own_pid)
             {
                 // Never wait for a hung app on the daemon thread: the raise would block until it recovers.
                 if self.backend.is_hung(w) {
@@ -1958,6 +2474,7 @@ impl<B: WindowBackend> Engine<B> {
             std::sync::atomic::Ordering::Release,
         );
         self.follow_group_badge();
+        self.expire_fling_osd();
         // The origin rule needs to know when the mouse last moved, not just where it is when a window opens.
         if self.hot.anim_native_replacement && self.hot.anim_enabled {
             let now = self.started.elapsed().as_millis() as u64;
@@ -1968,7 +2485,7 @@ impl<B: WindowBackend> Engine<B> {
         }
         if let Some((_, _, _, at0)) = self.edge_latch {
             let now = self.backend.cursor_pos();
-            if (now.0 - at0.0).abs() + (now.1 - at0.1).abs() > 4 {
+            if (now.0 - at0.0).abs() + (now.1 - at0.1).abs() > EDGE_LATCH_JITTER_PX {
                 self.release_edge_latch();
             }
         }
@@ -1985,6 +2502,7 @@ impl<B: WindowBackend> Engine<B> {
         if self.locked {
             return Ok(());
         }
+        self.retry_capture_failures();
         // Own-process windows (Win+W note box, Settings) are skipped by WINEVENT_SKIPOWNPROCESS,
         // so poll foreground changes here to remove/restore the focus highlight promptly.
         // Debounce transient NULL foregrounds (common during window activation) for 2 ticks so
@@ -2045,6 +2563,7 @@ impl<B: WindowBackend> Engine<B> {
         }
         // An unmanaged window appearing, moving or closing changes what the overlay must stay clear of.
         if std::mem::take(&mut self.holes_stale)
+            || crate::win32::take_holes_refresh_request()
             || self.holes_checked.elapsed() >= Duration::from_millis(200)
         {
             self.holes_checked = Instant::now();
@@ -2068,7 +2587,10 @@ impl<B: WindowBackend> Engine<B> {
                 diag::trace("TOPOLOGY rescan (work areas or monitors changed)");
             }
             self.topology();
-            self.scan()
+            self.scan();
+            if self.rules_pending {
+                self.apply_rule_changes();
+            }
         }
         if self.desktop_checked.elapsed() >= Duration::from_millis(150) {
             self.desktop_checked = Instant::now();
@@ -2087,7 +2609,10 @@ impl<B: WindowBackend> Engine<B> {
                 self.desktop = d;
                 self.placed.clear();
                 self.instant = true;
-                self.scan()
+                self.scan();
+                if self.rules_pending {
+                    self.apply_rule_changes();
+                }
             }
         }
         self.refresh();
@@ -2139,6 +2664,7 @@ impl<B: WindowBackend> Engine<B> {
         let deep_os = level >= crate::db::FlaggerLevel::Standard;
         let settled = self.drag.is_none()
             && self.pad.is_none()
+            && self.edge_latch.is_none()
             && self.inertia.is_none()
             && self.settle.is_none()
             && !self.dirty
@@ -2201,13 +2727,11 @@ impl<B: WindowBackend> Engine<B> {
                 };
                 let fullscreen = strip.fullscreen_id() == Some(id);
                 if fullscreen {
-                    if strip.area.horizontal() {
-                        rect.y = mon_bounds.y;
-                        rect.h = mon_bounds.h;
-                    } else {
-                        rect.x = mon_bounds.x;
-                        rect.w = mon_bounds.w;
-                    }
+                    // A full-screen tile is the whole monitor (taskbar included), on landscape and
+                    // portrait alike; the strip layout may have scrolled it by the taskbar offset.
+                    rect = mon_bounds;
+                } else {
+                    rect = self.fitted_rect(strip, id, ci, rect);
                 }
                 let bound = if fullscreen { mon_bounds } else { strip.area };
                 let preview = strip.columns[ci].members[strip.columns[ci].active] != id;
@@ -2251,10 +2775,13 @@ impl<B: WindowBackend> Engine<B> {
                         None
                     };
                     if let Some(rgb) = b_rgb {
+                        // The overlay draws the border on the computed tile rect (clipped to the work area),
+                        // not on the app's real frame: a window frame that reports 1 px outside the work area
+                        // (DWM invisible borders) must not be reported as a border bleeding onto a neighbour.
                         borders.push(crate::flagger::BorderSnap {
                             hwnd: id,
                             monitor_index: mon_idx,
-                            rect: actual_os.unwrap_or(rect),
+                            rect,
                             stroke_px,
                             rgb,
                         });
@@ -2478,6 +3005,7 @@ impl<B: WindowBackend> Engine<B> {
             return;
         }
         self.release_held_births();
+        self.retry_pending_shows();
         if self.last_scan.elapsed() >= Duration::from_secs(1) {
             self.last_scan = Instant::now();
             for id in self.backend.windows() {
@@ -2505,6 +3033,34 @@ impl<B: WindowBackend> Engine<B> {
             }
         }
     }
+    /// Retry windows whose journal capture was not durable yet. They were never managed or
+    /// parked (no durable record), so retry them on the next tick; the capture path is bounded.
+    fn retry_capture_failures(&mut self) {
+        if self.capture_retry.is_empty() || self.blocked() {
+            return;
+        }
+        let ids: Vec<isize> = self.capture_retry.iter().copied().collect();
+        for id in ids {
+            if !self.backend.is_window(id) {
+                self.capture_retry.remove(&id);
+                self.skipped.remove(&id);
+                continue;
+            }
+            if self.owning(id).is_some()
+                || !self.backend.eligible(id, &self.cfg)
+                || !self.backend.on_current_desktop(id)
+                || self.pinned.contains(&id)
+                || self.orphans.contains(&id)
+                || self.birth_held_by_user(id)
+            {
+                continue;
+            }
+            self.capture_retry.remove(&id);
+            self.skipped.remove(&id);
+            self.add_with_frame(id, None, true, false, planor::anim::Effect::Open, None);
+        }
+    }
+
     pub(crate) fn scan(&mut self) {
         let _span = perf::SpanGuard::new(perf::SpanKind::DaemonScan);
         let mut candidates: Vec<(isize, Option<Rect>)> = {
@@ -2551,9 +3107,17 @@ impl<B: WindowBackend> Engine<B> {
             if self.birth_held_by_user(id) {
                 continue;
             }
-            self.add_with_frame(id, rect, false, true)
+            self.add_with_frame(id, rect, false, true, planor::anim::Effect::Open, None)
         }
-        if self.journal.end_batch().is_err() {
+        if let Err(e) = self.journal.end_batch() {
+            crate::db::record_error(
+                "db_error",
+                "daemon::journal::save",
+                None,
+                None,
+                None,
+                format!("journal batch save failed; unmanaging new windows: {e}"),
+            );
             let unsaved: Vec<isize> = self
                 .journal
                 .entries
@@ -2568,6 +3132,7 @@ impl<B: WindowBackend> Engine<B> {
                     self.strips.get_mut(&k).unwrap().remove(id);
                 }
                 self.skipped.insert(id);
+                self.capture_retry.insert(id);
             }
         }
         self.select(self.backend.foreground());
@@ -2709,6 +3274,8 @@ impl<B: WindowBackend> Engine<B> {
                 .unwrap_or_default()
         }
         self.placed.clear();
+        self.fit_cross.clear();
+        self.fit_axis.clear();
         self.last_tile_geometry.clear();
         self.force_place = true;
         self.dirty = true;
@@ -3168,6 +3735,9 @@ impl<B: WindowBackend> Engine<B> {
             // resizing, no new peeks) until the drop actually groups the window; only the gap below shows.
             // (owner: dragging onto a window must not move it). The strip reorders on drop.
         }
+        // #206 held shadow preview and #208 white slot bar depend on the final drag/cue state.
+        let shadow_preview = self.hold_preview_tiles();
+        let slot_bar = self.current_slot_bar(cue.as_ref());
         for (key, base_strip) in &self.strips {
             let (desk, name) = key;
             if Some(*desk) != self.desktop {
@@ -3249,13 +3819,11 @@ impl<B: WindowBackend> Engine<B> {
                     if fullscreen
                         && let Some((_, _, b)) = self.displays.iter().find(|m| &m.0 == name)
                     {
-                        if strip.area.horizontal() {
-                            rect.y = b.y;
-                            rect.h = b.h
-                        } else {
-                            rect.x = b.x;
-                            rect.w = b.w
-                        }
+                        // A full-screen tile is the whole monitor (taskbar included), on landscape and
+                        // portrait alike; the strip layout may have scrolled it by the taskbar offset.
+                        rect = *b;
+                    } else {
+                        rect = self.fitted_rect(strip, id, i, rect);
                     }
                     let c = if fullscreen {
                         None
@@ -3457,6 +4025,8 @@ impl<B: WindowBackend> Engine<B> {
                 colors,
                 cue,
                 drag_border,
+                slot_bar,
+                shadow_preview,
             })?;
             slow("layout", t);
             return Ok(());
@@ -3613,6 +4183,10 @@ impl<B: WindowBackend> Engine<B> {
             live,
             force_place,
             sprites,
+            drag_opacity: hot.drag_opacity,
+            reduced_motion: hot.anim_follow_reduced_motion && !self.windows_motion_on(),
+            slot_bar,
+            shadow_preview,
         }))?;
         self.last_scene_live = live;
         self.anim_until = if !live && duration > 0 {
@@ -3806,7 +4380,7 @@ impl<B: WindowBackend> Engine<B> {
         let _ = self.clear();
         if self.pinned.remove(&id) {
             self.backend.set_topmost(id, false);
-            self.add_with_frame(id, None, false, false)
+            self.add_with_frame(id, None, false, false, planor::anim::Effect::Open, None)
         } else if let Some(k) = self.owning(id) {
             self.backend.set_topmost(id, true);
             self.pinned.insert(id);
@@ -4004,6 +4578,9 @@ impl<B: WindowBackend> Engine<B> {
                 visuals_cleared: false,
                 movesize_exit_since: None,
                 release_seq: self.backend.last_release().0,
+                hold_anchor: point,
+                hold_since: Some(Instant::now()),
+                hold_preview: false,
             });
             self.dirty = true;
         } else if self.drag.take().is_some() {
@@ -4087,12 +4664,15 @@ impl<B: WindowBackend> Engine<B> {
                     let forward = (self.v_travel > 0.) != natural;
                     self.v_travel = 0.;
                     self.hopped = true;
+                    let from = self.active.clone();
                     self.keypress(match (vertical, forward) {
                         (true, true) => "focus_down",
                         (true, false) => "focus_up",
                         (false, true) => "focus_right",
                         (false, false) => "focus_left",
                     });
+                    let to = self.active.clone();
+                    self.flash_monitor_fling(&from, &to);
                 }
                 return (false, false);
             }
@@ -4163,7 +4743,7 @@ impl<B: WindowBackend> Engine<B> {
         // A latched border keeps resizing until the mouse moves.
         if let Some((key, col, leading, at0)) = self.edge_latch.clone() {
             let now = self.backend.cursor_pos();
-            if (now.0 - at0.0).abs() + (now.1 - at0.1).abs() > 4 {
+            if (now.0 - at0.0).abs() + (now.1 - at0.1).abs() > EDGE_LATCH_JITTER_PX {
                 self.release_edge_latch();
             } else {
                 self.wheel_resize(delta, tilt, &key, col, leading);
@@ -4274,7 +4854,12 @@ impl<B: WindowBackend> Engine<B> {
                 continue;
             };
             let Some(c) = clip(r, s.area) else { continue };
-            let Some(mon) = self.displays.iter().find(|m| m.0 == key.1).map(|m| m.2) else {
+            let Some((mlo, mhi, _mon)) = self
+                .displays
+                .iter()
+                .find(|m| m.0 == key.1)
+                .map(|m| (m.1.x, m.1.y, m.2))
+            else {
                 continue;
             };
             let horizontal = s.area.horizontal();
@@ -4307,16 +4892,16 @@ impl<B: WindowBackend> Engine<B> {
                     (
                         r.x,
                         r.x + r.w,
-                        mon.x,
-                        mon.x + mon.w,
+                        mlo,
+                        mlo + s.area.w,
                         c.x == r.x || c.x + c.w == r.x + r.w,
                     )
                 } else {
                     (
                         r.y,
                         r.y + r.h,
-                        mon.y,
-                        mon.y + mon.h,
+                        mhi,
+                        mhi + s.area.h,
                         c.y == r.y || c.y + c.h == r.y + r.h,
                     )
                 };
@@ -4330,19 +4915,15 @@ impl<B: WindowBackend> Engine<B> {
                 if (lead && clo != lo) || (!lead && chi != hi) {
                     continue;
                 }
-                // An edge flush with the monitor boundary has its invisible resize border off-screen where the cursor can
-                // never go: its band reaches inward by that border's width instead, so hovering at the screen edge counts.
-                let inward = |r: i32| IN.max(r);
+                // #204: an edge flush with the monitor's outside boundary is never a resize handle
+                // (wheel or mouse drag). Resize between neighbouring tiles is preserved.
+                if (lead && lo <= mlo) || (!lead && hi >= mhi) {
+                    continue;
+                }
                 let (from, to) = if lead {
-                    (
-                        lo - reach(true),
-                        lo + if lo <= mlo { inward(reach(true)) } else { IN },
-                    )
+                    (lo - reach(true), lo + IN)
                 } else {
-                    (
-                        hi - if hi >= mhi { inward(reach(false)) } else { IN },
-                        hi + reach(false),
-                    )
+                    (hi - IN, hi + reach(false))
                 };
                 let (from, to) = (from.max(mlo), to.min(mhi));
                 if to <= from {
@@ -4433,11 +5014,53 @@ impl<B: WindowBackend> Engine<B> {
             .find(|b| px >= b.x && py >= b.y && px < b.x + b.w && py < b.y + b.h)
             .or_else(|| self.displays.first().map(|m| m.2))
     }
-    /// Latch group mode on or off and show or hide the "Group mode" pill on the monitor the mouse is on.
+    /// Latch group mode on or off and show or hide the "Group mode" OSD on the monitor the mouse is on.
     fn set_group_mode(&mut self, on: bool) {
         self.group_mode = on;
         self.badge_on = if on { self.mouse_monitor() } else { None };
         self.backend.set_group_badge(self.badge_on);
+    }
+    /// #209: show the fling arrow OSD on the destination monitor for a short moment.
+    fn show_fling_osd(&mut self, monitor: Rect, dir: (i8, i8)) {
+        if dir == (0, 0) {
+            return;
+        }
+        self.fling_badge = Some((
+            monitor,
+            dir,
+            Instant::now() + Duration::from_millis(crate::group_badge::FLING_MS),
+        ));
+        self.backend.flash_fling(Some(monitor), dir);
+    }
+    /// Fling arrows between two monitors, pointing from the source toward the destination screen.
+    fn flash_monitor_fling(&mut self, from: &str, to: &str) {
+        if from == to {
+            return;
+        }
+        let centre = |name: &str| {
+            self.displays
+                .iter()
+                .find(|m| m.0 == name)
+                .map(|m| (m.2.x + m.2.w / 2, m.2.y + m.2.h / 2, m.2))
+        };
+        let (Some((ax, ay, _)), Some((bx, by, mon))) = (centre(from), centre(to)) else {
+            return;
+        };
+        let (dx, dy) = ((bx - ax) as i64, (by - ay) as i64);
+        let dir = if dx.abs() >= dy.abs() {
+            (if dx >= 0 { 1 } else { -1 }, 0)
+        } else {
+            (0, if dy >= 0 { 1 } else { -1 })
+        };
+        self.show_fling_osd(mon, dir);
+    }
+    fn expire_fling_osd(&mut self) {
+        if let Some((_, _, until)) = self.fling_badge
+            && Instant::now() >= until
+        {
+            self.fling_badge = None;
+            self.backend.flash_fling(None, (0, 0));
+        }
     }
     /// Keep the pill on the monitor the mouse is on while group mode stays latched.
     fn follow_group_badge(&mut self) {
@@ -5004,7 +5627,8 @@ impl<B: WindowBackend> Engine<B> {
             let bounds = self.displays.iter().map(|m| m.2).collect::<Vec<_>>();
             // #111: a fling transfers only across a connected/reachable monitor boundary, never a disconnected gap.
             let dest = current
-                .and_then(|n| self.displays.iter().position(|m| m.0 == n))
+                .as_ref()
+                .and_then(|n| self.displays.iter().position(|m| &m.0 == n))
                 .and_then(|i| {
                     // Up, down, left or right only (dominant axis, no diagonals): the monitor on that side nearest the
                     // centre, even when it is offset or across a small gap.
@@ -5013,6 +5637,8 @@ impl<B: WindowBackend> Engine<B> {
             if let Some(i) = dest {
                 let b = bounds[i];
                 let dest_mon = self.displays[i].0.clone();
+                let from_mon = current.clone().unwrap_or_default();
+                self.flash_monitor_fling(&from_mon, &dest_mon);
                 self.backend.set_cursor_pos(b.x + b.w / 2, b.y + b.h / 2);
                 if let Some(d) = self.drag.as_mut() {
                     d.destination = Some((d.key.0, dest_mon));
@@ -5035,7 +5661,7 @@ impl<B: WindowBackend> Engine<B> {
         if !self.backend.is_window(drag_id)
             || !self.backend.is_visible(drag_id)
             || self.backend.is_iconic(drag_id)
-            || self.owning(drag_id) != Some(drag_key)
+            || self.owning(drag_id).as_ref() != Some(&drag_key)
         {
             self.drag = None;
             self.dirty = true;
@@ -5110,6 +5736,45 @@ impl<B: WindowBackend> Engine<B> {
                 d.edge_scroll_vel = 0.0;
                 self.dirty = true;
             }
+            // A live mouse edge resize reflows the neighbour and the strip as the pointer moves, just like the
+            // wheel-border resize: otherwise the resized window grows over its neighbour until mouse release
+            // (Win+W 2026-12-14 #172). The final frame is still committed at MOVESIZEEND (min/max/snap-back).
+            let resizing = d.resizing;
+            let original = d.original;
+            let drag_id = d.id;
+            if resizing && let Some(cur) = self.backend.frame(drag_id) {
+                if let Some(s) = self.strips.get_mut(&drag_key) {
+                    if let Some((col, _)) = s.locate(drag_id) {
+                        let horizontal = s.area.horizontal();
+                        let leading = if horizontal {
+                            cur.x != original.x
+                        } else {
+                            cur.y != original.y
+                        };
+                        let len = if horizontal { cur.w } else { cur.h };
+                        let origin_len = if horizontal { original.w } else { original.h };
+                        // Only follow a drag whose start frame matched the tile layout (not an app's own frame
+                        // mismatch): a cancelled resize must leave such a mismatched slot and neighbour untouched.
+                        let aligned = (origin_len - s.columns[col].length).abs() <= 2;
+                        let outer = self
+                            .displays
+                            .iter()
+                            .find(|m| m.0 == drag_key.1)
+                            .is_some_and(|m| {
+                                outer_boundary_resize_ignored(original, cur, m.1, horizontal)
+                            });
+                        if aligned && !outer && len > 0 && s.columns[col].length != len {
+                            s.resize(col, len, leading);
+                            self.active = drag_key.1.clone();
+                            self.action = "resize";
+                            self.instant = true;
+                            self.force_place = true;
+                            self.dirty = true;
+                            self.reveal();
+                        }
+                    }
+                }
+            }
             return;
         }
 
@@ -5122,6 +5787,33 @@ impl<B: WindowBackend> Engine<B> {
         let prev_point = d.point;
         let point_moved = p != d.point;
         d.point = p;
+        // #206: a stationary drag held for animation.hold_preview_ms opens the live shadow preview.
+        let held_still = (p.0 - d.hold_anchor.0).abs() <= 6 && (p.1 - d.hold_anchor.1).abs() <= 6;
+        if !held_still {
+            d.hold_anchor = p;
+            d.hold_since = Some(now);
+            if d.hold_preview {
+                d.hold_preview = false;
+                self.action = "drag_reflow";
+                self.instant = true;
+                self.dirty = true;
+            }
+        } else if d.hold_since.is_none() {
+            d.hold_since = Some(now);
+        }
+        if d.moved
+            && !d.resizing
+            && !d.hold_preview
+            && hot.hold_preview_ms > 0
+            && d.hold_since.is_some_and(|t| {
+                now.duration_since(t) >= Duration::from_millis(hot.hold_preview_ms)
+            })
+        {
+            d.hold_preview = true;
+            self.action = "drag_reflow";
+            self.instant = true;
+            self.dirty = true;
+        }
 
         // #111: four-finger pad drags stay bound to their starting monitor (only fling transfers).
         // Mouse drags resolve the monitor currently under the cursor; disconnected gaps yield None.
@@ -5365,6 +6057,8 @@ impl<B: WindowBackend> Engine<B> {
         });
         d.target_rect = hit.map(|h| (h.0, h.7));
 
+        // A target/phase change under a held pointer (e.g. the strip scrolled or the group slot
+        // moved) invalidates the preview layout until the pointer rests again.
         let prev_phase = d.phase;
         let prev_target = d.target;
         let prev_mode = d.mode;
@@ -5619,6 +6313,15 @@ impl<B: WindowBackend> Engine<B> {
         };
 
         if new_phase != prev_phase {
+            if let Some(d) = self.drag.as_mut()
+                && d.hold_preview
+            {
+                d.hold_preview = false;
+                d.hold_since = Some(now);
+                self.action = "drag_reflow";
+                self.instant = true;
+                self.dirty = true;
+            }
             if self.diag.enabled || crate::obs::active() {
                 diag::trace(format!(
                     "DRAG phase {prev_phase:?} -> {new_phase:?} at {p:?}"
@@ -5707,8 +6410,15 @@ impl<B: WindowBackend> Engine<B> {
             let h = (r.y + r.h).min(b.y + b.h) - r.y.max(b.y);
             w > 0 && h > 0 && (w as i64 * h as i64) * 2 >= r.w as i64 * r.h as i64
         });
+        let horizontal = s.area.horizontal();
+        let outer_ignored = self
+            .displays
+            .iter()
+            .find(|m| m.0 == d.key.1)
+            .is_some_and(|m| outer_boundary_resize_ignored(d.original, r, m.1, horizontal));
         let resized = !flung
             && !d.pad_drag
+            && !outer_ignored
             && (d.resizing || (!d.moved && on_home && is_edge_resize(d.original, r)));
         if resized {
             let horizontal = s.area.horizontal();
@@ -5901,9 +6611,23 @@ impl<B: WindowBackend> Engine<B> {
                 let Some(r) = self.backend.frame(dlg) else {
                     return false;
                 };
-                if r.w > area.w || r.h > area.h || self.journal.capture(dlg, &self.backend).is_err()
-                {
+                if r.w > area.w || r.h > area.h {
                     return false;
+                }
+                match self.journal.capture(dlg, &self.backend) {
+                    Ok(CaptureOutcome::Captured) => {}
+                    Ok(CaptureOutcome::Pending) => return false,
+                    Err(e) => {
+                        crate::db::record_error(
+                            "db_error",
+                            "daemon::journal::capture",
+                            None,
+                            Some(dlg),
+                            None,
+                            format!("journal capture for owned dialog failed; not moved: {e}"),
+                        );
+                        return false;
+                    }
                 }
                 moves.push((
                     dlg,
@@ -5964,6 +6688,7 @@ impl<B: WindowBackend> Engine<B> {
         } else {
             planor::anim::Effect::FullscreenExit
         };
+        self.action = "fullscreen";
         if self.anim_wanted(effect, id) {
             self.suppress_native_animation(effect, id);
             self.anim.request(planor::anim::Request {
@@ -5971,7 +6696,10 @@ impl<B: WindowBackend> Engine<B> {
                 effect,
                 origin: None,
             });
-            self.action = "fullscreen";
+        } else {
+            // The switch is off (or reduced motion / per-app opt-out): place the column at once, as the
+            // observed full-screen switch does, instead of letting a stale action animate it live.
+            self.instant = true;
         }
         self.reveal();
     }
@@ -6085,9 +6813,48 @@ impl<B: WindowBackend> Engine<B> {
                             if s.area.horizontal() { r.w } else { r.h }.min(s.area.length());
                         if length > s.columns[i].length {
                             s.resize(i, length, false);
+                            self.fit_axis.remove(&id);
                             self.force_place = true;
                             self.dirty = true;
                             grown = true;
+                        } else if length < s.columns[i].length {
+                            // The app stably accepted only a smaller frame (aspect-ratio lock or a
+                            // maximum size, e.g. the Android emulator phone window): give the freed
+                            // strip length to the neighbour instead of leaving an empty tile. A
+                            // single column simply becomes as long as the window really is. Space its
+                            // visible owned tool palettes stick out past the frame is reserved in the
+                            // column so a neighbour never covers them; the tile rect itself stays the
+                            // app's real frame.
+                            let extra = self.backend.owned_extent(id, r);
+                            let axis_extra = if s.area.horizontal() {
+                                extra.0
+                            } else {
+                                extra.1
+                            };
+                            let column = (length + axis_extra.max(0)).min(s.area.length());
+                            let before = s.columns[i].length;
+                            s.adopt_length(i, column);
+                            self.fit_axis.insert(id, length);
+                            if self.diag.enabled || crate::obs::active() {
+                                diag::trace(format!(
+                                    "ADOPT {id} column {before} -> {column} (app kept its real frame {length}, palette reserve {axis_extra})"
+                                ));
+                            }
+                            self.force_place = true;
+                            self.dirty = true;
+                        }
+                        // Cross axis (height on a landscape strip, width on a portrait one): an app that
+                        // stably accepts a smaller cross extent (the Android emulator's phone window on a
+                        // portrait monitor) gets its tile clamped to the real frame.
+                        let horizontal = s.area.horizontal();
+                        let cross_area = if horizontal { s.area.h } else { s.area.w };
+                        let cross_got = if horizontal { r.h } else { r.w };
+                        if cross_got >= 1 && cross_got + 1 < cross_area {
+                            self.fit_cross.insert(id, cross_got);
+                            self.force_place = true;
+                            self.dirty = true;
+                        } else {
+                            self.fit_cross.remove(&id);
                         }
                     }
                 }
@@ -6141,17 +6908,19 @@ impl<B: WindowBackend> Engine<B> {
                 }
             }
             Event::Window(EVENT_OBJECT_DESTROY, id) if self.blocked() => {
+                self.pending_shows.remove(&id);
                 if let Some(k) = self.owning(id) {
                     self.strips.get_mut(&k).unwrap().remove(id);
                 }
                 self.pinned.remove(&id);
                 self.orphans.remove(&id);
                 self.skipped.remove(&id);
+                self.capture_retry.remove(&id);
                 self.covering.remove(&id);
                 self.dirty = true;
             }
             Event::Window(e, id) if !self.blocked() => match e {
-                EVENT_OBJECT_SHOW | EVENT_SYSTEM_MINIMIZEEND => {
+                EVENT_OBJECT_SHOW | EVENT_OBJECT_UNCLOAKED | EVENT_SYSTEM_MINIMIZEEND => {
                     if self.hot.spawn_on_cursor_monitor && e == EVENT_OBJECT_SHOW {
                         let (px, py) = self.backend.cursor_pos();
                         self.spawn_hint = self
@@ -6171,20 +6940,30 @@ impl<B: WindowBackend> Engine<B> {
                         }
                         self.orphans.remove(&id);
                     }
-                    self.add(id);
+                    // A restore is not an open: it asks for the Restore effect (its own `minimize` switch),
+                    // never the Open effect, so turning `open_close` off keeps restore animated and turning
+                    // `minimize` off keeps Windows' native restore animation.
+                    let effect = if e == EVENT_SYSTEM_MINIMIZEEND {
+                        planor::anim::Effect::Restore
+                    } else {
+                        planor::anim::Effect::Open
+                    };
+                    self.add_effect(id, effect);
+                    if self.owning(id).is_some() || self.skipped.contains(&id) {
+                        self.pending_shows.remove(&id);
+                    } else if !self.held_births.contains_key(&id) && self.backend.is_window(id) {
+                        self.pending_shows.insert(id, (effect, Instant::now()));
+                    }
+                    if self.owning(id).is_none()
+                        && !self.pinned.contains(&id)
+                        && self.backend.overlay_occluder(id)
+                    {
+                        // An unmanaged flyout/occluder appeared (tray overflow, Start, a floating app): carve it
+                        // immediately instead of waiting for the 200 ms hole poll, so no border crosses it.
+                        self.holes_stale = true;
+                    }
                     self.spawn_hint = None;
                     if e == EVENT_SYSTEM_MINIMIZEEND {
-                        // A restore is not an open: it grows from the taskbar side, not out of a neighbour.
-                        for mut r in self.anim.take_pending() {
-                            if r.id == id && r.effect == planor::anim::Effect::Open {
-                                r.effect = planor::anim::Effect::Restore;
-                                r.origin = None;
-                                if !self.anim_wanted(r.effect, id) {
-                                    continue;
-                                }
-                            }
-                            self.anim.request(r);
-                        }
                         // A restore is never covered, animated or not: with reduced motion on (no Restore sprite) the window
                         // appears directly instead of sitting under the dark placeholder card (owner decision 2026-12-14).
                         self.covering.remove(&id);
@@ -6326,6 +7105,10 @@ impl<B: WindowBackend> Engine<B> {
                     }
                 }
                 EVENT_OBJECT_DESTROY | EVENT_SYSTEM_MINIMIZESTART | EVENT_OBJECT_HIDE => {
+                    if self.owning(id).is_none() && !self.pinned.contains(&id) {
+                        // A floating occluder hid or closed: drop its hole without waiting for the poll.
+                        self.holes_stale = true;
+                    }
                     if self.drag.as_ref().is_some_and(|d| d.id == id) {
                         self.drag = None;
                         self.dirty = true;
@@ -6333,11 +7116,17 @@ impl<B: WindowBackend> Engine<B> {
                     self.covering.remove(&id);
                     self.born.remove(&id);
                     self.held_births.remove(&id);
+                    self.pending_shows.remove(&id);
                     if self.scroll_hold_fg == Some(id) {
                         self.scroll_hold_fg = None;
                     }
                     if !self.orphans.contains(&id) {
                         if let Some(k) = self.owning(id) {
+                            if e == EVENT_SYSTEM_MINIMIZESTART {
+                                self.min_home.insert(id, k.1.clone());
+                            } else {
+                                self.min_home.remove(&id);
+                            }
                             let effect = if e == EVENT_SYSTEM_MINIMIZESTART {
                                 planor::anim::Effect::Minimize
                             } else {
@@ -6393,12 +7182,19 @@ impl<B: WindowBackend> Engine<B> {
                                 self.backend.set_topmost(id, false);
                             }
                             self.placed.remove(&id);
-                            self.action = "open_close";
+                            self.fit_cross.remove(&id);
+                            self.fit_axis.remove(&id);
+                            self.action = if e == EVENT_SYSTEM_MINIMIZESTART {
+                                "minimize"
+                            } else {
+                                "open_close"
+                            };
                             self.reveal()
                         }
                         if e == EVENT_OBJECT_DESTROY {
                             self.skipped.remove(&id);
                             self.pinned.remove(&id);
+                            self.min_home.remove(&id);
                         }
                     }
                 }
@@ -6443,6 +7239,16 @@ impl<B: WindowBackend> Engine<B> {
             _ => (),
         }
     }
+}
+/// An isolated test daemon must never raise the owner's real windows above its own test windows: doing so
+/// made the open/close neighbour checks flake when a real Explorer window was behind them. A real daemon
+/// (empty instance) keeps the no-window-behind-a-tile rule for every unmanaged window.
+pub(crate) fn raise_unmanaged_in_front(
+    isolated: bool,
+    window_pid: Option<u32>,
+    own_pid: u32,
+) -> bool {
+    !isolated || window_pid == Some(own_pid)
 }
 /// A window carried by a four-finger drag stays on its own monitor: any part of it that would land on another
 /// monitor is pushed back (the smallest move that clears that monitor). Only a fling crosses monitors.
@@ -6594,6 +7400,28 @@ pub(crate) fn is_edge_resize(original: Rect, current: Rect) -> bool {
     let y_anchored =
         same(current.y, original.y) || same(current.y + current.h, original.y + original.h);
     (changed(current.w, original.w) || changed(current.h, original.h)) && x_anchored && y_anchored
+}
+
+/// #204: a resize drag that moves an edge lying on the monitor's outside boundary is ignored. Resizes
+/// between neighbouring tiles (both edges inside the monitor) stay allowed.
+pub(crate) fn outer_boundary_resize_ignored(
+    original: Rect,
+    current: Rect,
+    area: Rect,
+    horizontal: bool,
+) -> bool {
+    let changed = |a: i32, b: i32| (a - b).abs() > 2;
+    if horizontal {
+        let left_changed = changed(current.x, original.x);
+        let right_changed = changed(current.x + current.w, original.x + original.w);
+        (left_changed && original.x <= area.x)
+            || (right_changed && original.x + original.w >= area.x + area.w)
+    } else {
+        let top_changed = changed(current.y, original.y);
+        let bottom_changed = changed(current.y + current.h, original.y + original.h);
+        (top_changed && original.y <= area.y)
+            || (bottom_changed && original.y + original.h >= area.y + area.h)
+    }
 }
 
 /// Subtract every rectangle in `blockers` from `r`, returning the remaining non-empty
@@ -6807,11 +7635,17 @@ pub fn run() -> Result<()> {
     crate::db::install_panic_hook();
     let db_path = crate::db::resolve_db_path()?;
     let mut journal = Journal::open(db_path.clone())?;
-    journal.restore(&backend)?;
+    if let Err(e) = journal.restore(&backend) {
+        // Hung apps keep their recovery entries; the daemon still starts and a later stop/start
+        // retries restoration (the journal stays on disk with the recovery cookie attached).
+        diag::trace(format!("startup journal restore incomplete: {e}"));
+    }
     win32::tweak_system(&db_path);
     let cfg = config()?;
     let diag_cfg = crate::db::DiagnosticsConfig::from_toml(&cfg);
     crate::db::start_live_writer(db_path.clone(), diag_cfg.clone())?;
+    // Report-only sweep of legacy hiding-region markers left by a previous process (never clears).
+    win32::report_legacy_region_markers_at_startup();
     // Learned per-app minimum window sizes: used when an app does not answer WM_GETMINMAXINFO (hung or starting).
     win32::load_learned_min_sizes(crate::db::load_app_min_sizes(&db_path));
     crate::recorder::sync_with_config(&diag_cfg, crate::test_mode());
@@ -6851,7 +7685,11 @@ pub fn run() -> Result<()> {
         pinned: Default::default(),
         orphans: Default::default(),
         homes: Default::default(),
+        min_home: Default::default(),
+        fit_cross: Default::default(),
+        fit_axis: Default::default(),
         skipped: Default::default(),
+        capture_retry: Default::default(),
         paused: false,
         locked: false,
         deadline: None,
@@ -6874,6 +7712,8 @@ pub fn run() -> Result<()> {
         last_cursor: None,
         anim: AnimState::default(),
         anim_global_applied: false,
+        anim_transitions_disabled: HashSet::new(),
+        rules_pending: false,
         anim_user_motion: true,
         self_activated: None,
         holes_checked: Instant::now(),
@@ -6893,6 +7733,7 @@ pub fn run() -> Result<()> {
         hopped: false,
         born: HashMap::new(),
         held_births: HashMap::new(),
+        pending_shows: HashMap::new(),
         last_button_up: None,
         button_was_down: false,
         unmanaged_fg_seen: HashMap::new(),
@@ -6909,6 +7750,7 @@ pub fn run() -> Result<()> {
         wheel_fingers: 0,
         group_mode: false,
         badge_on: None,
+        fling_badge: None,
         lifted: None,
         last_tap: None,
         tap_start: None,
@@ -7004,7 +7846,12 @@ pub fn run() -> Result<()> {
     win32::restore_system(&db_path);
     crate::db::stop_live_writer("clean");
     win32::SHUTDOWN_DONE.store(true, std::sync::atomic::Ordering::Release);
-    restored?;
+    if let Err(e) = restored {
+        // Retained entries are intentional when a window could not be restored (hung app or an
+        // unconfirmed region clear): keep them for the next stop/start instead of
+        // turning a successful stop into a non-zero exit (#133).
+        diag::trace(format!("shutdown journal restore incomplete: {e}"));
+    }
     result
 }
 /// Rescue path for `planor stop` when no daemon is running: restore every window recorded by a
@@ -7111,6 +7958,252 @@ mod tests {
             ),
             "{line}"
         );
+    }
+
+    #[test]
+    fn stop_hint_names_repair_regions_for_a_marked_window() {
+        let win = crate::win32::test_windows::PumpWindow::spawn_class(
+            "STATIC",
+            "planor-stop-hint",
+            (100, 100, 64, 64),
+            Some((0, 0, 8, 8)),
+        );
+        let tag = crate::region::parked_region_tag();
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::SetPropW(win.id as _, tag.as_ptr(), 1 as _)
+        };
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            win.id,
+            Saved {
+                pid: std::process::id(),
+                cookie: 1,
+                flags: 0,
+                show: 1,
+                min: [0, 0],
+                max: [0, 0],
+                normal: [0, 0, 10, 10],
+                rect: [0, 0, 10, 10],
+                topmost: false,
+            },
+        );
+        let hint = retained_restore_hint(&entries);
+        assert!(
+            hint.contains("planor repair-regions --confirm"),
+            "marked window hint names repair-regions: {hint}"
+        );
+        assert!(hint.contains("1 marked window"), "{hint}");
+        let empty: BTreeMap<isize, Saved> = BTreeMap::new();
+        assert!(!retained_restore_hint(&empty).contains("repair-regions"));
+    }
+
+    /// N1: stop restore with one busy window retries its owned clear inside the shared deadline
+    /// and removes the recovery journal entry only once the clear confirms.
+    #[test]
+    fn journal_restore_retries_busy_clear_and_removes_entry_once_confirmed() {
+        let win = crate::win32::test_windows::PumpWindow::spawn_class(
+            "STATIC",
+            "planor-journal-restore-retry",
+            (450, 320, 64, 64),
+            None,
+        );
+        let id = win.id;
+        let token = crate::region::next_region_token();
+        crate::region::request_install(
+            id,
+            token,
+            crate::region::RegionShape {
+                outer: Rect {
+                    x: 0,
+                    y: 0,
+                    w: 64,
+                    h: 64,
+                },
+                bounds: vec![],
+            },
+        );
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while crate::region::install_pending(id) || !crate::region::has_parked_region(id) {
+            assert!(std::time::Instant::now() < until, "install did not finish");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let backend = Win32Backend;
+        backend.set_recovery_cookie(id, 1).unwrap();
+        let saved = Saved {
+            pid: std::process::id(),
+            cookie: 1,
+            flags: 0,
+            show: 1,
+            min: [0, 0],
+            max: [0, 0],
+            normal: [140, 140, 540, 440],
+            rect: [140, 140, 340, 340],
+            topmost: false,
+        };
+        let path = std::env::temp_dir().join(format!(
+            "planor-journal-restore-retry-{}.json",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&path);
+        let mut journal = Journal {
+            path: path.clone(),
+            entries: BTreeMap::from([(id, saved.clone())]),
+            defer_save: false,
+            dirty_save: false,
+        };
+        crate::region::test_hooks::force_clear_outcome(
+            id,
+            crate::region::RegionOutcome::ProbeFailed,
+        );
+        crate::backend::set_restore_deadline_for_test(10_000);
+        let res = journal.restore(&backend);
+        crate::backend::set_restore_deadline_for_test(0);
+        res.expect("busy clear retries and restore succeeds inside the deadline");
+        assert!(
+            !journal.entries.contains_key(&id),
+            "journal entry is removed only after the clear confirms"
+        );
+        assert_eq!(backend.get_recovery_cookie(id), 0);
+        assert!(!crate::region::has_parked_region(id));
+        assert_eq!(
+            backend.window_rect(id).unwrap(),
+            Rect {
+                x: 140,
+                y: 140,
+                w: 200,
+                h: 200,
+            },
+            "placement restored after the retried clear confirms"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    /// N1: stop restore keeps the journal entry and cookie when the busy window never confirms
+    /// inside the shared deadline.
+    #[test]
+    fn journal_restore_keeps_entry_when_busy_window_never_confirms() {
+        let win = crate::win32::test_windows::PumpWindow::spawn_class(
+            "STATIC",
+            "planor-journal-restore-busy",
+            (470, 320, 64, 64),
+            None,
+        );
+        let id = win.id;
+        let token = crate::region::next_region_token();
+        crate::region::request_install(
+            id,
+            token,
+            crate::region::RegionShape {
+                outer: Rect {
+                    x: 0,
+                    y: 0,
+                    w: 64,
+                    h: 64,
+                },
+                bounds: vec![],
+            },
+        );
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while crate::region::install_pending(id) || !crate::region::has_parked_region(id) {
+            assert!(std::time::Instant::now() < until, "install did not finish");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let backend = Win32Backend;
+        backend.set_recovery_cookie(id, 1).unwrap();
+        let saved = Saved {
+            pid: std::process::id(),
+            cookie: 1,
+            flags: 0,
+            show: 1,
+            min: [0, 0],
+            max: [0, 0],
+            normal: [160, 160, 560, 460],
+            rect: [160, 160, 360, 360],
+            topmost: false,
+        };
+        let path = std::env::temp_dir().join(format!(
+            "planor-journal-restore-busy-{}.json",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&path);
+        let mut journal = Journal {
+            path: path.clone(),
+            entries: BTreeMap::from([(id, saved.clone())]),
+            defer_save: false,
+            dirty_save: false,
+        };
+        for _ in 0..2 {
+            crate::region::test_hooks::force_clear_outcome(
+                id,
+                crate::region::RegionOutcome::ProbeFailed,
+            );
+        }
+        crate::backend::set_restore_deadline_for_test(160);
+        let res = journal.restore(&backend);
+        crate::backend::set_restore_deadline_for_test(0);
+        assert!(
+            res.is_err(),
+            "unconfirmed busy window keeps restore incomplete"
+        );
+        assert!(
+            journal.entries.contains_key(&id),
+            "journal entry stays when the busy clear never confirms"
+        );
+        assert_eq!(backend.get_recovery_cookie(id), 1);
+        assert!(
+            crate::region::has_parked_region(id),
+            "region marker stays while clear is unconfirmed"
+        );
+        assert_ne!(
+            backend.window_rect(id).unwrap(),
+            Rect {
+                x: 160,
+                y: 160,
+                w: 200,
+                h: 200,
+            },
+            "placement not restored while unconfirmed"
+        );
+        // Let the background automatic retry clear the owned region, then clean up.
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while crate::region::has_parked_region(id) {
+            assert!(
+                std::time::Instant::now() < until,
+                "deferred retry did not clear"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn journal_capture_failure_rolls_back_before_any_park_or_cookie() {
+        let bad =
+            std::env::temp_dir().join(format!("planor-journal-bad-{}.db", std::process::id()));
+        let _ = fs::remove_dir_all(&bad);
+        fs::create_dir_all(&bad).unwrap();
+        let mut j = Journal {
+            path: bad.clone(),
+            entries: BTreeMap::new(),
+            defer_save: false,
+            dirty_save: false,
+        };
+        let win = crate::win32::test_windows::PumpWindow::spawn(None);
+        let backend = Win32Backend;
+        assert!(
+            j.capture(win.id, &backend).is_err(),
+            "a persistence failure must be returned, not ignored"
+        );
+        assert!(
+            j.entries.is_empty(),
+            "a failed capture rolls back the in-memory journal entry"
+        );
+        assert_eq!(
+            backend.get_recovery_cookie(win.id),
+            0,
+            "the recovery cookie is not attached when capture was not durable"
+        );
+        let _ = fs::remove_dir_all(&bad);
     }
 
     #[test]

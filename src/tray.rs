@@ -71,10 +71,16 @@ pub fn menu_model(paused: bool) -> Vec<MenuItem> {
 /// Submenu items under `Diagnostics`: quick on/off switches for every debugging tool, continuous
 /// 1m-pre/1m-post Win+W tracing, plus Export/Import of the portable SQLite database.
 pub fn diagnostics_menu_model(d: &crate::db::DiagnosticsConfig) -> Vec<DiagMenuItem> {
+    let master_warning = !d.enabled && d.video_recorder_enabled;
+    let video_active = d.enabled && d.video_recorder_enabled;
     vec![
         DiagMenuItem {
             id: 1101,
-            label: "Diagnostics Enabled (Master)",
+            label: if master_warning {
+                "Diagnostics Enabled (Master) — resumes desktop video recording"
+            } else {
+                "Diagnostics Enabled (Master)"
+            },
             checked: d.enabled,
             action: Some(TrayAction::ToggleDiag("enabled")),
         },
@@ -92,7 +98,11 @@ pub fn diagnostics_menu_model(d: &crate::db::DiagnosticsConfig) -> Vec<DiagMenuI
         },
         DiagMenuItem {
             id: 1103,
-            label: "Embedded Video Recorder",
+            label: if video_active {
+                "Embedded Video Recorder — recording screen to planor.db (private)"
+            } else {
+                "Embedded Video Recorder (records screen into planor.db)"
+            },
             checked: d.video_recorder_enabled,
             action: Some(TrayAction::ToggleDiag("video_recorder_enabled")),
         },
@@ -620,6 +630,31 @@ mod tests {
         assert!(!paused_from_state_json(r#"{"paused":false}"#));
         assert!(!paused_from_state_json("not json"));
         assert!(!paused_from_state_json("{}"));
+    }
+
+    #[test]
+    fn diagnostics_menu_warns_about_desktop_video_without_a_dialog() {
+        let mut d = crate::db::DiagnosticsConfig::default();
+        d.enabled = false;
+        d.video_recorder_enabled = true;
+        let menu = diagnostics_menu_model(&d);
+        assert!(
+            menu[0].label.contains("resumes desktop video recording"),
+            "master restore warns about the saved video preference: {}",
+            menu[0].label
+        );
+        assert!(menu[3].label.contains("records screen"));
+        d.enabled = true;
+        let menu = diagnostics_menu_model(&d);
+        assert_eq!(menu[0].label, "Diagnostics Enabled (Master)");
+        assert!(
+            menu[3].label.contains("recording screen"),
+            "active recording is stated plainly: {}",
+            menu[3].label
+        );
+        d.video_recorder_enabled = false;
+        let menu = diagnostics_menu_model(&d);
+        assert!(menu[3].label.contains("records screen"));
     }
 
     #[test]

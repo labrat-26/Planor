@@ -2,6 +2,7 @@
 //! text and sections come from the embedded `planor.example.toml`, values from the user's file. Edits are
 //! validated by the daemon's own rule (`crate::valid_value`) and saved with comments preserved (`toml_edit`).
 use crate::Result;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use toml_edit::DocumentMut;
 
@@ -19,6 +20,12 @@ pub struct Model {
     pub doc: DocumentMut,
     pub sections: Vec<String>,
     pub entries: Vec<Entry>,
+    /// Validated values last committed to `planor.db` (or the file), one per entry.
+    saved_values: Vec<toml::Value>,
+    /// Entries whose working value differs from `saved_values` and waits for the debounced save.
+    pending: BTreeSet<usize>,
+    rules_dirty: bool,
+    /// Hidden or saved changes wait for a write. Equals `rules_dirty || !pending.is_empty()`.
     pub dirty: bool,
 }
 
@@ -93,11 +100,18 @@ impl Model {
                 });
             }
         }
+        let saved_values = entries
+            .iter()
+            .map(|e| read_value(&doc, e))
+            .collect::<Vec<_>>();
         Ok(Self {
             path: path.to_path_buf(),
             doc,
             sections,
             entries,
+            saved_values,
+            pending: BTreeSet::new(),
+            rules_dirty: false,
             dirty: false,
         })
     }
@@ -108,41 +122,37 @@ impl Model {
             .collect()
     }
 
-    /// The value in effect: the user's when it is valid (what the daemon would use), else the default.
+    /// The working value in effect: the latest valid edit when one waits to save, else the saved value.
     pub fn value(&self, i: usize) -> toml::Value {
-        let e = &self.entries[i];
-        self.doc
-            .get(&e.section)
-            .and_then(|t| t.get(&e.key))
-            .and_then(to_value)
-            .filter(|v| crate::valid_value(&e.key, &e.default, v))
-            .unwrap_or_else(|| e.default.clone())
+        read_value(&self.doc, &self.entries[i])
     }
 
-    pub fn set(&mut self, i: usize, v: toml::Value) -> std::result::Result<(), String> {
+    /// The value last committed to storage. Saved/default comparisons never use an uncommitted draft.
+    pub fn saved_value(&self, i: usize) -> toml::Value {
+        self.saved_values[i].clone()
+    }
+
+    /// True when the saved (not draft) value differs from the factory default.
+    pub fn is_saved_non_default(&self, i: usize) -> bool {
+        self.saved_values[i] != self.entries[i].default
+    }
+
+    #[cfg(test)]
+    pub fn is_pending(&self, i: usize) -> bool {
+        self.pending.contains(&i)
+    }
+
+    #[cfg(test)]
+    pub fn pending_count(&self) -> usize {
+        self.pending.len()
+    }
+
+    fn refresh_dirty(&mut self) {
+        self.dirty = self.rules_dirty || !self.pending.is_empty();
+    }
+
+    fn write_value(&mut self, i: usize, v: &toml::Value) -> std::result::Result<(), String> {
         let e = self.entries[i].clone();
-        // An integer typed for a decimal setting is fine (2 -> 2.0).
-        let v = match (&e.default, v) {
-            (toml::Value::Float(_), toml::Value::Integer(n)) => toml::Value::Float(n as f64),
-            (_, v) => v,
-        };
-        if !crate::valid_value(&e.key, &e.default, &v) {
-            return Err(match crate::choices(&e.key) {
-                Some(c) => format!("{} must be one of: {}", e.key, c.join(", ")),
-                None if e.key.ends_with("_color") => {
-                    format!("{} must be a colour like #3B82F6", e.key)
-                }
-                None => format!(
-                    "{} needs a {} ({})",
-                    e.key,
-                    e.default.type_str(),
-                    range_hint(&e)
-                ),
-            });
-        }
-        if self.value(i) == v {
-            return Ok(());
-        }
         if self
             .doc
             .get(&e.section)
@@ -156,14 +166,72 @@ impl Model {
         match table.get_mut(&e.key).and_then(|it| it.as_value_mut()) {
             Some(slot) => {
                 let decor = slot.decor().clone();
-                *slot = to_edit(&v).into_value().map_err(|_| "bad value")?;
+                *slot = to_edit(v).into_value().map_err(|_| "bad value")?;
                 *slot.decor_mut() = decor;
             }
             None => {
-                table.insert(&e.key, to_edit(&v));
+                table.insert(&e.key, to_edit(v));
             }
         }
-        self.dirty = true;
+        Ok(())
+    }
+
+    /// Cancel a pending save for one key and put its saved value back in the working document.
+    /// Other pending keys keep their edits. Returns true when a pending edit was cancelled.
+    pub fn reject_draft(&mut self, i: usize) -> bool {
+        if !self.pending.remove(&i) {
+            return false;
+        }
+        let saved = self.saved_values[i].clone();
+        let _ = self.write_value(i, &saved);
+        self.refresh_dirty();
+        true
+    }
+
+    /// Discard the draft for one key: restore its last saved value (Esc / Restore).
+    pub fn restore_saved(&mut self, i: usize) -> bool {
+        self.reject_draft(i)
+    }
+
+    pub fn set(&mut self, i: usize, v: toml::Value) -> std::result::Result<(), String> {
+        let e = self.entries[i].clone();
+        // An integer typed for a decimal setting is fine (2 -> 2.0).
+        let v = match (&e.default, v) {
+            (toml::Value::Float(_), toml::Value::Integer(n)) => toml::Value::Float(n as f64),
+            (_, v) => v,
+        };
+        if !crate::valid_value(&e.key, &e.default, &v) {
+            return Err(match crate::choices(&e.key) {
+                Some(c) => format!("Choose one of: {}.", c.join(", ")),
+                None if e.key.ends_with("_color") => "Enter a colour like #3B82F6.".to_string(),
+                None => match &e.default {
+                    toml::Value::Integer(_) => format!(
+                        "Enter a whole number from {}.",
+                        range_hint(&e).replace(" %", "")
+                    ),
+                    toml::Value::Float(_) => {
+                        format!("Enter a number ({}).", range_hint(&e))
+                    }
+                    _ => format!("Enter a value ({}).", range_hint(&e)),
+                },
+            });
+        }
+        // Going back to the saved value cancels any pending edit for this key without dirtying it.
+        if self.saved_values[i] == v {
+            if self.pending.remove(&i) {
+                self.write_value(i, &v)?;
+            } else if self.value(i) != v {
+                self.write_value(i, &v)?;
+            }
+            self.refresh_dirty();
+            return Ok(());
+        }
+        if self.value(i) == v && self.pending.contains(&i) {
+            return Ok(());
+        }
+        self.write_value(i, &v)?;
+        self.pending.insert(i);
+        self.refresh_dirty();
         Ok(())
     }
 
@@ -223,16 +291,30 @@ impl Model {
             }
             std::fs::write(&self.path, self.doc.to_string())?;
         }
+        self.saved_values = (0..self.entries.len()).map(|i| self.value(i)).collect();
+        self.pending.clear();
+        self.rules_dirty = false;
         self.dirty = false;
         Ok(())
     }
 }
 
+/// Reads one entry from a document, falling back to its default when absent or invalid.
+fn read_value(doc: &DocumentMut, e: &Entry) -> toml::Value {
+    doc.get(&e.section)
+        .and_then(|t| t.get(&e.key))
+        .and_then(to_value)
+        .filter(|v| crate::valid_value(&e.key, &e.default, v))
+        .unwrap_or_else(|| e.default.clone())
+}
+
 pub(crate) fn range_hint(e: &Entry) -> &'static str {
     match &e.default {
         toml::Value::Integer(_) if e.key == "drag_edge_scroll_percent" => "0 to 40 %",
+        toml::Value::Integer(_) if e.key == "hold_preview_ms" => "0 to 10000 ms",
         toml::Value::Integer(_) => "0 to 100000",
         toml::Value::Float(_) if e.key == "default_tile_share" => "above 0, at most 1",
+        toml::Value::Float(_) if e.key == "drag_opacity" => "0.2 to 1.0",
         toml::Value::Float(_) => "above 0",
         _ => "text",
     }
@@ -302,6 +384,13 @@ impl Model {
             std::fs::read_to_string(&self.path)?
         };
         self.doc = text.parse()?;
+        self.saved_values = self
+            .entries
+            .iter()
+            .map(|e| read_value(&self.doc, e))
+            .collect();
+        self.pending.clear();
+        self.rules_dirty = false;
         self.dirty = false;
         Ok(())
     }
@@ -415,8 +504,80 @@ impl Model {
             self.doc
                 .insert("rules", toml_edit::Item::ArrayOfTables(rows));
         }
-        self.dirty = true;
+        self.rules_dirty = true;
+        self.refresh_dirty();
         Ok(())
+    }
+
+    /// Search labels and keys across every section. Rules, Notes and Install are dedicated pages,
+    /// so only scalar entries appear. With an empty query, Non-default lists every saved change.
+    pub fn search(&self, query: &str, non_default: bool) -> Vec<usize> {
+        let tokens: Vec<String> = query.split_whitespace().map(|t| t.to_lowercase()).collect();
+        (0..self.entries.len())
+            .filter(|&i| {
+                let e = &self.entries[i];
+                if non_default && !self.is_saved_non_default(i) {
+                    return false;
+                }
+                if tokens.is_empty() {
+                    return true;
+                }
+                let label = label_for(&e.key).to_lowercase();
+                let key = e.key.to_lowercase();
+                tokens.iter().all(|t| label.contains(t) || key.contains(t))
+            })
+            .collect()
+    }
+}
+
+/// "gap_px" -> "Gap (px)", "focused_color" -> "Focused color".
+pub fn label_for(key: &str) -> String {
+    let (base, unit) = [
+        ("_px", " (px)"),
+        ("_ms", " (ms)"),
+        ("_percent", " (%)"),
+        ("_mb", " (MB)"),
+    ]
+    .iter()
+    .find_map(|(suffix, unit)| key.strip_suffix(suffix).map(|b| (b, *unit)))
+    .unwrap_or((key, ""));
+    let mut text = base.replace('_', " ");
+    if let Some(first) = text.get(..1) {
+        text = first.to_uppercase() + &text[1..];
+    }
+    text + unit
+}
+
+/// Unit suffix shown beside a value in Saved/Default comparisons.
+pub fn unit_for(key: &str) -> &'static str {
+    if key.ends_with("_percent") {
+        "%"
+    } else if key.ends_with("_px") {
+        " px"
+    } else if key.ends_with("_ms") {
+        " ms"
+    } else if key.ends_with("_mb") {
+        " MB"
+    } else {
+        ""
+    }
+}
+
+/// Display text for a value in the result list and editor comparisons ("On", "12%", "0.85").
+pub fn display_value(key: &str, v: &toml::Value) -> String {
+    match v {
+        toml::Value::Boolean(b) => if *b { "On" } else { "Off" }.to_string(),
+        toml::Value::Integer(n) => format!("{n}{}", unit_for(key)),
+        toml::Value::Float(f) => {
+            let n = if f.fract() == 0.0 {
+                format!("{f:.1}")
+            } else {
+                format!("{f}")
+            };
+            format!("{n}{}", unit_for(key))
+        }
+        toml::Value::String(s) => s.clone(),
+        other => format!("{other}{}", unit_for(key)),
     }
 }
 
@@ -724,5 +885,354 @@ mod tests {
         m.reload_from_disk().unwrap();
         assert_eq!(m.value(gap), toml::Value::Integer(9));
         assert!(!m.dirty);
+    }
+
+    /// Typing "4" then "5" toward invalid 45%: the valid prefix 4 must never commit.
+    #[test]
+    fn invalid_later_value_cancels_the_pending_valid_prefix_for_that_key_only() {
+        let p = temp("draft-guard", "[layout]\ndrag_edge_scroll_percent = 12\n");
+        let mut m = Model::load(&p).unwrap();
+        let drag = idx(&m, "layout", "drag_edge_scroll_percent");
+        let width = idx(&m, "borders", "width_px");
+        // "4" parses and waits to save; an unrelated key also waits.
+        let v4 = m.parse_input(drag, "4").unwrap();
+        m.set(drag, v4).unwrap();
+        m.set(width, toml::Value::Integer(4)).unwrap();
+        assert!(m.is_pending(drag) && m.is_pending(width));
+        assert_eq!(m.pending_count(), 2);
+        assert_eq!(m.value(drag), toml::Value::Integer(4));
+        assert_eq!(m.saved_value(drag), toml::Value::Integer(12));
+        // "45" is invalid: reject_draft cancels drag only, width stays pending.
+        assert!(m.set(drag, toml::Value::Integer(45)).is_err());
+        assert!(m.reject_draft(drag));
+        assert_eq!(m.value(drag), toml::Value::Integer(12));
+        assert_eq!(m.saved_value(drag), toml::Value::Integer(12));
+        assert!(!m.is_pending(drag));
+        assert!(m.is_pending(width), "unrelated key save continues");
+        assert!(m.dirty);
+        m.save().unwrap();
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(
+            text.contains("drag_edge_scroll_percent = 12"),
+            "the invalid draft's valid prefix was not written: {text}"
+        );
+        assert!(
+            text.contains("width_px = 4"),
+            "the unrelated key still saved: {text}"
+        );
+        assert_eq!(m.saved_value(width), toml::Value::Integer(4));
+        assert!(!m.dirty);
+    }
+
+    #[test]
+    fn saved_comparison_ignores_an_uncommitted_draft_and_restore_returns_saved() {
+        let p = temp(
+            "saved-vs-draft",
+            "[layout]\ndrag_edge_scroll_percent = 12\n",
+        );
+        let mut m = Model::load(&p).unwrap();
+        let drag = idx(&m, "layout", "drag_edge_scroll_percent");
+        assert!(m.is_saved_non_default(drag));
+        m.set(drag, toml::Value::Integer(20)).unwrap();
+        assert_eq!(m.saved_value(drag), toml::Value::Integer(12));
+        assert!(m.is_saved_non_default(drag));
+        assert!(m.restore_saved(drag));
+        assert_eq!(m.value(drag), toml::Value::Integer(12));
+        assert!(!m.dirty);
+        // Reset to the factory default then save: it is no longer non-default.
+        m.set(drag, toml::Value::Integer(10)).unwrap();
+        m.save().unwrap();
+        assert!(!m.is_saved_non_default(drag));
+        assert_eq!(m.saved_value(drag), toml::Value::Integer(10));
+    }
+
+    #[test]
+    fn search_matches_labels_and_keys_across_sections_and_filters_non_default() {
+        let m = model();
+        let hits = m.search("drag", false);
+        let keys: Vec<&str> = hits.iter().map(|&i| m.entries[i].key.as_str()).collect();
+        assert_eq!(hits.len(), 7, "example 'drag' matches: {keys:?}");
+        for k in [
+            "drag_edge_scroll_percent",
+            "drag_stack_modifier",
+            "drag_reflow",
+            "drag_opacity",
+            "swipe_drag_gain",
+            "drag_axis_lock",
+            "swipe_drag_accel",
+        ] {
+            assert!(keys.contains(&k), "{k} missing from {keys:?}");
+        }
+        let sections: std::collections::BTreeSet<&str> = hits
+            .iter()
+            .map(|&i| m.entries[i].section.as_str())
+            .collect();
+        assert_eq!(sections.len(), 3);
+        assert!(
+            m.search("gap px", false)
+                .iter()
+                .any(|&i| m.entries[i].key == "gap_px")
+        );
+        assert!(m.search("zzzz", false).is_empty());
+        // Empty query + Non-default shows only saved changes, never defaults or drafts.
+        let p = temp(
+            "search-nondefault",
+            "[layout]\ngap_px = 8\n\n[animation]\ndrag_opacity = 0.7\n",
+        );
+        let mut m = Model::load(&p).unwrap();
+        let non = m.search("", true);
+        let keys: Vec<&str> = non.iter().map(|&i| m.entries[i].key.as_str()).collect();
+        assert!(
+            keys.contains(&"gap_px") && keys.contains(&"drag_opacity"),
+            "{keys:?}"
+        );
+        assert!(!keys.contains(&"peek_width_px"));
+        let opacity = idx(&m, "animation", "drag_opacity");
+        m.set(opacity, toml::Value::Float(0.85)).unwrap(); // uncommitted draft back to default
+        assert!(
+            m.search("", true).iter().any(|&i| i == opacity),
+            "saved 0.7 stays non-default until the save commits"
+        );
+        m.save().unwrap();
+        assert!(!m.search("", true).iter().any(|&i| i == opacity));
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn display_values_use_units_and_on_off_words() {
+        assert_eq!(display_value("gap_px", &toml::Value::Integer(8)), "8 px");
+        assert_eq!(
+            display_value("drag_edge_scroll_percent", &toml::Value::Integer(12)),
+            "12%"
+        );
+        assert_eq!(
+            display_value("hold_preview_ms", &toml::Value::Integer(0)),
+            "0 ms"
+        );
+        assert_eq!(
+            display_value("max_db_mb", &toml::Value::Integer(2048)),
+            "2048 MB"
+        );
+        assert_eq!(
+            display_value("drag_opacity", &toml::Value::Float(0.85)),
+            "0.85"
+        );
+        assert_eq!(
+            display_value("swipe_drag_gain", &toml::Value::Float(7.0)),
+            "7.0"
+        );
+        assert_eq!(
+            display_value("peek_enabled", &toml::Value::Boolean(true)),
+            "On"
+        );
+        assert_eq!(
+            display_value("peek_enabled", &toml::Value::Boolean(false)),
+            "Off"
+        );
+        assert_eq!(
+            display_value("curve", &toml::Value::String("spring".into())),
+            "spring"
+        );
+        assert_eq!(label_for("gap_px"), "Gap (px)");
+        assert_eq!(label_for("focused_color"), "Focused color");
+    }
+
+    #[test]
+    fn stepped_clamps_numbers_and_wraps_choices() {
+        let mut m = model();
+        let gap = idx(&m, "layout", "gap_px");
+        let hold = idx(&m, "animation", "hold_preview_ms");
+        let gain = idx(&m, "touchpad", "swipe_drag_gain");
+        let opacity = idx(&m, "animation", "drag_opacity");
+        let curve = idx(&m, "animation", "curve");
+        let color = idx(&m, "borders", "focused_color");
+        // A whole number steps by one below 100, by 10 below 1000 and stays inside 0..=max.
+        assert_eq!(m.stepped(gap, 1).unwrap(), toml::Value::Integer(7));
+        m.set(gap, toml::Value::Integer(0)).unwrap();
+        assert_eq!(
+            m.stepped(gap, -1).unwrap(),
+            toml::Value::Integer(0),
+            "a whole number never steps below zero"
+        );
+        m.set(hold, toml::Value::Integer(500)).unwrap();
+        assert_eq!(
+            m.stepped(hold, 1).unwrap(),
+            toml::Value::Integer(510),
+            "hundreds step by ten"
+        );
+        m.set(hold, toml::Value::Integer(10000)).unwrap();
+        assert_eq!(
+            m.stepped(hold, 1).unwrap(),
+            toml::Value::Integer(10000),
+            "capped at the setting maximum"
+        );
+        // Decimals step by 0.05 at or below 1 and by 0.5 above 1, never below 0.05.
+        assert_eq!(m.stepped(opacity, 1).unwrap(), toml::Value::Float(0.9));
+        assert_eq!(m.stepped(gain, 1).unwrap(), toml::Value::Float(7.5));
+        assert_eq!(m.stepped(gain, -1).unwrap(), toml::Value::Float(6.5));
+        m.set(gain, toml::Value::Float(0.05)).unwrap();
+        assert_eq!(
+            m.stepped(gain, -1).unwrap(),
+            toml::Value::Float(0.05),
+            "a decimal stops at 0.05"
+        );
+        // A choice wraps around in both directions.
+        assert_eq!(
+            m.stepped(curve, 1).unwrap(),
+            toml::Value::String("spring".into())
+        );
+        assert_eq!(
+            m.stepped(curve, 1).unwrap(),
+            toml::Value::String("spring".into()),
+            "stepping only previews: the value did not move"
+        );
+        m.set(curve, toml::Value::String("ease_out_cubic".into()))
+            .unwrap();
+        assert_eq!(
+            m.stepped(curve, -1).unwrap(),
+            toml::Value::String("spring".into()),
+            "the first choice wraps to the last"
+        );
+        // Free text and colours have no stepper: the field asks for typing instead.
+        assert_eq!(
+            m.stepped(color, 1),
+            Err("type a new value with Enter".to_string())
+        );
+    }
+
+    #[test]
+    fn reject_and_restore_report_false_when_no_draft_waits() {
+        let p = temp("restore-none", "[layout]\ngap_px = 12\n");
+        let mut m = Model::load(&p).unwrap();
+        let gap = idx(&m, "layout", "gap_px");
+        assert!(!m.reject_draft(gap));
+        assert!(!m.restore_saved(gap));
+        assert!(!m.dirty);
+        // Esc restores the saved 12, never the factory default 6.
+        m.set(gap, toml::Value::Integer(20)).unwrap();
+        assert!(m.restore_saved(gap));
+        assert_eq!(m.value(gap), toml::Value::Integer(12));
+        assert_eq!(m.saved_value(gap), toml::Value::Integer(12));
+        assert!(!m.is_pending(gap));
+        assert!(!m.dirty);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn set_same_draft_is_a_no_op_and_returning_to_saved_cancels_only_that_key() {
+        let p = temp(
+            "draft-cancel",
+            "[layout]\ngap_px = 12\n[touchpad]\nswipe_drag_gain = 8.0\n",
+        );
+        let mut m = Model::load(&p).unwrap();
+        let gap = idx(&m, "layout", "gap_px");
+        let width = idx(&m, "borders", "width_px");
+        let gain = idx(&m, "touchpad", "swipe_drag_gain");
+        // Setting the same pending value again keeps one pending edit.
+        m.set(gap, toml::Value::Integer(20)).unwrap();
+        m.set(gap, toml::Value::Integer(20)).unwrap();
+        assert!(m.is_pending(gap));
+        assert_eq!(m.pending_count(), 1);
+        // Typing the saved value back cancels the pending edit of that key only.
+        m.set(width, toml::Value::Integer(4)).unwrap();
+        m.set(gap, toml::Value::Integer(12)).unwrap();
+        assert!(!m.is_pending(gap));
+        assert_eq!(m.value(gap), toml::Value::Integer(12));
+        assert!(m.is_pending(width), "the other key keeps its pending edit");
+        assert!(m.dirty);
+        // The last pending edit cancelled leaves nothing dirty.
+        m.set(width, toml::Value::Integer(2)).unwrap();
+        assert!(!m.is_pending(width));
+        assert!(!m.dirty);
+        // A whole number typed for a decimal setting that equals the saved value is a no-op.
+        m.set(gain, toml::Value::Integer(8)).unwrap();
+        assert_eq!(m.value(gain), toml::Value::Float(8.0));
+        assert!(!m.is_pending(gain));
+        assert!(!m.dirty, "no save is owed for an unchanged value");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn non_finite_and_out_of_range_numbers_are_rejected() {
+        let mut m = model();
+        let opacity = idx(&m, "animation", "drag_opacity");
+        let gain = idx(&m, "touchpad", "swipe_drag_gain");
+        let share = idx(&m, "layout", "default_tile_share");
+        let hold = idx(&m, "animation", "hold_preview_ms");
+        assert!(m.set(opacity, toml::Value::Float(f64::NAN)).is_err());
+        assert!(m.set(opacity, toml::Value::Float(f64::INFINITY)).is_err());
+        assert!(m.set(opacity, toml::Value::Float(0.1)).is_err());
+        assert!(m.set(opacity, toml::Value::Float(1.1)).is_err());
+        assert!(m.set(gain, toml::Value::Float(0.0)).is_err());
+        assert!(m.set(share, toml::Value::Float(1.5)).is_err());
+        assert!(m.set(hold, toml::Value::Integer(10001)).is_err());
+        assert!(m.set(hold, toml::Value::Integer(-1)).is_err());
+        assert_eq!(
+            m.set(opacity, toml::Value::Float(0.1)).unwrap_err(),
+            "Enter a number (0.2 to 1.0)."
+        );
+        let gap = idx(&m, "layout", "gap_px");
+        let colour = idx(&m, "borders", "focused_color");
+        assert_eq!(
+            m.set(gap, toml::Value::Integer(-4)).unwrap_err(),
+            "Enter a whole number from 0 to 100000."
+        );
+        assert_eq!(
+            m.set(colour, toml::Value::String("blue".into()))
+                .unwrap_err(),
+            "Enter a colour like #3B82F6."
+        );
+        assert!(!m.dirty, "a rejected edit dirties nothing");
+    }
+
+    #[test]
+    fn search_requires_every_token_case_insensitively_and_labels_units() {
+        let m = model();
+        let hits = m.search("GAP px", false);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(m.entries[hits[0]].key, "gap_px");
+        assert!(
+            m.search("gap zzz", false).is_empty(),
+            "every token must match"
+        );
+        assert_eq!(
+            label_for("drag_edge_scroll_percent"),
+            "Drag edge scroll (%)"
+        );
+        assert_eq!(label_for("hold_preview_ms"), "Hold preview (ms)");
+        assert_eq!(label_for("max_db_mb"), "Max db (MB)");
+        assert_eq!(unit_for("focused_color"), "");
+    }
+
+    #[test]
+    fn parse_input_accepts_what_the_daemon_accepts_and_explains_bad_text() {
+        let m = model();
+        let peek = idx(&m, "layout", "peek_enabled");
+        let gap = idx(&m, "layout", "gap_px");
+        let gain = idx(&m, "touchpad", "swipe_drag_gain");
+        let curve = idx(&m, "animation", "curve");
+        for (text, want) in [("yes", true), ("NO", false), ("on", true), ("0", false)] {
+            assert_eq!(
+                m.parse_input(peek, text).unwrap(),
+                toml::Value::Boolean(want),
+                "{text:?}"
+            );
+        }
+        assert_eq!(m.parse_input(peek, "maybe").unwrap_err(), "type yes or no");
+        assert_eq!(
+            m.parse_input(gap, " 12 ").unwrap(),
+            toml::Value::Integer(12)
+        );
+        assert_eq!(
+            m.parse_input(gap, "wide").unwrap_err(),
+            "type a whole number"
+        );
+        assert_eq!(m.parse_input(gain, "7.5").unwrap(), toml::Value::Float(7.5));
+        assert_eq!(m.parse_input(gain, "x").unwrap_err(), "type a number");
+        assert_eq!(
+            m.parse_input(curve, "\"spring\"").unwrap(),
+            toml::Value::String("spring".into()),
+            "quotes are optional for words"
+        );
     }
 }

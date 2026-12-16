@@ -219,6 +219,19 @@ export function rebuildDaemon(root: string): RebuildResult {
  * same: without it these tests fail with "another planor.exe is running" (scn_video, build/verify/20261214-063435).
  */
 export const EXCLUSIVE_LIVE_TESTS: Readonly<Record<string, readonly string[]>> = {
+  scn_multiscreen: [
+    "every_monitor_tiles_and_animates_its_own_windows",
+    "hotplug_removal_and_readd_restores_every_monitor_and_window",
+    "hotplug_while_an_open_animation_is_in_flight_loses_no_window",
+  ],
+  scn_apps: [
+    "android_emulator_window_matches_its_tile_and_survives_hotplug",
+    "browser_disposable_windows_are_tiled_animated_and_closed_cleanly",
+    "browser_tab_tear_out_reparents_without_blanking_or_neighbour_jump",
+    "vscode_electron_window_tiles_animates_and_survives_hotplug",
+    "intellij_idea_window_tiles_animates_and_survives_hotplug",
+    "native_explorer_window_opens_tiled_and_closes_cleanly",
+  ],
   scn_taskbar: ["clicking_a_peek_reveals_that_window"],
   scn_exit: ["panic_hotkey", "ctrl_break_restores_before_exit"],
   scn_video: [
@@ -470,6 +483,40 @@ export async function runVerify(
       }
     };
     await Promise.all(Array.from({ length: Math.min(concurrency, unitSpecs.length) }, () => worker()));
+
+    // Node built-in tests for scripts/lib (node --test, no npm, no node_modules).
+    const nodeSpecName = "node --test scripts/lib/workflow.test.mts";
+    const runNode = onlyTokens.length === 0 || onlyTokens.some((tok) => nodeSpecName.includes(tok));
+    if (runNode && fs.existsSync(path.join(root, "scripts", "lib", "workflow.test.mts"))) {
+      const nodeLog = path.join(outDir, "unit_node_workflow.log");
+      const t0 = Date.now();
+      const res = spawnSync(process.execPath, ["--test", "scripts/lib/workflow.test.mts"], {
+        cwd: root,
+        encoding: "utf8",
+        windowsHide: true,
+      });
+      const text = `${res.stdout ?? ""}${res.stderr ?? ""}`;
+      fs.writeFileSync(nodeLog, text, "utf8");
+      const passed = Number(/^\s*ℹ pass (\d+)\s*$/m.exec(text)?.[1] ?? 0);
+      const failed = Number(/^\s*ℹ fail (\d+)\s*$/m.exec(text)?.[1] ?? 0);
+      const failedTests = [...text.matchAll(/^\s*✖ (.+?) \(/gm)].map((m) => m[1]);
+      const counts: TestCounts = { passed, failed, ignored: 0, failed_tests: failedTests };
+      const ok = res.status === 0 && passed + failed > 0;
+      const status = ok ? "PASS" : "FAIL";
+      const durationMs = Date.now() - t0;
+      console.log(
+        `${status.padEnd(6)} unit :: ${nodeSpecName} (${(durationMs / 1000).toFixed(2)}s, ${countsLabel(counts)})`,
+      );
+      results.push({
+        name: `unit :: ${nodeSpecName}`,
+        tier: "unit",
+        status,
+        duration_ms: durationMs,
+        runs: 1,
+        log: nodeLog,
+        counts,
+      });
+    }
   }
 
   if (opts.tier === "fast" || opts.tier === "live") {

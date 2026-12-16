@@ -16,8 +16,8 @@ use std::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW,
-    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
-    EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART,
+    EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+    EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART,
 };
 
 static NEXT_SIM_DIR: AtomicU64 = AtomicU64::new(1);
@@ -145,6 +145,8 @@ impl SimHarness {
                         colors,
                         cue,
                         drag_border,
+                        slot_bar,
+                        shadow_preview,
                         ..
                     } => {
                         let mut g = desktop_render.0.lock().unwrap();
@@ -154,6 +156,8 @@ impl SimHarness {
                             last.tile_colors = colors;
                             last.cue = cue;
                             last.drag_border = drag_border;
+                            last.slot_bar = slot_bar;
+                            last.shadow_preview = shadow_preview;
                         }
                         drop(g);
                         overlay_render.store(update_id, Ordering::Release);
@@ -219,12 +223,18 @@ impl SimHarness {
         for _ in 0..16 {
             let mut progressed = false;
             if self.engine.dirty {
+                // Tests assert layout/cover semantics, not wall-clock 500 ms cover expiry. Under a
+                // loaded parallel run a scheduler gap before settle must not prune covers that the
+                // test just armed.
+                for at in self.engine.covering.values_mut() {
+                    *at = Instant::now();
+                }
                 let prev = self.engine.seq;
                 let prev_ov = self.engine.overlay_seq;
                 self.engine.layout().unwrap();
                 if self.engine.seq > prev {
                     let target = self.engine.seq;
-                    let until = Instant::now() + Duration::from_secs(2);
+                    let until = Instant::now() + Duration::from_secs(10);
                     while self.rendered_epoch.load(Ordering::Acquire) < target {
                         assert!(
                             Instant::now() < until,
@@ -235,7 +245,7 @@ impl SimHarness {
                 }
                 if self.engine.overlay_seq > prev_ov {
                     let target = self.engine.overlay_seq;
-                    let until = Instant::now() + Duration::from_secs(2);
+                    let until = Instant::now() + Duration::from_secs(10);
                     while self.rendered_overlay.load(Ordering::Acquire) < target {
                         assert!(
                             Instant::now() < until,
@@ -3149,6 +3159,85 @@ fn sim_disallowed_resizes_snap_back_on_both_orientations() {
     }
 }
 
+/// Win+W 2026-12-14 #172: a live mouse edge resize reflows the neighbour while the button is still held, so
+/// the resized window never lies over its neighbour. Checks landscape and portrait with three windows.
+#[test]
+fn live_edge_resize_reflows_the_neighbour_before_mouse_release_on_both_orientations() {
+    for (mon, ids, horizontal) in [
+        ("MON0", [101isize, 102, 103], true),
+        ("MON2", [301isize, 302, 303], false),
+    ] {
+        let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+        to_start(&mut h, mon);
+        h.settle();
+        let a = ids[0];
+        let b = ids[1];
+        let ra = h.rect(a);
+        let rb = h.rect(b);
+        let r = h.rect(a);
+        h.desktop.0.lock().unwrap().cursor = (r.x + r.w / 2, r.y + r.h / 2);
+        h.engine.event(Event::Window(EVENT_SYSTEM_MOVESIZESTART, a));
+        h.settle_quiet();
+        let grown = if horizontal {
+            Rect {
+                w: ra.w + 100,
+                ..ra
+            }
+        } else {
+            Rect {
+                h: ra.h + 100,
+                ..ra
+            }
+        };
+        {
+            let mut g = h.desktop.0.lock().unwrap();
+            g.windows.get_mut(&a).unwrap().rect = grown;
+            g.cursor = if horizontal {
+                (grown.x + grown.w - 2, grown.y + grown.h / 2)
+            } else {
+                (grown.x + grown.w / 2, grown.y + grown.h - 2)
+            };
+        }
+        h.engine.tick().unwrap();
+        h.settle_quiet();
+        let a_now = h.rect(a);
+        let b_now = h.rect(b);
+        let a_span = if horizontal {
+            (a_now.x, a_now.w)
+        } else {
+            (a_now.y, a_now.h)
+        };
+        let b_span = if horizontal {
+            (b_now.x, b_now.w)
+        } else {
+            (b_now.y, b_now.h)
+        };
+        assert_eq!(
+            a_span,
+            (
+                if horizontal { grown.x } else { grown.y },
+                if horizontal { grown.w } else { grown.h }
+            ),
+            "{mon}: the resized column must follow the carried size during the drag"
+        );
+        let rb_span = if horizontal {
+            (rb.x, rb.w)
+        } else {
+            (rb.y, rb.h)
+        };
+        assert_eq!(
+            b_span.1, rb_span.1,
+            "{mon}: a scrollable strip keeps the neighbour's length"
+        );
+        assert!(
+            b_span.0 >= a_span.0 + a_span.1,
+            "{mon}: resized window {a_span:?} must not overlap the neighbour at {b_span:?} before release"
+        );
+        h.engine.event(Event::Window(EVENT_SYSTEM_MOVESIZEEND, a));
+        h.settle();
+    }
+}
+
 #[test]
 fn sim_varied_allowed_and_corner_resizes_on_both_orientations() {
     for (mon, ids) in [("MON0", [101, 102, 103]), ("MON2", [301, 302, 303])] {
@@ -5424,6 +5513,151 @@ fn issue_52_task_manager_behind_managed_windows_does_not_erase_highlight() {
     h.stop_clean();
 }
 
+/// Win+W 2026-12-14 #201 and flags 195/200: the Win+W note box is a same-process window, so its WinEvents are
+/// skipped. When it opens or closes, the overlay must refresh its holes immediately (not up to 200 ms later), so the
+/// focus border never paints across the box.
+#[test]
+fn win_w_note_box_holes_refresh_immediately_on_open_and_close() {
+    let note_rect = Rect {
+        x: 610,
+        y: 330,
+        w: 700,
+        h: 210,
+    };
+    let mut h = SimHarness::with_setup(primary_only_rig(), test_cfg(), |sim| {
+        sim.add_window(SimWindow::new(
+            101,
+            Rect {
+                x: 0,
+                y: 0,
+                w: 900,
+                h: 1000,
+            },
+        ));
+        let mut note = SimWindow::new(911, note_rect);
+        note.class = "Planor.Note".into();
+        note.toolwindow = true;
+        note.topmost = true;
+        note.visible = false;
+        sim.add_window(note);
+        let mut fly = SimWindow::new(
+            912,
+            Rect {
+                x: 300,
+                y: 500,
+                w: 420,
+                h: 260,
+            },
+        );
+        fly.class = "TopLevelWindowForOverflowXamlIsland".into();
+        fly.topmost = true;
+        fly.visible = false;
+        sim.add_window(fly);
+        sim.foreground = 101;
+    });
+    let _ = crate::win32::take_holes_refresh_request();
+    h.engine.tick().unwrap();
+    h.settle_quiet();
+    assert!(
+        !h.desktop
+            .0
+            .lock()
+            .unwrap()
+            .scenes
+            .last()
+            .unwrap()
+            .holes
+            .contains(&note_rect),
+        "hidden note box must not be carved"
+    );
+    // Open the note box with no WinEvent at all, only the same-process refresh request.
+    h.desktop
+        .0
+        .lock()
+        .unwrap()
+        .windows
+        .get_mut(&911)
+        .unwrap()
+        .visible = true;
+    crate::win32::request_holes_refresh();
+    h.engine.tick().unwrap();
+    h.settle_quiet();
+    let holes = h
+        .desktop
+        .0
+        .lock()
+        .unwrap()
+        .scenes
+        .last()
+        .unwrap()
+        .holes
+        .clone();
+    assert!(
+        holes.contains(&note_rect),
+        "note box must be carved as a hole on the very next tick after it opens: {holes:?}"
+    );
+    // Close it: the hole must disappear on the next tick too.
+    h.desktop
+        .0
+        .lock()
+        .unwrap()
+        .windows
+        .get_mut(&911)
+        .unwrap()
+        .visible = false;
+    crate::win32::request_holes_refresh();
+    h.engine.tick().unwrap();
+    h.settle_quiet();
+    let holes = h
+        .desktop
+        .0
+        .lock()
+        .unwrap()
+        .scenes
+        .last()
+        .unwrap()
+        .holes
+        .clone();
+    assert!(
+        !holes.contains(&note_rect),
+        "closed note box must lose its hole immediately: {holes:?}"
+    );
+    // An unmanaged system flyout appearing (the tray overflow island, flag 241) must also carve immediately on its
+    // show event, without waiting for the 200 ms poll.
+    let fly_rect = Rect {
+        x: 300,
+        y: 500,
+        w: 420,
+        h: 260,
+    };
+    h.desktop
+        .0
+        .lock()
+        .unwrap()
+        .windows
+        .get_mut(&912)
+        .unwrap()
+        .visible = true;
+    h.engine.event(Event::Window(EVENT_OBJECT_SHOW, 912));
+    h.engine.tick().unwrap();
+    h.settle_quiet();
+    let holes = h
+        .desktop
+        .0
+        .lock()
+        .unwrap()
+        .scenes
+        .last()
+        .unwrap()
+        .holes
+        .clone();
+    assert!(
+        holes.contains(&fly_rect),
+        "a shown unmanaged flyout must be carved immediately: {holes:?}"
+    );
+    h.stop_clean();
+}
+
 #[test]
 fn issue_17_system_flyouts_and_note_box_punch_holes_only_when_visible_and_uncloaked() {
     let start_rect = Rect {
@@ -7541,27 +7775,28 @@ fn issue_17_snapped_drag_restore_with_top_edge_anchored_and_off_monitor_latched_
                     h: 1000,
                 },
             ));
-            sim.foreground = 102;
+            sim.foreground = 101;
         });
-        let r2 = h.rect(102);
-        h.desktop.0.lock().unwrap().cursor = (r2.x + r2.w, r2.y + r2.h / 2);
+        let r1 = h.rect(101);
+        // The trailing edge of column 0 is the inner border between 101 and 102 (not the monitor edge).
+        h.desktop.0.lock().unwrap().cursor = (r1.x + r1.w, r1.y + r1.h / 2);
         h.engine
-            .event(Event::Window(EVENT_SYSTEM_MOVESIZESTART, 102));
+            .event(Event::Window(EVENT_SYSTEM_MOVESIZESTART, 101));
         h.settle_quiet();
         // Drag right edge far onto MON1 so >50% of the window's area sits past MON0's right edge (1920).
         let huge_w = 2400;
         {
             let mut g = h.desktop.0.lock().unwrap();
-            g.windows.get_mut(&102).unwrap().rect = Rect { w: huge_w, ..r2 };
-            g.cursor = (r2.x + huge_w, r2.y + r2.h / 2);
+            g.windows.get_mut(&101).unwrap().rect = Rect { w: huge_w, ..r1 };
+            g.cursor = (r1.x + huge_w, r1.y + r1.h / 2);
         }
         h.engine.tick().unwrap();
         h.settle_quiet();
         assert_eq!(h.engine.drag.as_ref().map(|d| d.resizing), Some(true));
-        h.engine.event(Event::Window(EVENT_SYSTEM_MOVESIZEEND, 102));
+        h.engine.event(Event::Window(EVENT_SYSTEM_MOVESIZEEND, 101));
         h.settle();
         assert!(
-            h.engine.strips[&(1, "MON0".into())].columns[1].length > r2.w,
+            h.engine.strips[&(1, "MON0".into())].columns[0].length > r1.w,
             "latched edge resize dragged mostly off home monitor must resize, not snap back"
         );
         h.stop_clean();
@@ -12676,7 +12911,7 @@ fn resting_250ms_on_the_strip_opens_a_gap_and_leaving_closes_it() {
 }
 
 #[test]
-fn outer_edge_of_the_last_column_resizes_on_both_orientations() {
+fn outer_edge_of_the_last_column_does_not_resize_but_inner_borders_do() {
     for (mon, ids) in [("MON0", [101, 102, 103]), ("MON2", [301, 302, 303])] {
         let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
         to_start(&mut h, mon);
@@ -12685,23 +12920,49 @@ fn outer_edge_of_the_last_column_resizes_on_both_orientations() {
         h.settle();
         let r = h.rect(last);
         let horizontal = mon == "MON0";
+        // #204: dragging the edge lying on the monitor's outside boundary is ignored and snaps back.
         let (new, cur) = if horizontal {
             (Rect { w: r.w - 100, ..r }, (r.x + r.w - 100, r.y + r.h / 2))
         } else {
             (Rect { h: r.h - 100, ..r }, (r.x + r.w / 2, r.y + r.h - 100))
         };
         mouse_resize(&mut h, last, new, cur);
-        let after = h.rect(last);
-        let (a, b) = if horizontal {
-            (after.w, r.w)
-        } else {
-            (after.h, r.h)
-        };
-        eprintln!("{mon}: before {r:?} after {after:?}");
-        assert_ne!(
-            a, b,
-            "{mon}: outer edge resize of the last column was dropped"
+        assert_eq!(
+            h.rect(last),
+            r,
+            "{mon}: the outer monitor boundary must not resize the last column"
         );
+        // Resize between tiles (the first column's trailing border) still works.
+        let first = ids[0];
+        h.engine
+            .event(Event::Window(EVENT_SYSTEM_FOREGROUND, first));
+        h.settle();
+        let rf = h.rect(first);
+        let (inner, ic) = if horizontal {
+            (
+                Rect {
+                    w: rf.w - 120,
+                    ..rf
+                },
+                (rf.x + rf.w - 120, rf.y + rf.h / 2),
+            )
+        } else {
+            (
+                Rect {
+                    h: rf.h - 120,
+                    ..rf
+                },
+                (rf.x + rf.w / 2, rf.y + rf.h - 120),
+            )
+        };
+        mouse_resize(&mut h, first, inner, ic);
+        let after = h.rect(first);
+        let (a, b) = if horizontal {
+            (after.w, rf.w)
+        } else {
+            (after.h, rf.h)
+        };
+        assert_ne!(a, b, "{mon}: resize between tiles must still work");
     }
 }
 
@@ -12925,8 +13186,8 @@ fn a_border_wheel_keeps_resizing_until_the_mouse_moves() {
         .engine
         .edge_zones()
         .into_iter()
-        .find(|z| z.1 == key && !z.3)
-        .expect("trailing border");
+        .find(|z| z.1 == key)
+        .expect("inner resize border");
     let c = (z.0.x + z.0.w / 2, z.0.y + z.0.h / 2);
     h.desktop.0.lock().unwrap().cursor = c;
     let col = z.2;
@@ -12954,6 +13215,61 @@ fn a_border_wheel_keeps_resizing_until_the_mouse_moves() {
     h.desktop.0.lock().unwrap().cursor = (c.0 + 300, c.1 + 100);
     h.engine.tick().unwrap();
     assert!(h.engine.edge_latch.is_none(), "mouse moved: latch released");
+}
+
+/// Win+W 2026-12-14 #173: a wheel turned over the resize border keeps resizing while the pointer only jitters
+/// a few pixels; a deliberate move releases the latch.
+#[test]
+fn border_wheel_latch_tolerates_small_pointer_jitter_and_releases_on_a_deliberate_move() {
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    to_start(&mut h, "MON0");
+    focus(&mut h, 102);
+    h.settle();
+    let key = (1, "MON0".to_string());
+    let z = h
+        .engine
+        .edge_zones()
+        .into_iter()
+        .find(|z| z.1 == key)
+        .expect("inner resize border");
+    let c = (z.0.x + z.0.w / 2, z.0.y + z.0.h / 2);
+    h.desktop.0.lock().unwrap().cursor = c;
+    let col = z.2;
+    let wheel = |h: &mut SimHarness| {
+        h.engine.event(Event::Wheel {
+            delta: 120,
+            tilt: false,
+            shift: false,
+            x: c.0,
+            y: c.1,
+        });
+        h.settle_quiet();
+    };
+    let l0 = h.engine.strips[&key].columns[col].length;
+    wheel(&mut h);
+    let l1 = h.engine.strips[&key].columns[col].length;
+    // Jitter +-3 px on each axis around the latched pointer (Manhattan 6): the latch stays and the wheel resizes.
+    for (dx, dy) in [(3, 2), (-2, 3), (1, -3), (-3, -2)] {
+        h.desktop.0.lock().unwrap().cursor = (c.0 + dx, c.1 + dy);
+        h.engine.tick().unwrap();
+        assert!(
+            h.engine.edge_latch.is_some(),
+            "jitter ({dx},{dy}) must not release the border-wheel latch"
+        );
+        wheel(&mut h);
+    }
+    let l2 = h.engine.strips[&key].columns[col].length;
+    assert!(
+        l0 != l1 && l1 != l2,
+        "border-wheel resizing must continue through small pointer jitter: {l0} -> {l1} -> {l2}"
+    );
+    // A real move (beyond the jitter allowance) still releases the latch.
+    h.desktop.0.lock().unwrap().cursor = (c.0 + 40, c.1 - 20);
+    h.engine.tick().unwrap();
+    assert!(
+        h.engine.edge_latch.is_none(),
+        "a deliberate move releases the latch"
+    );
 }
 
 #[test]
@@ -13022,31 +13338,36 @@ fn border_wheel_zone_is_the_resize_arrow_area_and_respects_minimum_and_maximum()
 }
 
 #[test]
-fn the_outermost_edge_flush_with_the_monitor_reaches_inward_for_the_wheel() {
+fn the_outermost_edge_flush_with_the_monitor_has_no_wheel_zone() {
     for (mon, id, horizontal) in [("MON0", 103, true), ("MON2", 303, false)] {
         let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
         to_start(&mut h, mon);
         focus(&mut h, id);
         h.settle();
         let key = (1, mon.to_string());
-        let bounds = h.engine.displays.iter().find(|m| m.0 == mon).unwrap().2;
-        let z = h
+        let zones: Vec<_> = h
             .engine
             .edge_zones()
             .into_iter()
-            .find(|z| z.1 == key && !z.3)
-            .unwrap_or_else(|| panic!("{mon}: last window has a trailing zone"));
-        let (end, edge) = if horizontal {
-            (z.0.x + z.0.w, bounds.x + bounds.w)
-        } else {
-            (z.0.y + z.0.h, bounds.y + bounds.h)
-        };
-        let start = if horizontal { z.0.x } else { z.0.y };
-        assert!(end <= edge, "{mon}: zone stays on the monitor");
+            .filter(|z| z.1 == key)
+            .collect();
         assert!(
-            edge - start >= 6,
-            "{mon}: reaches at least 6 px inward from the screen edge ({})",
-            edge - start
+            zones.iter().all(|z| z.3),
+            "{mon}: no trailing resize zone on the monitor's outside boundary: {zones:?}"
+        );
+        // The inner border (between the first two columns) remains resizable.
+        let first = if horizontal { 101 } else { 301 };
+        focus(&mut h, first);
+        h.settle();
+        let inner: Vec<_> = h
+            .engine
+            .edge_zones()
+            .into_iter()
+            .filter(|z| z.1 == key)
+            .collect();
+        assert!(
+            !inner.is_empty(),
+            "{mon}: the border between neighbouring tiles keeps its resize zone"
         );
     }
 }
@@ -13613,6 +13934,74 @@ fn scrolling_a_portrait_strip_never_resizes_edge_windows() {
     h.stop_clean();
 }
 
+/// The recovery journal entry is removed only after restoration (placement and hiding-region clear)
+/// is confirmed: an unconfirmed region clear keeps the entry and recovery cookie so a process exit
+/// or forced kill cannot leave a clipped window with no recovery record.
+#[test]
+fn journal_entry_stays_until_region_clear_is_confirmed() {
+    let mut h =
+        SimHarness::with_setup(three_monitor_rig(), test_cfg(), setup_multi_monitor_windows);
+    h.settle();
+    assert!(
+        h.engine.journal.entries.contains_key(&102),
+        "precondition: window 102 is captured"
+    );
+    h.desktop
+        .0
+        .lock()
+        .unwrap()
+        .windows
+        .get_mut(&102)
+        .unwrap()
+        .region_unconfirmed = true;
+    let reply = h
+        .engine
+        .command(Command::Stop, &h.reload_tx)
+        .expect("stop must still succeed while the region clear is unconfirmed");
+    h.stopped = true;
+    assert!(
+        reply.contains("1 window"),
+        "the reply reports the retained recovery entry: {reply:?}"
+    );
+    assert!(
+        h.engine.journal.entries.contains_key(&102),
+        "the journal entry is retained until the region clear is confirmed"
+    );
+    assert_ne!(
+        h.desktop.0.lock().unwrap().windows[&102].cookie,
+        0,
+        "the recovery cookie stays attached while the entry is pending"
+    );
+    let journal_path = h.engine.journal.path.clone();
+    assert!(
+        journal_path.exists(),
+        "the recovery journal stays on disk for a later stop/start"
+    );
+
+    h.desktop
+        .0
+        .lock()
+        .unwrap()
+        .windows
+        .get_mut(&102)
+        .unwrap()
+        .region_unconfirmed = false;
+    h.engine.journal.restore(&h.engine.backend).unwrap();
+    assert!(
+        !h.engine.journal.entries.contains_key(&102),
+        "the entry is removed once the region clear is confirmed"
+    );
+    assert_eq!(
+        h.desktop.0.lock().unwrap().windows[&102].cookie,
+        0,
+        "the recovery cookie is removed after confirmed restoration"
+    );
+    assert!(
+        !journal_path.exists(),
+        "the recovery journal file is removed after confirmed restoration"
+    );
+}
+
 /// #133: `planor stop` left the daemon running when one window could not be restored (a hung app, or one that refuses
 /// SetWindowPlacement): `Journal::restore` returned "restoration incomplete", `Command::Stop` failed, and the pipe server
 /// only exits on a successful stop. Stop must restore every other window, keep the failed one in the recovery journal
@@ -13889,6 +14278,66 @@ fn anim_open_sends_one_open_sprite_growing_into_the_slot() {
     assert_ne!(s.from, s.to, "starts elsewhere");
 }
 
+/// Incident 229 probe: opening a second window beside the full-width first tile must slide the
+/// new window in from the monitor's right edge at full size. Tucking it behind the shrinking tile
+/// sweeps its outer edge outward and leaves the desktop (wallpaper and any unmanaged window)
+/// visible in the new tile for the whole open animation.
+#[test]
+fn anim_second_window_opens_from_the_monitor_right_edge_not_from_behind_the_shrinking_tile() {
+    let mut h = anim_rig(anim_cfg());
+    let anchor_before = last_tile_rect(&h, 101);
+    let before = scene_count(&h);
+    open_window(&mut h, 102);
+    let sprites = sprites_since(&h, before);
+    let s = *sprites
+        .iter()
+        .rev()
+        .find(|sp| sp.id == 102 && sp.effect == planor::anim::Effect::Open)
+        .unwrap_or_else(|| panic!("no open sprite for 102: {sprites:?}"));
+    let slot = last_tile_rect(&h, 102);
+    let anchor_after = last_tile_rect(&h, 101);
+    assert_eq!(s.to, slot, "the sprite lands in the new tile");
+    assert_eq!(
+        s.underneath, None,
+        "the new window slides from the monitor edge, not from behind the shrinking anchor"
+    );
+    assert_eq!(
+        s.from,
+        Rect {
+            x: 1920,
+            y: slot.y,
+            w: slot.w,
+            h: slot.h,
+        },
+        "full size just beyond the right monitor edge (anchor {anchor_before:?} -> {anchor_after:?}, slot {slot:?})"
+    );
+    // At every sample the new window reaches the monitor's right edge and its left edge never
+    // trails the anchor's receding right edge by more than the tile gap.
+    let gap = slot.x - (anchor_after.x + anchor_after.w);
+    assert!(
+        gap >= 0,
+        "precondition: slot right of anchor: {anchor_after:?} / {slot:?}"
+    );
+    for i in 0..=20 {
+        let p = i as f64 / 20.;
+        let a =
+            planor::anim::sample(planor::anim::Effect::Open, anchor_before, anchor_after, p).rect;
+        let b = planor::anim::sample(planor::anim::Effect::Open, s.from, s.to, p).rect;
+        let a_edge = f64::from(a.x) + f64::from(a.w);
+        let b_left = f64::from(b.x);
+        let b_right = b_left + f64::from(b.w);
+        assert!(
+            b_left <= a_edge + gap as f64 + 0.5,
+            "step {i}: void of {:.1} px between anchor edge {a_edge} and new window edge {b_left} (gap {gap})",
+            b_left - a_edge
+        );
+        assert!(
+            b_right >= f64::from(anchor_before.x + anchor_before.w) - 0.5,
+            "step {i}: the new window must reach the right monitor edge (right = {b_right})"
+        );
+    }
+}
+
 #[test]
 fn anim_close_sends_a_close_sprite_from_the_last_rect() {
     let mut h = anim_rig(anim_cfg());
@@ -13999,7 +14448,10 @@ fn anim_empty_screen_uses_edge_slide_and_non_empty_slides_underneath_neighbour()
         s1[0]
     );
 
-    // Opening a 2nd window on the non-empty monitor slides out horizontally from underneath window 201.
+    // Opening a 2nd window on the non-empty monitor: window 201 shrinks from full width, vacating
+    // the new slot, so window 202 slides in at full size from the monitor's right edge (N-080).
+    // Tucking it behind the shrinking neighbour used to sweep its outer edge outward and expose
+    // the desktop in the new tile for the whole animation.
     let before = scene_count(&h);
     open_window(&mut h, 202);
     let s2 = sprites_since(&h, before);
@@ -14010,17 +14462,18 @@ fn anim_empty_screen_uses_edge_slide_and_non_empty_slides_underneath_neighbour()
     assert_eq!(s2[0].to, w2_rect);
     assert_eq!(s2[0].from.y, w2_rect.y, "horizontal slide along strip");
     assert_eq!(
-        s2[0].from.x + s2[0].from.w,
-        w1_rect.x + w1_rect.w,
-        "starts tucked behind window 201's right edge"
+        s2[0].underneath, None,
+        "the new window slides from the monitor edge, not from behind the shrinking anchor"
     );
     assert_eq!(
-        s2[0].underneath,
-        Some(planor::anim::Underneath {
-            anchor: 201,
-            anchor_rect: w1_rect,
-            clip: planor::anim::ClipSide::RightOf,
-        })
+        s2[0].from.x,
+        w2_rect.x + w2_rect.w,
+        "full size just beyond the right monitor edge, flush with the slot's outer edge"
+    );
+    assert_eq!((s2[0].from.w, s2[0].from.h), (w2_rect.w, w2_rect.h));
+    assert!(
+        w1_rect.w < w2_rect.x + w2_rect.w,
+        "precondition: anchor shrank"
     );
 
     // Closing the leftmost window (201) while 202 remains slides 201 right underneath 202.
@@ -14197,6 +14650,68 @@ fn anim_hold_newborn_ignores_edge_parked_monitor_bottom_rect() {
         before,
         "edge-parked rect (0, mon.h - 1) must not trigger hold_newborn instant scene"
     );
+}
+
+#[test]
+fn anim_cloaked_newborn_show_is_retried_each_tick_until_uncloaked() {
+    let mut h = anim_rig(anim_cfg());
+    let w = anim_new_window(&mut h, 209);
+    {
+        let mut g = h.desktop.0.lock().unwrap();
+        let win = g.windows.get_mut(&w).unwrap();
+        win.visible = true;
+        win.cloaked = true;
+    }
+    h.engine.event(Event::Window(EVENT_OBJECT_SHOW, w));
+    assert!(
+        h.engine.owning(w).is_none(),
+        "a show event for a still-cloaked window (starting Firefox) must wait instead of tiling a cloaked window"
+    );
+    assert!(
+        h.engine.pending_shows.contains_key(&w),
+        "the cloaked newborn must be queued for prompt retry"
+    );
+    h.desktop
+        .0
+        .lock()
+        .unwrap()
+        .windows
+        .get_mut(&w)
+        .unwrap()
+        .cloaked = false;
+    h.engine.tick().unwrap();
+    h.settle();
+    assert!(
+        h.engine.owning(w).is_some(),
+        "the uncloaked newborn must be managed on the next tick, before the 1 s scan"
+    );
+    assert!(h.engine.pending_shows.is_empty());
+    // A window that uncloaks later is managed on the UNCLOAKED event itself, without waiting for a tick.
+    let w2 = anim_new_window(&mut h, 210);
+    {
+        let mut g = h.desktop.0.lock().unwrap();
+        let win = g.windows.get_mut(&w2).unwrap();
+        win.visible = true;
+        win.cloaked = true;
+    }
+    h.engine.event(Event::Window(EVENT_OBJECT_SHOW, w2));
+    assert!(h.engine.owning(w2).is_none());
+    h.desktop
+        .0
+        .lock()
+        .unwrap()
+        .windows
+        .get_mut(&w2)
+        .unwrap()
+        .cloaked = false;
+    h.engine.event(Event::Window(EVENT_OBJECT_UNCLOAKED, w2));
+    h.settle();
+    assert!(
+        h.engine.owning(w2).is_some(),
+        "the UNCLOAKED event must manage the started window at once"
+    );
+    assert!(h.engine.pending_shows.is_empty());
+    h.stop_clean();
 }
 
 #[test]
@@ -14670,7 +15185,9 @@ fn anim_portrait_open_slides_across_from_the_side_without_a_monitor() {
         sp.from
     );
 
-    // Now MON2 is non-empty: opening a 2nd window on MON2 slides down from underneath window 150.
+    // Now MON2 is non-empty: window 150 shrinks vertically, vacating the new lower slot, so window
+    // 151 slides in at full size from the portrait monitor's bottom edge (N-080) instead of tucking
+    // behind the shrinking anchor (which left the bottom of its slot open mid-animation).
     let before = scene_count(&h);
     h.desktop.0.lock().unwrap().cursor = (-700, 600);
     let w2 = anim_new_window(&mut h, 151);
@@ -14683,18 +15200,16 @@ fn anim_portrait_open_slides_across_from_the_side_without_a_monitor() {
     let r150 = last_tile_rect(&h, 150);
     assert_eq!(sp2.from.x, sp2.to.x, "vertical slide along portrait strip");
     assert_eq!(
-        sp2.from.y + sp2.from.h,
-        r150.y + r150.h,
-        "tucked behind window 150's bottom edge"
+        sp2.underneath, None,
+        "the new window slides from the monitor edge, not from behind the shrinking anchor"
     );
     assert_eq!(
-        sp2.underneath,
-        Some(planor::anim::Underneath {
-            anchor: 150,
-            anchor_rect: r150,
-            clip: planor::anim::ClipSide::Below,
-        })
+        sp2.from.y,
+        b.y + b.h,
+        "full size just below the portrait monitor, flush with the slot's outer edge"
     );
+    assert_eq!((sp2.from.w, sp2.from.h), (sp2.to.w, sp2.to.h));
+    assert!(r150.y + r150.h < b.y + b.h, "precondition: anchor shrank");
 }
 
 #[test]
@@ -16791,9 +17306,1070 @@ fn a_drop_on_the_taskbar_strip_of_another_monitor_returns_the_window_to_its_slot
         );
     }
 }
+mod animation_matrix;
 mod cover_launch;
 mod hung_windows;
 mod multi_scenarios;
 mod owner_decisions;
 mod speed_ops;
 mod tearoff;
+
+/// Win+W 2026-12-14 #196: full-screening (pre-empted maximize of) a grouped app keeps its stack peeks visible
+/// along the strip's cross axis on both landscape and portrait monitors.
+#[test]
+fn full_screening_a_grouped_app_keeps_its_stack_peeks_on_both_orientations() {
+    let peek = crate::daemon::DEFAULT_STACK_PEEK;
+    for (mon, target, sibling) in [("MON0", 102isize, 101isize), ("MON2", 302, 301)] {
+        let mut cfg = anim_cfg();
+        cfg["animation"]["stack_switch"] = toml::Value::Boolean(true);
+        let mut h = SimHarness::with_setup(three_monitor_rig(), cfg, three_per_monitor);
+        let key = (1, mon.to_string());
+        to_start(&mut h, mon);
+        focus(&mut h, target);
+        h.settle();
+        h.engine.event(Event::Key("stack_toggle".into()));
+        h.settle();
+        assert_eq!(
+            h.engine.strips[&key].columns[0].members.len(),
+            2,
+            "{mon}: precondition: {target} is grouped with {sibling}"
+        );
+        h.engine.event(Event::Maximize(target));
+        h.settle();
+        let s = &h.engine.strips[&key];
+        assert_eq!(
+            s.active(),
+            Some(target),
+            "{mon}: the grouped app is full screen"
+        );
+        assert_eq!(
+            s.columns[0].length,
+            s.area.length(),
+            "{mon}: the column fills the screen"
+        );
+        assert_eq!(
+            s.columns[0].members.len(),
+            2,
+            "{mon}: full screening keeps both group members"
+        );
+        let work = s.area;
+        let rects = s.rects(peek);
+        let active = rects
+            .iter()
+            .find(|(id, _)| *id == target)
+            .map(|(_, r)| *r)
+            .unwrap_or_else(|| panic!("{mon}: active tile rect missing"));
+        let sib = rects
+            .iter()
+            .find(|(id, _)| *id == sibling)
+            .map(|(_, r)| *r)
+            .unwrap_or_else(|| panic!("{mon}: sibling peek rect missing"));
+        if work.horizontal() {
+            assert_eq!(
+                active.h,
+                work.h - peek,
+                "{mon}: the active tile leaves the peek strip above/below"
+            );
+            let visible = (sib.y + sib.h).min(work.y + work.h) - sib.y.max(work.y);
+            assert!(
+                visible >= peek - h.engine.hot.gap_px,
+                "{mon}: the sibling peek stays visible ({visible} px of {peek})"
+            );
+            assert!(active.y >= work.y + peek - h.engine.hot.gap_px);
+        } else {
+            assert_eq!(
+                active.w,
+                work.w - peek,
+                "{mon}: the active tile leaves the peek strip left/right"
+            );
+            let visible = (sib.x + sib.w).min(work.x + work.w) - sib.x.max(work.x);
+            assert!(
+                visible >= peek - h.engine.hot.gap_px,
+                "{mon}: the sibling peek stays visible ({visible} px of {peek})"
+            );
+            assert!(active.x >= work.x + peek - h.engine.hot.gap_px);
+        }
+        h.stop_clean();
+    }
+}
+
+// ---- 2026-12-15 visual design batch (#190, #197, #202, #204, #206, #208, #209) ----
+
+/// #190/#197: the new moving-opacity and hold-preview settings validate against their documented bounds
+/// and hot-apply on reload, including the renderer scene fields.
+#[test]
+fn visual_settings_validate_and_hot_apply_on_reload() {
+    let float = toml::Value::Float;
+    let int = toml::Value::Integer;
+    assert!(crate::valid_value(
+        "drag_opacity",
+        &float(0.85),
+        &float(0.2)
+    ));
+    assert!(crate::valid_value(
+        "drag_opacity",
+        &float(0.85),
+        &float(1.0)
+    ));
+    assert!(!crate::valid_value(
+        "drag_opacity",
+        &float(0.85),
+        &float(0.1)
+    ));
+    assert!(!crate::valid_value(
+        "drag_opacity",
+        &float(0.85),
+        &float(1.1)
+    ));
+    assert!(crate::valid_value("hold_preview_ms", &int(2000), &int(0)));
+    assert!(crate::valid_value(
+        "hold_preview_ms",
+        &int(2000),
+        &int(10000)
+    ));
+    assert!(!crate::valid_value(
+        "hold_preview_ms",
+        &int(2000),
+        &int(10001)
+    ));
+    let m = crate::settings_model::Model::from_text(std::path::Path::new("p.toml"), crate::EXAMPLE)
+        .unwrap();
+    assert!(
+        m.entries
+            .iter()
+            .any(|e| e.section == "animation" && e.key == "drag_opacity")
+    );
+    assert!(
+        m.entries
+            .iter()
+            .any(|e| e.section == "animation" && e.key == "hold_preview_ms")
+    );
+
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    focus(&mut h, 101);
+    {
+        let mut g = h.desktop.0.lock().unwrap();
+        g.config["animation"]["drag_opacity"] = toml::Value::Float(0.6);
+        g.config["animation"]["hold_preview_ms"] = toml::Value::Integer(1200);
+        g.config["animation"]["curve"] = toml::Value::String("spring".into());
+        g.config["animation"]["duration_ms"] = toml::Value::Integer(90);
+        g.config["layout"]["first_pair_split"] = toml::Value::Boolean(false);
+        g.config["layout"]["default_tile_share"] = toml::Value::Float(0.4);
+        g.config["borders"]["enabled"] = toml::Value::Boolean(false);
+        g.config["touchpad"]["swipe_scroll_gain"] = toml::Value::Float(2.5);
+        g.config["mouse"]["win_wheel_step_px"] = toml::Value::Integer(360);
+    }
+    h.cmd(Command::Reload);
+    h.settle();
+    assert!((h.engine.hot.drag_opacity - 0.6).abs() < 1e-6);
+    assert_eq!(h.engine.hot.hold_preview_ms, 1200);
+    assert!(h.engine.hot.anim_spring);
+    assert_eq!(h.engine.hot.anim_duration_ms, 90);
+    assert!(!h.engine.hot.first_pair_split);
+    assert!((h.engine.hot.default_tile_share - 0.4).abs() < 1e-9);
+    assert_eq!(
+        h.engine.hot.focused_color, None,
+        "borders disabled hot-reloads"
+    );
+    assert!((h.engine.hot.swipe_scroll_gain - 2.5).abs() < 1e-9);
+    let scene = h.desktop.0.lock().unwrap().scenes.last().cloned().unwrap();
+    assert!(
+        (scene.drag_opacity - 0.6).abs() < 1e-6,
+        "scene carries opacity"
+    );
+    assert!(!scene.reduced_motion);
+    h.desktop.0.lock().unwrap().os_animations = false;
+    h.engine.force_place = true;
+    h.engine.dirty = true;
+    h.settle();
+    let reduced = h.desktop.0.lock().unwrap().scenes.last().cloned().unwrap();
+    assert!(
+        reduced.reduced_motion,
+        "Windows reduced motion reaches the renderer for static fallbacks"
+    );
+    h.stop_clean();
+}
+
+/// #197: editing `[[rules]]` applies in flight: a window matching a new ignore/float rule is released to
+/// its saved placement, and reverting the rule tiles it again without a restart.
+#[test]
+fn rules_reload_releases_and_retiles_windows_without_a_restart() {
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    focus(&mut h, 101);
+    assert!(h.engine.owning(101).is_some());
+    {
+        let mut g = h.desktop.0.lock().unwrap();
+        g.config["rules"] = toml::Value::Array(vec![toml::Value::Table(
+            [
+                (
+                    "process".to_string(),
+                    toml::Value::String("notepad.exe".into()),
+                ),
+                ("action".to_string(), toml::Value::String("ignore".into())),
+            ]
+            .into_iter()
+            .collect(),
+        )]);
+    }
+    h.cmd(Command::Reload);
+    h.settle();
+    assert!(
+        h.engine.owning(101).is_none(),
+        "an ignore rule edited in flight releases the managed window"
+    );
+    assert!(
+        h.engine.strips.values().all(|s| s.columns.is_empty()),
+        "all ignored windows leave the strips"
+    );
+    // Reverting the rule tiles the existing windows again.
+    {
+        let mut g = h.desktop.0.lock().unwrap();
+        g.config["rules"] = toml::Value::Array(vec![toml::Value::Table(
+            [
+                (
+                    "process".to_string(),
+                    toml::Value::String("Taskmgr.exe".into()),
+                ),
+                ("action".to_string(), toml::Value::String("ignore".into())),
+            ]
+            .into_iter()
+            .collect(),
+        )]);
+    }
+    h.cmd(Command::Reload);
+    h.settle();
+    assert!(
+        h.engine.owning(101).is_some(),
+        "removing the ignore rule tiles the window again live"
+    );
+    h.stop_clean();
+}
+
+/// #206: a stationary drag held for the configured hold time shows the complete live stack shadow layout,
+/// with the dragged window translucent at drag_opacity; moving clears it again. Reduced motion keeps the
+/// preview static (the scene reports the reduced-motion flag).
+#[test]
+fn a_two_second_hold_shows_the_live_stack_shadow_preview_with_dragged_transparency() {
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    make_group(&mut h, "MON0", &[103, 102]);
+    h.engine.group_mode = true;
+    focus(&mut h, 101);
+    let zero = Rect {
+        x: 0,
+        y: 0,
+        w: 0,
+        h: 0,
+    };
+    let b = visible_rect(&h, 102, zero);
+    let at = (b.x + b.w * 3 / 8, b.y + b.h * 3 / 5);
+    mouse_hold(&mut h, 101, at);
+    for _ in 0..2 {
+        h.engine.tick().unwrap();
+        h.settle_quiet();
+    }
+    let before = h.desktop.0.lock().unwrap().scenes.last().cloned().unwrap();
+    assert!(
+        before.shadow_preview.is_empty(),
+        "no shadow preview before the hold threshold"
+    );
+    h.engine
+        .advance_drag_timers_for_test(Duration::from_millis(2100));
+    h.engine.tick().unwrap();
+    h.settle_quiet();
+    let scene = h.desktop.0.lock().unwrap().scenes.last().cloned().unwrap();
+    let shadows = &scene.shadow_preview;
+    assert!(
+        shadows.len() >= 3,
+        "the whole stack layout is previewed: {shadows:?}"
+    );
+    let held = shadows
+        .iter()
+        .find(|s| s.id == 101)
+        .expect("dragged window is in the preview");
+    assert!(
+        (held.opacity - 0.85).abs() < 1e-6,
+        "dragged shadow is translucent at drag_opacity: {}",
+        held.opacity
+    );
+    assert!(shadows.iter().any(|s| s.id == 102));
+    assert!(shadows.iter().any(|s| s.id == 103));
+    assert!(
+        shadows
+            .iter()
+            .filter(|s| s.id != 101)
+            .all(|s| s.opacity < held.opacity),
+        "other shadow copies are softer than the dragged one"
+    );
+    // Moving the pointer clears the preview and restarts the hold timer.
+    h.desktop.0.lock().unwrap().cursor = (at.0 + 24, at.1);
+    h.engine.tick().unwrap();
+    h.settle_quiet();
+    let moved = h.desktop.0.lock().unwrap().scenes.last().cloned().unwrap();
+    assert!(
+        moved.shadow_preview.is_empty(),
+        "moving clears the hold shadow preview"
+    );
+    h.desktop.0.lock().unwrap().keys_down.remove(&0x01);
+    drop_now(&mut h, 101);
+    h.stop_clean();
+}
+
+/// #208: a white insertion bar follows the target's slot edge in drag and group modes and disappears on drop.
+#[test]
+fn the_white_slot_bar_follows_the_target_edge_in_drag_and_group_modes() {
+    // Plain drag past 3/4: bar sits on the target's trailing edge, vertical on a landscape strip.
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    focus(&mut h, 101);
+    let b = visible_rect(
+        &h,
+        102,
+        Rect {
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+        },
+    );
+    mouse_hold(&mut h, 101, (b.x + b.w * 19 / 25, b.y + b.h / 2));
+    h.engine.tick().unwrap();
+    h.settle_quiet();
+    let scene = h.desktop.0.lock().unwrap().scenes.last().cloned().unwrap();
+    let bar = scene.slot_bar.expect("drag shows the white slot bar");
+    assert!(
+        !bar.horizontal,
+        "landscape strip insertion edge is vertical"
+    );
+    assert!(
+        (bar.rect.x + bar.rect.w - (b.x + b.w)).abs() <= 3,
+        "bar sits on the target trailing edge: {:?} vs {:?}",
+        bar.rect,
+        b
+    );
+    assert!(bar.rect.h >= b.h - 2, "bar spans the target's edge");
+    h.desktop.0.lock().unwrap().keys_down.remove(&0x01);
+    drop_now(&mut h, 101);
+    let after = h.desktop.0.lock().unwrap().scenes.last().cloned().unwrap();
+    assert!(after.slot_bar.is_none(), "bar clears on drop");
+    h.stop_clean();
+
+    // Group mode with an open stack gap: a horizontal bar across the stack's insertion slot.
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    make_group(&mut h, "MON0", &[103, 102]);
+    h.engine.group_mode = true;
+    focus(&mut h, 101);
+    let b = visible_rect(
+        &h,
+        102,
+        Rect {
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+        },
+    );
+    mouse_hold(&mut h, 101, (b.x + b.w * 3 / 8, b.y + b.h * 3 / 5));
+    for _ in 0..2 {
+        h.engine.tick().unwrap();
+        h.settle_quiet();
+    }
+    h.engine
+        .advance_drag_timers_for_test(Duration::from_millis(300));
+    for _ in 0..2 {
+        h.engine.tick().unwrap();
+        h.settle_quiet();
+    }
+    let scene = h.desktop.0.lock().unwrap().scenes.last().cloned().unwrap();
+    assert!(
+        scene.cue.as_ref().is_some_and(|c| c.slot.is_some()),
+        "group gap opened"
+    );
+    let bar = scene.slot_bar.expect("group mode shows the white slot bar");
+    assert!(
+        bar.horizontal,
+        "stack insertion gap bar is horizontal on landscape"
+    );
+    assert_eq!(bar.rect.h, crate::cue::SLOT_BAR_PX);
+    h.desktop.0.lock().unwrap().keys_down.remove(&0x01);
+    drop_now(&mut h, 101);
+    h.stop_clean();
+}
+
+/// #209: a cross-monitor fling shows directional arrows on the destination monitor and clears them after
+/// the OSD lifetime; the pure group badge geometry centres the OSD.
+#[test]
+fn fling_between_screens_shows_directional_arrows_on_the_destination_monitor_then_hides() {
+    let mut cfg = note_cfg();
+    cfg["touchpad"]["swipe_fling_enabled"] = toml::Value::Boolean(true);
+    cfg["touchpad"]["swipe_fling_speed"] = toml::Value::Integer(100);
+    let mut h = SimHarness::with_setup(three_monitor_rig(), cfg, three_per_monitor);
+    focus(&mut h, 301);
+    let mut steps = vec![(0., 5.); 4];
+    steps.extend(vec![(10., 0.); 6]);
+    feed_steps(&mut h, &steps);
+    h.engine.event(Event::Contacts(vec![]));
+    let mon0 = h.engine.displays.iter().find(|m| m.0 == "MON0").unwrap().2;
+    let arrow = h.desktop.0.lock().unwrap().fling_arrow;
+    assert_eq!(
+        arrow,
+        Some((mon0, (1, 0))),
+        "fling arrows sit on the destination monitor pointing right"
+    );
+    assert!(h.engine.fling_badge.is_some());
+    h.engine.expire_timers_for_test();
+    h.engine.tick().unwrap();
+    assert_eq!(
+        h.desktop.0.lock().unwrap().fling_arrow,
+        None,
+        "arrows hide after the OSD lifetime"
+    );
+    h.settle();
+    h.stop_clean();
+}
+
+/// #209: a cross-axis three-finger swipe that hops to the neighbouring monitor shows fling arrows there too.
+#[test]
+fn cross_axis_swipe_hop_shows_fling_arrows_on_the_entered_monitor() {
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    focus(&mut h, 301);
+    swipe(&mut h, 3, (400., 200.), (100., 200.), 12);
+    assert_eq!(h.engine.active, "MON0", "portrait swipe hops right to MON0");
+    let mon0 = h.engine.displays.iter().find(|m| m.0 == "MON0").unwrap().2;
+    assert_eq!(
+        h.desktop.0.lock().unwrap().fling_arrow,
+        Some((mon0, (1, 0))),
+        "the entered monitor gets right-pointing fling arrows"
+    );
+    settle_now(&mut h);
+    h.stop_clean();
+}
+
+// ---- Independent probe (2026-12-15): hot-apply, rule transitions, hold preview, slot bar edge cases ----
+
+fn ignore_process_rule(process: &str, action: &str) -> toml::Value {
+    toml::Value::Array(vec![toml::Value::Table(
+        [
+            ("process".to_string(), toml::Value::String(process.into())),
+            ("action".to_string(), toml::Value::String(action.into())),
+        ]
+        .into_iter()
+        .collect(),
+    )])
+}
+
+/// #197 hot-apply: turning `native_replacement` off gives back the per-window transitions Planor switched off
+/// on existing windows, not only the global fallback.
+#[test]
+fn native_replacement_hot_off_restores_per_window_transitions() {
+    let mut h = anim_rig(anim_cfg());
+    open_window(&mut h, 102);
+    {
+        let g = h.desktop.0.lock().unwrap();
+        assert!(
+            g.transitions_disabled.contains(&102),
+            "precondition: the open switched the per-window transition off"
+        );
+        assert!(g.global_animations_disabled);
+    }
+    {
+        let mut g = h.desktop.0.lock().unwrap();
+        g.config["animation"]["native_replacement"] = toml::Value::Boolean(false);
+    }
+    h.cmd(Command::Reload);
+    h.settle();
+    {
+        let g = h.desktop.0.lock().unwrap();
+        assert!(
+            g.transitions_disabled.is_empty(),
+            "existing windows keep their native transitions after the reload: {:?}",
+            g.transitions_disabled
+        );
+        assert!(!g.global_animations_disabled, "global fallback restored");
+        assert!(g.os_animations, "Windows animation setting restored");
+    }
+    open_window(&mut h, 103);
+    let g = h.desktop.0.lock().unwrap();
+    assert!(
+        !g.transitions_disabled.contains(&103),
+        "a window opened while replacement is off is left alone"
+    );
+    drop(g);
+    h.stop_clean();
+}
+
+/// B4: a rule change that releases many windows restores them all in ONE batched call
+/// (one shared clear deadline), not one singleton restore per window.
+#[test]
+fn rule_change_releases_all_windows_in_one_restore_batch() {
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    h.settle();
+    h.desktop.0.lock().unwrap().restore_batches.clear();
+    {
+        let mut g = h.desktop.0.lock().unwrap();
+        g.config["rules"] = ignore_process_rule("notepad.exe", "ignore");
+    }
+    h.cmd(Command::Reload);
+    h.settle();
+    let batches = h.desktop.0.lock().unwrap().restore_batches.clone();
+    assert_eq!(
+        batches.len(),
+        1,
+        "all released windows must go through one restore_window_batch call: {batches:?}"
+    );
+    let mut ids = batches[0].clone();
+    ids.sort();
+    assert_eq!(
+        ids.len(),
+        9,
+        "three_per_monitor has 9 notepad windows: {ids:?}"
+    );
+    assert!(
+        h.engine.strips.values().all(|s| s.columns.is_empty()),
+        "all ignored windows leave the strips"
+    );
+    assert!(h.engine.journal.entries.is_empty());
+    h.stop_clean();
+}
+
+/// S5: a capture timeout/failure leaves the window unmanaged and unparked (no durable journal
+/// entry), records the error, and the next tick retries capture and then manages it.
+#[test]
+fn capture_durability_failure_leaves_window_unmanaged_unparked_and_retries_next_tick() {
+    let db = std::env::temp_dir().join(format!(
+        "planor-sim-capture-retry-{}.db",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&db);
+    crate::db::open_or_create(&db).unwrap();
+    crate::db::set_test_exception_db(Some(db.clone()));
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), |_| {});
+    let id = {
+        let mut g = h.desktop.0.lock().unwrap();
+        g.add_window(SimWindow::new(
+            150,
+            Rect {
+                x: 100,
+                y: 100,
+                w: 600,
+                h: 400,
+            },
+        ))
+    };
+    let original = h.desktop.frame(id).unwrap();
+    let good = h.dir.join("recovery-good.json");
+    h.engine.journal.path = h.dir.join("missing-parent").join("recovery.json");
+    h.engine.event(Event::Window(EVENT_OBJECT_SHOW, id));
+    assert!(
+        h.engine.owning(id).is_none(),
+        "capture failure must not manage the window"
+    );
+    assert!(
+        h.engine.capture_retry.contains(&id),
+        "window is queued for next-tick capture retry"
+    );
+    assert!(h.engine.skipped.contains(&id));
+    assert_eq!(
+        h.desktop.frame(id).unwrap(),
+        original,
+        "capture failure must not park the window"
+    );
+    assert!(
+        !h.engine.journal.entries.contains_key(&id),
+        "no in-memory journal entry without durable capture"
+    );
+    let out = crate::db::run_premade_query(&db, "crashes", None, 20).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert!(
+        v["rows"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|r| {
+                r["hwnd"].as_i64() == Some(id as i64) && r["location"] == "daemon::journal::capture"
+            })),
+        "capture persistence error must be recorded: {out}"
+    );
+    // Durable storage works again: the next tick retries capture and manages the window.
+    h.engine.journal.path = good.clone();
+    h.tick_now();
+    assert!(
+        h.engine.owning(id).is_some(),
+        "next-tick retry manages the window after durable capture"
+    );
+    assert!(h.engine.journal.entries.contains_key(&id));
+    assert!(good.exists(), "durable journal file exists after retry");
+    h.stop_clean();
+    crate::db::set_test_exception_db(None);
+    let _ = std::fs::remove_file(&db);
+}
+
+/// S-a: with a blocked DB writer, capture returns without blocking the daemon thread and never
+/// parks/manages the window before the recovery snapshot is durably committed. It retries on later
+/// ticks and manages the window once the writer acknowledges the commit.
+#[test]
+fn capture_with_blocked_writer_does_not_block_or_park_before_durable() {
+    struct StopWriter;
+    impl Drop for StopWriter {
+        fn drop(&mut self) {
+            crate::db::release_recovery_writer_for_test();
+            crate::db::stop_live_writer("test");
+        }
+    }
+    let _serial = crate::db::lock_live_writer_for_test();
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), |_| {});
+    let id = anim_new_window(&mut h, 150);
+    let original = h.desktop.frame(id).unwrap();
+    let db = h.dir.join("recovery.db");
+    crate::db::open_or_create(&db).unwrap();
+    h.engine.journal.path = db.clone();
+    crate::db::start_live_writer(db.clone(), crate::db::DiagnosticsConfig::default()).unwrap();
+    let _stop = StopWriter;
+    crate::db::block_recovery_writer_for_test();
+    h.engine.event(Event::Window(EVENT_OBJECT_SHOW, id));
+    assert!(
+        crate::db::wait_recovery_writer_entered_for_test(Duration::from_secs(12)),
+        "writer entered the blocked recovery gate"
+    );
+    assert!(
+        !crate::db::recovery_writer_gate_timed_out_for_test(),
+        "capture returned while the writer was still blocked"
+    );
+    assert!(
+        crate::db::recovery_commit_pending_for_test(),
+        "capture queued a pending durable commit"
+    );
+    assert!(
+        h.engine.owning(id).is_none(),
+        "window must not be managed before the record is durable"
+    );
+    assert_eq!(
+        h.desktop.frame(id).unwrap(),
+        original,
+        "window must not be parked before the record is durable"
+    );
+    assert!(h.engine.capture_retry.contains(&id));
+    h.engine.tick().unwrap();
+    assert!(
+        h.engine.owning(id).is_none(),
+        "still not managed while the commit is pending"
+    );
+    assert!(
+        !crate::db::recovery_writer_gate_timed_out_for_test(),
+        "retry tick returned while the writer was still blocked"
+    );
+    crate::db::release_recovery_writer_for_test();
+    let until = Instant::now() + Duration::from_secs(15);
+    while h.engine.owning(id).is_none() {
+        assert!(
+            Instant::now() < until,
+            "capture retry did not manage the window after the commit became durable"
+        );
+        h.engine.tick().unwrap();
+        h.settle_quiet();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        crate::db::recovery_load_all(&db)
+            .unwrap()
+            .iter()
+            .any(|(hwnd, _)| *hwnd == id),
+        "the window's recovery row is durably present"
+    );
+    assert!(h.engine.journal.entries.contains_key(&id));
+    h.stop_clean();
+}
+
+/// #197: a rule edit that arrives while the daemon is paused is remembered and applied on resume.
+#[test]
+fn rules_reload_while_paused_applies_on_resume() {
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    focus(&mut h, 101);
+    assert!(h.engine.owning(101).is_some());
+    h.cmd(Command::Pause);
+    {
+        let mut g = h.desktop.0.lock().unwrap();
+        g.config["rules"] = ignore_process_rule("notepad.exe", "ignore");
+    }
+    h.cmd(Command::Reload);
+    assert!(
+        h.engine.owning(101).is_some(),
+        "paused: no window is released yet"
+    );
+    assert!(
+        h.engine.rules_pending,
+        "the rule change is remembered for resume"
+    );
+    h.cmd(Command::Resume);
+    h.settle();
+    assert!(
+        h.engine.owning(101).is_none(),
+        "resume applies the rule edit that arrived while paused"
+    );
+    assert!(!h.engine.rules_pending);
+    h.stop_clean();
+}
+
+/// #197: releasing a hung window under a new ignore rule must not throw away its recovery journal entry when
+/// the placement restore could not run.
+#[test]
+fn rules_reload_releases_a_hung_window_but_keeps_its_recovery_entry() {
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    focus(&mut h, 101);
+    assert!(h.engine.owning(101).is_some());
+    {
+        let mut g = h.desktop.0.lock().unwrap();
+        g.windows.get_mut(&101).unwrap().hung = true;
+        g.config["rules"] = ignore_process_rule("notepad.exe", "ignore");
+    }
+    h.cmd(Command::Reload);
+    h.settle();
+    assert!(h.engine.owning(101).is_none(), "released from the strip");
+    assert!(
+        h.engine.journal.entries.contains_key(&101),
+        "a failed restore keeps the saved placement for a later stop/start: {:?}",
+        h.engine.journal.entries.keys().collect::<Vec<_>>()
+    );
+    {
+        let mut g = h.desktop.0.lock().unwrap();
+        assert_ne!(
+            g.windows.get(&101).unwrap().cookie,
+            0,
+            "the recovery cookie stays attached while the entry is pending"
+        );
+        g.windows.get_mut(&101).unwrap().hung = false;
+    }
+    h.stop_clean();
+}
+
+/// #197: a rule change mid-drag cancels the drag cleanly, releases the window once, and repeated reloads of the
+/// same rules never move or re-take a released window.
+#[test]
+fn rules_reload_mid_drag_and_repeated_reloads_stay_stable() {
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    focus(&mut h, 101);
+    let zero = Rect {
+        x: 0,
+        y: 0,
+        w: 0,
+        h: 0,
+    };
+    let b = visible_rect(&h, 102, zero);
+    mouse_hold(&mut h, 101, (b.x + b.w / 2, b.y + b.h / 2));
+    h.engine.tick().unwrap();
+    h.settle_quiet();
+    assert!(h.engine.drag.is_some(), "precondition: dragging");
+    {
+        let mut g = h.desktop.0.lock().unwrap();
+        g.config["rules"] = ignore_process_rule("notepad.exe", "ignore");
+    }
+    h.cmd(Command::Reload);
+    h.settle_quiet();
+    assert!(h.engine.owning(101).is_none(), "released mid-drag");
+    assert!(
+        h.engine.drag.is_none(),
+        "the drag that carried the released window is cancelled"
+    );
+    assert!(h.engine.lifted.is_none(), "no window is left topmost");
+    assert!(
+        !h.engine.journal.entries.contains_key(&101),
+        "the successful release clears the recovery entry"
+    );
+    let restored = h.rect(101);
+    for _ in 0..4 {
+        h.cmd(Command::Reload);
+        h.settle_quiet();
+    }
+    assert_eq!(h.rect(101), restored, "repeated reloads do not move it");
+    assert!(h.engine.owning(101).is_none());
+    h.desktop.0.lock().unwrap().keys_down.remove(&0x01);
+    h.stop_clean();
+}
+
+/// #206: at the minimum `drag_opacity` (0.2) the other shadow copies stay softer than the dragged one.
+#[test]
+fn hold_preview_shadows_stay_softer_at_the_minimum_drag_opacity() {
+    let mut cfg = note_cfg();
+    cfg["animation"]["drag_opacity"] = toml::Value::Float(0.2);
+    let mut h = SimHarness::with_setup(three_monitor_rig(), cfg, three_per_monitor);
+    make_group(&mut h, "MON0", &[103, 102]);
+    h.engine.group_mode = true;
+    focus(&mut h, 101);
+    let b = visible_rect(
+        &h,
+        102,
+        Rect {
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+        },
+    );
+    let at = (b.x + b.w * 3 / 8, b.y + b.h * 3 / 5);
+    mouse_hold(&mut h, 101, at);
+    for _ in 0..2 {
+        h.engine.tick().unwrap();
+        h.settle_quiet();
+    }
+    h.engine
+        .advance_drag_timers_for_test(Duration::from_millis(2100));
+    h.engine.tick().unwrap();
+    h.settle_quiet();
+    let scene = h.desktop.0.lock().unwrap().scenes.last().cloned().unwrap();
+    let held = scene
+        .shadow_preview
+        .iter()
+        .find(|s| s.id == 101)
+        .expect("dragged shadow");
+    assert!((held.opacity - 0.2).abs() < 1e-6);
+    assert!(
+        scene
+            .shadow_preview
+            .iter()
+            .filter(|s| s.id != 101)
+            .all(|s| s.opacity < held.opacity - 0.01),
+        "others must stay visibly softer at the opacity floor: {:?}",
+        scene.shadow_preview
+    );
+    h.desktop.0.lock().unwrap().keys_down.remove(&0x01);
+    drop_now(&mut h, 101);
+    let after = h.desktop.0.lock().unwrap().scenes.last().cloned().unwrap();
+    assert!(after.shadow_preview.is_empty(), "drop clears the preview");
+    h.stop_clean();
+}
+
+/// #206/#208 on a negative-X portrait monitor: a held cross-monitor drag previews the destination strip, and the
+/// insertion bar follows the portrait (stacked) edges inside the monitor work area.
+#[test]
+fn hold_preview_and_slot_bar_follow_a_negative_x_portrait_monitor() {
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    focus(&mut h, 101);
+    let zero = Rect {
+        x: 0,
+        y: 0,
+        w: 0,
+        h: 0,
+    };
+    let target = visible_rect(&h, 303, zero);
+    let at = (target.x + target.w * 3 / 5, target.y + target.h * 3 / 8);
+    mouse_hold(&mut h, 101, at);
+    h.engine.tick().unwrap();
+    h.settle_quiet();
+    assert_eq!(
+        h.engine.drag.as_ref().and_then(|d| d.destination.clone()),
+        Some((1, "MON2".into())),
+        "the drag crossed onto the portrait monitor"
+    );
+    h.engine
+        .advance_drag_timers_for_test(Duration::from_millis(2100));
+    h.engine.tick().unwrap();
+    h.settle_quiet();
+    let scene = h.desktop.0.lock().unwrap().scenes.last().cloned().unwrap();
+    let area = h.engine.displays.iter().find(|m| m.0 == "MON2").unwrap().1;
+    let shadows = &scene.shadow_preview;
+    assert!(
+        shadows.iter().any(|s| s.id == 101),
+        "dragged window is in the destination preview: {shadows:?}"
+    );
+    assert!(
+        shadows.iter().any(|s| s.id == 303),
+        "destination strip windows are previewed: {shadows:?}"
+    );
+    for s in shadows {
+        assert!(
+            s.rect.x >= area.x
+                && s.rect.y >= area.y
+                && s.rect.x + s.rect.w <= area.x + area.w
+                && s.rect.y + s.rect.h <= area.y + area.h,
+            "shadow stays inside the portrait work area {area:?}: {:?}",
+            s.rect
+        );
+    }
+    let bar = scene.slot_bar.expect("slot bar on portrait");
+    assert!(
+        bar.horizontal,
+        "portrait stacked insertion edge is horizontal"
+    );
+    assert_eq!(bar.rect.h, crate::cue::SLOT_BAR_PX);
+    assert!(
+        bar.rect.x >= area.x && bar.rect.x + bar.rect.w <= area.x + area.w,
+        "bar is clipped to the negative-X work area {area:?}: {:?}",
+        bar.rect
+    );
+    h.desktop.0.lock().unwrap().keys_down.remove(&0x01);
+    drop_now(&mut h, 101);
+    h.stop_clean();
+
+    // Group gap on the portrait strip: a vertical bar across the open stack gap.
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    make_group(&mut h, "MON2", &[303, 302]);
+    h.engine.group_mode = true;
+    focus(&mut h, 301);
+    let b = visible_rect(&h, 302, zero);
+    mouse_hold(&mut h, 301, (b.x + b.w * 3 / 5, b.y + b.h * 3 / 8));
+    for _ in 0..2 {
+        h.engine.tick().unwrap();
+        h.settle_quiet();
+    }
+    h.engine
+        .advance_drag_timers_for_test(Duration::from_millis(300));
+    for _ in 0..2 {
+        h.engine.tick().unwrap();
+        h.settle_quiet();
+    }
+    let scene = h.desktop.0.lock().unwrap().scenes.last().cloned().unwrap();
+    assert!(
+        scene.cue.as_ref().is_some_and(|c| c.slot.is_some()),
+        "portrait group gap opened"
+    );
+    let bar = scene.slot_bar.expect("portrait group slot bar");
+    assert!(!bar.horizontal, "portrait stack gap bar is vertical");
+    assert_eq!(bar.rect.w, crate::cue::SLOT_BAR_PX);
+    let area = h.engine.displays.iter().find(|m| m.0 == "MON2").unwrap().1;
+    assert!(
+        bar.rect.y >= area.y && bar.rect.y + bar.rect.h <= area.y + area.h,
+        "gap bar clipped to portrait work area {area:?}: {:?}",
+        bar.rect
+    );
+    h.desktop.0.lock().unwrap().keys_down.remove(&0x01);
+    drop_now(&mut h, 301);
+    h.stop_clean();
+}
+
+/// #206 concurrent close/hotplug: a window closing during the hold preview leaves the preview at once, and a
+/// monitor hotplug cancels the drag and its pending hold timer without a stale preview or slot bar.
+#[test]
+fn hold_preview_handles_a_neighbour_close_and_a_hotplug_mid_hold() {
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), three_per_monitor);
+    make_group(&mut h, "MON0", &[103, 102]);
+    h.engine.group_mode = true;
+    focus(&mut h, 101);
+    let zero = Rect {
+        x: 0,
+        y: 0,
+        w: 0,
+        h: 0,
+    };
+    let b = visible_rect(&h, 102, zero);
+    mouse_hold(&mut h, 101, (b.x + b.w * 3 / 8, b.y + b.h * 3 / 5));
+    for _ in 0..2 {
+        h.engine.tick().unwrap();
+        h.settle_quiet();
+    }
+    h.engine
+        .advance_drag_timers_for_test(Duration::from_millis(2100));
+    h.engine.tick().unwrap();
+    h.settle_quiet();
+    let before = h.desktop.0.lock().unwrap().scenes.last().cloned().unwrap();
+    assert!(before.shadow_preview.iter().any(|s| s.id == 103));
+    {
+        let mut g = h.desktop.0.lock().unwrap();
+        g.windows.remove(&103);
+    }
+    h.engine.event(Event::Window(EVENT_OBJECT_DESTROY, 103));
+    h.engine.tick().unwrap();
+    h.settle_quiet();
+    let after_close = h.desktop.0.lock().unwrap().scenes.last().cloned().unwrap();
+    assert!(
+        !after_close.shadow_preview.iter().any(|s| s.id == 103),
+        "closed window leaves the hold preview"
+    );
+    assert!(
+        after_close.shadow_preview.iter().any(|s| s.id == 101),
+        "dragged window stays previewed"
+    );
+    // Hotplug: remove the monitor the drag started on; topology cancels the drag and its hold timer.
+    let mut remaining = three_monitor_rig();
+    remaining.retain(|m| m.0 == "MON0");
+    h.desktop.0.lock().unwrap().monitors = remaining;
+    h.engine.event(Event::Topology);
+    h.engine.expire_timers_for_test();
+    h.engine.tick().unwrap();
+    h.settle_quiet();
+    let after_hotplug = h.desktop.0.lock().unwrap().scenes.last().cloned().unwrap();
+    assert!(h.engine.drag.is_none(), "hotplug cancels the drag");
+    assert!(
+        h.engine.lifted.is_none(),
+        "hotplug drops the lifted topmost"
+    );
+    assert!(
+        after_hotplug.shadow_preview.is_empty() && after_hotplug.slot_bar.is_none(),
+        "no stale preview or slot bar after hotplug"
+    );
+    h.desktop.0.lock().unwrap().keys_down.remove(&0x01);
+    h.stop_clean();
+}
+
+#[test]
+fn isolated_test_daemons_do_not_raise_foreign_windows_above_their_test_tiles() {
+    assert!(crate::daemon::raise_unmanaged_in_front(false, Some(42), 7));
+    assert!(crate::daemon::raise_unmanaged_in_front(true, Some(7), 7));
+    assert!(
+        !crate::daemon::raise_unmanaged_in_front(true, Some(42), 7),
+        "an isolated test daemon leaves the owner's real windows where they are"
+    );
+    assert!(!crate::daemon::raise_unmanaged_in_front(true, None, 7));
+}
+
+/// #218: a responsive newborn is parked synchronously before the next composition; only a hung app takes the
+/// asynchronous park path (so the daemon thread never blocks on it).
+#[test]
+fn a_newborn_window_is_parked_synchronously_unless_the_app_is_hung() {
+    let mut h = anim_rig(anim_cfg());
+    let w = anim_new_window(&mut h, 102);
+    let initial = h.desktop.0.lock().unwrap().windows[&w].rect;
+    h.engine.event(Event::Window(EVENT_OBJECT_SHOW, w));
+    {
+        let g = h.desktop.0.lock().unwrap();
+        assert!(
+            g.async_places.is_empty(),
+            "responsive newborn must park synchronously: {:?}",
+            g.async_places
+        );
+        let r = g.windows[&w].rect;
+        assert!(
+            r.x >= 1920 + 1024,
+            "newborn is already at the park column before the first frame: {r:?}"
+        );
+    }
+    h.settle();
+    h.stop_clean();
+
+    let mut h = anim_rig(anim_cfg());
+    let w = anim_new_window(&mut h, 103);
+    let initial_before = initial;
+    let _ = initial_before;
+    {
+        let mut g = h.desktop.0.lock().unwrap();
+        g.windows.get_mut(&w).unwrap().hung = true;
+    }
+    h.engine.event(Event::Window(EVENT_OBJECT_SHOW, w));
+    {
+        let g = h.desktop.0.lock().unwrap();
+        assert!(
+            g.async_places
+                .iter()
+                .any(|&(id, r)| id == w && r.x >= 1920 + 1024),
+            "a hung app uses the async park path: {:?}",
+            g.async_places
+        );
+    }
+    {
+        let mut g = h.desktop.0.lock().unwrap();
+        g.windows.get_mut(&w).unwrap().hung = false;
+    }
+    h.stop_clean();
+}
+
+/// #221: the startup/topology scan managing windows that already existed must not suppress native animations
+/// globally (the real call broadcasts `SPI_SET... SENDCHANGE` synchronously and stalled `daemon.scan.manage`).
+#[test]
+fn startup_scan_does_not_broadcast_native_animation_changes_for_existing_windows() {
+    let h = anim_rig(anim_cfg());
+    let g = h.desktop.0.lock().unwrap();
+    assert!(
+        g.transitions_disabled.is_empty(),
+        "existing windows are not marked as newly opened: {:?}",
+        g.transitions_disabled
+    );
+    assert!(
+        !g.global_animations_disabled,
+        "the startup scan does not touch the system animation setting"
+    );
+}

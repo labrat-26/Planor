@@ -15,9 +15,11 @@ mod note;
 mod obs;
 mod perf;
 mod recorder;
+mod region;
 mod render;
 mod settings_model;
 mod settings_ui;
+mod settings_view;
 #[cfg(test)]
 mod sim_tests;
 mod theme;
@@ -120,6 +122,7 @@ pub(crate) fn int_max(k: &str) -> i64 {
         "video_scale_percent" => 100,
         "pre_window_sec" | "post_window_sec" => 600,
         "max_db_mb" => 16384,
+        "hold_preview_ms" => 10000,
         _ => 100000,
     }
 }
@@ -129,8 +132,12 @@ pub(crate) fn valid_value(k: &str, old: &toml::Value, v: &toml::Value) -> bool {
     let int_ok = |n: i64| (0..=int_max(k)).contains(&n);
     let typed = old.type_str() == v.type_str()
         && v.as_integer().is_none_or(int_ok)
-        && v.as_float()
-            .is_none_or(|n| n.is_finite() && n > 0. && (k != "default_tile_share" || n <= 1.));
+        && v.as_float().is_none_or(|n| {
+            n.is_finite()
+                && n > 0.
+                && (k != "default_tile_share" || n <= 1.)
+                && (k != "drag_opacity" || (0.2..=1.0).contains(&n))
+        });
     let known = match (choices(k), k) {
         (Some(c), _) => v.as_str().is_some_and(|s| c.contains(&s)),
         (None, k) if k.ends_with("_color") => v.as_str().is_some_and(|v| {
@@ -185,6 +192,7 @@ fn parse(s: &str) -> Result<toml::Value> {
     Ok(cfg)
 }
 #[derive(Parser)]
+#[command(version)]
 struct Cli {
     #[command(subcommand)]
     cmd: Option<Command>,
@@ -252,6 +260,13 @@ enum Command {
     Db {
         #[command(subcommand)]
         action: DbAction,
+    },
+    /// List (or with --confirm clear) windows a previous Planor process left with a hiding-region
+    /// marker. Runs locally in this CLI process, not through the daemon.
+    RepairRegions {
+        /// Clear each listed window's hiding region and marker, restoring it to a visible size first.
+        #[arg(long)]
+        confirm: bool,
     },
 }
 #[derive(Subcommand, Serialize, Deserialize, Debug)]
@@ -935,6 +950,7 @@ fn main() -> Result<()> {
         }
         Command::Settings | Command::Config => settings_ui::run(&db::resolve_db_path()?),
         Command::Db { action } => handle_db_cli(action),
+        Command::RepairRegions { confirm } => handle_repair_regions(confirm),
         Command::Gestures {
             action:
                 GestureAction::Record {
@@ -1040,6 +1056,26 @@ fn analyze_gestures(file: &std::path::Path) -> Result<()> {
         "\n{} gestures: {ok} as instructed, {off} different from the step (\"--\").",
         segs.len()
     );
+    Ok(())
+}
+
+/// `planor repair-regions [--confirm]`: report-only legacy marker sweep and user-confirmed repair.
+/// Runs locally in the CLI process (never through the daemon) so it works with no daemon running.
+fn handle_repair_regions(confirm: bool) -> Result<()> {
+    let outcomes = win32::repair_marked_regions(confirm);
+    if outcomes.is_empty() {
+        println!("no windows with a Planor hiding-region marker");
+        return Ok(());
+    }
+    for outcome in &outcomes {
+        println!("{}", outcome.line(confirm));
+    }
+    if !confirm {
+        println!(
+            "report only; rerun with --confirm to clear these {} window(s)",
+            outcomes.len()
+        );
+    }
     Ok(())
 }
 
@@ -1310,6 +1346,16 @@ fn record_gestures(name: String, seconds: u64, out: Option<PathBuf>, passive: bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cli_reports_package_version() {
+        let Err(err) = Cli::try_parse_from(["planor", "--version"]) else {
+            panic!("--version must display the package version");
+        };
+        assert_eq!(err.kind(), clap::error::ErrorKind::DisplayVersion);
+        assert!(err.to_string().contains(env!("CARGO_PKG_VERSION")));
+    }
+
     #[test]
     fn malformed() {
         assert!(parse("[bad").is_err());

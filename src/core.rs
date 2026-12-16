@@ -96,6 +96,10 @@ pub struct Column {
     pub active: usize,
     pub length: i32,
     minimum: i32,
+    /// True while the column length is the real frame an aspect-ratio-locked or maximum-size app
+    /// accepted (adopted by the daemon after a verified constraint). `fill_gaps` must not stretch
+    /// such a column back to the strip length, or the app would be asked for the refused size again.
+    fit: bool,
     prior: Option<i32>,
     /// Fractional scroll through the members while a touchpad roll is in progress, in (-1, 1): the deck
     /// is drawn at position `active + frac`. Zero when settled.
@@ -115,7 +119,8 @@ pub struct Strip {
     pub columns: Vec<Column>,
     pub focus: usize,
     pub offset: i32,
-    fullscreen: Option<(WindowId, usize, i32)>,
+    /// `(window, column index, column length, strip offset)` of the full-screen column, restored on exit.
+    fullscreen: Option<(WindowId, usize, i32, i32)>,
 }
 impl Strip {
     pub fn new(area: Rect) -> Self {
@@ -174,6 +179,7 @@ impl Strip {
                 active: 0,
                 length,
                 minimum,
+                fit: false,
                 prior: None,
                 frac: 0.,
             },
@@ -186,7 +192,7 @@ impl Strip {
             if self
                 .fullscreen
                 .as_ref()
-                .is_some_and(|(fid, _, _)| *fid == id)
+                .is_some_and(|(fid, _, _, _)| *fid == id)
             {
                 self.fullscreen = None;
             }
@@ -214,6 +220,7 @@ impl Strip {
         if let [c] = self.columns.as_mut_slice() {
             c.length = span.max(c.minimum);
             c.prior = None;
+            c.fit = false;
         }
     }
     /// The work area changed (a taskbar appeared or went, a display came back). The columns keep their
@@ -224,6 +231,9 @@ impl Strip {
         self.area = area;
         let n = self.columns.len();
         if n > 0 && old != area.length() && self.fullscreen.is_none() {
+            for c in &mut self.columns {
+                c.fit = false;
+            }
             let usable = area.length() - self.gap * (n as i32 - 1);
             let total: i32 = self.columns.iter().map(|c| c.length).sum();
             let ratio = usable as f64 / total.max(1) as f64;
@@ -371,6 +381,7 @@ impl Strip {
                 active: 0,
                 length,
                 minimum: 1,
+                fit: false,
                 prior: None,
                 frac: 0.,
             },
@@ -423,11 +434,46 @@ impl Strip {
             }
         }
         self.columns[i].length = new;
+        self.columns[i].fit = false;
         if leading && !fits {
             // The strip flows from the left, so a longer column would push its RIGHT edge out. Dragging the
             // leading edge must move only that edge: scroll by the change so the trailing edge stays put.
             self.offset = self.offset.saturating_add(new.saturating_sub(old));
         }
+        self.scroll(0);
+    }
+    /// Adopt the frame an aspect-ratio-locked or maximum-size app really accepts as column `i`'s
+    /// length. When the columns fill the strip the freed (or needed) length goes to the neighbour,
+    /// as in `resize`; a single column simply becomes as long as its window really is, and the fit
+    /// flag stops `fill_gaps` from stretching it back to the strip length.
+    pub fn adopt_length(&mut self, i: usize, length: i32) {
+        if i >= self.columns.len() {
+            return;
+        }
+        let span = self.area.length();
+        let fits = self.columns.len() > 1 && self.start(self.columns.len()) - self.gap == span;
+        let old = self.columns[i].length;
+        let mut new = length.max(self.columns[i].minimum).min(span);
+        if fits {
+            let j = if i + 1 < self.columns.len() {
+                i + 1
+            } else {
+                i - 1
+            };
+            let delta = new as i64 - old as i64;
+            let other = self.columns[j].length as i64 - delta;
+            let floor = self.columns[j].minimum as i64;
+            if other < floor {
+                new = (new as i64 - (floor - other))
+                    .clamp(self.columns[i].minimum as i64, i32::MAX as i64)
+                    as i32;
+                self.columns[j].length = floor as i32;
+            } else {
+                self.columns[j].length = other as i32;
+            }
+        }
+        self.columns[i].length = new;
+        self.columns[i].fit = true;
         self.scroll(0);
     }
     /// Touchpad scrolling: focus follows the column nearest the middle of the monitor, except at the
@@ -471,7 +517,8 @@ impl Strip {
                         full.max(c.minimum)
                     }
                 }
-            }
+            };
+            c.fit = false;
         }
         self.scroll(0);
     }
@@ -480,7 +527,7 @@ impl Strip {
             if let Some(id) = self.active() {
                 let i = self.focus;
                 let mut c = self.columns.remove(i);
-                self.fullscreen = Some((id, i, c.length));
+                self.fullscreen = Some((id, i, c.length, self.offset));
                 c.length = if self.area.horizontal() {
                     bounds.w
                 } else {
@@ -489,13 +536,17 @@ impl Strip {
                 self.focus = self.columns.len();
                 self.columns.push(c)
             }
-        } else if !enter && let Some((id, i, length)) = self.fullscreen.take() {
+        } else if !enter && let Some((id, i, length, offset)) = self.fullscreen.take() {
             if let Some((j, _)) = self.locate(id) {
                 let mut c = self.columns.remove(j);
                 c.length = length;
                 self.focus = i.min(self.columns.len());
                 self.columns.insert(self.focus, c);
             }
+            // Going full screen reveals the full-screen column at the end of the strip and scrolls the
+            // strip to it. Leaving full screen puts the column back where it was: the view returns to
+            // the offset it had before, clamped in case a column was added or removed meanwhile.
+            self.offset = offset;
             self.scroll(0);
         }
     }
@@ -536,6 +587,7 @@ impl Strip {
                 active: 0,
                 length,
                 minimum,
+                fit: false,
                 prior: None,
                 frac: 0.,
             },
@@ -1513,8 +1565,10 @@ impl Strip {
         }
         let end = self.start(self.columns.len()) - self.gap;
         let span = self.area.length();
-        if end < span {
-            let last = self.columns.len() - 1;
+        let last = self.columns.len() - 1;
+        // A column whose window accepted only its own smaller frame (aspect lock / max size) keeps that
+        // length: stretching it back would ask the app for a size it already refused (endless adopt loop).
+        if end < span && !self.columns[last].fit {
             self.columns[last].length += span - end;
             self.offset = 0;
         } else {
@@ -1625,7 +1679,10 @@ pub fn check_strip_invariants(strip: &Strip, stack_peek: i32) -> Vec<InvariantVi
             });
         }
     }
-    if strip.fullscreen.is_none() && total_end < span {
+    // A last column whose window adopted its own smaller real frame (aspect lock / max size) keeps that
+    // length instead of filling the strip, so the empty remainder after it is expected.
+    let adopted_tail = strip.columns.last().is_some_and(|c| c.fit);
+    if strip.fullscreen.is_none() && total_end < span && !adopted_tail {
         out.push(InvariantViolation {
             name: "no_gap",
             details: format!(

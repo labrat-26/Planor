@@ -56,6 +56,12 @@ native_replacement = true
 minimize = true
 # A tile growing to full screen and back.
 fullscreen = true
+# Opacity (0.20..=1.0) of Planor-drawn windows while they move, drag, or appear in a hold preview.
+# 0.85 gives the restrained translucent look; 1.0 keeps moving windows fully opaque.
+drag_opacity = 0.85
+# A stationary drag held this long (ms, 0 = off) shows a live shadow preview of the stack layout it will drop into,
+# with the dragged window drawn at drag_opacity. Reduced motion keeps the preview static.
+hold_preview_ms = 2000
 # Switch the animations off while Windows has "Animation effects" turned off (Settings > Accessibility > Visual effects).
 follow_reduced_motion = true
 # What "Animation effects off" stops while follow_reduced_motion is on. "all": everything Planor moves is placed at once (no

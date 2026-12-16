@@ -1110,6 +1110,189 @@ fn resize_by_edge_drag() {
 }
 
 /// #116 (landscape): holding a dragged window in the trailing edge zone scrolls the strip.
+/// Visual review capture for the 2026-12-15 visual notes (#202, #206, #208, #209) across all three displays.
+///
+///   $env:PLANOR_VISUAL_OUT="build/visual-review"
+///   cargo test --test scn_drag capture_visual_notes_for_review -- --ignored --nocapture
+///   node scripts/planor.mts frames --rec <out>/rec --monitor 0 --out <out>/frames-m0
+///
+/// It records all monitors with `planor-rec record` while showing: the centered group OSD on each monitor,
+/// a drag with the white slot bar, the 2 s hold shadow preview, and the animated Settings page vignettes.
+#[test]
+#[ignore]
+fn capture_visual_notes_for_review() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{KEYEVENTF_KEYUP, VK_DOWN, VK_ESCAPE};
+    let Some(out) = std::env::var_os("PLANOR_VISUAL_OUT").map(PathBuf::from) else {
+        eprintln!("SKIPPED: set PLANOR_VISUAL_OUT=<folder> to record the visual review run");
+        return;
+    };
+    let rec_exe = planor_rec_exe().expect("planor-rec.exe: cargo build --release -p planor-rec");
+    aware();
+    cursor_to_primary();
+    let _ = fs::remove_dir_all(&out);
+    let rec_dir = out.join("rec");
+    fs::create_dir_all(&rec_dir).unwrap();
+    let _backdrop = Backdrop::cover_work_areas(mons().into_iter().map(|(_, work)| work).collect());
+    let mons_list = mons();
+    // Windows on all three displays: two on the primary (both fully visible after tiling), one on each other.
+    let mut ws = Vec::new();
+    let w = mons_list[0].1;
+    for i in 0..2 {
+        ws.push(Sentinel::at(
+            i,
+            0,
+            w.left + 90 + i as i32 * 380,
+            w.top + 120,
+        ));
+    }
+    let m1 = mons_list[1].1;
+    ws.push(Sentinel::at(1, 0, m1.left + 200, m1.top + 160));
+    let m2 = mons_list[2].1;
+    ws.push(Sentinel::at(2, 0, m2.left + 200, m2.top + 180));
+    let mut d = if std::env::var("PLANOR_VISUAL_HOOKS").as_deref() == Ok("1") {
+        Daemon::new_with_hooks("visual-review")
+    } else {
+        Daemon::new_animated("visual-review")
+    };
+    d.start();
+    assert!(
+        wait_settled(&d, ws.len(), Duration::from_millis(5000)),
+        "visual review daemon did not settle"
+    );
+    thread::sleep(Duration::from_millis(500));
+    let pipe = "visual-review";
+    let _ = Command::new(&rec_exe)
+        .args(["stop", "--pipe", pipe])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let mut child = Command::new(&rec_exe)
+        .arg("record")
+        .arg("--out")
+        .arg(&rec_dir)
+        .args([
+            "--monitors",
+            "all",
+            "--fps",
+            "30",
+            "--pipe",
+            pipe,
+            "--no-hotkeys",
+            "--lossless",
+            "--max-minutes",
+            "2",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start planor-rec record");
+    let mark = |text: &str| -> bool {
+        Command::new(&rec_exe)
+            .args(["mark", "--pipe", pipe])
+            .arg(text)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    assert!(
+        wait_until(Duration::from_secs(20), || mark("visual-review starts")),
+        "planor-rec did not start recording"
+    );
+    let at = |text: &str, ms: u64| {
+        mark(text);
+        thread::sleep(Duration::from_millis(ms));
+    };
+    at("all-monitors-settled", 900);
+
+    // #209: centered group OSD on each monitor as the mouse moves there.
+    assert!(d.call_args(&["key", "toggle_group_mode"]));
+    thread::sleep(Duration::from_millis(250));
+    for (i, (_, work)) in mons_list.iter().enumerate() {
+        let c = ((work.left + work.right) / 2, (work.top + work.bottom) / 2);
+        unsafe { SetCursorPos(c.0, c.1) };
+        at(&format!("group-osd-monitor-{i}"), 650);
+    }
+    let primary = mons_list[0].1;
+    unsafe {
+        SetCursorPos((primary.left + primary.right) / 2, primary.top + 60);
+    }
+    thread::sleep(Duration::from_millis(350));
+    assert!(d.call_args(&["key", "toggle_group_mode"]));
+    thread::sleep(Duration::from_millis(250));
+
+    // #208/#206: drag with the white insertion bar, then hold 2 s for the live shadow preview.
+    let ws_primary = &ws[..2];
+    thread::sleep(Duration::from_millis(400));
+    let from = grab_raised(&ws_primary[1]).unwrap_or_else(|| {
+        panic!(
+            "visual review: primary window has no caption to grab; {}",
+            describe(ws_primary)
+        )
+    });
+    let to = centre(vis(&ws_primary[0]));
+    eprintln!(
+        "visual review drag from {from:?} to {to:?}; primary {}",
+        describe(ws_primary)
+    );
+    let mut m = Mouse::begin();
+    mark("drag-begins");
+    m.down(from);
+    m.glide(from, to);
+    at("slot-bar-and-target-box", 700);
+    at("hold-preview-start", 1500);
+    at("hold-preview-two-seconds", 2400);
+    m.up();
+    at("dropped", 900);
+
+    // #202: animated Settings page vignettes (layout, borders, animation pages).
+    let settings_db = out.join("visual-settings.db");
+    let mut settings = Command::new(EXE)
+        .arg("settings")
+        .env("PLANOR_DB_PATH", &settings_db)
+        .spawn()
+        .expect("start planor settings");
+    let mut hwnd = 0isize;
+    assert!(
+        wait_until(Duration::from_secs(8), || {
+            hwnd =
+                unsafe { FindWindowW(wide("PlanorSettings").as_ptr(), std::ptr::null()) } as isize;
+            hwnd != 0
+        }),
+        "settings window did not open"
+    );
+    let _ = take_foreground(hwnd);
+    at("settings-page-layout", 800);
+    for (n, label) in ["settings-page-borders", "settings-page-animation"]
+        .into_iter()
+        .enumerate()
+    {
+        unsafe {
+            keybd_event(VK_DOWN as u8, 0, 0, 0);
+            keybd_event(VK_DOWN as u8, 0, KEYEVENTF_KEYUP, 0);
+            keybd_event(0xE8, 0, 0, 0);
+            keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
+        }
+        at(label, 800);
+        let _ = n;
+    }
+    unsafe {
+        keybd_event(VK_ESCAPE as u8, 0, 0, 0);
+        keybd_event(VK_ESCAPE as u8, 0, KEYEVENTF_KEYUP, 0);
+        PostMessageW(hwnd as _, WM_CLOSE, 0, 0);
+    }
+    let _ = settings.wait();
+    let _ = Command::new(&rec_exe)
+        .args(["stop", "--pipe", pipe])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let status = child.wait().expect("planor-rec exit");
+    assert!(status.success(), "planor-rec record failed: {status:?}");
+    d.stop();
+    println!("VISUAL_REVIEW_REC {}", rec_dir.display());
+}
+
 #[test]
 #[ignore]
 fn drag_to_edge_scrolls_landscape() {

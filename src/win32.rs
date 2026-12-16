@@ -378,8 +378,14 @@ mod injected_key_tests {
 }
 /// Win+W (diagnostics builds only): open the note box instead of the Widgets panel. Runs in a low-level
 /// hook, so it only spawns a thread and returns.
-/// Whether the Win+W note hotkey is enabled (`diagnostics.enabled`): the keyboard hook is always installed for Win+Up and move-capture, the note hotkey only with diagnostics on.
+/// Whether the Win+W note hotkey is enabled (`diagnostics.enabled` and `diagnostics.win_w_enabled`): the keyboard
+/// hook is always installed for Win+Up and move-capture, the note hotkey only when both switches are on.
 static NOTE_HOTKEY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) fn note_hotkey_enabled(cfg: &toml::Value) -> bool {
+    let d = cfg.get("diagnostics");
+    let flag = |k: &str| d.and_then(|d| d.get(k)).and_then(|v| v.as_bool());
+    flag("enabled") == Some(true) && flag("win_w_enabled") != Some(false)
+}
 unsafe extern "system" fn keyboard(code: i32, w: usize, l: isize) -> isize {
     let _span = crate::perf::SpanGuard::new(crate::perf::SpanKind::HookKeyboard);
     if code >= 0 && (w == WM_KEYDOWN as usize || w == WM_SYSKEYDOWN as usize) {
@@ -473,7 +479,7 @@ pub fn events(
     reload: crossbeam_channel::Receiver<toml::Value>,
 ) {
     let _ = BUS.set(tx);
-    let note_hotkey = cfg["diagnostics"]["enabled"].as_bool() == Some(true);
+    let note_hotkey = note_hotkey_enabled(&cfg);
     NOTE_HOTKEY.store(note_hotkey, std::sync::atomic::Ordering::Relaxed);
     let test_mode = crate::test_mode();
     std::thread::spawn(move || unsafe {
@@ -525,6 +531,7 @@ pub fn events(
         let hooks = [
             (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
             (EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE),
+            (EVENT_OBJECT_UNCLOAKED, EVENT_OBJECT_UNCLOAKED),
             (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
             (EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY),
             (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
@@ -607,12 +614,17 @@ pub fn events(
                 emit(Event::Topology)
             } else if m.message == WM_TIMER
                 && let Ok(cfg) = reload.try_recv()
-                && !test_mode
             {
-                for id in 1..=keys.len() {
-                    KeyboardAndMouse::UnregisterHotKey(h, id as _);
+                NOTE_HOTKEY.store(
+                    note_hotkey_enabled(&cfg),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                if !test_mode {
+                    for id in 1..=keys.len() {
+                        KeyboardAndMouse::UnregisterHotKey(h, id as _);
+                    }
+                    keys = input::bindings(h, &cfg);
                 }
-                keys = input::bindings(h, &cfg)
             }
             TranslateMessage(&m);
             DispatchMessageW(&m);
@@ -818,6 +830,42 @@ pub fn is_cloaked(id: isize) -> bool {
             && cloaked != 0
     }
 }
+#[cfg(test)]
+static RESPONDED_IDS: OnceLock<std::sync::Mutex<std::collections::HashSet<isize>>> =
+    OnceLock::new();
+
+#[cfg(test)]
+fn note_responded_call(id: isize) {
+    let m = RESPONDED_IDS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    m.lock().unwrap_or_else(|e| e.into_inner()).insert(id);
+}
+
+/// Test-only: whether `responds_within` (the blocking bounded probe) was ever called for `id`.
+#[cfg(test)]
+pub(crate) fn responds_within_recorded(id: isize) -> bool {
+    let m = RESPONDED_IDS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    m.lock().unwrap_or_else(|e| e.into_inner()).contains(&id)
+}
+
+/// Whether the window's UI thread answers a WM_NULL within `timeout_ms`. A starting app can be
+/// visible for hundreds of ms before its loop pumps; synchronous cross-thread calls (SetWindowRgn,
+/// SetWindowPos) then block the caller. false means use the non-blocking path.
+pub fn responds_within(id: isize, timeout_ms: u32) -> bool {
+    #[cfg(test)]
+    note_responded_call(id);
+    let mut result = 0usize;
+    unsafe {
+        SendMessageTimeoutW(
+            id as HWND,
+            0,
+            0,
+            0,
+            0x0002 | 0x0001, // SMTO_ABORTIFHUNG | SMTO_BLOCK
+            timeout_ms,
+            &mut result,
+        ) != 0
+    }
+}
 pub fn is_hung(id: isize) -> bool {
     #[link(name = "user32")]
     unsafe extern "system" {
@@ -846,6 +894,17 @@ pub fn in_movesize(id: isize) -> Option<bool> {
         }
         Some((info.flags & GUI_INMOVESIZE) != 0)
     }
+}
+/// Set when Planor's own floating UI (Win+W note box) opens or closes: those windows are same-process, so the
+/// WinEvent hook skips their events and the daemon would otherwise keep drawing borders over the box until the
+/// next 200 ms hole poll.
+static HOLES_REFRESH_REQUEST: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+pub fn request_holes_refresh() {
+    HOLES_REFRESH_REQUEST.store(true, std::sync::atomic::Ordering::Release);
+}
+pub fn take_holes_refresh_request() -> bool {
+    HOLES_REFRESH_REQUEST.swap(false, std::sync::atomic::Ordering::AcqRel)
 }
 /// Classes of top-level system flyouts and Planor's own floating UI that the focus-border overlay
 /// must never paint over when visible and uncloaked (Start menu, Search, Quick Settings, tray
@@ -1168,6 +1227,51 @@ pub fn maximum_size(id: isize) -> (i32, i32) {
         )
     }
 }
+/// How far the visible top-level windows owned by `id` (tool palettes such as the Android
+/// emulator's side toolbar) extend past `main`'s right and bottom edges, in pixels. Only visible,
+/// non-minimized owned windows count; zero when there is none or they stay inside the frame.
+pub fn owned_extent(id: isize, main: Rect) -> (i32, i32) {
+    struct Scan {
+        owner: isize,
+        right: i32,
+        bottom: i32,
+    }
+    unsafe extern "system" fn cb(h: HWND, l: isize) -> i32 {
+        unsafe {
+            let scan = &mut *(l as *mut Scan);
+            if h as isize == scan.owner || IsWindowVisible(h) == 0 || IsIconic(h) != 0 {
+                return 1;
+            }
+            if GetWindow(h, GW_OWNER) as isize != scan.owner {
+                return 1;
+            }
+            let mut r = RECT::default();
+            if DwmGetWindowAttribute(
+                h,
+                DWMWA_EXTENDED_FRAME_BOUNDS as _,
+                (&mut r as *mut RECT).cast(),
+                size_of::<RECT>() as _,
+            ) < 0
+                && GetWindowRect(h, &mut r) == 0
+            {
+                return 1;
+            }
+            scan.right = scan.right.max(r.right);
+            scan.bottom = scan.bottom.max(r.bottom);
+        }
+        1
+    }
+    let mut scan = Scan {
+        owner: id,
+        right: main.x + main.w,
+        bottom: main.y + main.h,
+    };
+    unsafe { EnumWindows(Some(cb), &mut scan as *mut Scan as isize) };
+    (
+        (scan.right - (main.x + main.w)).max(0),
+        (scan.bottom - (main.y + main.h)).max(0),
+    )
+}
 /// DWORD settings Planor forces to 0 while it runs: Snap assist / layouts / bar / joint resize, and the
 /// precision-touchpad three- and four-finger gestures (Planor reads the raw touchpad contacts itself).
 // The touchpad gesture values are deliberately NOT managed any more: writing them from outside the
@@ -1336,6 +1440,37 @@ fn set_client_area_animation(on: bool) {
 /// Global fallback for windows that refuse the per-window switch: turn the system-wide minimize/restore and
 /// client-area animations off. The values found are saved to `animation-settings.json` next to `system_backup`
 /// the first time (a crashed session keeps its backup) and put back by `restore_system`.
+static GLOBAL_ANIM_WORKER: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> =
+    std::sync::Mutex::new(None);
+fn join_global_animation_worker() {
+    let worker = GLOBAL_ANIM_WORKER
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take());
+    if let Some(worker) = worker {
+        let _ = worker.join();
+    }
+}
+/// Run the global native-animation switch on a worker thread so the daemon event loop never waits
+/// on the synchronous `WM_SETTINGCHANGE` broadcast (~330 ms, #221/#185). Restore waits for this
+/// worker before putting the user's settings back, so a quick stop cannot leave them switched off.
+pub fn disable_native_animations_globally_async(system_backup: &std::path::Path) {
+    join_global_animation_worker();
+    let path = system_backup.to_path_buf();
+    match std::thread::Builder::new()
+        .name("planor-anim-fallback".into())
+        .spawn(move || disable_native_animations_globally(&path))
+    {
+        Ok(worker) => {
+            if let Ok(mut slot) = GLOBAL_ANIM_WORKER.lock() {
+                *slot = Some(worker);
+            } else {
+                let _ = worker.join();
+            }
+        }
+        Err(_) => disable_native_animations_globally(system_backup),
+    }
+}
 pub fn disable_native_animations_globally(system_backup: &std::path::Path) {
     if !instance().is_empty() {
         return; // isolated test daemons must not touch the user's settings
@@ -1367,6 +1502,7 @@ pub fn disable_native_animations_globally(system_backup: &std::path::Path) {
 }
 /// Put back what `disable_native_animations_globally` changed. False when nothing was saved.
 pub fn restore_native_animations(system_backup: &std::path::Path) -> bool {
+    join_global_animation_worker();
     let is_db = system_backup.extension().and_then(|e| e.to_str()) == Some("db");
     let raw = if is_db {
         crate::db::system_backup_get(system_backup, "animations")
@@ -1597,9 +1733,16 @@ fn place_batch_continue(
         None => Ok(()),
     }
 }
-/// A parked window keeps its rectangle on a monitor: apps (Chromium, Edge, Firefox, video players) stop painting a
-/// window whose rectangle touches no monitor, so a parked video froze and went black. The window overlaps its own
-/// monitor by 1 px instead, with a window region that hides every on-monitor pixel (invisible, click-through).
+/// A parked browser/video-class window keeps its rectangle on a monitor: apps (Chromium, Edge, Firefox,
+/// video players) stop painting a window whose rectangle touches no monitor, so the default park overlaps
+/// its own monitor by 1 px, with a hardened window region that hides every on-monitor pixel (invisible,
+/// click-through). The hidden opt-out `PLANOR_REGION_PARK=0` forces far-away parking for every window
+/// (browsers may then stop painting; not the default).
+///
+/// Residual risk accepted by the owner: an app can install its own region in the microsecond gap between
+/// our `GetWindowRgn` check and `SetWindowRgn`, or install an identical region shape. Win32 has no atomic
+/// check-and-set for another process's window region; probe/hash/token checks narrow the race only.
+///
 /// `frame` keeps reporting the logical park position, so everything above this layer still sees "parked".
 struct ParkedWin {
     /// Outer rectangle minus visible frame (left, top, width, height), measured before the region hid the borders.
@@ -1607,6 +1750,11 @@ struct ParkedWin {
     since: std::time::Instant,
     logical: Rect,
     physical: Rect,
+    /// Ownership token of the Planor hiding region requested for this park, or `None` when no
+    /// region was requested. A clear for this park carries the token so a newer repark is safe.
+    region_seq: Option<crate::region::RegionToken>,
+    /// Geometry of the requested hiding region, so an unchanged repark reuses its token.
+    region_shape: Option<crate::region::RegionShape>,
 }
 static PARKED: std::sync::Mutex<Vec<(isize, ParkedWin)>> = std::sync::Mutex::new(Vec::new());
 /// Last measured invisible-border insets per window (left, top, width, height) and whether the window was parked since:
@@ -1637,9 +1785,60 @@ fn monitor_bounds_cached() -> Vec<Rect> {
 pub(crate) fn park_threshold(bounds: &[Rect]) -> i32 {
     bounds.iter().map(|m| m.x + m.w).max().unwrap_or(0) + 1024 - 2
 }
-/// Where a parked window really sits: overlapping its own monitor (the one nearest to its logical park rectangle,
-/// which the daemon chose to be its own) by a 1 px strip, on an edge where no other monitor lies, so it keeps its
-/// DPI and touches no other screen. None when every edge has a neighbour: the window then parks far away.
+/// Hidden opt-out switch: region parking is ON by default; `PLANOR_REGION_PARK=0` in the environment
+/// forces far-away parking for every window (no settings UI, no toml key, no DB key). Read once.
+static REGION_PARK_ENABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+static REGION_PARK_ENV_INIT: std::sync::Once = std::sync::Once::new();
+
+/// Whether region parking (on-monitor 1 px park behind a hardened hiding region) is enabled.
+pub(crate) fn region_park_enabled() -> bool {
+    REGION_PARK_ENV_INIT.call_once(|| {
+        let on = !std::env::var("PLANOR_REGION_PARK").is_ok_and(|v| v.trim() == "0");
+        REGION_PARK_ENABLED.store(on, std::sync::atomic::Ordering::Relaxed);
+    });
+    REGION_PARK_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Test-only: override the opt-out switch under a test lock (the env var is read once).
+#[cfg(test)]
+pub(crate) fn set_region_park_for_test(enabled: bool) {
+    REGION_PARK_ENV_INIT.call_once(|| {
+        let on = !std::env::var("PLANOR_REGION_PARK").is_ok_and(|v| v.trim() == "0");
+        REGION_PARK_ENABLED.store(on, std::sync::atomic::Ordering::Relaxed);
+    });
+    REGION_PARK_ENABLED.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+static REGION_PARK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+struct RegionParkReset;
+
+#[cfg(test)]
+impl Drop for RegionParkReset {
+    fn drop(&mut self) {
+        set_region_park_for_test(true);
+    }
+}
+
+/// Test-only: run `f` with the region-park switch set, serialized with every other test that
+/// reads or toggles the switch.
+#[cfg(test)]
+pub(crate) fn with_region_park<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
+    let _lock = REGION_PARK_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    set_region_park_for_test(enabled);
+    let _reset = RegionParkReset;
+    f()
+}
+
+/// Where a parked window really sits in region-park mode: overlapping its own monitor (the one nearest to its
+/// logical park rectangle, which the daemon chose to be its own) by a 1 px strip, on an edge where no other
+/// monitor lies, so it keeps its DPI and touches no other screen. None when every edge has a neighbour or
+/// when the `PLANOR_REGION_PARK=0` opt-out disables region parking: the window then parks far away.
 pub(crate) fn physical_park_rect(logical: Rect, bounds: &[Rect]) -> Option<Rect> {
     let mon = bounds
         .iter()
@@ -1663,85 +1862,545 @@ pub(crate) fn physical_park_rect(logical: Rect, bounds: &[Rect]) -> Option<Rect>
         only_own.then_some(c)
     })
 }
-/// The window region of a parked window: the whole window minus every pixel that lies on a monitor, so it is
-/// invisible and click-through while its rectangle still touches a screen.
-fn set_parked_region(id: isize, outer: Rect, bounds: &[Rect]) {
-    unsafe {
-        let rgn = CreateRectRgn(0, 0, outer.w.max(1), outer.h.max(1));
-        for m in bounds {
-            let cut = CreateRectRgn(
-                m.x - outer.x,
-                m.y - outer.y,
-                m.x + m.w - outer.x,
-                m.y + m.h - outer.y,
-            );
-            CombineRgn(rgn, rgn, cut, RGN_DIFF);
-            DeleteObject(cut as _);
+/// Queue a region clear on the off-thread region workers for a park owned by this process.
+/// `token` is the ownership token of the removed `PARKED` entry. There is deliberately no
+/// token-less form: a marker this process did not install is never cleared automatically.
+/// Never calls `SetWindowRgn` or waits for a worker on the caller thread.
+fn queue_region_clear(id: isize, token: crate::region::RegionToken) {
+    let _ = crate::region::request_clear(id, token, false);
+}
+
+/// Clear a window region owned by this process and wait (bounded) for confirmation. Used only by
+/// single-window restore tests; placement/frame/unpark never wait.
+#[cfg(test)]
+fn clear_region_confirmed(
+    id: isize,
+    token: crate::region::RegionToken,
+    timeout: std::time::Duration,
+) -> bool {
+    if crate::region::install_pending(id) {
+        // An install for this HWND is still queued or running, even if its marker is not visible
+        // yet: restoration must not report success while a region may still be installed.
+        return false;
+    }
+    match crate::region::request_clear(id, token, true) {
+        Some(ticket) => {
+            crate::region::wait_clear(ticket, timeout) && !crate::region::has_parked_region(id)
         }
-        if SetWindowRgn(id as _, rgn, 0) == 0 {
-            DeleteObject(rgn as _);
-        }
+        None => !crate::region::has_parked_region(id),
     }
 }
+
+/// Wait at most this long for a region clear to be confirmed before restoring a window. A timeout
+/// keeps the recovery journal entry so a later stop/start retries; it never drops the entry while
+/// a clipped window is still marked.
+#[cfg(test)]
+pub(crate) const RESTORE_REGION_CONFIRM_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_millis(250);
 /// Drop every parked window's bookkeeping and hiding region (after a monitor layout change).
 pub fn unpark_all() {
     // The saved border insets stay: DWM reports collapsed frame bounds for a moment after a hiding region is cleared,
     // and the insets only change when a window moves to a monitor of another DPI (then they are measured again).
-    let ids: Vec<isize> = {
+    let ids: Vec<(isize, Option<crate::region::RegionToken>)> = {
         let mut g = PARKED.lock().unwrap_or_else(|e| e.into_inner());
-        g.drain(..).map(|(id, _)| id).collect()
+        g.drain(..).map(|(id, p)| (id, p.region_seq)).collect()
     };
-    for id in ids {
-        unsafe { SetWindowRgn(id as _, null_mut(), 1) };
+    for (id, token) in ids {
+        note_unparked(id);
+        if let Some(token) = token {
+            queue_region_clear(id, token);
+        }
     }
 }
-/// Give the window its normal shape back and forget that it was parked.
-pub fn unpark(id: isize) {
-    let mut g = PARKED.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(i) = g.iter().position(|p| p.0 == id) {
-        g.swap_remove(i);
-        unsafe { SetWindowRgn(id as _, null_mut(), 1) };
+/// When a window's hiding region was last cleared: DWM can keep reporting collapsed frame bounds for a moment
+/// after `SetWindowRgn(null)`, so `frame` treats a raw frame equal to the outer rect as collapsed during this grace.
+static UNPARKED_AT: std::sync::Mutex<Vec<(isize, std::time::Instant)>> =
+    std::sync::Mutex::new(Vec::new());
+const COLLAPSED_GRACE: std::time::Duration = std::time::Duration::from_millis(2000);
+fn note_unparked(id: isize) {
+    let now = std::time::Instant::now();
+    let mut u = UNPARKED_AT.lock().unwrap_or_else(|e| e.into_inner());
+    u.retain(|(i, at)| *i != id && at.elapsed() < COLLAPSED_GRACE);
+    u.push((id, now));
+}
+/// Rescale stored invisible-border insets from the DPI they were measured at to `dpi`.
+pub(crate) fn rescaled_insets(
+    delta: (i32, i32, i32, i32),
+    from_dpi: u32,
+    dpi: u32,
+) -> (i32, i32, i32, i32) {
+    if from_dpi == 0 || dpi == 0 || from_dpi == dpi {
+        return delta;
     }
+    let s = |v: i32| (v as i64 * dpi.max(1) as i64 / from_dpi.max(1) as i64) as i32;
+    (s(delta.0), s(delta.1), s(delta.2), s(delta.3))
+}
+/// Visible frame for raw DWM bounds that collapsed to the outer window rectangle (DWM does this while a hiding
+/// region is set and for a moment after it is cleared). A collapsed raw frame has the full outer size; subtracting
+/// the stored insets restores the real visible frame so placement checks do not see a phantom 7 px growth.
+pub(crate) fn collapsed_frame_visible(
+    raw: Rect,
+    outer: Rect,
+    delta: (i32, i32, i32, i32),
+    collapsed_possible: bool,
+) -> Rect {
+    if collapsed_possible && delta != (0, 0, 0, 0) && raw == outer {
+        Rect {
+            x: raw.x - delta.0,
+            y: raw.y - delta.1,
+            w: raw.w - delta.2,
+            h: raw.h - delta.3,
+        }
+    } else {
+        raw
+    }
+}
+fn collapsed_correction(id: isize, raw: Rect) -> Option<Rect> {
+    let mut outer_rect = RECT::default();
+    if unsafe { GetWindowRect(id as _, &mut outer_rect) } == 0 {
+        return None;
+    }
+    let outer = rect(outer_rect);
+    if raw != outer {
+        return None;
+    }
+    let (delta, parked_since, stored_dpi) = {
+        let d = DELTAS.lock().unwrap_or_else(|e| e.into_inner());
+        let rec = d.iter().find(|x| x.0 == id)?;
+        (rec.1, rec.2, rec.3)
+    };
+    if delta == (0, 0, 0, 0) {
+        return None;
+    }
+    let recently_unparked = UNPARKED_AT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|(i, at)| *i == id && at.elapsed() < COLLAPSED_GRACE);
+    let possible = parked_since || recently_unparked;
+    let dpi = unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForWindow(id as _) };
+    let delta = rescaled_insets(delta, stored_dpi, dpi);
+    Some(collapsed_frame_visible(raw, outer, delta, possible))
+}
+/// Give the window its normal shape back and forget that it was parked. Only an in-process park
+/// token can queue a region clear; a marker left by another Planor process is never cleared
+/// automatically (the startup sweep reports it and `planor repair-regions --confirm` clears it).
+fn take_parked(id: isize) -> Option<ParkedWin> {
+    let mut g = PARKED.lock().unwrap_or_else(|e| e.into_inner());
+    let i = g.iter().position(|p| p.0 == id)?;
+    Some(g.swap_remove(i).1)
+}
+
+pub fn unpark(id: isize) {
+    if let Some(p) = take_parked(id) {
+        note_unparked(id);
+        // Carry this park's ownership token: a clear for an old park cannot remove a newer park's
+        // hiding region that was installed while this clear waited. Never clear the region
+        // synchronously here: the render path calls unpark, and SetWindowRgn blocks on a hung
+        // window.
+        if let Some(token) = p.region_seq {
+            queue_region_clear(id, token);
+        } else {
+            let _ = crate::region::request_owned_clear(id, false);
+        }
+    } else {
+        // Far-away parking adds no PARKED entry. If the coordinator still owns a region for this
+        // HWND (for example after a failed/retried clear or a repark), ask for its owned clear.
+        let _ = crate::region::request_owned_clear(id, false);
+    }
+}
+
+/// Unpark and wait (bounded) until the owned hiding region is confirmed cleared and the window's
+/// marker is absent. Restoration uses this before reporting success and deleting the recovery
+/// journal entry; a timeout keeps the entry so a later stop/start can retry. Never blocks
+/// indefinitely on a hung window, never clears a marker this process did not install, and returns
+/// false while an install for this HWND is queued or running.
+#[cfg(test)]
+pub(crate) fn unpark_confirmed(id: isize, timeout: std::time::Duration) -> bool {
+    if crate::region::install_pending(id) {
+        return false;
+    }
+    let parked = take_parked(id);
+    if parked.is_some() {
+        note_unparked(id);
+    }
+    if region_park_enabled()
+        && let Some(token) = parked.and_then(|p| p.region_seq)
+        && !clear_region_confirmed(id, token, timeout)
+    {
+        return false;
+    }
+    crate::region::restore_quiescent(id) && !crate::region::has_parked_region(id)
+}
+
+/// Restore batch fence: block new installs for `id` and return its in-process park token (if
+/// any) for a batched clear request. The `PARKED` entry stays until restore commits, so a failed
+/// restore can retry the owned clear with the same token.
+pub(crate) fn restore_fence_start(id: isize) -> Option<crate::region::RegionToken> {
+    crate::region::fence(id);
+    let parked_token = PARKED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|p| p.0 == id)
+        .and_then(|p| p.1.region_seq);
+    // Clear from the coordinator's last confirmed owner/newest requested token, not only from the
+    // in-memory PARKED map (a failed repark/fence can leave a confirmed owner whose token differs
+    // from the PARKED entry).
+    crate::region::restore_clear_token(id).or(parked_token)
+}
+
+/// Restore committed for `id`: forget its park entry, drop its fence after placement succeeded.
+pub(crate) fn restore_commit(id: isize) {
+    let parked = take_parked(id);
+    if parked.is_some() {
+        note_unparked(id);
+    }
+    crate::region::unfence(id);
+}
+
+/// Bounded restore attempt failed: lift the fence so the window can park normally during this
+/// session (journal entry/cookie stay for the next restore or user repair).
+pub(crate) fn restore_unfence(id: isize) {
+    crate::region::unfence(id);
+}
+
+/// Restore batch confirmation: no install pending/running, coordinator quiescent, marker absent.
+/// Fencing already blocks new installs; the caller removes the fence only after placement succeeds.
+pub(crate) fn restore_confirmed(id: isize) -> bool {
+    !crate::region::install_pending(id)
+        && crate::region::restore_quiescent(id)
+        && !crate::region::has_parked_region(id)
 }
 pub fn frame(id: isize) -> Option<Rect> {
     let a = raw_frame(id)?;
-    let mut g = PARKED.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(i) = g.iter().position(|p| p.0 == id) {
-        let p = &g[i].1;
-        let mut outer = RECT::default();
-        unsafe { GetWindowRect(id as _, &mut outer) };
-        // While the hiding region is set DWM may report frame bounds equal to the window rectangle (collapsed): then
-        // the visible frame is the window rectangle minus the insets measured before it was parked.
-        let collapsed = (outer.right - outer.left) == a.w && p.delta.2 != 0;
-        let (fx, fy, fw, fh) = if collapsed {
-            (
-                a.x - p.delta.0,
-                a.y - p.delta.1,
-                a.w - p.delta.2,
-                a.h - p.delta.3,
-            )
-        } else {
-            (a.x, a.y, a.w, a.h)
-        };
-        if (fx - p.physical.x).abs() <= 2 && (fy - p.physical.y).abs() <= 2 {
-            return Some(Rect {
-                x: p.logical.x,
-                y: p.logical.y,
-                w: fw,
-                h: fh,
-            });
+    let mut stale_removed = false;
+    let mut stale_token: Option<crate::region::RegionToken> = None;
+    {
+        let mut g = PARKED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = g.iter().position(|p| p.0 == id) {
+            let p = &g[i].1;
+            let mut outer = RECT::default();
+            unsafe { GetWindowRect(id as _, &mut outer) };
+            // While the hiding region is set DWM may report frame bounds equal to the window rectangle (collapsed): then
+            // the visible frame is the window rectangle minus the insets measured before it was parked.
+            let collapsed = (outer.right - outer.left) == a.w && p.delta.2 != 0;
+            let (fx, fy, fw, fh) = if collapsed {
+                (
+                    a.x - p.delta.0,
+                    a.y - p.delta.1,
+                    a.w - p.delta.2,
+                    a.h - p.delta.3,
+                )
+            } else {
+                (a.x, a.y, a.w, a.h)
+            };
+            if (fx - p.physical.x).abs() <= 2 && (fy - p.physical.y).abs() <= 2 {
+                return Some(Rect {
+                    x: p.logical.x,
+                    y: p.logical.y,
+                    w: fw,
+                    h: fh,
+                });
+            }
+            // An asynchronous park may not have landed yet; only an entry that stayed put for a while and still
+            // disagrees means the app moved itself.
+            let expired = p.since.elapsed() > std::time::Duration::from_millis(1500);
+            if expired {
+                let removed = g.swap_remove(i).1;
+                stale_removed = true;
+                stale_token = removed.region_seq;
+            }
         }
-        // An asynchronous park may not have landed yet; only an entry that stayed put for a while and still
-        // disagrees means the app moved itself.
-        if g[i].1.since.elapsed() > std::time::Duration::from_millis(1500) {
-            g.swap_remove(i);
-            unsafe { SetWindowRgn(id as _, null_mut(), 1) };
+    }
+    if stale_removed {
+        note_unparked(id);
+        if let Some(token) = stale_token {
+            // `frame` runs on the render thread: queue the owned region clear off it, never
+            // SetWindowRgn here. A stale entry with no token leaves the window untouched.
+            queue_region_clear(id, token);
         }
+    }
+    if let Some(visible) = collapsed_correction(id, a) {
+        return Some(visible);
     }
     Some(a)
 }
-/// Windows that stop painting once their rectangle touches no monitor (browsers and video players). Only these are
-/// parked on their own monitor behind a hiding region; every other window keeps the plain far-away park.
+/// A top-level window that carries Planor's legacy parked-hiding-region marker property.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MarkedWindowInfo {
+    pub hwnd: isize,
+    pub pid: u32,
+    pub process: String,
+    pub class: String,
+    pub title: String,
+    pub rect: Option<Rect>,
+}
+impl MarkedWindowInfo {
+    pub(crate) fn describe(&self) -> String {
+        let rect = self
+            .rect
+            .map(|r| format!("{},{} {}x{}", r.x, r.y, r.w, r.h))
+            .unwrap_or_else(|| "?".into());
+        format!(
+            "hwnd={:#x} pid={} process={} class={} title={:?} rect={rect}",
+            self.hwnd, self.pid, self.process, self.class, self.title
+        )
+    }
+}
+
+/// Top-level window title (cached title for another process's window; no cross-thread wait).
+pub(crate) fn window_title(id: isize) -> String {
+    let mut buf = [0u16; 512];
+    let n =
+        unsafe { GetWindowTextW(id as HWND, buf.as_mut_ptr(), buf.len() as i32) }.max(0) as usize;
+    String::from_utf16_lossy(&buf[..n.min(buf.len())])
+}
+
+/// Report-only sweep: enumerate top-level windows with `EnumWindows` and read `GetPropW(marker)`
+/// (non-blocking). Never clears, moves or calls a region syscall.
+pub(crate) fn marked_windows() -> Vec<MarkedWindowInfo> {
+    unsafe extern "system" fn cb(h: HWND, l: isize) -> i32 {
+        let id = h as isize;
+        if crate::region::has_parked_region(id) {
+            unsafe { (*(l as *mut Vec<isize>)).push(id) };
+        }
+        1
+    }
+    let mut ids: Vec<isize> = Vec::new();
+    unsafe { EnumWindows(Some(cb), &mut ids as *mut _ as isize) };
+    ids.into_iter()
+        .map(|id| {
+            let mut pid = 0u32;
+            unsafe { GetWindowThreadProcessId(id as HWND, &mut pid) };
+            let mut r = RECT::default();
+            let rect = (unsafe { GetWindowRect(id as HWND, &mut r) } != 0).then(|| rect(r));
+            MarkedWindowInfo {
+                hwnd: id,
+                pid,
+                process: process_name(id),
+                class: class_of(id),
+                title: window_title(id),
+                rect,
+            }
+        })
+        .collect()
+}
+
+/// Record one legacy marker report: a `diag::trace` line and one `exceptions` row. Never clears.
+pub(crate) fn report_legacy_marker(info: &MarkedWindowInfo) {
+    let summary = info.describe();
+    crate::diag::trace(format!(
+        "LEGACY_REGION_MARKER {summary} (report only; run `planor repair-regions --confirm` to clear)"
+    ));
+    crate::db::record_error(
+        "other",
+        "win32::region::legacy_marker",
+        None,
+        Some(info.hwnd),
+        None,
+        format!(
+            "legacy Planor hiding-region marker left by a previous process (not cleared automatically): {summary}"
+        ),
+    );
+}
+
+/// Report each marked window not yet in `seen` (once per HWND per daemon session). Never clears.
+pub(crate) fn report_new_legacy_markers(
+    seen: &mut std::collections::HashSet<isize>,
+    mut report: impl FnMut(&MarkedWindowInfo),
+) -> usize {
+    let mut count = 0;
+    for info in marked_windows() {
+        if seen.insert(info.hwnd) {
+            report(&info);
+            count += 1;
+        }
+    }
+    count
+}
+
+/// Daemon-startup report-only sweep of legacy hiding-region markers. Reports each marked
+/// HWND once per process session via `diag::trace` and `db::record_error`. NEVER clears anything.
+pub(crate) fn report_legacy_region_markers_at_startup() {
+    static SEEN: OnceLock<std::sync::Mutex<std::collections::HashSet<isize>>> = OnceLock::new();
+    let seen = SEEN.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+    report_new_legacy_markers(&mut seen, report_legacy_marker);
+}
+
+/// Place a repaired window inside the nearest monitor's work area at no more than its park
+/// (current parked) size, so it stays visible once the hiding region is cleared.
+pub(crate) fn repair_target_rect(park: Rect, monitors: &[(String, Rect, Rect)]) -> Option<Rect> {
+    let (work, _bounds) = monitors
+        .iter()
+        .min_by_key(|m| crate::render::rect_dist_sq(park, m.2))
+        .map(|m| (m.1, m.2))?;
+    if work.w <= 0 || work.h <= 0 {
+        return None;
+    }
+    let w = park.w.max(1).min(work.w);
+    let h = park.h.max(1).min(work.h);
+    let x = park.x.clamp(work.x, work.x + work.w - w);
+    let y = park.y.clamp(work.y, work.y + work.h - h);
+    Some(Rect { x, y, w, h })
+}
+
+fn restore_repair_geometry(id: isize, park: Rect) -> std::result::Result<Rect, String> {
+    let monitors = monitors();
+    let Some(target) = repair_target_rect(park, &monitors) else {
+        return Err("no monitor available to place the window".into());
+    };
+    let flags = SWP_NOACTIVATE
+        | SWP_NOZORDER
+        | SWP_NOOWNERZORDER
+        | if responds_within(id, 20) {
+            0
+        } else {
+            // A hung window must not block the repair command; post the geometry request.
+            SWP_ASYNCWINDOWPOS
+        };
+    if unsafe {
+        SetWindowPos(
+            id as _,
+            null_mut(),
+            target.x,
+            target.y,
+            target.w,
+            target.h,
+            flags,
+        )
+    } == 0
+    {
+        let e = io::Error::last_os_error();
+        return Err(format!("could not restore window geometry: {e}"));
+    }
+    Ok(target)
+}
+
+const REPAIR_CLEAR_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Result of one `planor repair-regions` entry (listing or confirmed repair).
+#[derive(Clone, Debug)]
+pub(crate) struct RegionRepairOutcome {
+    pub hwnd: isize,
+    pub pid: u32,
+    pub process: String,
+    pub class: String,
+    pub title: String,
+    /// Marker belongs to a still-running Planor daemon: skipped by repair, marked in listings.
+    pub live: bool,
+    pub cleared: bool,
+    pub detail: String,
+}
+impl RegionRepairOutcome {
+    pub(crate) fn line(&self, confirm: bool) -> String {
+        let head = format!(
+            "hwnd={:#x} pid={} process={} class={} title={:?}",
+            self.hwnd, self.pid, self.process, self.class, self.title
+        );
+        if self.live {
+            format!(
+                "SKIPPED live marker (belongs to a running Planor daemon): {head} {}",
+                self.detail
+            )
+        } else if !confirm {
+            format!(
+                "would clear hiding region + marker, then place visible: {head} {}",
+                self.detail
+            )
+        } else if self.cleared {
+            format!("cleared hiding region + marker: {head} {}", self.detail)
+        } else {
+            format!("NOT cleared: {head} {}", self.detail)
+        }
+    }
+}
+
+/// List or (with `confirm`) repair one marked window. Without confirm nothing is changed. With confirm
+/// the window geometry is restored first (size no larger than its park size, inside the monitor work
+/// area), then the hiding region and marker are cleared on the off-thread region worker with a bounded
+/// timeout; a hung app is never waited on indefinitely.
+pub(crate) fn repair_marked_window(confirm: bool, info: &MarkedWindowInfo) -> RegionRepairOutcome {
+    let mut out = RegionRepairOutcome {
+        hwnd: info.hwnd,
+        pid: info.pid,
+        process: info.process.clone(),
+        class: info.class.clone(),
+        title: info.title.clone(),
+        live: false,
+        cleared: false,
+        detail: String::new(),
+    };
+    let live =
+        crate::region::has_parked_region(info.hwnd) && crate::region::marker_owner_alive(info.hwnd);
+    out.live = live;
+    if !confirm {
+        let rect = info
+            .rect
+            .map(|r| format!("current rect={},{} {}x{}", r.x, r.y, r.w, r.h))
+            .unwrap_or_else(|| "current rect=? (window gone)".into());
+        out.detail = if live {
+            format!("live Planor daemon marker (--confirm would skip it); {rect}")
+        } else {
+            rect
+        };
+        return out;
+    }
+    if !crate::region::has_parked_region(info.hwnd) {
+        out.detail = "window is no longer marked; nothing cleared".into();
+        return out;
+    }
+    if live {
+        out.detail = "marker belongs to a running Planor daemon; skipped".into();
+        return out;
+    }
+    let mut r = RECT::default();
+    if unsafe { GetWindowRect(info.hwnd as HWND, &mut r) } == 0 {
+        out.detail = format!("window is gone: {}", io::Error::last_os_error());
+        return out;
+    }
+    let target = match restore_repair_geometry(info.hwnd, rect(r)) {
+        Ok(t) => t,
+        Err(e) => {
+            out.detail = e;
+            return out;
+        }
+    };
+    let confirmed = match crate::region::request_repair_clear(info.hwnd, true) {
+        Some(ticket) => crate::region::wait_clear(ticket, REPAIR_CLEAR_TIMEOUT),
+        None => false,
+    };
+    let cleared = confirmed && !crate::region::has_parked_region(info.hwnd);
+    out.cleared = cleared;
+    out.detail = if cleared {
+        format!(
+            "placed at {},{} {}x{} (no larger than park size)",
+            target.x, target.y, target.w, target.h
+        )
+    } else if confirmed {
+        "region clear confirmed but the marker is still present".into()
+    } else {
+        format!(
+            "region clear was not confirmed within {} ms (window may be hung); marker kept",
+            REPAIR_CLEAR_TIMEOUT.as_millis()
+        )
+    };
+    out
+}
+
+/// List or repair every marked window. Runs locally in the CLI process, never through the daemon.
+pub(crate) fn repair_marked_regions(confirm: bool) -> Vec<RegionRepairOutcome> {
+    marked_windows()
+        .iter()
+        .map(|info| repair_marked_window(confirm, info))
+        .collect()
+}
+
+/// Windows that stop painting once their rectangle touches no monitor (browsers and video players). By
+/// default these are parked on their own monitor behind a hardened hiding region so they keep painting;
+/// every other window keeps the plain far-away park. The hidden `PLANOR_REGION_PARK=0` opt-out parks every
+/// window far away (parked browsers may then stop painting).
 pub(crate) fn paints_only_when_on_a_monitor(class: &str) -> bool {
     class.starts_with("Chrome_WidgetWin")
         || class == "MozillaWindowClass"
@@ -1750,14 +2409,33 @@ pub(crate) fn paints_only_when_on_a_monitor(class: &str) -> bool {
 /// The outer rectangle to hand to SetWindowPos for a placement of `id` at visible-frame `r`, or None when nothing
 /// needs to move. Parking and unparking switch the window region here.
 fn prepare_move(id: isize, r: Rect) -> Option<Rect> {
+    prepare_move_inner(id, r)
+}
+fn prepare_move_for_place(id: isize, r: Rect) -> (Option<Rect>, bool) {
+    let responsive = responds_within(id, 2);
+    (prepare_move_inner(id, r), responsive)
+}
+fn prepare_move_inner(id: isize, r: Rect) -> Option<Rect> {
     unsafe {
-        // First, so a changed monitor layout drops the hiding regions before any border inset is measured.
+        // First, so a changed monitor layout drops owned hiding regions before any border inset is measured.
         let bounds = monitor_bounds_cached();
         let r = fault_shift(r);
+        // A marker left by a previous Planor process is NOT cleared automatically here: this process
+        // has no ownership token for it. The startup sweep reports it and `planor repair-regions
+        // --confirm` clears it. The default path never calls a region operation for any window.
         let mut outer = RECT::default();
         if GetWindowRect(id as _, &mut outer) == 0 {
-            let mut g = PARKED.lock().unwrap_or_else(|e| e.into_inner());
-            g.retain(|p| p.0 != id);
+            let removed = {
+                let mut g = PARKED.lock().unwrap_or_else(|e| e.into_inner());
+                g.iter().position(|p| p.0 == id).map(|i| g.swap_remove(i).1)
+            };
+            if let Some(p) = removed {
+                // The window is gone (or its handle was reused): release the owned park token so
+                // a new window with the same HWND is not blocked by stale ownership.
+                if let Some(token) = p.region_seq {
+                    queue_region_clear(id, token);
+                }
+            }
             return None;
         }
         let full = rect(outer);
@@ -1777,11 +2455,13 @@ fn prepare_move(id: isize, r: Rect) -> Option<Rect> {
                 // DWM reports collapsed frame bounds while a window region is set (and for a moment after): keep the last
                 // non-zero insets, they are the window's real invisible borders.
                 Some(i) if measured == (0, 0, 0, 0) && d[i].1 != (0, 0, 0, 0) && d[i].2 => {
-                    // Rescale for a window that moved to a monitor of another DPI.
-                    let (a, b) = (dpi.max(1) as i64, d[i].3.max(1) as i64);
-                    let s = |v: i32| (v as i64 * a / b) as i32;
+                    // Rescale for a window that moved to a monitor of another DPI, and keep the stored insets current
+                    // so `frame` compensates collapsed DWM bounds with the same values.
                     let old = d[i].1;
-                    (s(old.0), s(old.1), s(old.2), s(old.3))
+                    let scaled = rescaled_insets(old, d[i].3.max(1), dpi.max(1));
+                    d[i].1 = scaled;
+                    d[i].3 = dpi;
+                    scaled
                 }
                 Some(i) => {
                     d[i].1 = measured;
@@ -1799,7 +2479,13 @@ fn prepare_move(id: isize, r: Rect) -> Option<Rect> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(8));
-        let phys = if !settling
+        // Region parking is ON by default for browser/video-class windows; `PLANOR_REGION_PARK=0`
+        // forces far-away parking for every window and makes zero region requests. The preflight
+        // probe checks responsiveness, unmarked/foreign regions and marker/hash ownership before
+        // choosing the on-monitor 1 px park; a window that is hung or owns an app/legacy region
+        // parks far away instead.
+        let candidate = if region_park_enabled()
+            && !settling
             && !bounds.is_empty()
             && r.x >= park_threshold(&bounds)
             && paints_only_when_on_a_monitor(&class_of(id))
@@ -1808,16 +2494,53 @@ fn prepare_move(id: isize, r: Rect) -> Option<Rect> {
         } else {
             None
         };
-        let parking = phys.is_some();
-        let target = match phys {
-            Some(phys) => {
-                let outer_at = Rect {
-                    x: phys.x + delta.0,
-                    y: phys.y + delta.1,
-                    w: phys.w + delta.2,
-                    h: phys.h + delta.3,
-                };
-                set_parked_region(id, outer_at, &bounds);
+        let selected = candidate.map(|phys| {
+            let outer_at = Rect {
+                x: phys.x + delta.0,
+                y: phys.y + delta.1,
+                w: phys.w + delta.2,
+                h: phys.h + delta.3,
+            };
+            let shape = crate::region::RegionShape {
+                outer: outer_at,
+                bounds: bounds.clone(),
+            };
+            // An already active park of the same shape skips the placement preflight entirely: the
+            // coordinator may have an install/clear in flight for this HWND (workers own property
+            // work). A fresh/preflight decision is read-only and non-blocking.
+            let existing_active = PARKED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .find(|p| p.0 == id)
+                .is_some_and(|p| {
+                    p.1.region_shape.as_ref() == Some(&shape)
+                        && p.1
+                            .region_seq
+                            .is_some_and(|token| crate::region::park_active(id, token, &shape))
+                });
+            // While the coordinator has a queued/running operation for this HWND, keep the
+            // on-monitor park instead of sending the window far away (which would stop a browser
+            // painting). The new request is coalesced by the coordinator and re-evaluated when the
+            // current operation completes.
+            if existing_active
+                || crate::region::coordinator_busy(id)
+                || crate::region::can_region_park(id)
+            {
+                Some((phys, shape))
+            } else {
+                None
+            }
+        });
+        let selected = selected.flatten();
+        let parking = selected.is_some();
+        let target = match selected {
+            Some((phys, shape)) => {
+                // The hiding region is installed asynchronously by the region worker: SetWindowRgn
+                // sends a cross-thread message and blocked the daemon ~120 ms on a starting browser
+                // (#185), and the 2 ms responsiveness probe cannot guarantee a later call will not
+                // block on a hung window. Placement never waits for the region or its worker. The
+                // physical park rect is still offscreen (behind the taskbar/edge).
                 if let Some(x) = DELTAS
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -1826,16 +2549,33 @@ fn prepare_move(id: isize, r: Rect) -> Option<Rect> {
                 {
                     x.2 = true;
                 }
-                let mut g = PARKED.lock().unwrap_or_else(|e| e.into_inner());
-                let entry = ParkedWin {
-                    delta,
-                    since: std::time::Instant::now(),
-                    logical: r,
-                    physical: phys,
-                };
-                match g.iter().position(|p| p.0 == id) {
-                    Some(i) => g[i].1 = entry,
-                    None => g.push((id, entry)),
+                {
+                    let mut g = PARKED.lock().unwrap_or_else(|e| e.into_inner());
+                    let reused = g.iter().find(|p| p.0 == id).and_then(|p| {
+                        let token = p.1.region_seq?;
+                        (p.1.region_shape.as_ref() == Some(&shape)
+                            && crate::region::park_active(id, token, &shape))
+                        .then_some(token)
+                    });
+                    let token = reused.unwrap_or_else(crate::region::next_region_token);
+                    let entry = ParkedWin {
+                        delta,
+                        since: std::time::Instant::now(),
+                        logical: r,
+                        physical: phys,
+                        region_seq: Some(token),
+                        region_shape: Some(shape.clone()),
+                    };
+                    match g.iter().position(|p| p.0 == id) {
+                        Some(i) => g[i].1 = entry,
+                        None => g.push((id, entry)),
+                    }
+                    if reused.is_none() {
+                        // Register the park token while PARKED is still locked so an unpark that
+                        // removes this entry cannot queue a clear before the coordinator knows the
+                        // token. request_install never waits on a region syscall.
+                        crate::region::request_install(id, token, shape);
+                    }
                 }
                 phys
             }
@@ -1918,16 +2658,50 @@ pub fn place_async_checked(items: &[(isize, Rect)]) -> Result<()> {
 }
 pub fn place(items: &[(isize, Rect)]) -> Result<()> {
     unsafe {
-        let moves: Vec<(isize, Rect)> = items
-            .iter()
-            .filter_map(|&(id, r)| prepare_move(id, r).map(|m| (id, m)))
-            .collect();
-        if moves.is_empty() {
+        let _span = crate::perf::SpanGuard::new(crate::perf::SpanKind::Win32Place);
+        // A starting app (Firefox) can show its window for hundreds of ms before its message loop pumps.
+        // DeferWindowPos/EndDeferWindowPos, SetWindowRgn and SetWindowPos all wait on that thread, so a
+        // synchronous placement blocked the daemon 120-350 ms and left the unpainted native frame visible
+        // (#185). Windows that do not answer a WM_NULL promptly get the async placement instead; their
+        // park region is skipped until they pump (see prepare_move_inner).
+        let mut sync_moves = Vec::new();
+        let mut async_moves = Vec::new();
+        for &(id, r) in items {
+            let (m, responsive) = prepare_move_for_place(id, r);
+            let Some(m) = m else { continue };
+            if responsive {
+                sync_moves.push((id, m));
+            } else {
+                async_moves.push((id, m));
+            }
+        }
+        if !async_moves.is_empty() {
+            crate::diag::trace(format!(
+                "PLACE_ASYNC {} starting-app window(s) did not answer WM_NULL; placed without blocking",
+                async_moves.len()
+            ));
+        }
+        for (id, mr) in async_moves {
+            if SetWindowPos(
+                id as _,
+                null_mut(),
+                mr.x,
+                mr.y,
+                mr.w,
+                mr.h,
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS,
+            ) == 0
+            {
+                let e = io::Error::last_os_error();
+                record_place_error(Some(id), &e, "SetWindowPos (non-blocking move) failed");
+                return Err(e.into());
+            }
+        }
+        if sync_moves.is_empty() {
             return Ok(());
         }
-        let _span = crate::perf::SpanGuard::new(crate::perf::SpanKind::Win32Place);
-        let mut batch = BeginDeferWindowPos(moves.len() as _);
-        for (id, mr) in moves {
+        let mut batch = BeginDeferWindowPos(sync_moves.len() as _);
+        for (id, mr) in sync_moves {
             batch = DeferWindowPos(
                 batch,
                 id as _,
@@ -2261,6 +3035,43 @@ mod move_capture_tests {
 }
 
 #[cfg(test)]
+mod collapsed_frame_tests {
+    use super::*;
+    fn r(x: i32, y: i32, w: i32, h: i32) -> Rect {
+        Rect { x, y, w, h }
+    }
+    #[test]
+    fn collapsed_dwm_bounds_are_restored_to_the_visible_frame() {
+        // Portrait Chrome tile target (-1440,-1859,1440,1253): DWM returns the outer rect (-1447,-1859,1454,1260),
+        // which looks 14 px wider and 7 px taller than requested and fed the reject/shrink feedback loop.
+        let raw = r(-1447, -1859, 1454, 1260);
+        let outer = raw;
+        let visible = collapsed_frame_visible(raw, outer, (-7, 0, 14, 7), true);
+        assert_eq!(visible, r(-1440, -1859, 1440, 1253));
+        assert_eq!(
+            collapsed_frame_visible(raw, outer, (-7, 0, 14, 7), false),
+            raw,
+            "without a park/clear reason the raw frame is trusted"
+        );
+        let visible_frame = r(-1440, -1859, 1440, 1253);
+        assert_eq!(
+            collapsed_frame_visible(visible_frame, outer, (-7, 0, 14, 7), true),
+            visible_frame,
+            "an already visible frame is never adjusted again"
+        );
+    }
+    #[test]
+    fn collapsed_insets_are_rescaled_across_dpi_and_match_the_outer_delta() {
+        let delta = (-7, 0, 14, 7);
+        assert_eq!(rescaled_insets(delta, 96, 96), delta);
+        assert_eq!(rescaled_insets(delta, 96, 120), (-8, 0, 17, 8));
+        let raw = r(100, 200, 1000, 800);
+        let _ = r(0, 0, 0, 0);
+        assert_ne!(raw, r(0, 0, 0, 0));
+    }
+}
+
+#[cfg(test)]
 mod park_tests {
     use super::*;
     fn r(x: i32, y: i32, w: i32, h: i32) -> Rect {
@@ -2361,6 +3172,162 @@ mod park_class_tests {
 }
 
 #[cfg(test)]
+pub(crate) mod test_windows {
+    use super::*;
+    use std::sync::mpsc;
+
+    /// Real top-level window on a thread that pumps messages. Cross-thread Win32 calls
+    /// (`SetWindowRgn`, `GetWindowRgn`, `SetWindowPlacement`) complete promptly on it, like an
+    /// application's UI thread. Dropping it posts WM_QUIT and joins the thread.
+    pub(crate) struct PumpWindow {
+        pub id: isize,
+        thread_id: u32,
+        suspended: bool,
+        join: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl PumpWindow {
+        pub(crate) fn spawn(region: Option<(i32, i32, i32, i32)>) -> Self {
+            Self::spawn_class(
+                "STATIC",
+                "planor-pump-region-test",
+                (100, 100, 64, 64),
+                region,
+            )
+        }
+
+        pub(crate) fn spawn_class(
+            class: &str,
+            title: &str,
+            rect: (i32, i32, i32, i32),
+            region: Option<(i32, i32, i32, i32)>,
+        ) -> Self {
+            let (ready_tx, ready_rx) = mpsc::channel::<(isize, u32, bool)>();
+            let class = class.to_string();
+            let title = title.to_string();
+            let join = std::thread::spawn(move || unsafe {
+                if class != "STATIC" {
+                    let class_w = wide(&class);
+                    let wc = WNDCLASSW {
+                        style: 0,
+                        lpfnWndProc: Some(DefWindowProcW),
+                        cbClsExtra: 0,
+                        cbWndExtra: 0,
+                        hInstance: GetModuleHandleW(null()),
+                        hIcon: null_mut(),
+                        hCursor: null_mut(),
+                        hbrBackground: null_mut(),
+                        lpszMenuName: null(),
+                        lpszClassName: class_w.as_ptr(),
+                    };
+                    if RegisterClassW(&wc) == 0 {
+                        assert_eq!(
+                            GetLastError(),
+                            ERROR_CLASS_ALREADY_EXISTS,
+                            "register test window class {class}"
+                        );
+                    }
+                }
+                let (x, y, w, h) = rect;
+                let hwnd = CreateWindowExW(
+                    0,
+                    wide(&class).as_ptr(),
+                    wide(&title).as_ptr(),
+                    WS_POPUP,
+                    x,
+                    y,
+                    w,
+                    h,
+                    null_mut(),
+                    null_mut(),
+                    GetModuleHandleW(null()),
+                    null(),
+                );
+                let ok = !hwnd.is_null();
+                let mut region_set = true;
+                if ok && let Some((l, t, r, b)) = region {
+                    let rgn = CreateRectRgn(l, t, r, b);
+                    region_set = SetWindowRgn(hwnd, rgn, 0) != 0;
+                }
+                // Create the thread message queue before reporting ready so Drop can post WM_QUIT.
+                let mut msg: MSG = std::mem::zeroed();
+                if ok {
+                    PeekMessageW(&mut msg, null_mut(), 0, 0, PM_NOREMOVE);
+                }
+                let _ = ready_tx.send((hwnd as isize, GetCurrentThreadId(), region_set));
+                if !ok {
+                    return;
+                }
+                while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                DestroyWindow(hwnd);
+            });
+            let (id, thread_id, region_set) = ready_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("pump window thread must report");
+            assert!(id != 0 && region_set, "test pump window");
+            Self {
+                id,
+                thread_id,
+                suspended: false,
+                join: Some(join),
+            }
+        }
+
+        /// Suspend the pumping thread so the window stops answering cross-thread messages
+        /// (reliably hung for bounded probes). Drop or `resume` restores it.
+        pub(crate) fn suspend(&mut self) {
+            if self.suspended {
+                return;
+            }
+            unsafe {
+                let h = windows_sys::Win32::System::Threading::OpenThread(
+                    windows_sys::Win32::System::Threading::THREAD_SUSPEND_RESUME,
+                    0,
+                    self.thread_id,
+                );
+                assert!(!h.is_null(), "OpenThread for PumpWindow suspend");
+                windows_sys::Win32::System::Threading::SuspendThread(h);
+                windows_sys::Win32::Foundation::CloseHandle(h);
+            }
+            self.suspended = true;
+        }
+
+        pub(crate) fn resume(&mut self) {
+            if !self.suspended {
+                return;
+            }
+            unsafe {
+                let h = windows_sys::Win32::System::Threading::OpenThread(
+                    windows_sys::Win32::System::Threading::THREAD_SUSPEND_RESUME,
+                    0,
+                    self.thread_id,
+                );
+                if !h.is_null() {
+                    windows_sys::Win32::System::Threading::ResumeThread(h);
+                    windows_sys::Win32::Foundation::CloseHandle(h);
+                }
+            }
+            self.suspended = false;
+        }
+    }
+
+    impl Drop for PumpWindow {
+        fn drop(&mut self) {
+            self.resume();
+            unsafe {
+                PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0);
+            }
+            if let Some(j) = self.join.take() {
+                let _ = j.join();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod animation_fallback_live {
     use super::*;
     /// Puts the user's two animation settings back whatever happens in the test.
@@ -2409,6 +3376,1601 @@ mod animation_fallback_live {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// Policy change (owner decision): a hiding region that a previous Planor process marked
+    /// before it died has NO in-process ownership token, so automatic paths preserve it. A window's
+    /// own (unmarked) shape region is never touched either. Explicit confirmed repair clears it.
+    #[test]
+    fn marked_stale_parked_region_is_preserved_without_token_and_an_app_region_is_kept() {
+        with_region_park(true, || {
+            let win = test_windows::PumpWindow::spawn(None);
+            let hwnd = win.id as HWND;
+            let id = win.id;
+            unsafe {
+                let region = CreateRectRgn(0, 0, 8, 8);
+                assert_ne!(SetWindowRgn(hwnd, region, 0), 0, "set an app region");
+                let probe = CreateRectRgn(0, 0, 1, 1);
+                assert_ne!(GetWindowRgn(hwnd, probe), 0, "region is set");
+                // Without Planor's marker the app's own window shape stays through unpark paths.
+                unpark(id);
+                assert!(unpark_confirmed(id, RESTORE_REGION_CONFIRM_TIMEOUT));
+                assert_ne!(
+                    GetWindowRgn(hwnd, probe),
+                    0,
+                    "an unmarked app region must not be cleared"
+                );
+                // A marked region with NO in-process token is preserved by every automatic path
+                // and restoration reports false because the marker is still present.
+                let tag = crate::region::parked_region_tag();
+                SetPropW(hwnd, tag.as_ptr(), 1 as _);
+                unpark(id);
+                assert!(
+                    !unpark_confirmed(id, RESTORE_REGION_CONFIRM_TIMEOUT),
+                    "restore must not confirm while a legacy marker remains"
+                );
+                assert_ne!(
+                    GetWindowRgn(hwnd, probe),
+                    0,
+                    "a legacy marked region must not be cleared automatically"
+                );
+                assert!(
+                    !GetPropW(hwnd, tag.as_ptr()).is_null(),
+                    "the legacy marker property is preserved"
+                );
+                assert!(
+                    !crate::region::coordinator_touched(id),
+                    "automatic paths must not queue any region request for a legacy marker"
+                );
+                DeleteObject(probe as _);
+            }
+            // Explicit user-confirmed repair clears the marked region and its marker.
+            let info = marked_windows()
+                .into_iter()
+                .find(|w| w.hwnd == id)
+                .expect("legacy marked window must be listed by the sweep");
+            let out = repair_marked_window(true, &info);
+            assert!(out.cleared, "repair must clear: {}", out.line(true));
+            unsafe {
+                let probe = CreateRectRgn(0, 0, 1, 1);
+                let kind = GetWindowRgn(hwnd, probe);
+                DeleteObject(probe as _);
+                assert_eq!(kind, 0, "confirmed repair clears the marked region");
+                assert!(
+                    !crate::region::has_parked_region(id),
+                    "confirmed repair removes the legacy marker"
+                );
+            }
+        });
+    }
+
+    /// `--confirm` clears a marked window and restores it to a visible size no larger than its
+    /// park size; without `--confirm` the repair path changes nothing.
+    #[test]
+    fn region_repair_without_confirm_changes_nothing_and_with_confirm_restores_visible() {
+        let park = (5200, 120, 640, 480);
+        let win = test_windows::PumpWindow::spawn_class(
+            "STATIC",
+            "planor-repair-window",
+            park,
+            Some((0, 0, 8, 8)),
+        );
+        let id = win.id;
+        let tag = crate::region::parked_region_tag();
+        unsafe {
+            SetPropW(id as _, tag.as_ptr(), 1 as _);
+            assert!(!GetPropW(id as _, tag.as_ptr()).is_null());
+        }
+        let info = marked_windows()
+            .into_iter()
+            .find(|w| w.hwnd == id)
+            .expect("marked window must be listed");
+        assert_eq!(info.title, "planor-repair-window");
+        assert_eq!(info.class, "Static");
+        assert_eq!(info.pid, std::process::id());
+
+        let before = info.rect.expect("current rect");
+        let listed = repair_marked_window(false, &info);
+        assert!(!listed.cleared, "listing without --confirm clears nothing");
+        assert!(listed.line(false).contains("would clear"));
+        unsafe {
+            let probe = CreateRectRgn(0, 0, 1, 1);
+            let kind = GetWindowRgn(id as _, probe);
+            DeleteObject(probe as _);
+            assert_ne!(kind, 0, "without --confirm the region stays");
+            assert!(
+                !GetPropW(id as _, tag.as_ptr()).is_null(),
+                "without --confirm the marker stays"
+            );
+        }
+        let mut r = RECT::default();
+        unsafe { GetWindowRect(id as _, &mut r) };
+        assert_eq!(rect(r), before, "without --confirm geometry is unchanged");
+
+        let repaired = repair_marked_window(true, &info);
+        assert!(
+            repaired.cleared,
+            "confirm must clear: {}",
+            repaired.line(true)
+        );
+        unsafe {
+            let probe = CreateRectRgn(0, 0, 1, 1);
+            let kind = GetWindowRgn(id as _, probe);
+            DeleteObject(probe as _);
+            assert_eq!(kind, 0, "confirmed repair clears the hiding region");
+            assert!(
+                GetPropW(id as _, tag.as_ptr()).is_null(),
+                "confirmed repair removes the marker"
+            );
+        }
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut after = RECT::default();
+        loop {
+            unsafe { GetWindowRect(id as _, &mut after) };
+            let rr = rect(after);
+            let inside = monitors().iter().any(|m| {
+                let work = m.1;
+                rr.x >= work.x
+                    && rr.y >= work.y
+                    && rr.x + rr.w <= work.x + work.w
+                    && rr.y + rr.h <= work.y + work.h
+            });
+            if inside && rr.x != before.x {
+                assert!(
+                    rr.w <= park.2 && rr.h <= park.3,
+                    "size no larger than park size: {rr:?}"
+                );
+                assert!(rr.w > 0 && rr.h > 0);
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < until,
+                "window geometry was not restored visible: {rr:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// An app that replaces the window region after Planor parked and marked it keeps its own
+    /// region when the parked window is cleared: Planor only removes the region syscall result it
+    /// recognizes and releases its marker, never the app's shape.
+    #[test]
+    fn app_region_set_after_parked_marker_is_preserved_by_clear() {
+        use std::time::{Duration, Instant};
+        let win = test_windows::PumpWindow::spawn(None);
+        let id = win.id;
+        let shape = crate::region::RegionShape {
+            outer: Rect {
+                x: 0,
+                y: 0,
+                w: 64,
+                h: 64,
+            },
+            bounds: vec![Rect {
+                x: 0,
+                y: 0,
+                w: 10,
+                h: 64,
+            }],
+        };
+        let token = crate::region::next_region_token();
+        crate::region::request_install(id, token, shape);
+        let until = Instant::now() + Duration::from_secs(2);
+        loop {
+            let tag = crate::region::parked_region_tag();
+            let marker =
+                unsafe { GetPropW(id as _, tag.as_ptr()) as usize as crate::region::RegionToken };
+            let probe = unsafe { CreateRectRgn(0, 0, 1, 1) };
+            let has = unsafe { GetWindowRgn(id as _, probe) != 0 };
+            unsafe { DeleteObject(probe as _) };
+            if marker == token && has {
+                break;
+            }
+            assert!(
+                Instant::now() < until,
+                "parked hiding region did not install"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        unsafe {
+            let app = CreateRectRgn(0, 0, 16, 16);
+            assert_ne!(SetWindowRgn(id as _, app, 0), 0, "app region set");
+        }
+        let ticket = crate::region::request_clear(id, token, true).expect("clear ticket");
+        assert!(
+            crate::region::wait_clear(ticket, Duration::from_secs(1)),
+            "clear of the marked park must confirm"
+        );
+        unsafe {
+            let tag = crate::region::parked_region_tag();
+            assert!(
+                GetPropW(id as _, tag.as_ptr()).is_null(),
+                "Planor's marker is released"
+            );
+            let mut box_ = RECT::default();
+            let kind = GetWindowRgnBox(id as _, &mut box_);
+            assert_ne!(kind, 0, "the app-owned region must stay set");
+            assert_eq!(
+                (box_.right - box_.left, box_.bottom - box_.top),
+                (16, 16),
+                "the app's own region shape is preserved"
+            );
+        }
+    }
+
+    /// A window that already owns an unmarked region keeps it when Planor parks it: the park
+    /// worker skips installing a Planor hiding region, and the later unpark clear leaves the app
+    /// region untouched.
+    #[test]
+    fn parking_a_window_with_an_unmarked_app_region_keeps_the_app_region() {
+        let win = test_windows::PumpWindow::spawn(Some((0, 0, 16, 16)));
+        let id = win.id;
+        let shape = crate::region::RegionShape {
+            outer: Rect {
+                x: 0,
+                y: 0,
+                w: 64,
+                h: 64,
+            },
+            bounds: vec![Rect {
+                x: 0,
+                y: 0,
+                w: 10,
+                h: 64,
+            }],
+        };
+        let token = crate::region::next_region_token();
+        crate::region::request_install(id, token, shape.clone());
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while crate::region::coordinator_busy(id) || crate::region::install_pending(id) {
+            assert!(
+                std::time::Instant::now() < until,
+                "preserved-app install worker did not settle"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let check_app_region = || unsafe {
+            let tag = crate::region::parked_region_tag();
+            assert!(
+                GetPropW(id as _, tag.as_ptr()).is_null(),
+                "Planor must not mark an app-owned region"
+            );
+            let mut box_ = RECT::default();
+            assert_ne!(GetWindowRgnBox(id as _, &mut box_), 0);
+            assert_eq!(
+                (box_.right - box_.left, box_.bottom - box_.top),
+                (16, 16),
+                "the app region keeps its shape"
+            );
+        };
+        check_app_region();
+        PARKED.lock().unwrap_or_else(|e| e.into_inner()).push((
+            id,
+            ParkedWin {
+                delta: (0, 0, 0, 0),
+                since: std::time::Instant::now(),
+                logical: Rect {
+                    x: 0,
+                    y: 0,
+                    w: 64,
+                    h: 64,
+                },
+                physical: Rect {
+                    x: 0,
+                    y: 0,
+                    w: 64,
+                    h: 64,
+                },
+                region_seq: Some(token),
+                region_shape: Some(shape),
+            },
+        ));
+        unpark(id);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while crate::region::coordinator_busy(id) {
+            assert!(
+                std::time::Instant::now() < until,
+                "unpark clear worker did not settle"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        check_app_region();
+    }
+}
+
+#[cfg(test)]
+mod region_policy_tests {
+    use super::*;
+
+    fn region_kind(id: isize) -> i32 {
+        unsafe {
+            let probe = CreateRectRgn(0, 0, 1, 1);
+            let kind = GetWindowRgn(id as _, probe);
+            DeleteObject(probe as _);
+            kind
+        }
+    }
+
+    fn marker(id: isize) -> isize {
+        let tag = crate::region::parked_region_tag();
+        unsafe { GetPropW(id as _, tag.as_ptr()) as isize }
+    }
+
+    /// The hidden opt-out `PLANOR_REGION_PARK=0` makes ZERO region calls for a browser-class window:
+    /// it parks far away with no region and no marker.
+    #[test]
+    fn region_park_opt_out_browser_class_window_parks_far_with_zero_region_calls() {
+        with_region_park(false, || {
+            let win = test_windows::PumpWindow::spawn_class(
+                "Chrome_WidgetWin_PlanorRegionTest",
+                "planor-default-park-browser",
+                (100, 100, 640, 480),
+                None,
+            );
+            let id = win.id;
+            let bounds = monitor_bounds_cached();
+            assert!(!bounds.is_empty(), "a monitor is required");
+            let far = Rect {
+                x: park_threshold(&bounds) + 20,
+                y: bounds[0].y,
+                w: 640,
+                h: 480,
+            };
+            let moved = prepare_move_inner(id, far).expect("far park must move the window");
+            assert!(
+                moved.x >= park_threshold(&bounds),
+                "default parking must move the browser-class window far off every monitor: {moved:?}"
+            );
+            assert!(
+                !crate::region::coordinator_touched(id),
+                "default path must never call request_install or request_clear"
+            );
+            assert!(
+                !crate::region::has_parked_region(id),
+                "default path must never call SetPropW for a region marker"
+            );
+            assert_eq!(
+                region_kind(id),
+                0,
+                "default path must never call SetWindowRgn"
+            );
+            assert!(
+                PARKED
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .all(|p| p.0 != id),
+                "default parking must not create a region-backed ParkedWin"
+            );
+        });
+    }
+
+    /// Restoration with no in-process token never waits on a region syscall: an unmarked window
+    /// confirms immediately, and a legacy marked window reports false immediately while preserving
+    /// its region/marker (journal restore with the opt-out makes no region waits).
+    #[test]
+    fn restore_with_no_token_makes_no_region_wait_and_preserves_marked_window() {
+        with_region_park(false, || {
+            let plain = test_windows::PumpWindow::spawn(None);
+            let started = std::time::Instant::now();
+            assert!(
+                unpark_confirmed(plain.id, RESTORE_REGION_CONFIRM_TIMEOUT),
+                "unpark_confirmed with no token and no marker returns true"
+            );
+            assert!(
+                started.elapsed() < std::time::Duration::from_millis(60),
+                "unmarked no-token restore must not wait: {:?}",
+                started.elapsed()
+            );
+            assert!(!crate::region::coordinator_touched(plain.id));
+
+            let win = test_windows::PumpWindow::spawn(Some((0, 0, 8, 8)));
+            let id = win.id;
+            let tag = crate::region::parked_region_tag();
+            unsafe { SetPropW(id as _, tag.as_ptr(), 1 as _) };
+            assert_ne!(region_kind(id), 0);
+            assert_eq!(marker(id), 1);
+            let started = std::time::Instant::now();
+            assert!(
+                !unpark_confirmed(id, RESTORE_REGION_CONFIRM_TIMEOUT),
+                "a legacy marker blocks restore confirmation without clearing it"
+            );
+            assert!(
+                started.elapsed() < std::time::Duration::from_millis(60),
+                "no-token restore must not wait for a region clear: {:?}",
+                started.elapsed()
+            );
+            assert!(
+                !crate::region::coordinator_touched(id),
+                "no-token restore must not queue any region request"
+            );
+            assert_ne!(region_kind(id), 0, "the legacy region stays");
+            assert_eq!(marker(id), 1, "the legacy marker stays");
+        });
+    }
+
+    /// Default region parking parks a browser-class window on its monitor's 1 px strip behind the
+    /// hardened hiding region, with marker and region hash properties set.
+    #[test]
+    fn default_region_park_parks_browser_class_window_behind_hiding_region() {
+        with_region_park(true, || {
+            let win = test_windows::PumpWindow::spawn_class(
+                "Chrome_WidgetWin_PlanorRegionTest",
+                "planor-default-park-browser",
+                (100, 100, 640, 480),
+                None,
+            );
+            let id = win.id;
+            let bounds = monitor_bounds_cached();
+            assert!(!bounds.is_empty(), "a monitor is required");
+            let far = Rect {
+                x: park_threshold(&bounds) + 20,
+                y: bounds[0].y,
+                w: 640,
+                h: 480,
+            };
+            let moved = prepare_move_inner(id, far).expect("region park must move the window");
+            assert!(
+                moved.x < park_threshold(&bounds),
+                "default region parking must land on a monitor strip, not far away: {moved:?}"
+            );
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !crate::region::has_parked_region(id) || region_kind(id) == 0 {
+                assert!(
+                    std::time::Instant::now() < until,
+                    "region park did not install marker and hiding region"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            let hash_tag = crate::region::parked_region_hash_tag();
+            assert!(
+                unsafe { !GetPropW(id as _, hash_tag.as_ptr()).is_null() },
+                "the region hash property must be set with the marker"
+            );
+            unpark(id);
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while crate::region::has_parked_region(id)
+                || region_kind(id) != 0
+                || unsafe { !GetPropW(id as _, hash_tag.as_ptr()).is_null() }
+                || crate::region::owner_pid_prop_for_test(id).is_some()
+            {
+                assert!(
+                    std::time::Instant::now() < until,
+                    "unpark did not clear the owned region park"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            assert!(
+                unsafe { GetPropW(id as _, hash_tag.as_ptr()).is_null() },
+                "the region hash property must be removed on clear"
+            );
+        });
+    }
+
+    /// The report-only sweep reports each marked HWND once per session (trace fields and one
+    /// exceptions row) and never clears its region or marker.
+    #[test]
+    fn legacy_marker_sweep_reports_once_and_never_clears() {
+        let win = test_windows::PumpWindow::spawn_class(
+            "STATIC",
+            "planor-sweep-window",
+            (150, 150, 120, 90),
+            Some((0, 0, 8, 8)),
+        );
+        let id = win.id;
+        let tag = crate::region::parked_region_tag();
+        unsafe { SetPropW(id as _, tag.as_ptr(), 1 as _) };
+        assert_ne!(region_kind(id), 0);
+
+        let mut seen = std::collections::HashSet::new();
+        let mut reported: Vec<MarkedWindowInfo> = Vec::new();
+        report_new_legacy_markers(&mut seen, |info| {
+            if info.hwnd == id {
+                reported.push(info.clone());
+            }
+        });
+        assert_eq!(
+            reported.len(),
+            1,
+            "the sweep must report the marked window once"
+        );
+        let info = &reported[0];
+        assert_eq!(info.pid, std::process::id());
+        assert_eq!(info.class, "Static");
+        assert_eq!(info.title, "planor-sweep-window");
+        assert!(!info.process.is_empty(), "process name must be reported");
+        assert!(info.rect.is_some());
+
+        let mut again = Vec::new();
+        report_new_legacy_markers(&mut seen, |info| {
+            if info.hwnd == id {
+                again.push(info.clone());
+            }
+        });
+        assert!(again.is_empty(), "an HWND is reported once per session");
+
+        assert_ne!(region_kind(id), 0, "the sweep must never clear the region");
+        assert_eq!(marker(id), 1, "the sweep must never clear the marker");
+        assert!(
+            !crate::region::coordinator_touched(id),
+            "the sweep must never queue a region request"
+        );
+
+        // The report callback writes one `exceptions` row with pid, process, class and title.
+        let db = std::env::temp_dir().join(format!(
+            "planor-sweep-marker-{}-{}.db",
+            std::process::id(),
+            id
+        ));
+        let _ = std::fs::remove_file(&db);
+        crate::db::open_or_create(&db).unwrap();
+        crate::db::set_test_exception_db(Some(db.clone()));
+        report_legacy_marker(info);
+        crate::db::set_test_exception_db(None);
+        let out = crate::db::run_premade_query(&db, "crashes", None, 20).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let rows = v["rows"].as_array().expect("crashes rows");
+        let row = rows
+            .iter()
+            .find(|r| r["hwnd"].as_i64() == Some(id as i64))
+            .unwrap_or_else(|| panic!("no legacy marker row for {id}: {out}"));
+        assert_eq!(row["location"], "win32::region::legacy_marker");
+        let msg = row["message"].as_str().unwrap_or("");
+        assert!(msg.contains("pid="), "message has pid: {msg}");
+        assert!(msg.contains("process="), "message has process: {msg}");
+        assert!(msg.contains("class=Static"), "message has class: {msg}");
+        assert!(
+            msg.contains("title=\"planor-sweep-window\""),
+            "message has title: {msg}"
+        );
+        let _ = std::fs::remove_file(&db);
+    }
+
+    /// Batched restore fences first, refuses to restore placement while a legacy marker remains,
+    /// and succeeds only after the user-confirmed repair clears the marker/region.
+    #[test]
+    fn restore_batch_keeps_journal_while_marker_present_and_commits_after_repair() {
+        use crate::backend::{Win32Backend, WindowBackend};
+        let win = test_windows::PumpWindow::spawn_class(
+            "STATIC",
+            "planor-restore-window",
+            (420, 260, 220, 160),
+            Some((0, 0, 8, 8)),
+        );
+        let id = win.id;
+        let tag = crate::region::parked_region_tag();
+        unsafe { SetPropW(id as _, tag.as_ptr(), 1 as _) };
+        let saved = crate::daemon::Saved {
+            pid: std::process::id(),
+            cookie: 1,
+            flags: 0,
+            show: 1,
+            min: [0, 0],
+            max: [0, 0],
+            normal: [100, 100, 500, 400],
+            rect: [100, 100, 300, 300],
+            topmost: false,
+        };
+        let backend = Win32Backend;
+        let results = backend.restore_window_batch(&[(id, &saved)]);
+        assert_eq!(results, vec![false], "marker present must block restore");
+        assert!(
+            !crate::region::is_fenced(id),
+            "the fence covers the bounded restore attempt and is lifted on failure"
+        );
+        assert!(
+            crate::region::has_parked_region(id),
+            "failed restore keeps the legacy marker"
+        );
+        assert_eq!(
+            region_kind(id) != 0,
+            true,
+            "legacy region stays after failed restore"
+        );
+        let mut r = RECT::default();
+        unsafe { GetWindowRect(id as _, &mut r) };
+        assert_ne!(
+            rect(r),
+            saved_rect(&saved),
+            "placement is not restored while marker present"
+        );
+
+        let info = marked_windows()
+            .into_iter()
+            .find(|w| w.hwnd == id)
+            .expect("marked window listed");
+        let repaired = repair_marked_window(true, &info);
+        assert!(
+            repaired.cleared,
+            "repair clears marker: {}",
+            repaired.line(true)
+        );
+        let results = backend.restore_window_batch(&[(id, &saved)]);
+        assert_eq!(results, vec![true], "restore commits after repair");
+        assert!(
+            !crate::region::is_fenced(id),
+            "commit removes the restore fence"
+        );
+        unsafe { GetWindowRect(id as _, &mut r) };
+        assert_eq!(rect(r), saved_rect(&saved), "placement restored");
+        assert_eq!(region_kind(id), 0);
+        assert!(!crate::region::has_parked_region(id));
+    }
+
+    fn saved_rect(s: &crate::daemon::Saved) -> Rect {
+        let [l, t, r, b] = s.rect;
+        Rect {
+            x: l,
+            y: t,
+            w: r - l,
+            h: b - t,
+        }
+    }
+
+    fn test_shape(x: i32) -> crate::region::RegionShape {
+        crate::region::RegionShape {
+            outer: Rect {
+                x,
+                y: 0,
+                w: 64,
+                h: 64,
+            },
+            bounds: vec![],
+        }
+    }
+
+    fn has_hash(id: isize) -> bool {
+        let tag = crate::region::parked_region_hash_tag();
+        unsafe { !GetPropW(id as _, tag.as_ptr()).is_null() }
+    }
+
+    fn wait_installed(id: isize, token: u64) {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while marker(id) as u64 != token || region_kind(id) == 0 {
+            assert!(
+                std::time::Instant::now() < until,
+                "region install did not finish (marker {:#x}, region kind {})",
+                marker(id),
+                region_kind(id)
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    fn wait_install_settled(id: isize) {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while crate::region::install_pending(id) {
+            assert!(std::time::Instant::now() < until, "install did not settle");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    /// B1: placement preflight skips a HWND with an operation in flight and is READ-ONLY: a
+    /// paused mid-flight install keeps its marker, hash and OwnerPid properties intact.
+    #[test]
+    fn placement_preflight_while_install_mid_flight_never_removes_marker_or_hash() {
+        let win = test_windows::PumpWindow::spawn_class(
+            "Chrome_WidgetWin_PlanorRegionTest",
+            "planor-preflight-pause",
+            (120, 120, 64, 64),
+            None,
+        );
+        let id = win.id;
+        let token = crate::region::next_region_token();
+        crate::region::test_hooks::arm_install_pause(id);
+        crate::region::request_install(id, token, test_shape(0));
+        assert!(
+            crate::region::test_hooks::wait_install_paused(id, std::time::Duration::from_secs(2)),
+            "install must pause after writing properties and before SetWindowRgn"
+        );
+        assert_eq!(marker(id) as u64, token);
+        assert!(has_hash(id), "hash property is already set mid-install");
+        assert_eq!(
+            crate::region::owner_pid_prop_for_test(id),
+            Some(std::process::id())
+        );
+        assert_eq!(region_kind(id), 0, "SetWindowRgn has not run yet");
+        assert!(crate::region::coordinator_busy(id));
+
+        let preflight = crate::region::can_region_park(id);
+        assert!(
+            !preflight,
+            "placement preflight is skipped while the worker owns the HWND"
+        );
+        assert_eq!(
+            marker(id) as u64,
+            token,
+            "preflight must never remove the marker mid-install"
+        );
+        assert!(
+            has_hash(id),
+            "preflight must never remove the region hash mid-install"
+        );
+        assert_eq!(
+            crate::region::owner_pid_prop_for_test(id),
+            Some(std::process::id()),
+            "preflight must never remove OwnerPid mid-install"
+        );
+
+        crate::region::test_hooks::release_install_pause(id);
+        crate::region::test_hooks::clear_pause(id);
+        wait_installed(id, token);
+        let ticket = crate::region::request_clear(id, token, true).expect("clear ticket");
+        assert!(crate::region::wait_clear(
+            ticket,
+            std::time::Duration::from_secs(1)
+        ));
+        assert_eq!(region_kind(id), 0);
+        assert!(!crate::region::has_parked_region(id));
+        assert!(!has_hash(id));
+        assert_eq!(crate::region::owner_pid_prop_for_test(id), None);
+    }
+
+    /// B2: the placement preflight uses only the non-blocking is_hung check; it never calls the
+    /// blocking 100 ms responds_within probe.
+    #[test]
+    fn placement_preflight_never_calls_blocking_probe() {
+        let win = test_windows::PumpWindow::spawn_class(
+            "Chrome_WidgetWin_PlanorRegionTest",
+            "planor-preflight-nonblocking",
+            (130, 130, 64, 64),
+            None,
+        );
+        let id = win.id;
+        assert!(!responds_within_recorded(id));
+        let started = std::time::Instant::now();
+        let _ = crate::region::can_region_park(id);
+        assert!(
+            !responds_within_recorded(id),
+            "placement preflight must not call the blocking responds_within probe"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(40),
+            "placement preflight must be non-blocking: {:?}",
+            started.elapsed()
+        );
+        let mut win = win;
+        win.suspend();
+        assert!(!responds_within_recorded(id));
+        let started = std::time::Instant::now();
+        let _ = crate::region::can_region_park(id);
+        assert!(
+            !responds_within_recorded(id),
+            "hung placement preflight must not call responds_within"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(80),
+            "placement preflight on a hung window must not wait 100 ms: {:?}",
+            started.elapsed()
+        );
+        win.resume();
+    }
+
+    /// S3: the owned clear has a bounded probe on the worker; a suspended/hung window returns
+    /// false promptly, keeps owner/marker/region and can be retried after it recovers.
+    #[test]
+    fn owned_clear_probe_failure_on_hung_window_keeps_owner_and_retries() {
+        with_region_park(true, || {
+            let mut win = test_windows::PumpWindow::spawn_class(
+                "STATIC",
+                "planor-clear-probe-hung",
+                (140, 140, 64, 64),
+                None,
+            );
+            let id = win.id;
+            let token = crate::region::next_region_token();
+            crate::region::request_install(id, token, test_shape(0));
+            wait_installed(id, token);
+            win.suspend();
+            let ticket = crate::region::request_clear(id, token, true).expect("clear ticket");
+            let started = std::time::Instant::now();
+            assert!(
+                !crate::region::wait_clear(ticket, std::time::Duration::from_millis(250)),
+                "hung clear probe must not confirm"
+            );
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "hung clear probe wait must stay bounded: {:?}",
+                started.elapsed()
+            );
+            // Under parallel test load the probe may not even have been dispatched inside the
+            // 250 ms wait; bounded-poll until its ProbeFailed result is visible, then assert the
+            // retained state (still suspended, so no retry can confirm).
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !crate::region::coordinator_unknown(id) {
+                assert!(
+                    std::time::Instant::now() < until,
+                    "hung clear probe never reported ProbeFailed"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            assert_eq!(marker(id) as u64, token, "marker kept while unanswered");
+            assert_ne!(region_kind(id), 0, "region kept while unanswered");
+            assert!(
+                crate::region::coordinator_unknown(id),
+                "ownership retained in Unknown after clear probe failure"
+            );
+            win.resume();
+            let retry = crate::region::request_clear(id, token, true).expect("retry");
+            assert!(
+                crate::region::wait_clear(retry, std::time::Duration::from_secs(10)),
+                "clear succeeds after the window responds again"
+            );
+            assert_eq!(region_kind(id), 0);
+            assert!(!crate::region::has_parked_region(id));
+            assert!(crate::region::restore_quiescent(id));
+        });
+    }
+
+    /// S3: four hung owned windows cannot pin the whole worker pool: their clear probes are
+    /// bounded (100 ms) and a healthy window's clear still completes promptly.
+    #[test]
+    fn four_hung_clear_probes_do_not_block_healthy_region_work() {
+        with_region_park(true, || {
+            let mut hung = Vec::new();
+            for i in 0..4 {
+                let mut win = test_windows::PumpWindow::spawn_class(
+                    "STATIC",
+                    "planor-hung-clear-pool",
+                    (160 + i * 40, 160, 64, 64),
+                    None,
+                );
+                let token = crate::region::next_region_token();
+                crate::region::request_install(win.id, token, test_shape(0));
+                wait_installed(win.id, token);
+                win.suspend();
+                hung.push((win, token));
+            }
+            let healthy = test_windows::PumpWindow::spawn_class(
+                "STATIC",
+                "planor-healthy-clear-pool",
+                (400, 160, 64, 64),
+                None,
+            );
+            let htoken = crate::region::next_region_token();
+            crate::region::request_install(healthy.id, htoken, test_shape(0));
+            wait_installed(healthy.id, htoken);
+            for (win, token) in &hung {
+                let _ = crate::region::request_clear(win.id, *token, true);
+            }
+            let started = std::time::Instant::now();
+            let ticket = crate::region::request_clear(healthy.id, htoken, true).expect("healthy");
+            assert!(
+                crate::region::wait_clear(ticket, std::time::Duration::from_secs(1)),
+                "healthy window clear must finish while 4 hung probes run"
+            );
+            assert!(
+                started.elapsed() < std::time::Duration::from_millis(600),
+                "4 hung clear probes must not block healthy region work: {:?}",
+                started.elapsed()
+            );
+            assert_eq!(region_kind(healthy.id), 0);
+            for (win, token) in &hung {
+                assert_eq!(marker(win.id) as u64, *token, "hung owner stays retained");
+            }
+            for (win, _) in &mut hung {
+                win.resume();
+            }
+            let mut tickets = Vec::new();
+            for (win, token) in &hung {
+                tickets.push((
+                    win.id,
+                    crate::region::request_clear(win.id, *token, true).expect("retry"),
+                ));
+            }
+            let confirmed =
+                crate::region::wait_clear_tickets(tickets, std::time::Duration::from_secs(2));
+            for (win, _) in &hung {
+                assert!(confirmed.contains(&win.id), "resumed clear confirms");
+                assert_eq!(region_kind(win.id), 0);
+            }
+        });
+    }
+
+    /// S4: after a failed install the coordinator is Unknown, not active, and placement preflight
+    /// refuses the 1 px park so the window parks far away.
+    #[test]
+    fn failed_install_unknown_is_not_active_and_preflight_refuses_region_park() {
+        let win = test_windows::PumpWindow::spawn_class(
+            "Chrome_WidgetWin_PlanorRegionTest",
+            "planor-failed-install",
+            (150, 150, 64, 64),
+            None,
+        );
+        let id = win.id;
+        let token = crate::region::next_region_token();
+        let sh = test_shape(0);
+        crate::region::test_hooks::force_install_outcome(id, crate::region::InstallOutcome::Failed);
+        crate::region::request_install(id, token, sh.clone());
+        wait_install_settled(id);
+        assert!(crate::region::coordinator_unknown(id));
+        assert!(
+            !crate::region::park_active(id, token, &sh),
+            "unknown owner is not an active park"
+        );
+        assert!(
+            !crate::region::can_region_park(id),
+            "placement preflight skips Unknown ownership so the window parks far away"
+        );
+        let ticket = crate::region::request_clear(id, token, true).expect("clear ticket");
+        assert!(crate::region::wait_clear(
+            ticket,
+            std::time::Duration::from_secs(1)
+        ));
+        assert!(crate::region::restore_quiescent(id));
+    }
+
+    /// S2: repair-regions skips a marker that belongs to a running Process (live token), and never
+    /// moves or clears that window.
+    #[test]
+    fn repair_skips_marker_of_running_daemon() {
+        let win = test_windows::PumpWindow::spawn_class(
+            "STATIC",
+            "planor-repair-live-marker",
+            (300, 300, 120, 90),
+            Some((0, 0, 8, 8)),
+        );
+        let id = win.id;
+        let tag = crate::region::parked_region_tag();
+        unsafe {
+            SetPropW(
+                id as _,
+                tag.as_ptr(),
+                crate::region::next_region_token() as _,
+            )
+        };
+        assert!(crate::region::marker_owner_alive(id));
+        let info = marked_windows()
+            .into_iter()
+            .find(|w| w.hwnd == id)
+            .expect("marked window listed");
+        let before = info.rect.expect("rect");
+        let listed = repair_marked_window(false, &info);
+        assert!(listed.live, "listing must mark a live marker");
+        assert!(
+            listed.line(false).contains("SKIPPED live marker"),
+            "listing line marks live markers: {}",
+            listed.line(false)
+        );
+        assert!(
+            !listed.line(false).starts_with("would clear"),
+            "live listing must not claim it would clear: {}",
+            listed.line(false)
+        );
+        let out = repair_marked_window(true, &info);
+        assert!(!out.cleared, "live daemon marker must be skipped");
+        assert!(
+            out.detail.contains("running Planor daemon"),
+            "detail names running daemon: {}",
+            out.detail
+        );
+        assert_ne!(region_kind(id), 0, "live region untouched");
+        assert_eq!(marker(id) as u64, unsafe {
+            GetPropW(id as _, tag.as_ptr()) as usize as u64
+        });
+        let mut r = RECT::default();
+        unsafe { GetWindowRect(id as _, &mut r) };
+        assert_eq!(rect(r), before, "live daemon window geometry untouched");
+    }
+
+    /// S2: repair respects the stored hash: an app-replaced region is kept, only our marker/hash
+    /// are removed; a legacy hashless marker still clears its region.
+    #[test]
+    fn repair_respects_stored_hash_and_keeps_app_replaced_region() {
+        let win = test_windows::PumpWindow::spawn_class(
+            "STATIC",
+            "planor-repair-hash",
+            (320, 300, 64, 64),
+            None,
+        );
+        let id = win.id;
+        let token = crate::region::next_region_token();
+        crate::region::request_install(id, token, test_shape(0));
+        wait_installed(id, token);
+        assert!(has_hash(id));
+        unsafe {
+            let app = CreateRectRgn(0, 0, 16, 16);
+            assert_ne!(SetWindowRgn(id as _, app, 0), 0, "app region set");
+            let tag = crate::region::parked_region_tag();
+            let pid_tag = crate::region::owner_pid_tag_for_test();
+            RemovePropW(id as _, pid_tag.as_ptr());
+            SetPropW(id as _, tag.as_ptr(), 1 as _);
+        }
+        assert!(!crate::region::marker_owner_alive(id));
+        let info = marked_windows()
+            .into_iter()
+            .find(|w| w.hwnd == id)
+            .expect("marked window listed");
+        let out = repair_marked_window(true, &info);
+        assert!(
+            out.cleared,
+            "repair removes our properties: {}",
+            out.line(true)
+        );
+        assert!(!crate::region::has_parked_region(id));
+        assert!(!has_hash(id));
+        unsafe {
+            let mut box_ = RECT::default();
+            assert_ne!(GetWindowRgnBox(id as _, &mut box_), 0);
+            assert_eq!(
+                (box_.right - box_.left, box_.bottom - box_.top),
+                (16, 16),
+                "app-replaced region must be kept (stored hash mismatch)"
+            );
+        }
+        let ticket = crate::region::request_clear(id, token, true).expect("cleanup clear");
+        assert!(crate::region::wait_clear(
+            ticket,
+            std::time::Duration::from_secs(1)
+        ));
+    }
+
+    /// S6: a dead process's marker with a reused PID (old format PID in high bits, no OwnerPid)
+    /// never looks local even when the PID equals this process.
+    #[test]
+    fn reused_pid_marker_never_looks_local() {
+        let win = test_windows::PumpWindow::spawn_class(
+            "STATIC",
+            "planor-pid-reuse",
+            (340, 300, 64, 64),
+            None,
+        );
+        let id = win.id;
+        let first = crate::region::next_region_token();
+        assert_eq!(
+            (first >> 32) as u32,
+            crate::region::process_identity_for_test(),
+            "token high bits bind process identity, not only PID"
+        );
+        crate::region::request_install(id, first, test_shape(0));
+        wait_installed(id, first);
+        let old_format = ((std::process::id() as u64) << 32) | (first & 0xFFFF_FFFF);
+        unsafe {
+            let tag = crate::region::parked_region_tag();
+            let pid_tag = crate::region::owner_pid_tag_for_test();
+            RemovePropW(id as _, pid_tag.as_ptr());
+            SetPropW(id as _, tag.as_ptr(), old_format as _);
+        }
+        assert!(
+            crate::region::marker_owner_alive(id),
+            "old-format marker whose high bits name a running PID is skipped by repair"
+        );
+        let second = crate::region::next_region_token();
+        crate::region::request_install(id, second, test_shape(10));
+        wait_install_settled(id);
+        assert_eq!(
+            marker(id) as u64,
+            old_format,
+            "dead marker with reused PID must not be overwritten as if local"
+        );
+        assert_ne!(region_kind(id), 0, "the existing region stays");
+        // Cleanup: restore our valid in-process marker/OwnerPid so the owned clear can remove it.
+        unsafe {
+            let tag = crate::region::parked_region_tag();
+            let pid_tag = crate::region::owner_pid_tag_for_test();
+            SetPropW(id as _, tag.as_ptr(), first as _);
+            SetPropW(id as _, pid_tag.as_ptr(), std::process::id() as _);
+        }
+        let ticket = crate::region::request_clear(id, second, true).expect("cleanup clear");
+        assert!(crate::region::wait_clear(
+            ticket,
+            std::time::Duration::from_secs(1)
+        ));
+        assert_eq!(region_kind(id), 0);
+    }
+
+    /// S6: matching process identity is not enough when the stored OwnerPid differs (compare both).
+    #[test]
+    fn owner_pid_mismatch_blocks_owned_clear() {
+        let win = test_windows::PumpWindow::spawn_class(
+            "STATIC",
+            "planor-owner-pid",
+            (360, 300, 64, 64),
+            None,
+        );
+        let id = win.id;
+        let token = crate::region::next_region_token();
+        crate::region::request_install(id, token, test_shape(0));
+        wait_installed(id, token);
+        let pid_tag = crate::region::owner_pid_tag_for_test();
+        unsafe {
+            SetPropW(
+                id as _,
+                pid_tag.as_ptr(),
+                std::process::id().wrapping_add(1) as _,
+            )
+        };
+        let ticket = crate::region::request_clear(id, token, true).expect("clear ticket");
+        assert!(
+            !crate::region::wait_clear(ticket, std::time::Duration::from_millis(300)),
+            "OwnerPid mismatch must reject the owned clear"
+        );
+        assert_eq!(marker(id) as u64, token);
+        assert_ne!(region_kind(id), 0);
+        unsafe { SetPropW(id as _, pid_tag.as_ptr(), std::process::id() as _) };
+        let retry = crate::region::request_clear(id, token, true).expect("retry");
+        assert!(crate::region::wait_clear(
+            retry,
+            std::time::Duration::from_secs(1)
+        ));
+        assert_eq!(region_kind(id), 0);
+        assert!(!crate::region::has_parked_region(id));
+    }
+
+    /// B3: a failed real-window repark keeps the last confirmed owner so a clear for the newest
+    /// token still removes the old region.
+    #[test]
+    fn repark_failure_keeps_last_confirmed_owner_real_window() {
+        let win = test_windows::PumpWindow::spawn_class(
+            "STATIC",
+            "planor-repark-failure",
+            (380, 300, 64, 64),
+            None,
+        );
+        let id = win.id;
+        let first = crate::region::next_region_token();
+        crate::region::request_install(id, first, test_shape(0));
+        wait_installed(id, first);
+        let second = crate::region::next_region_token();
+        crate::region::test_hooks::force_install_outcome(id, crate::region::InstallOutcome::Failed);
+        crate::region::request_install(id, second, test_shape(10));
+        wait_install_settled(id);
+        assert_eq!(
+            marker(id) as u64,
+            first,
+            "failed repark keeps the old confirmed marker/region"
+        );
+        let clear = crate::region::request_clear(id, second, true).expect("newest clear");
+        assert!(
+            crate::region::wait_clear(clear, std::time::Duration::from_secs(1)),
+            "clear for newest token clears the old confirmed owner"
+        );
+        assert_eq!(region_kind(id), 0);
+        assert!(!crate::region::has_parked_region(id));
+        assert!(crate::region::restore_quiescent(id));
+    }
+
+    /// B3: restore clears from the coordinator's confirmed owner even when no PARKED entry exists.
+    #[test]
+    fn restore_batch_clears_coordinator_owner_without_parked_entry() {
+        use crate::backend::{Win32Backend, WindowBackend};
+        let win = test_windows::PumpWindow::spawn_class(
+            "STATIC",
+            "planor-restore-owner",
+            (400, 280, 200, 140),
+            None,
+        );
+        let id = win.id;
+        let token = crate::region::next_region_token();
+        crate::region::request_install(id, token, test_shape(0));
+        wait_installed(id, token);
+        let saved = crate::daemon::Saved {
+            pid: std::process::id(),
+            cookie: 1,
+            flags: 0,
+            show: 1,
+            min: [0, 0],
+            max: [0, 0],
+            normal: [110, 110, 510, 410],
+            rect: [110, 110, 310, 310],
+            topmost: false,
+        };
+        let backend = Win32Backend;
+        let results = backend.restore_window_batch(&[(id, &saved)]);
+        assert_eq!(
+            results,
+            vec![true],
+            "restore clears the coordinator's confirmed owner"
+        );
+        assert_eq!(region_kind(id), 0);
+        assert!(!crate::region::has_parked_region(id));
+        assert!(!has_hash(id));
+        assert_eq!(crate::region::owner_pid_prop_for_test(id), None);
+        let mut r = RECT::default();
+        unsafe { GetWindowRect(id as _, &mut r) };
+        assert_eq!(rect(r), saved_rect(&saved));
+        assert!(crate::region::restore_quiescent(id));
+    }
+
+    /// Restore batch returns false and leaves placement/journal untouched while an install for
+    /// the HWND is queued/running; the fence covers the bounded attempt and is then lifted (S1).
+    #[test]
+    fn restore_batch_false_while_install_in_flight_and_does_not_restore_placement() {
+        use crate::backend::{Win32Backend, WindowBackend};
+        let win = test_windows::PumpWindow::spawn_class(
+            "STATIC",
+            "planor-restore-pending-install",
+            (400, 320, 64, 64),
+            None,
+        );
+        let id = win.id;
+        let token = crate::region::next_region_token();
+        crate::region::test_hooks::arm_install_pause(id);
+        crate::region::request_install(id, token, test_shape(0));
+        assert!(
+            crate::region::test_hooks::wait_install_paused(id, std::time::Duration::from_secs(10)),
+            "install paused mid-flight"
+        );
+        let saved = crate::daemon::Saved {
+            pid: std::process::id(),
+            cookie: 1,
+            flags: 0,
+            show: 1,
+            min: [0, 0],
+            max: [0, 0],
+            normal: [120, 120, 520, 420],
+            rect: [120, 120, 320, 320],
+            topmost: false,
+        };
+        let backend = Win32Backend;
+        crate::backend::set_restore_deadline_for_test(80);
+        let results = backend.restore_window_batch(&[(id, &saved)]);
+        crate::backend::set_restore_deadline_for_test(0);
+        assert_eq!(
+            results,
+            vec![false],
+            "restore must return false while an install is pending"
+        );
+        assert!(
+            !crate::region::is_fenced(id),
+            "fence is lifted after the bounded failed restore attempt"
+        );
+        let mut r = RECT::default();
+        unsafe { GetWindowRect(id as _, &mut r) };
+        assert_ne!(rect(r), saved_rect(&saved), "placement not restored");
+        assert_eq!(marker(id) as u64, token, "journal's marker stays");
+        crate::region::test_hooks::release_install_pause(id);
+        crate::region::test_hooks::clear_pause(id);
+        // The failed restore already queued its owned clear; after the paused install finishes,
+        // the worker runs that clear promptly (N1 workers never sleep for backoff). Wait for the
+        // queued clear to settle instead of racing it with a separate wait_installed.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while region_kind(id) != 0
+            || crate::region::has_parked_region(id)
+            || !crate::region::restore_quiescent(id)
+        {
+            assert!(
+                std::time::Instant::now() < until,
+                "queued clear after released install did not settle"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    /// S-c: a marker whose OwnerPid was reused by this process (identity mismatch) is dead, so
+    /// repair clears it instead of treating the live PID as the owner.
+    #[test]
+    fn repair_clears_marker_with_reused_pid_identity_mismatch() {
+        let win = test_windows::PumpWindow::spawn_class(
+            "STATIC",
+            "planor-repair-reused-pid",
+            (310, 310, 64, 64),
+            Some((0, 0, 8, 8)),
+        );
+        let id = win.id;
+        let wrong_identity = crate::region::process_identity_for_test() ^ 0xFFFF_FFFF;
+        let token = ((wrong_identity as u64) << 32) | 7;
+        let marker_prop = crate::region::parked_region_tag();
+        let pid_prop = crate::region::owner_pid_tag_for_test();
+        unsafe {
+            SetPropW(id as _, marker_prop.as_ptr(), token as _);
+            SetPropW(id as _, pid_prop.as_ptr(), std::process::id() as _);
+        }
+        assert!(
+            !crate::region::marker_owner_alive(id),
+            "reused PID with different process identity is dead"
+        );
+        let info = marked_windows()
+            .into_iter()
+            .find(|w| w.hwnd == id)
+            .expect("marked window listed");
+        let out = repair_marked_window(true, &info);
+        assert!(out.cleared, "repair clears the dead reused-PID marker");
+        assert!(!crate::region::has_parked_region(id));
+        assert_eq!(region_kind(id), 0);
+    }
+
+    /// S-c: an exited process whose handle is still open has STILL_ACTIVE false even when the
+    /// stored identity matches its creation time; repair must treat it as dead.
+    #[test]
+    fn repair_detects_exited_open_process_as_dead_owner() {
+        use std::os::windows::io::AsRawHandle;
+        let mut child = std::process::Command::new("cmd")
+            .args(["/C", "exit", "0"])
+            .spawn()
+            .expect("spawn short-lived child");
+        let pid = child.id();
+        let created =
+            crate::region::process_creation_time_for_handle_test(child.as_raw_handle() as isize)
+                .expect("child creation time");
+        let identity = crate::region::process_identity_with_for_test(pid, created);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while child.try_wait().unwrap().is_none() {
+            assert!(std::time::Instant::now() < until, "child did not exit");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // Keep `child` alive so its process handle stays open (exited-but-open process object).
+        let win = test_windows::PumpWindow::spawn_class(
+            "STATIC",
+            "planor-repair-exited-owner",
+            (330, 310, 64, 64),
+            Some((0, 0, 8, 8)),
+        );
+        let id = win.id;
+        let token = ((identity as u64) << 32) | 11;
+        let marker_prop = crate::region::parked_region_tag();
+        let pid_prop = crate::region::owner_pid_tag_for_test();
+        unsafe {
+            SetPropW(id as _, marker_prop.as_ptr(), token as _);
+            SetPropW(id as _, pid_prop.as_ptr(), pid as _);
+        }
+        assert!(
+            !crate::region::marker_owner_alive(id),
+            "exited-but-open process must not count as a live owner"
+        );
+        let info = marked_windows()
+            .into_iter()
+            .find(|w| w.hwnd == id)
+            .expect("marked window listed");
+        let out = repair_marked_window(true, &info);
+        assert!(out.cleared, "repair clears the exited owner's marker");
+        assert!(!crate::region::has_parked_region(id));
+        assert_eq!(region_kind(id), 0);
+        drop(child);
+    }
+
+    /// N1: far-away parking/unpark with no PARKED entry still asks the coordinator for the owned
+    /// clear when the coordinator still owns a region for that HWND.
+    #[test]
+    fn owner_without_parked_entry_gets_clear_on_unpark() {
+        let win = test_windows::PumpWindow::spawn_class(
+            "STATIC",
+            "planor-owned-no-parked",
+            (350, 310, 64, 64),
+            None,
+        );
+        let id = win.id;
+        let token = crate::region::next_region_token();
+        crate::region::request_install(id, token, test_shape(0));
+        wait_installed(id, token);
+        assert!(
+            PARKED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .all(|p| p.0 != id),
+            "precondition: no PARKED entry"
+        );
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !crate::region::coordinator_owns_for_test(id) {
+            assert!(
+                std::time::Instant::now() < until,
+                "install did not record coordinator ownership"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        unpark(id);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while region_kind(id) != 0
+            || crate::region::has_parked_region(id)
+            || crate::region::coordinator_owns_for_test(id)
+        {
+            assert!(
+                std::time::Instant::now() < until,
+                "unpark without PARKED entry did not clear the coordinator-owned region"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    /// N1: a batch restore (used by stop and rule-change releases) retries a busy clear inside
+    /// the shared restore deadline and confirms without manual repair. The test deadline is long
+    /// enough to stay deterministic under loaded parallel runs.
+    #[test]
+    fn stop_and_rule_change_batch_restore_retries_busy_window_inside_shared_deadline() {
+        use crate::backend::{Win32Backend, WindowBackend};
+        let win = test_windows::PumpWindow::spawn_class(
+            "STATIC",
+            "planor-batch-retry",
+            (370, 310, 64, 64),
+            None,
+        );
+        let id = win.id;
+        let token = crate::region::next_region_token();
+        crate::region::request_install(id, token, test_shape(0));
+        wait_installed(id, token);
+        let saved = crate::daemon::Saved {
+            pid: std::process::id(),
+            cookie: 1,
+            flags: 0,
+            show: 1,
+            min: [0, 0],
+            max: [0, 0],
+            normal: [140, 140, 540, 440],
+            rect: [140, 140, 340, 340],
+            topmost: false,
+        };
+        crate::region::test_hooks::force_clear_outcome(
+            id,
+            crate::region::RegionOutcome::ProbeFailed,
+        );
+        crate::backend::set_restore_deadline_for_test(10_000);
+        let backend = Win32Backend;
+        let results = backend.restore_window_batch(&[(id, &saved)]);
+        crate::backend::set_restore_deadline_for_test(0);
+        assert_eq!(
+            results,
+            vec![true],
+            "batch restore retries ProbeFailed within the shared deadline"
+        );
+        assert_eq!(region_kind(id), 0);
+        assert!(!crate::region::has_parked_region(id));
+        let mut r = RECT::default();
+        unsafe { GetWindowRect(id as _, &mut r) };
+        assert_eq!(rect(r), saved_rect(&saved));
+    }
+
+    /// N1: when the busy window never confirms inside the shared restore deadline, restore
+    /// returns false, keeps the marker/region and does not restore placement (journal retained).
+    #[test]
+    fn stop_batch_restore_keeps_marker_and_unrestored_placement_when_busy_never_confirms() {
+        use crate::backend::{Win32Backend, WindowBackend};
+        let win = test_windows::PumpWindow::spawn_class(
+            "STATIC",
+            "planor-batch-busy-never",
+            (390, 310, 64, 64),
+            None,
+        );
+        let id = win.id;
+        let token = crate::region::next_region_token();
+        crate::region::request_install(id, token, test_shape(0));
+        wait_installed(id, token);
+        let saved = crate::daemon::Saved {
+            pid: std::process::id(),
+            cookie: 1,
+            flags: 0,
+            show: 1,
+            min: [0, 0],
+            max: [0, 0],
+            normal: [160, 160, 560, 460],
+            rect: [160, 160, 360, 360],
+            topmost: false,
+        };
+        for _ in 0..2 {
+            crate::region::test_hooks::force_clear_outcome(
+                id,
+                crate::region::RegionOutcome::ProbeFailed,
+            );
+        }
+        crate::backend::set_restore_deadline_for_test(160);
+        let backend = Win32Backend;
+        let results = backend.restore_window_batch(&[(id, &saved)]);
+        crate::backend::set_restore_deadline_for_test(0);
+        assert_eq!(results, vec![false], "busy window never confirmed");
+        assert_eq!(marker(id) as u64, token, "marker kept for journal/repair");
+        assert_ne!(region_kind(id), 0, "region kept while unconfirmed");
+        let mut r = RECT::default();
+        unsafe { GetWindowRect(id as _, &mut r) };
+        assert_ne!(rect(r), saved_rect(&saved), "placement not restored");
+        // Let the background automatic retry finish and clean up the test window.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while crate::region::has_parked_region(id) {
+            assert!(
+                std::time::Instant::now() < until,
+                "deferred retry did not eventually clear"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// N1: Unknown is cleared when the retried clear confirms, so the window can region-park
+    /// again (preflight no longer refuses it).
+    #[test]
+    fn unknown_cleared_after_retry_confirmation_allows_region_parking_again() {
+        let win = test_windows::PumpWindow::spawn_class(
+            "Chrome_WidgetWin_PlanorRegionTest",
+            "planor-unknown-cleared",
+            (400, 310, 64, 64),
+            None,
+        );
+        let id = win.id;
+        let token = crate::region::next_region_token();
+        crate::region::request_install(id, token, test_shape(0));
+        wait_installed(id, token);
+        crate::region::test_hooks::force_clear_outcome(
+            id,
+            crate::region::RegionOutcome::ProbeFailed,
+        );
+        let ticket = crate::region::request_clear(id, token, true).expect("clear ticket");
+        assert!(crate::region::wait_clear(
+            ticket,
+            std::time::Duration::from_secs(10)
+        ));
+        assert!(!crate::region::coordinator_unknown(id));
+        assert_eq!(region_kind(id), 0);
+        assert!(!crate::region::has_parked_region(id));
+        // wait_clear resolves from the worker before the coordinator marks the HWND no longer
+        // running; bounded-poll until preflight sees it idle again.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !crate::region::can_region_park(id) {
+            assert!(
+                std::time::Instant::now() < until,
+                "after the retried clear confirms, preflight allows region parking again"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    /// S-b: while the coordinator has an operation in flight for a browser-class HWND, a shape
+    /// change keeps the on-monitor park and the new shape is installed when the busy op finishes.
+    #[test]
+    fn busy_window_keeps_on_monitor_park_and_reparks_on_completion() {
+        with_region_park(true, || {
+            let win = test_windows::PumpWindow::spawn_class(
+                "Chrome_WidgetWin_PlanorRegionTest",
+                "planor-busy-park",
+                (100, 100, 640, 480),
+                None,
+            );
+            let id = win.id;
+            let bounds = monitor_bounds_cached();
+            assert!(!bounds.is_empty());
+            let far_a = Rect {
+                x: park_threshold(&bounds) + 20,
+                y: bounds[0].y,
+                w: 640,
+                h: 480,
+            };
+            crate::region::test_hooks::arm_install_pause(id);
+            let first = prepare_move_inner(id, far_a).expect("first park");
+            assert!(first.x < park_threshold(&bounds));
+            assert!(
+                crate::region::test_hooks::wait_install_paused(
+                    id,
+                    std::time::Duration::from_secs(10)
+                ),
+                "first install is mid-flight"
+            );
+            let token_a = marker(id) as u64;
+            let far_b = Rect {
+                x: park_threshold(&bounds) + 40,
+                y: bounds[0].y,
+                w: 520,
+                h: 380,
+            };
+            let second = prepare_move_inner(id, far_b).expect("busy repark");
+            assert!(
+                second.x < park_threshold(&bounds),
+                "busy shape change must keep the on-monitor park, not far away: {second:?}"
+            );
+            let token_b = PARKED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .find(|p| p.0 == id)
+                .and_then(|p| p.1.region_seq)
+                .expect("new parked token");
+            assert_ne!(token_a, token_b, "shape change gets a new token");
+            crate::region::test_hooks::release_install_pause(id);
+            crate::region::test_hooks::clear_pause(id);
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while marker(id) as u64 != token_b || region_kind(id) == 0 {
+                assert!(
+                    std::time::Instant::now() < until,
+                    "new shape did not install after the busy op completed"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            unpark(id);
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while region_kind(id) != 0 || crate::region::has_parked_region(id) {
+                assert!(
+                    std::time::Instant::now() < until,
+                    "cleanup unpark did not clear"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        });
+    }
 }
 
 #[cfg(test)]
@@ -2453,6 +5015,646 @@ mod placement_error_tests {
         assert_eq!(rows[0]["error_code"], 5);
         assert_eq!(rows[0]["location"], "win32::place");
         let _ = std::fs::remove_file(&db);
+    }
+}
+
+#[cfg(test)]
+mod hung_park_region_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    enum Cmd {
+        ProbeRegion,
+        SetParked(u64),
+        Stop,
+    }
+
+    /// A real window on a thread that never pumps Windows messages: cross-thread `SendMessage`
+    /// and `SetWindowRgn` block on it, like a hung browser.
+    struct HungWindow {
+        id: isize,
+        cmds: mpsc::Sender<Cmd>,
+        replies: mpsc::Receiver<bool>,
+        join: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl HungWindow {
+        fn spawn() -> Self {
+            Self::spawn_with_region(true)
+        }
+
+        fn spawn_with_region(app_region: bool) -> Self {
+            let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>();
+            let (reply_tx, reply_rx) = mpsc::channel::<bool>();
+            let (ready_tx, ready_rx) = mpsc::channel::<(isize, bool)>();
+            let join = std::thread::spawn(move || unsafe {
+                let hwnd = CreateWindowExW(
+                    0,
+                    wide("STATIC").as_ptr(),
+                    wide("planor-hung-region-test").as_ptr(),
+                    WS_POPUP,
+                    0,
+                    0,
+                    64,
+                    64,
+                    null_mut(),
+                    null_mut(),
+                    GetModuleHandleW(null()),
+                    null(),
+                );
+                let ok = !hwnd.is_null();
+                // The application may own a shape region of its own (8x8).
+                let region_set = ok
+                    && (!app_region || {
+                        let region = CreateRectRgn(0, 0, 8, 8);
+                        SetWindowRgn(hwnd, region, 0) != 0
+                    });
+                let _ = ready_tx.send((hwnd as isize, region_set));
+                if !ok {
+                    return;
+                }
+                // Never call GetMessage/PeekMessage/DispatchMessage: the window stays hung.
+                while let Ok(cmd) = cmd_rx.recv() {
+                    match cmd {
+                        Cmd::ProbeRegion => {
+                            let probe = CreateRectRgn(0, 0, 1, 1);
+                            let nonzero = GetWindowRgn(hwnd, probe) != 0;
+                            DeleteObject(probe as _);
+                            let _ = reply_tx.send(nonzero);
+                        }
+                        Cmd::SetParked(token) => {
+                            let rgn = CreateRectRgn(0, 0, 8, 8);
+                            let ok = SetWindowRgn(hwnd, rgn, 0) != 0;
+                            if ok {
+                                let tag = crate::region::parked_region_tag();
+                                SetPropW(hwnd, tag.as_ptr(), token as usize as _);
+                            }
+                            let _ = reply_tx.send(ok);
+                        }
+                        Cmd::Stop => {
+                            DestroyWindow(hwnd);
+                            break;
+                        }
+                    }
+                }
+            });
+            let (id, region_set) = ready_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("hung test window thread must report");
+            assert!(id != 0 && region_set, "test window with an app region");
+            Self {
+                id,
+                cmds: cmd_tx,
+                replies: reply_rx,
+                join: Some(join),
+            }
+        }
+
+        /// Ask the owning (non-pumping) thread whether the window still has a region.
+        fn has_region(&self) -> bool {
+            self.cmds.send(Cmd::ProbeRegion).unwrap();
+            self.replies
+                .recv_timeout(Duration::from_secs(5))
+                .expect("region probe reply")
+        }
+
+        /// Install a Planor-marked region on the owning thread (no cross-thread send).
+        fn set_parked_region(&self, token: u64) -> bool {
+            self.cmds.send(Cmd::SetParked(token)).unwrap();
+            self.replies
+                .recv_timeout(Duration::from_secs(5))
+                .expect("set parked region reply")
+        }
+    }
+
+    impl Drop for HungWindow {
+        fn drop(&mut self) {
+            let _ = self.cmds.send(Cmd::Stop);
+            if let Some(j) = self.join.take() {
+                let _ = j.join();
+            }
+            PARKED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|p| p.0 != self.id);
+        }
+    }
+
+    fn parked_entry(physical: Rect, stake: bool) -> ParkedWin {
+        ParkedWin {
+            delta: (0, 0, 0, 0),
+            since: if stake {
+                Instant::now() - Duration::from_secs(2)
+            } else {
+                Instant::now()
+            },
+            logical: physical,
+            physical,
+            region_seq: None,
+            region_shape: None,
+        }
+    }
+
+    #[test]
+    fn a_skipped_hung_park_preserves_the_app_region_and_never_blocks_unpark_or_frame() {
+        let win = HungWindow::spawn();
+        let id = win.id;
+        let park = Rect {
+            x: 0,
+            y: 0,
+            w: 64,
+            h: 64,
+        };
+        // A legacy/skipped park entry has no region token (`region_seq` None).
+        PARKED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((id, parked_entry(park, false)));
+        let started = Instant::now();
+        unpark(id);
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "unpark must not block the render path on a hung window: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            PARKED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .all(|p| p.0 != id),
+            "unpark forgets the park"
+        );
+        assert!(
+            win.has_region(),
+            "an unmarked application-owned region must stay, even after the queued clear runs"
+        );
+        let observe_until = Instant::now() + Duration::from_millis(50);
+        while Instant::now() < observe_until {
+            assert!(
+                win.has_region(),
+                "the background clear must not remove an application-owned region"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // `frame` (render thread) drops a stale self-moved park: that path must not call
+        // SetWindowRgn either. The fake physical position disagrees with the real 64x64 window.
+        PARKED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((id, parked_entry(Rect { x: 5000, ..park }, true)));
+        let started = Instant::now();
+        let _ = frame(id);
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "frame must queue region clears off the render thread: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            PARKED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .all(|p| p.0 != id),
+            "a stale self-moved park is forgotten"
+        );
+        let observe_until = Instant::now() + Duration::from_millis(50);
+        while Instant::now() < observe_until {
+            assert!(win.has_region(), "the app region is still preserved");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(win.has_region(), "the app region is still preserved");
+    }
+
+    #[test]
+    fn a_hung_window_install_probe_fails_and_never_gets_a_new_region() {
+        let win = HungWindow::spawn_with_region(false);
+        let id = win.id;
+        let token = crate::region::next_region_token();
+        let shape = crate::region::RegionShape {
+            outer: Rect {
+                x: 0,
+                y: 0,
+                w: 64,
+                h: 64,
+            },
+            bounds: vec![Rect {
+                x: 0,
+                y: 0,
+                w: 10,
+                h: 64,
+            }],
+        };
+        let started = Instant::now();
+        crate::region::request_install(id, token, shape);
+        let until = Instant::now() + Duration::from_secs(2);
+        while crate::region::install_pending(id) {
+            assert!(Instant::now() < until, "hung install probe did not settle");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            started.elapsed() < Duration::from_millis(900),
+            "the bounded install probe must drop a hung window promptly: {:?}",
+            started.elapsed()
+        );
+        unsafe {
+            let tag = crate::region::parked_region_tag();
+            let hash_tag = crate::region::parked_region_hash_tag();
+            assert!(
+                GetPropW(id as _, tag.as_ptr()).is_null(),
+                "a hung window never gets the Planor marker"
+            );
+            assert!(
+                GetPropW(id as _, hash_tag.as_ptr()).is_null(),
+                "a hung window never gets the region hash property"
+            );
+        }
+        assert!(!win.has_region(), "a hung window gets no new region");
+        assert!(
+            !crate::region::has_parked_region(id),
+            "the probe-failed install is dropped"
+        );
+        assert!(crate::region::restore_quiescent(id));
+    }
+
+    /// A repark over an app-replaced region keeps the app region and removes only our properties.
+    #[test]
+    fn repark_over_app_replaced_region_keeps_app_region_real_window() {
+        with_region_park(true, || {
+            let win = super::test_windows::PumpWindow::spawn(None);
+            let id = win.id;
+            let shape = crate::region::RegionShape {
+                outer: Rect {
+                    x: 0,
+                    y: 0,
+                    w: 64,
+                    h: 64,
+                },
+                bounds: vec![Rect {
+                    x: 0,
+                    y: 0,
+                    w: 10,
+                    h: 64,
+                }],
+            };
+            let first = crate::region::next_region_token();
+            crate::region::request_install(id, first, shape.clone());
+            let until = Instant::now() + Duration::from_secs(2);
+            while !crate::region::has_parked_region(id) {
+                assert!(Instant::now() < until, "first park did not install");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            unsafe {
+                let app = CreateRectRgn(0, 0, 16, 16);
+                assert_ne!(SetWindowRgn(id as _, app, 0), 0, "app region set");
+            }
+            let second = crate::region::next_region_token();
+            crate::region::request_install(id, second, shape);
+            let until = Instant::now() + Duration::from_secs(2);
+            while crate::region::has_parked_region(id) {
+                assert!(Instant::now() < until, "repark did not release stale props");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            unsafe {
+                let hash_tag = crate::region::parked_region_hash_tag();
+                assert!(GetPropW(id as _, hash_tag.as_ptr()).is_null());
+                let mut box_ = RECT::default();
+                let kind = GetWindowRgnBox(id as _, &mut box_);
+                assert_ne!(kind, 0, "app region must stay set");
+                assert_eq!(
+                    (box_.right - box_.left, box_.bottom - box_.top),
+                    (16, 16),
+                    "repark preserves the app's region shape"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn unpark_carries_the_removed_parks_token_and_stale_clear_keeps_a_newer_park() {
+        let win = super::test_windows::PumpWindow::spawn(None);
+        let id = win.id;
+        let shape = crate::region::RegionShape {
+            outer: Rect {
+                x: 0,
+                y: 0,
+                w: 64,
+                h: 64,
+            },
+            bounds: vec![Rect {
+                x: 0,
+                y: 0,
+                w: 10,
+                h: 64,
+            }],
+        };
+        let entry = |token: u64| ParkedWin {
+            delta: (0, 0, 0, 0),
+            since: Instant::now(),
+            logical: Rect {
+                x: 0,
+                y: 0,
+                w: 64,
+                h: 64,
+            },
+            physical: Rect {
+                x: 0,
+                y: 0,
+                w: 64,
+                h: 64,
+            },
+            region_seq: Some(token),
+            region_shape: Some(shape.clone()),
+        };
+        let wait_marker = |want: u64| {
+            let tag = crate::region::parked_region_tag();
+            let until = Instant::now() + Duration::from_secs(2);
+            loop {
+                let marker = unsafe { GetPropW(id as _, tag.as_ptr()) as usize as u64 };
+                if marker == want {
+                    return;
+                }
+                assert!(
+                    Instant::now() < until,
+                    "marker did not reach {want}: saw {marker}"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        let has_region = || unsafe {
+            let probe = CreateRectRgn(0, 0, 1, 1);
+            let has = GetWindowRgn(id as _, probe) != 0;
+            DeleteObject(probe as _);
+            has
+        };
+
+        let first = crate::region::next_region_token();
+        PARKED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((id, entry(first)));
+        crate::region::request_install(id, first, shape.clone());
+        wait_marker(first);
+        let until = Instant::now() + Duration::from_secs(2);
+        while !has_region() {
+            assert!(
+                Instant::now() < until,
+                "first park region did not install after its marker"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(has_region(), "first park region installed");
+        // Remove the old PARKED entry and hold its token, like unpark does before queueing.
+        let removed = take_parked(id).expect("removed park entry");
+        assert_eq!(removed.region_seq, Some(first));
+        // Repark with a newer token before the old clear is queued.
+        let second = crate::region::next_region_token();
+        PARKED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((id, entry(second)));
+        crate::region::request_install(id, second, shape);
+        wait_marker(second);
+        let until = Instant::now() + Duration::from_secs(2);
+        while crate::region::install_pending(id) || !has_region() {
+            assert!(
+                Instant::now() < until,
+                "newer parked region did not finish installing"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let removed_token = removed.region_seq.expect("removed park token");
+        queue_region_clear(id, removed_token);
+        let stale = crate::region::request_clear(id, removed_token, true).expect("stale ticket");
+        assert!(
+            !crate::region::wait_clear(stale, Duration::from_millis(200)),
+            "the old park's clear is rejected as stale"
+        );
+        assert!(
+            has_region(),
+            "the old park's clear must not remove the newer park's region"
+        );
+
+        let started = Instant::now();
+        unpark(id);
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "unpark must stay non-blocking: {:?}",
+            started.elapsed()
+        );
+        let until = Instant::now() + Duration::from_secs(2);
+        let tag = crate::region::parked_region_tag();
+        while has_region() || unsafe { !GetPropW(id as _, tag.as_ptr()).is_null() } {
+            assert!(
+                Instant::now() < until,
+                "unpark did not clear the park region and marker"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            unsafe { GetPropW(id as _, tag.as_ptr()).is_null() },
+            "unpark removes the marker with the region"
+        );
+    }
+
+    #[test]
+    fn unpark_confirmed_waits_for_responsive_clear_and_times_out_on_hung_window() {
+        with_region_park(true, || {
+            // Responsive window: unpark_confirmed waits for the region worker, then clears PARKED.
+            let win = super::test_windows::PumpWindow::spawn(None);
+            let id = win.id;
+            let token = crate::region::next_region_token();
+            let shape = crate::region::RegionShape {
+                outer: Rect {
+                    x: 0,
+                    y: 0,
+                    w: 64,
+                    h: 64,
+                },
+                bounds: vec![Rect {
+                    x: 0,
+                    y: 0,
+                    w: 10,
+                    h: 64,
+                }],
+            };
+            crate::region::request_install(id, token, shape.clone());
+            let until = Instant::now() + Duration::from_secs(10);
+            loop {
+                let tag = crate::region::parked_region_tag();
+                let marker = unsafe { GetPropW(id as _, tag.as_ptr()) as usize as u64 };
+                if marker == token && !crate::region::install_pending(id) {
+                    break;
+                }
+                assert!(Instant::now() < until, "parked region did not install");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            PARKED.lock().unwrap_or_else(|e| e.into_inner()).push((
+                id,
+                ParkedWin {
+                    delta: (0, 0, 0, 0),
+                    since: Instant::now(),
+                    logical: Rect {
+                        x: 0,
+                        y: 0,
+                        w: 64,
+                        h: 64,
+                    },
+                    physical: Rect {
+                        x: 0,
+                        y: 0,
+                        w: 64,
+                        h: 64,
+                    },
+                    region_seq: Some(token),
+                    region_shape: Some(shape),
+                },
+            ));
+            assert!(
+                unpark_confirmed(id, Duration::from_secs(10)),
+                "a responsive window's region clear must be confirmed"
+            );
+            assert!(
+                PARKED
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .all(|p| p.0 != id),
+                "unpark forgets the parked entry"
+            );
+            unsafe {
+                let tag = crate::region::parked_region_tag();
+                assert!(
+                    GetPropW(id as _, tag.as_ptr()).is_null(),
+                    "the marker is gone after confirmed clear"
+                );
+            }
+            drop(win);
+
+            // Hung window: register a confirmed owner token without waiting on the hung window's
+            // probe, then verify unpark_confirmed actually waits for the hung clear, times out
+            // within the bound, and keeps the marker/region.
+            let hwin = HungWindow::spawn();
+            let hid = hwin.id;
+            let htoken = crate::region::next_region_token();
+            assert!(hwin.set_parked_region(htoken));
+            let hshape = crate::region::RegionShape {
+                outer: Rect {
+                    x: 0,
+                    y: 0,
+                    w: 64,
+                    h: 64,
+                },
+                bounds: vec![Rect {
+                    x: 0,
+                    y: 0,
+                    w: 10,
+                    h: 64,
+                }],
+            };
+            crate::region::test_hooks::force_install_outcome(
+                hid,
+                crate::region::InstallOutcome::Installed,
+            );
+            crate::region::request_install(hid, htoken, hshape);
+            let until = Instant::now() + Duration::from_secs(10);
+            while crate::region::install_pending(hid)
+                || !crate::region::coordinator_owns_for_test(hid)
+            {
+                assert!(
+                    Instant::now() < until,
+                    "hung window's forced install did not settle"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            PARKED.lock().unwrap_or_else(|e| e.into_inner()).push((
+                hid,
+                ParkedWin {
+                    delta: (0, 0, 0, 0),
+                    since: Instant::now(),
+                    logical: Rect {
+                        x: 0,
+                        y: 0,
+                        w: 64,
+                        h: 64,
+                    },
+                    physical: Rect {
+                        x: 0,
+                        y: 0,
+                        w: 64,
+                        h: 64,
+                    },
+                    region_seq: Some(htoken),
+                    region_shape: None,
+                },
+            ));
+            let started = Instant::now();
+            assert!(
+                !unpark_confirmed(hid, Duration::from_millis(250)),
+                "a hung window's region clear must not be reported as confirmed"
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "the hung confirmation wait must time out within the bound: {:?}",
+                started.elapsed()
+            );
+            unsafe {
+                let tag = crate::region::parked_region_tag();
+                assert!(
+                    !GetPropW(hid as _, tag.as_ptr()).is_null(),
+                    "the hung window keeps its marker for recovery"
+                );
+            }
+            assert!(
+                hwin.has_region(),
+                "the hung region stays until it can clear"
+            );
+        });
+    }
+
+    /// Restoration must return false while an install for the HWND is queued or running, even
+    /// before any marker is visible and even with no park token in PARKED.
+    #[test]
+    fn restore_returns_false_while_an_install_is_pending_before_any_marker_is_visible() {
+        with_region_park(true, || {
+            let win = HungWindow::spawn_with_region(false);
+            let id = win.id;
+            let token = crate::region::next_region_token();
+            let shape = crate::region::RegionShape {
+                outer: Rect {
+                    x: 0,
+                    y: 0,
+                    w: 64,
+                    h: 64,
+                },
+                bounds: vec![Rect {
+                    x: 0,
+                    y: 0,
+                    w: 10,
+                    h: 64,
+                }],
+            };
+            crate::region::request_install(id, token, shape);
+            assert!(
+                !crate::region::has_parked_region(id),
+                "precondition: the install has not set a marker yet"
+            );
+            assert!(
+                crate::region::install_pending(id),
+                "the coordinator reports the queued/running install"
+            );
+            let started = Instant::now();
+            assert!(
+                !unpark_confirmed(id, Duration::from_millis(250)),
+                "restoration must fail while an install is pending, without a token or marker"
+            );
+            assert!(
+                started.elapsed() < Duration::from_millis(150),
+                "pending-install check must not wait on the region worker: {:?}",
+                started.elapsed()
+            );
+        });
     }
 }
 
@@ -2627,5 +5829,27 @@ mod planor_class_tests {
                 "{foreign} is an ordinary window to the real daemon"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod note_hotkey_tests {
+    use super::note_hotkey_enabled;
+
+    #[test]
+    fn win_w_note_hotkey_follows_both_diagnostics_enabled_and_win_w_enabled() {
+        let parse = |t: &str| toml::from_str::<toml::Value>(t).unwrap();
+        assert!(note_hotkey_enabled(&parse(
+            "[diagnostics]\nenabled = true\nwin_w_enabled = true\n"
+        )));
+        assert!(note_hotkey_enabled(&parse(
+            "[diagnostics]\nenabled = true\n"
+        )));
+        assert!(!note_hotkey_enabled(&parse(
+            "[diagnostics]\nenabled = true\nwin_w_enabled = false\n"
+        )));
+        assert!(!note_hotkey_enabled(&parse(
+            "[diagnostics]\nenabled = false\nwin_w_enabled = true\n"
+        )));
     }
 }

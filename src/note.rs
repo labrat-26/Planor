@@ -203,6 +203,7 @@ unsafe fn present(h: HWND) {
         ShowWindow(h, SW_SHOW);
         win32::activate(h as isize);
         SetFocus(GetDlgItem(h, 1));
+        win32::request_holes_refresh();
     }
 }
 /// Open the box on its own thread (the hook that calls this must return at once). If one is already
@@ -263,6 +264,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
                     diag::trace(format!("NOTE {trimmed}"));
                 }
                 DestroyWindow(h);
+                win32::request_holes_refresh();
                 if !trimmed.is_empty() && !crate::test_mode() {
                     std::thread::spawn(move || save_note_bundle(&trimmed));
                 }
@@ -270,6 +272,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
             }
             WM_CLOSE => {
                 DestroyWindow(h);
+                win32::request_holes_refresh();
                 0
             }
             WM_DESTROY => {
@@ -317,6 +320,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
                 );
                 if x > rc.right - dpi_scale(48) && y < dpi_scale(48) {
                     DestroyWindow(h);
+                    win32::request_holes_refresh();
                 }
                 0
             }

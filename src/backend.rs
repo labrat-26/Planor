@@ -29,6 +29,15 @@ pub(crate) trait WindowBackend {
     fn get_window_pid(&self, id: isize) -> Option<u32>;
     fn get_window_placement(&self, id: isize) -> Option<WindowPlacementInfo>;
     fn restore_window_placement(&self, id: isize, saved: &Saved) -> bool;
+    /// Restore a batch of saved placements. The default restores each window singly; the Win32
+    /// backend fences all windows, requests all clears at once and waits once with a shared
+    /// deadline before restoring placement only for confirmed windows.
+    fn restore_window_batch(&self, items: &[(isize, &Saved)]) -> Vec<bool> {
+        items
+            .iter()
+            .map(|(id, saved)| self.restore_window_placement(*id, saved))
+            .collect()
+    }
 
     fn monitors(&self) -> Vec<(String, Rect, Rect)>;
     fn current_desktop(&self) -> Option<u128>;
@@ -48,6 +57,12 @@ pub(crate) trait WindowBackend {
     /// The app's maximum size (`i32::MAX` = none).
     fn maximum_size(&self, _id: isize) -> (i32, i32) {
         (i32::MAX, i32::MAX)
+    }
+    /// How far the visible top-level windows owned by `id` (tool palettes such as the Android
+    /// emulator's side toolbar) stick out past `main`'s right and bottom edges, in pixels. The tile
+    /// reserves this space so a neighbour never covers the palette; `(0, 0)` when there is none.
+    fn owned_extent(&self, _id: isize, _main: Rect) -> (i32, i32) {
+        (0, 0)
     }
     fn owner(&self, id: isize) -> isize;
     fn root_owner(&self, id: isize) -> isize;
@@ -96,8 +111,10 @@ pub(crate) trait WindowBackend {
     fn restore_native_animations_globally(&self) {}
 
     fn cursor_pos(&self) -> (i32, i32);
-    /// Show the "Group mode" pill on the monitor with these bounds, or hide it (`None`).
+    /// Show the "Group mode" OSD on the monitor with these bounds, or hide it (`None`).
     fn set_group_badge(&self, _monitor: Option<Rect>) {}
+    /// #209: show directional fling arrows centered on the destination monitor, or clear (`None`).
+    fn flash_fling(&self, _monitor: Option<Rect>, _dir: (i8, i8)) {}
     /// #67: the last mouse-button release seen by the low-level hook, as `(sequence, point)`; the sequence grows
     /// on every release and 0 means none was seen (hooks not installed).
     fn last_release(&self) -> (u64, (i32, i32)) {
@@ -179,58 +196,50 @@ impl WindowBackend for Win32Backend {
     }
 
     fn restore_window_placement(&self, id: isize, s: &Saved) -> bool {
-        // SetWindowPlacement / SetWindowPos on a hung app's window block until the app pumps messages, which froze
-        // `planor stop` (#133). Leave it in the journal; a later stop or start restores it.
-        if win32::is_hung(id) {
-            return false;
+        self.restore_window_batch(&[(id, s)])[0]
+    }
+
+    fn restore_window_batch(&self, items: &[(isize, &Saved)]) -> Vec<bool> {
+        if items.is_empty() {
+            return Vec::new();
         }
-        win32::unpark(id);
-        unsafe {
-            let h = id as HWND;
-            let [left, top, right, bottom] = s.normal;
-            let p = WINDOWPLACEMENT {
-                length: size_of::<WINDOWPLACEMENT>() as _,
-                flags: s.flags,
-                showCmd: s.show,
-                ptMinPosition: POINT {
-                    x: s.min[0],
-                    y: s.min[1],
-                },
-                ptMaxPosition: POINT {
-                    x: s.max[0],
-                    y: s.max[1],
-                },
-                rcNormalPosition: RECT {
-                    left,
-                    top,
-                    right,
-                    bottom,
-                },
-            };
-            if SetWindowPlacement(h, &p) == 0 {
-                return false;
+        // Set per-HWND fences first: no new installs are accepted while restore is in progress.
+        // Collect in-process park tokens and enqueue all clear requests before waiting once.
+        let mut tokens: Vec<(isize, Option<crate::region::RegionToken>)> = Vec::new();
+        let mut tickets: Vec<(isize, crate::region::ClearTicket)> = Vec::new();
+        for &(id, _) in items {
+            let token = win32::restore_fence_start(id);
+            if let Some(t) = token
+                && let Some(ticket) = crate::region::request_clear(id, t, true)
+            {
+                tickets.push((id, ticket));
             }
-            let [x, y, r, b] = s.rect;
-            let flags = SWP_NOACTIVATE
-                | if s.show == SW_SHOWNORMAL as u32 {
-                    0
-                } else {
-                    SWP_NOMOVE | SWP_NOSIZE
-                };
-            SetWindowPos(
-                h,
-                if s.topmost {
-                    HWND_TOPMOST
-                } else {
-                    HWND_NOTOPMOST
-                },
-                x,
-                y,
-                r - x,
-                b - y,
-                flags,
-            ) != 0
+            tokens.push((id, token));
         }
+        let confirmed = crate::region::wait_clear_tickets(tickets, restore_clears_deadline());
+        let mut results = Vec::with_capacity(items.len());
+        for ((id, saved), (_, token)) in items.iter().zip(tokens.iter()) {
+            let id = *id;
+            // Confirmed requires the fenced coordinator to be quiescent AND the marker absent.
+            let clear_ok = token.is_none() || confirmed.contains(&id);
+            let ready = clear_ok && win32::restore_confirmed(id);
+            if ready
+                && !win32::is_hung(id)
+                && win32::responds_within(id, 20)
+                && restore_placement_only(id, saved)
+            {
+                win32::restore_commit(id);
+                results.push(true);
+            } else {
+                // The fence covered only this bounded restore attempt. Lift it after the attempt so
+                // a failed startup restore does not make the browser park far away (no painting)
+                // for the whole session; the journal entry and recovery cookie stay for the next
+                // restore/repair.
+                win32::restore_unfence(id);
+                results.push(false);
+            }
+        }
+        results
     }
 
     fn monitors(&self) -> Vec<(String, Rect, Rect)> {
@@ -293,6 +302,10 @@ impl WindowBackend for Win32Backend {
 
     fn maximum_size(&self, id: isize) -> (i32, i32) {
         win32::maximum_size(id)
+    }
+
+    fn owned_extent(&self, id: isize, main: Rect) -> (i32, i32) {
+        win32::owned_extent(id, main)
     }
 
     fn owner(&self, id: isize) -> isize {
@@ -471,7 +484,7 @@ impl WindowBackend for Win32Backend {
 
     fn disable_native_animations_globally(&self) {
         if let Ok(path) = crate::db::resolve_db_path() {
-            win32::disable_native_animations_globally(&path);
+            win32::disable_native_animations_globally_async(&path);
         }
     }
 
@@ -528,8 +541,88 @@ impl WindowBackend for Win32Backend {
         crate::group_badge::set(monitor);
     }
 
+    fn flash_fling(&self, monitor: Option<Rect>, dir: (i8, i8)) {
+        crate::group_badge::flash_fling(monitor, dir);
+    }
+
     fn contact_dpi(&self) -> Option<f64> {
         crate::input::last_contacts_dpi()
+    }
+}
+
+/// Shared deadline for the batched restore clear wait (~750 ms for any number of windows).
+const RESTORE_CLEARS_DEADLINE: std::time::Duration = std::time::Duration::from_millis(750);
+
+#[cfg(test)]
+thread_local! {
+    static RESTORE_TEST_DEADLINE_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_restore_deadline_for_test(ms: u64) {
+    RESTORE_TEST_DEADLINE_MS.with(|v| v.set(ms));
+}
+
+fn restore_clears_deadline() -> std::time::Duration {
+    #[cfg(test)]
+    {
+        let over = RESTORE_TEST_DEADLINE_MS.with(|v| v.get());
+        if over > 0 {
+            return std::time::Duration::from_millis(over);
+        }
+    }
+    RESTORE_CLEARS_DEADLINE
+}
+
+/// Restore one window's saved placement without touching its region/fence (the caller confirmed
+/// the region clear and checked the window is not hung). SetWindowPlacement / SetWindowPos on a
+/// hung app's window block until it pumps messages, which froze `planor stop` (#133).
+fn restore_placement_only(id: isize, s: &Saved) -> bool {
+    unsafe {
+        let h = id as HWND;
+        let [left, top, right, bottom] = s.normal;
+        let p = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as _,
+            flags: s.flags,
+            showCmd: s.show,
+            ptMinPosition: POINT {
+                x: s.min[0],
+                y: s.min[1],
+            },
+            ptMaxPosition: POINT {
+                x: s.max[0],
+                y: s.max[1],
+            },
+            rcNormalPosition: RECT {
+                left,
+                top,
+                right,
+                bottom,
+            },
+        };
+        if SetWindowPlacement(h, &p) == 0 {
+            return false;
+        }
+        let [x, y, r, b] = s.rect;
+        let flags = SWP_NOACTIVATE
+            | if s.show == SW_SHOWNORMAL as u32 {
+                0
+            } else {
+                SWP_NOMOVE | SWP_NOSIZE
+            };
+        SetWindowPos(
+            h,
+            if s.topmost {
+                HWND_TOPMOST
+            } else {
+                HWND_NOTOPMOST
+            },
+            x,
+            y,
+            r - x,
+            b - y,
+            flags,
+        ) != 0
     }
 }
 
@@ -557,6 +650,11 @@ pub(crate) mod sim {
         /// When set (> min_w/min_h), simulates an application refusing smaller sizes on `place`.
         pub min_enforced_w: i32,
         pub min_enforced_h: i32,
+        /// When > 0, simulates an aspect-ratio-locked application (the Android emulator phone window):
+        /// `place` keeps the requested height but pins the width to `height * aspect_w_per_h` when that
+        /// is narrower, or keeps the width and pins the height when the requested width is too narrow for
+        /// the ratio. The app then reports its real frame as a rejected placement.
+        pub aspect_w_per_h: f64,
         pub visible: bool,
         pub iconic: bool,
         pub zoomed: bool,
@@ -574,9 +672,16 @@ pub(crate) mod sim {
         pub in_movesize: Option<bool>,
         /// Simulates a hung app (IsHungAppWindow): synchronous placement calls on it would block the caller.
         pub hung: bool,
+        /// Simulates a parked hiding region whose off-thread clear is not confirmed yet:
+        /// `restore_window_placement` restores the placement but reports false, like the real
+        /// backend when the region-clear confirmation times out.
+        pub region_unconfirmed: bool,
         /// When set, `place` refuses to move this window with that Win32 error code (an elevated app refusing
         /// through UIPI, ERROR_ACCESS_DENIED = 5).
         pub refuse_move_code: Option<i32>,
+        /// Simulates a visible owned tool palette sticking out past the window's right edge by this
+        /// many pixels (the Android emulator's side toolbar).
+        pub owned_right: i32,
     }
 
     impl SimWindow {
@@ -595,6 +700,8 @@ pub(crate) mod sim {
                 max_h: 0,
                 min_enforced_w: 0,
                 min_enforced_h: 0,
+                aspect_w_per_h: 0.0,
+                owned_right: 0,
                 visible: true,
                 iconic: false,
                 zoomed: false,
@@ -610,6 +717,7 @@ pub(crate) mod sim {
                 elevated: false,
                 in_movesize: None,
                 hung: false,
+                region_unconfirmed: false,
                 refuse_move_code: None,
             }
         }
@@ -633,6 +741,10 @@ pub(crate) mod sim {
         pub os_frames: Vec<(isize, Option<Rect>)>,
         /// The window animations Planor draws this scene (GPU sprites in the real renderer).
         pub sprites: Vec<planor::anim::Sprite>,
+        pub drag_opacity: f32,
+        pub reduced_motion: bool,
+        pub slot_bar: Option<crate::cue::SlotBar>,
+        pub shadow_preview: Vec<render::ShadowTile>,
     }
 
     pub(crate) struct SimDesktop {
@@ -652,15 +764,21 @@ pub(crate) mod sim {
         pub scenes: Vec<SimSceneSummary>,
         pub overlay_updates: usize,
         pub peeks: Vec<(Rect, isize)>,
-        /// Monitor bounds the "Group mode" pill is shown on, `None` while hidden.
+        /// Monitor bounds the "Group mode" OSD is shown on, `None` while hidden.
         pub group_badge: Option<Rect>,
+        /// #209: destination monitor and direction of the active fling arrow OSD.
+        pub fling_arrow: Option<(Rect, (i8, i8))>,
         pub next_id: isize,
         /// Windows' "Animation effects" setting (false = reduced motion).
         pub os_animations: bool,
         /// Windows whose native transition Planor switched off through the per-window path.
         pub transitions_disabled: HashSet<isize>,
+        /// Placements sent through `place_async` instead of the synchronous `place` path.
+        pub async_places: Vec<(isize, Rect)>,
         /// Planor fell back to switching the native animations off system-wide.
         pub global_animations_disabled: bool,
+        /// Batched restore calls received, one entry per restore_window_batch invocation.
+        pub restore_batches: Vec<Vec<isize>>,
     }
 
     impl SimDesktop {
@@ -682,10 +800,13 @@ pub(crate) mod sim {
                 overlay_updates: 0,
                 peeks: Vec::new(),
                 group_badge: None,
+                fling_arrow: None,
                 next_id: 100,
                 os_animations: true,
                 transitions_disabled: HashSet::new(),
+                async_places: Vec::new(),
                 global_animations_disabled: false,
+                restore_batches: Vec::new(),
             }
         }
 
@@ -765,6 +886,24 @@ pub(crate) mod sim {
                         actual.h = w.min_enforced_h;
                         constrained = true;
                     }
+                    if want.x != park && w.aspect_w_per_h > 0.0 {
+                        let want_ratio = actual.w as f64 / actual.h.max(1) as f64;
+                        if want_ratio > w.aspect_w_per_h + 1e-6 {
+                            let pinned =
+                                ((actual.h as f64 * w.aspect_w_per_h).round() as i32).max(1);
+                            if pinned < actual.w {
+                                actual.w = pinned;
+                                constrained = true;
+                            }
+                        } else if want_ratio < w.aspect_w_per_h - 1e-6 {
+                            let pinned =
+                                ((actual.w as f64 / w.aspect_w_per_h).round() as i32).max(1);
+                            if pinned < actual.h {
+                                actual.h = pinned;
+                                constrained = true;
+                            }
+                        }
+                    }
                     if constrained {
                         rejected.push((id, actual));
                     }
@@ -781,6 +920,10 @@ pub(crate) mod sim {
                 holes: scene.holes.to_vec(),
                 cue: scene.cue.clone(),
                 drag_border: scene.drag_border,
+                drag_opacity: scene.drag_opacity,
+                reduced_motion: scene.reduced_motion,
+                slot_bar: scene.slot_bar,
+                shadow_preview: scene.shadow_preview.clone(),
                 covered: scene
                     .tiles
                     .iter()
@@ -874,6 +1017,19 @@ pub(crate) mod sim {
             })
         }
 
+        fn restore_window_batch(&self, items: &[(isize, &Saved)]) -> Vec<bool> {
+            self.0
+                .lock()
+                .unwrap()
+                .restore_batches
+                .push(items.iter().map(|(id, _)| *id).collect());
+            let mut out = Vec::with_capacity(items.len());
+            for (id, s) in items {
+                out.push(self.restore_window_placement(*id, s));
+            }
+            out
+        }
+
         fn restore_window_placement(&self, id: isize, s: &Saved) -> bool {
             let mut g = self.0.lock().unwrap();
             let Some(w) = g.windows.get_mut(&id) else {
@@ -901,7 +1057,7 @@ pub(crate) mod sim {
                 || s.show == SW_MINIMIZE as u32;
             w.zoomed = s.show == SW_SHOWMAXIMIZED as u32;
             w.topmost = s.topmost;
-            true
+            !w.region_unconfirmed
         }
 
         fn monitors(&self) -> Vec<(String, Rect, Rect)> {
@@ -1046,6 +1202,14 @@ pub(crate) mod sim {
             };
             let cap = |v: i32| if v > 0 { v } else { i32::MAX };
             (cap(w.max_w), cap(w.max_h))
+        }
+
+        fn owned_extent(&self, id: isize, _main: Rect) -> (i32, i32) {
+            let g = self.0.lock().unwrap();
+            g.windows
+                .get(&id)
+                .map(|w| (w.owned_right.max(0), 0))
+                .unwrap_or((0, 0))
         }
 
         fn minimum(&self, id: isize, horizontal: bool) -> i32 {
@@ -1201,6 +1365,11 @@ pub(crate) mod sim {
             }
         }
 
+        fn place_async(&self, items: &[(isize, Rect)]) -> Result<()> {
+            self.0.lock().unwrap().async_places.extend_from_slice(items);
+            self.place(items)
+        }
+
         fn show_no_activate(&self, id: isize) {
             if let Some(w) = self.0.lock().unwrap().windows.get_mut(&id) {
                 w.iconic = false;
@@ -1341,6 +1510,10 @@ pub(crate) mod sim {
 
         fn set_group_badge(&self, monitor: Option<Rect>) {
             self.0.lock().unwrap().group_badge = monitor;
+        }
+
+        fn flash_fling(&self, monitor: Option<Rect>, dir: (i8, i8)) {
+            self.0.lock().unwrap().fling_arrow = monitor.map(|m| (m, dir));
         }
 
         fn contact_dpi(&self) -> Option<f64> {

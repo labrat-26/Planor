@@ -3,7 +3,27 @@
 All notable changes to Planor and its developer tooling harness are documented here.
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-15
+
+Known limits: parked browsers keep playing through a hiding region that other apps can overwrite in a tiny gap; Win+W reports live only in the local planor.db; three-screen, portrait and touchpad behavior is untested on real hardware; Chrome windows were seen hidden after the real-browser live tests (cause not found).
+
+### Added
+- Blended settings UI: section pages plus cross-section search, saved/default comparison, narrow-window editor with Back, per-key numeric draft guard, recording-toggle warnings (#175, #178).
+- Theme-aware startup placeholder (light/dark/high contrast) over an unpainted app frame (#179).
+- `planor --version`; `planor repair-regions [--confirm]`.
+
+### Fixed
+- Black or unpainted capture frames no longer used as opening sprites; WGC capture cleanup moved off the render thread; stale parked hiding regions handled; slot-bar crash on a very narrow work area.
+
+### Removed
+- The JSON notes tracker (`docs/notes.json`, `docs/NOTES_OPEN.md`); Win+W reports are local-only in `planor.db`.
+
 Milestone 4.8 (#111-#117).
+
+### Security / parking (PR #181)
+- **Hardened parked-window hiding regions**: browser/video-class windows keep the default on-monitor 1 px park behind a hiding region (hidden `PLANOR_REGION_PARK=0` opt-out forces far-away parking for every window). Ownership uses an in-process marker token plus a 64-bit hash of the normalized region rectangles: install order is hash, marker, `SetWindowRgn` after a bounded 100 ms `WM_NULL` probe; clear order is `SetWindowRgn(NULL)`, marker, hash. Automatic clears require a matching token and region hash; legacy markers or markers without a hash are never cleared automatically. A bounded pool of 4 workers with hung-window backoff replaces per-window threads; restore fences each HWND, requests clears together and waits once (about 750 ms) before restoring placement only for confirmed windows. `planor repair-regions [--confirm]` is the user-confirmed repair path for legacy markers; the daemon startup sweep only reports them. Journal capture is durable before the first park and persistence errors are recorded.
+- **Accepted residual risk**: an app can install its own window region in the microsecond gap between Planor's `GetWindowRgn` check and `SetWindowRgn`, or install an identical region shape; Win32 has no atomic check-and-set for another process's window region.
+- **Safety review hardening**: placement preflight is read-only and non-blocking (skipped while the coordinator works on that HWND; bounded probe only on the worker); the coordinator keeps the last confirmed owner separate from the newest requested token across repark failures, fences and clears; owned clears have their own bounded probe with backoff; batched restore clears from coordinator owners and lifts the fence after the bounded attempt; `repair-regions` skips markers of a running daemon and respects the stored region hash; marker ownership compares process identity (PID + process creation time) and OwnerPid; journal capture uses a short bounded durable commit with next-tick retry and cancels a timed-out write; rule changes restore all released windows in one batch; stop hint names `planor repair-regions` for marked windows.
 
 ### Changed
 - **Gesture-driven grouping (#113)**: the group/ungroup drop zones are gone. Thresholds at 1/4 and 3/4 of the neighbour (from the entry edge), a stationary dwell preview, the group modifier (mouse; latches once pressed) or a perpendicular swipe (four fingers). `drag_stack_modifier` now *activates* grouping instead of cancelling a drop.

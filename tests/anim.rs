@@ -342,6 +342,32 @@ fn a_bulk_open_animates_only_the_first_few_windows() {
 }
 
 #[test]
+fn moving_windows_use_the_configured_translucent_opacity_and_rest_opaque() {
+    let (a, b) = (r(0, 0, 900, 600), r(200, 50, 900, 600));
+    for e in ALL {
+        let moving = matches!(e, Effect::FullscreenEnter | Effect::FullscreenExit);
+        let mid = sample_with_opacity(e, a, b, 0.4, 0.85);
+        let expected = if moving { 1.0 } else { 0.85 };
+        assert!(
+            (mid.opacity - expected).abs() < 1e-6,
+            "{e:?}: {}",
+            mid.opacity
+        );
+        assert_eq!(sample_with_opacity(e, a, b, 1.0, 0.85).opacity, 1.0);
+    }
+    assert_eq!(
+        sample_with_opacity(Effect::Open, a, b, 0.4, 0.1).opacity,
+        0.2,
+        "clamped to the documented 20% floor"
+    );
+    assert_eq!(
+        sample_with_opacity(Effect::Open, a, b, 0.4, 1.5).opacity,
+        1.0,
+        "clamped to opaque"
+    );
+}
+
+#[test]
 fn a_fullscreen_switch_never_fades_the_window_out() {
     // The window is the same content getting bigger or smaller: fading it would blank the screen mid-switch.
     let (tile, full) = (r(0, 0, 900, 1000), r(0, 0, 1920, 1080));
@@ -767,6 +793,35 @@ fn non_empty_open_slides_out_from_underneath_origin_and_empty_open_keeps_edge_sl
 }
 
 #[test]
+fn a_dropped_window_opens_from_its_drop_rect_not_from_the_origin_neighbour() {
+    let left = r(0, 0, 957, 1032);
+    let right = r(963, 0, 957, 1032);
+    let dropped = r(420, 180, 1018, 1091);
+    let s = resolve(
+        &[Request {
+            id: 2,
+            effect: Effect::Open,
+            origin: Some(1),
+        }],
+        |id| (id == 2).then_some(dropped),
+        |id| match id {
+            1 => Some(left),
+            2 => Some(right),
+            _ => None,
+        },
+        |_| Some(mon()),
+        MAX_CONCURRENT,
+    );
+    assert_eq!(s.len(), 1);
+    assert_eq!(s[0].from, dropped, "slide starts where the tab was dropped");
+    assert_eq!(s[0].to, right);
+    assert_eq!(
+        s[0].underneath, None,
+        "drop start does not tuck under a neighbour"
+    );
+}
+
+#[test]
 fn non_empty_close_slides_underneath_neighbour_and_last_close_keeps_edge_slide() {
     let left = r(0, 0, 957, 1032);
     let right = r(963, 0, 957, 1032);
@@ -1073,4 +1128,137 @@ fn open_next_to_sliding_full_width_anchor_slides_from_right_edge_not_left() {
         "must enter from the right monitor edge"
     );
     assert_eq!(sprites[0].to, new_slot);
+}
+
+#[test]
+fn open_next_to_a_shrinking_anchor_slides_from_the_slot_edge_without_a_void() {
+    // Incident 229 probe (2026-12-15, isolated Chromium copy): a full-width tile (0,0,1920,1140)
+    // shrinks to (0,0,957,1140) while a second window opens at (963,0,957,1140). Tucking the new
+    // window behind the anchor swept its right edge 957 -> 1920 and left desktop wallpaper (and
+    // any unmanaged window) visible in the new tile for the whole animation. The new window must
+    // enter at full size from the monitor's right edge, flush with the slot's outer edge.
+    let mon = Rect {
+        x: 0,
+        y: 0,
+        w: 1920,
+        h: 1140,
+    };
+    let anchor_prev = Rect {
+        x: 0,
+        y: 0,
+        w: 1920,
+        h: 1140,
+    };
+    let anchor_now = Rect {
+        x: 0,
+        y: 0,
+        w: 957,
+        h: 1140,
+    };
+    let new_slot = Rect {
+        x: 963,
+        y: 0,
+        w: 957,
+        h: 1140,
+    };
+    let reqs = vec![Request {
+        id: 2,
+        effect: Effect::Open,
+        origin: Some(1),
+    }];
+    // The real landscape daemon reports Entry::Top for every slot; the vacated-slot rule must not
+    // depend on that entry side.
+    let sprites = resolve(
+        &reqs,
+        |id| (id == 1).then_some(anchor_prev),
+        |id| match id {
+            1 => Some(anchor_now),
+            2 => Some(new_slot),
+            _ => None,
+        },
+        |_| Some((mon, Entry::Top)),
+        8,
+    );
+    assert_eq!(sprites.len(), 1);
+    assert_eq!(
+        sprites[0].underneath, None,
+        "the new window slides from the monitor edge, not from behind the anchor"
+    );
+    assert_eq!(
+        sprites[0].from,
+        Rect {
+            x: 1920,
+            y: 0,
+            w: 957,
+            h: 1140
+        },
+        "full size just beyond the right edge of the monitor"
+    );
+    assert_eq!(sprites[0].to, new_slot);
+    // At every sample the new window's visible part reaches the monitor's right edge, and its left
+    // edge never trails the anchor's receding right edge by more than the tile gap.
+    let anchor_from = anchor_prev;
+    let gap = new_slot.x - (anchor_now.x + anchor_now.w);
+    for i in 0..=40 {
+        let p = i as f64 / 40.;
+        let a = sample(Effect::Open, anchor_from, anchor_now, p).rect;
+        let b = sample(Effect::Open, sprites[0].from, sprites[0].to, p).rect;
+        let (a_edge, b_left, b_right) = (
+            f64::from(a.x) + f64::from(a.w),
+            f64::from(b.x),
+            f64::from(b.x) + f64::from(b.w),
+        );
+        assert!(
+            b_right >= 1920. - 0.5,
+            "step {i}: the new window must reach the right monitor edge (right = {b_right})"
+        );
+        assert!(
+            b_left <= a_edge + gap as f64 + 0.5,
+            "step {i}: void of {:.1} px between anchor edge {a_edge} and new window edge {b_left} (gap {gap})",
+            b_left - a_edge
+        );
+    }
+    // Mirror: an anchor that shrinks from the right leaves a slot on its left, which enters from
+    // the monitor's left edge instead of tucking behind the anchor.
+    let mirror_slot = Rect {
+        x: 0,
+        y: 0,
+        w: 957,
+        h: 1140,
+    };
+    let left_anchor_prev = Rect {
+        x: 0,
+        y: 0,
+        w: 1920,
+        h: 1140,
+    };
+    let left_anchor_now = Rect {
+        x: 963,
+        y: 0,
+        w: 957,
+        h: 1140,
+    };
+    let mirror = resolve(
+        &reqs,
+        |id| (id == 1).then_some(left_anchor_prev),
+        |id| match id {
+            1 => Some(left_anchor_now),
+            2 => Some(mirror_slot),
+            _ => None,
+        },
+        |_| Some((mon, Entry::Top)),
+        8,
+    );
+    assert_eq!(mirror.len(), 1);
+    assert_eq!(mirror[0].underneath, None);
+    assert_eq!(
+        mirror[0].from,
+        Rect {
+            x: -957,
+            y: 0,
+            w: 957,
+            h: 1140
+        }
+    );
+    assert_eq!(mirror[0].to, mirror_slot);
 }

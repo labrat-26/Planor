@@ -250,6 +250,35 @@ fn black_frame(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn flash_eval_at(
+    watch: &mut BlackFlashWatch,
+    snap: &SceneSnapshot,
+    monitor_index: i64,
+    origin: (i32, i32),
+    frame: &[u8],
+    frame_size: (u32, u32),
+    native: (u32, u32),
+    t0: Instant,
+    ms: u64,
+    overlay_frame_id: u64,
+) -> Vec<FlagCandidate> {
+    watch.evaluate(
+        snap,
+        monitor_index,
+        origin,
+        frame,
+        frame_size.0,
+        frame_size.1,
+        native.0,
+        native.1,
+        overlay_frame_id,
+        t0 + Duration::from_millis(ms),
+    )
+}
+
+/// Every helper frame follows an overlay render frame; tests that need a static overlay call
+/// `flash_eval_at` with an unchanged overlay frame id.
+#[allow(clippy::too_many_arguments)]
 fn flash_eval(
     watch: &mut BlackFlashWatch,
     snap: &SceneSnapshot,
@@ -261,17 +290,26 @@ fn flash_eval(
     t0: Instant,
     ms: u64,
 ) -> Vec<FlagCandidate> {
-    watch.evaluate(
+    flash_eval_at(
+        watch,
         snap,
         monitor_index,
         origin,
         frame,
-        frame_size.0,
-        frame_size.1,
-        native.0,
-        native.1,
-        t0 + Duration::from_millis(ms),
+        frame_size,
+        native,
+        t0,
+        ms,
+        ms + 1,
     )
+}
+
+/// The black-flash sample points of `work` inside `r`.
+fn black_points_in_rect(work: Rect, r: Rect) -> Vec<(i32, i32)> {
+    black_flash_points(work)
+        .into_iter()
+        .filter(|&(x, y)| in_rect(r, x, y))
+        .collect()
 }
 
 /// A tile whose visible part shows the desktop colour over 84 % of its samples is not flagged,
@@ -1222,6 +1260,555 @@ fn black_flash_that_lasts_two_frames_is_flagged_once_on_the_rising_frame() {
             flags.len(),
             expected,
             "t = {ms} ms, {label}: expected {expected} flag(s), got {flags:?}"
+        );
+    }
+}
+
+/// Incident 229 (N-082): a dark app page painted itself while Chrome alone sat in its tile
+/// and the overlay drew no new render frame. The same jump after an overlay frame is drawn is
+/// still a black-flash candidate.
+#[test]
+fn black_flash_without_an_overlay_frame_is_not_flagged() {
+    let m = mon0();
+    let work = m.work;
+    let snap = scene(true, vec![m.clone()], vec![tile_on(7, &m, work)]);
+    let t0 = Instant::now();
+    let grey = solid_frame(PICTURE);
+    // 83.2 % of the 48 x 30 grid, the owner's dark Edge 404 page share.
+    let dark = black_frame(work, (0, 0), (NW, NH), (FW, FH), PICTURE, 1198);
+    let mut watch = BlackFlashWatch::default();
+    assert!(
+        flash_eval_at(
+            &mut watch,
+            &snap,
+            0,
+            (0, 0),
+            &grey,
+            (FW, FH),
+            (NW, NH),
+            t0,
+            0,
+            9
+        )
+        .is_empty(),
+        "the first grey frame must not flag"
+    );
+    let flags = flash_eval_at(
+        &mut watch,
+        &snap,
+        0,
+        (0, 0),
+        &dark,
+        (FW, FH),
+        (NW, NH),
+        t0,
+        33,
+        9,
+    );
+    assert!(
+        flags.is_empty(),
+        "no overlay render frame between the grey and dark captures: expected no flag, got {flags:?}"
+    );
+    // Control: the next jump after an overlay frame is drawn still flags.
+    assert!(
+        flash_eval_at(
+            &mut watch,
+            &snap,
+            0,
+            (0, 0),
+            &grey,
+            (FW, FH),
+            (NW, NH),
+            t0,
+            66,
+            10
+        )
+        .is_empty(),
+        "a grey frame after the dark page must not flag"
+    );
+    let flags = flash_eval_at(
+        &mut watch,
+        &snap,
+        0,
+        (0, 0),
+        &dark,
+        (FW, FH),
+        (NW, NH),
+        t0,
+        99,
+        11,
+    );
+    assert_eq!(
+        flags.len(),
+        1,
+        "an overlay render frame drew between captures: expected 1 flag, got {flags:?}"
+    );
+}
+
+/// N-082: a dark app page that grows or repaints inside its own dark tile during a close
+/// sequence is app content, not an overlay black block, even while the overlay draws frames.
+/// 70 % -> 92 % black is a 220 permille jump that the old whole-work-area rule flagged.
+#[test]
+fn dark_content_repainting_during_close_is_not_flagged() {
+    let m = mon0();
+    let work = m.work;
+    let snap = scene(true, vec![m.clone()], vec![tile_on(7, &m, work)]);
+    let t0 = Instant::now();
+    let dark_before = black_frame(work, (0, 0), (NW, NH), (FW, FH), PICTURE, 1008); // 700 permille
+    let dark_close = black_frame(work, (0, 0), (NW, NH), (FW, FH), PICTURE, 1325); // 920 permille
+    let mut watch = BlackFlashWatch::default();
+    assert!(
+        flash_eval_at(
+            &mut watch,
+            &snap,
+            0,
+            (0, 0),
+            &dark_before,
+            (FW, FH),
+            (NW, NH),
+            t0,
+            0,
+            20
+        )
+        .is_empty(),
+        "the first dark frame must not flag"
+    );
+    let flags = flash_eval_at(
+        &mut watch,
+        &snap,
+        0,
+        (0, 0),
+        &dark_close,
+        (FW, FH),
+        (NW, NH),
+        t0,
+        33,
+        21,
+    );
+    assert!(
+        flags.is_empty(),
+        "dark app tile grew 70 % -> 92 % black during close: expected no flag, got {flags:?}"
+    );
+}
+
+/// The same dark tile moving or resizing (same window hwnd) keeps its black pixels attributed
+/// to dark app content, while a new black block on its bright neighbour still flags.
+#[test]
+fn dark_content_motion_is_excluded_but_a_bright_neighbour_block_flags() {
+    let m = mon0();
+    let work = m.work;
+    let t0 = Instant::now();
+    let left_third = Rect {
+        x: 0,
+        y: 0,
+        w: 640,
+        h: work.h,
+    };
+    let right_half = Rect {
+        x: 960,
+        y: 0,
+        w: 960,
+        h: work.h,
+    };
+    let mut before = scene(true, vec![m.clone()], vec![tile_on(7, &m, left_third)]);
+    before.tiles.push(tile_on(8, &m, right_half));
+    let mut after = scene(true, vec![m.clone()], vec![tile_on(7, &m, work)]);
+    after.tiles.push(tile_on(8, &m, right_half));
+    let mut frame_before = solid_frame(PICTURE);
+    let left_pts = black_points_in_rect(work, left_third);
+    assert_eq!(
+        paint_points(
+            &mut frame_before,
+            (FW, FH),
+            (0, 0),
+            (NW, NH),
+            &left_pts,
+            [0, 0, 0]
+        ),
+        left_pts.len(),
+        "all dark left-third grid points must map inside the frame"
+    );
+    let mut frame_after = solid_frame(PICTURE);
+    let all_pts = black_flash_points(work);
+    assert_eq!(
+        paint_points(
+            &mut frame_after,
+            (FW, FH),
+            (0, 0),
+            (NW, NH),
+            &all_pts,
+            [0, 0, 0]
+        ),
+        all_pts.len(),
+        "all grid points must map inside the frame"
+    );
+    let mut watch = BlackFlashWatch::default();
+    assert!(
+        flash_eval_at(
+            &mut watch,
+            &before,
+            0,
+            (0, 0),
+            &frame_before,
+            (FW, FH),
+            (NW, NH),
+            t0,
+            0,
+            30
+        )
+        .is_empty(),
+        "the first frame must not flag"
+    );
+    // Tile 7 (dark before, dark now) expanded to the full work area: all newly black samples are
+    // inside the same hwnd's dark tile and must be excluded.
+    let flags = flash_eval_at(
+        &mut watch,
+        &after,
+        0,
+        (0, 0),
+        &frame_after,
+        (FW, FH),
+        (NW, NH),
+        t0,
+        33,
+        31,
+    );
+    assert!(
+        flags.is_empty(),
+        "a dark tile expanding to fill the work area: expected no flag, got {flags:?}"
+    );
+    // Now the dark tile 7 stays fixed and a new black block covers bright tile 8's right half.
+    let mut frame_neighbour = solid_frame(PICTURE);
+    let right_pts = black_points_in_rect(work, right_half);
+    assert_eq!(
+        paint_points(
+            &mut frame_neighbour,
+            (FW, FH),
+            (0, 0),
+            (NW, NH),
+            &right_pts,
+            [0, 0, 0]
+        ),
+        right_pts.len()
+    );
+    // Left dark area unchanged, right bright tile suddenly black (500 permille jump).
+    paint_points(
+        &mut frame_neighbour,
+        (FW, FH),
+        (0, 0),
+        (NW, NH),
+        &left_pts,
+        [0, 0, 0],
+    );
+    let mut watch = BlackFlashWatch::default();
+    assert!(
+        flash_eval_at(
+            &mut watch,
+            &before,
+            0,
+            (0, 0),
+            &frame_before,
+            (FW, FH),
+            (NW, NH),
+            t0,
+            0,
+            40
+        )
+        .is_empty(),
+        "the neighbour-control first frame must not flag"
+    );
+    let flags = flash_eval_at(
+        &mut watch,
+        &before,
+        0,
+        (0, 0),
+        &frame_neighbour,
+        (FW, FH),
+        (NW, NH),
+        t0,
+        33,
+        41,
+    );
+    assert_eq!(
+        flags.len(),
+        1,
+        "a new black block on the bright right tile must still flag, got {flags:?}"
+    );
+}
+
+/// Transparent overlay holes and unmanaged windows are not painted by the overlay, so black
+/// that appears there is not an overlay black block.
+#[test]
+fn black_flash_inside_overlay_holes_or_unmanaged_windows_is_not_flagged() {
+    let m = mon0();
+    let work = m.work;
+    let cutout = Rect {
+        x: 960,
+        y: 0,
+        w: 960,
+        h: work.h,
+    };
+    let t0 = Instant::now();
+    let grey = solid_frame(PICTURE);
+    let mut black_half = solid_frame(PICTURE);
+    let cut_pts = black_points_in_rect(work, cutout);
+    assert!(
+        paint_points(
+            &mut black_half,
+            (FW, FH),
+            (0, 0),
+            (NW, NH),
+            &cut_pts,
+            [0, 0, 0]
+        ) > 0,
+        "the cutout must contain grid samples"
+    );
+    for (label, carve_hole, carve_unmanaged) in
+        [("hole", true, false), ("unmanaged window", false, true)]
+    {
+        let mut snap = scene(true, vec![m.clone()], vec![tile_on(7, &m, work)]);
+        if carve_hole {
+            snap.holes.push(cutout);
+        }
+        if carve_unmanaged {
+            snap.unmanaged_above.push(UnmanagedSnap {
+                hwnd: 99,
+                rect: cutout,
+                process_name: Some("flyout.exe".into()),
+            });
+        }
+        let mut watch = BlackFlashWatch::default();
+        assert!(
+            flash_eval_at(
+                &mut watch,
+                &snap,
+                0,
+                (0, 0),
+                &grey,
+                (FW, FH),
+                (NW, NH),
+                t0,
+                0,
+                50
+            )
+            .is_empty(),
+            "{label}: the first grey frame must not flag"
+        );
+        let flags = flash_eval_at(
+            &mut watch,
+            &snap,
+            0,
+            (0, 0),
+            &black_half,
+            (FW, FH),
+            (NW, NH),
+            t0,
+            33,
+            51,
+        );
+        assert!(
+            flags.is_empty(),
+            "{label}: black inside overlay cutout geometry is not an overlay black block, got {flags:?}"
+        );
+    }
+    // Control: the same black block over a normal painted area still flags.
+    let snap = scene(true, vec![m.clone()], vec![tile_on(7, &m, work)]);
+    let mut watch = BlackFlashWatch::default();
+    assert!(
+        flash_eval_at(
+            &mut watch,
+            &snap,
+            0,
+            (0, 0),
+            &grey,
+            (FW, FH),
+            (NW, NH),
+            t0,
+            0,
+            60
+        )
+        .is_empty(),
+        "control: the first grey frame must not flag"
+    );
+    let flags = flash_eval_at(
+        &mut watch,
+        &snap,
+        0,
+        (0, 0),
+        &black_half,
+        (FW, FH),
+        (NW, NH),
+        t0,
+        33,
+        61,
+    );
+    assert_eq!(
+        flags.len(),
+        1,
+        "control: a black block over a normal painted area must flag, got {flags:?}"
+    );
+}
+
+/// The remembered previous frame is bound to its geometry (work area, desktop origin, capture size,
+/// native size). A black frame after a grey frame of another geometry is judged as a first frame,
+/// and the monitor keeps working from the new geometry on.
+#[test]
+fn black_flash_discards_a_previous_frame_from_another_geometry() {
+    let t0 = Instant::now();
+    let grey = solid_frame(PICTURE);
+    let m0 = mon0();
+    let moved_bounds = Rect {
+        x: -1920,
+        y: 0,
+        w: 1920,
+        h: 1200,
+    };
+    let moved_work = Rect {
+        x: -1920,
+        y: 0,
+        w: 1920,
+        h: 1140,
+    };
+    let moved = MonitorSnap {
+        index: 0,
+        name: "mon0".into(),
+        bounds: moved_bounds,
+        work: moved_work,
+        taskbar_rects: taskbar_rects_for_monitor(moved_bounds, moved_work),
+    };
+    let taller = MonitorSnap {
+        index: 0,
+        name: "mon0".into(),
+        bounds: Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1200,
+        },
+        work: Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1200,
+        },
+        taskbar_rects: Vec::new(),
+    };
+    // Each case: the first grey frame uses mon0's geometry; the black frame uses the other one.
+    let cases: Vec<(
+        &str,
+        SceneSnapshot,
+        (i32, i32),
+        (u32, u32),
+        (u32, u32),
+        Vec<u8>,
+    )> = vec![
+        (
+            "capture size changed",
+            scene(true, vec![m0.clone()], vec![tile_on(7, &m0, m0.work)]),
+            (0, 0),
+            (480, 300),
+            (NW, NH),
+            black_frame(m0.work, (0, 0), (NW, NH), (480, 300), PICTURE, 720),
+        ),
+        (
+            "work area changed",
+            scene(
+                true,
+                vec![taller.clone()],
+                vec![tile_on(7, &taller, taller.work)],
+            ),
+            (0, 0),
+            (FW, FH),
+            (NW, NH),
+            black_frame(taller.work, (0, 0), (NW, NH), (FW, FH), PICTURE, 720),
+        ),
+        (
+            "desktop origin changed",
+            scene(
+                true,
+                vec![moved.clone()],
+                vec![tile_on(7, &moved, moved.work)],
+            ),
+            (-1920, 0),
+            (FW, FH),
+            (NW, NH),
+            black_frame(moved.work, (-1920, 0), (NW, NH), (FW, FH), PICTURE, 720),
+        ),
+    ];
+    let base = scene(true, vec![m0.clone()], vec![tile_on(7, &m0, m0.work)]);
+    let base_black = black_frame(m0.work, (0, 0), (NW, NH), (FW, FH), PICTURE, 720);
+    for (label, snap, origin, frame_size, native, black) in cases {
+        // Control: 0 -> 500 permille on one unchanged geometry is flagged.
+        let mut control = BlackFlashWatch::default();
+        assert!(
+            flash_eval(
+                &mut control,
+                &base,
+                0,
+                (0, 0),
+                &grey,
+                (FW, FH),
+                (NW, NH),
+                t0,
+                0
+            )
+            .is_empty()
+        );
+        let flags = flash_eval(
+            &mut control,
+            &base,
+            0,
+            (0, 0),
+            &base_black,
+            (FW, FH),
+            (NW, NH),
+            t0,
+            33,
+        );
+        assert_eq!(
+            flags.len(),
+            1,
+            "{label}: control on unchanged geometry must flag, got {flags:?}"
+        );
+        // The changed geometry is not compared with the old frame.
+        let mut watch = BlackFlashWatch::default();
+        assert!(
+            flash_eval(
+                &mut watch,
+                &base,
+                0,
+                (0, 0),
+                &grey,
+                (FW, FH),
+                (NW, NH),
+                t0,
+                0
+            )
+            .is_empty()
+        );
+        let flags = flash_eval(
+            &mut watch, &snap, 0, origin, &black, frame_size, native, t0, 33,
+        );
+        assert!(
+            flags.is_empty(),
+            "{label}: a previous frame of the old geometry must not be compared, got {flags:?}"
+        );
+        // The watch now remembers the new geometry and flags the next jump there.
+        let grey_new = frame_of(frame_size.0, frame_size.1, PICTURE);
+        assert!(
+            flash_eval(
+                &mut watch, &snap, 0, origin, &grey_new, frame_size, native, t0, 66
+            )
+            .is_empty(),
+            "{label}: grey frame at the new geometry"
+        );
+        let flags = flash_eval(
+            &mut watch, &snap, 0, origin, &black, frame_size, native, t0, 99,
+        );
+        assert_eq!(
+            flags.len(),
+            1,
+            "{label}: a jump at the new geometry is still flagged, got {flags:?}"
         );
     }
 }

@@ -4,7 +4,7 @@
     {
       "pattern": "^src/core\\.rs$",
       "unit": ["--lib planor", "--bin planor (sim_tests)", "--bin planor (other)", "--test core", "--test prop_core", "--test anim"],
-      "live": ["live::state_json_matches_real_windows", "scn_scroll::settled_layout_geometry", "scn_focus::focus_walk_right_then_left_n3"]
+      "live": ["live::state_json_matches_real_windows", "scn_scroll::settled_layout_geometry", "scn_focus::focus_walk_right_then_left_n3", "scn_animation::leaving_fullscreen_returns_the_window_to_its_original_tile"]
     },
     {
       "pattern": "^src/(replay\\.rs)|^tests/fixtures/",
@@ -59,6 +59,11 @@
     {
       "pattern": "^(src/anim\\.rs|tests/anim\\.rs|tests/scn_animation\\.rs)$",
       "unit": ["--bin planor (sim_tests)", "--bin planor (other)", "--test core", "--test anim"],
+      "live": ["scn_animation"]
+    },
+    {
+      "pattern": "^src/sim_tests/animation_matrix\\.rs$",
+      "unit": ["--bin planor (sim_tests)"],
       "live": ["scn_animation"]
     },
     {

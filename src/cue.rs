@@ -333,6 +333,117 @@ pub fn place_cue_rect(cue: &GestureCue, holes: &[Rect], dpi: f32) -> Rect {
     best
 }
 
+/// #208: the white insertion bar between the edges of the windows a drag will occupy, or the edge of the
+/// screen. `rect` is thin along the insertion axis and spans the target's cross extent; `horizontal` says
+/// whether the bar itself runs horizontally (portrait strip / stacked gap) or vertically (landscape strip).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SlotBar {
+    pub rect: Rect,
+    pub horizontal: bool,
+}
+
+/// Bar thickness in desktop pixels (scaled by the renderer's DPI).
+pub const SLOT_BAR_PX: i32 = 4;
+
+/// Bar at the leading/trailing edge of `target`, clamped to the monitor work area `area`.
+pub fn slot_bar_between(
+    target: Rect,
+    area: Rect,
+    strip_horizontal: bool,
+    trailing: bool,
+) -> Option<SlotBar> {
+    let bar = clip(target, area)?;
+    let half = SLOT_BAR_PX / 2;
+    if strip_horizontal {
+        // A degenerate or transient work area narrower than the bar has no room for it.
+        if area.w < SLOT_BAR_PX {
+            return None;
+        }
+        let edge = if trailing {
+            target.x + target.w
+        } else {
+            target.x
+        };
+        let x = (edge - half).clamp(area.x, area.x + area.w - SLOT_BAR_PX);
+        Some(SlotBar {
+            rect: Rect {
+                x,
+                y: bar.y,
+                w: SLOT_BAR_PX,
+                h: bar.h,
+            },
+            horizontal: false,
+        })
+    } else {
+        if area.h < SLOT_BAR_PX {
+            return None;
+        }
+        let edge = if trailing {
+            target.y + target.h
+        } else {
+            target.y
+        };
+        let y = (edge - half).clamp(area.y, area.y + area.h - SLOT_BAR_PX);
+        Some(SlotBar {
+            rect: Rect {
+                x: bar.x,
+                y,
+                w: bar.w,
+                h: SLOT_BAR_PX,
+            },
+            horizontal: true,
+        })
+    }
+}
+
+/// Bar across the insertion gap `gap` of a stack column: between two members, or between the stack and
+/// the screen edge. Landscape strips insert along y (a horizontal bar across the column), portrait along x.
+pub fn slot_bar_in_gap(gap: Rect, strip_horizontal: bool, area: Rect) -> Option<SlotBar> {
+    let g = clip(gap, area)?;
+    if strip_horizontal {
+        if area.h < SLOT_BAR_PX {
+            return None;
+        }
+        let y = (g.y + g.h / 2 - SLOT_BAR_PX / 2).clamp(area.y, area.y + area.h - SLOT_BAR_PX);
+        Some(SlotBar {
+            rect: Rect {
+                x: g.x,
+                y,
+                w: g.w,
+                h: SLOT_BAR_PX,
+            },
+            horizontal: true,
+        })
+    } else {
+        if area.w < SLOT_BAR_PX {
+            return None;
+        }
+        let x = (g.x + g.w / 2 - SLOT_BAR_PX / 2).clamp(area.x, area.x + area.w - SLOT_BAR_PX);
+        Some(SlotBar {
+            rect: Rect {
+                x,
+                y: g.y,
+                w: SLOT_BAR_PX,
+                h: g.h,
+            },
+            horizontal: false,
+        })
+    }
+}
+
+fn clip(r: Rect, area: Rect) -> Option<Rect> {
+    let x = r.x.max(area.x);
+    let y = r.y.max(area.y);
+    let right = (r.x + r.w).min(area.x + area.w);
+    let bottom = (r.y + r.h).min(area.y + area.h);
+    (right > x && bottom > y).then_some(Rect {
+        x,
+        y,
+        w: right - x,
+        h: bottom - y,
+    })
+}
+
 /// Evaluate the animated SVG cue at `phase_ms` into concrete vector primitives.
 /// The drop strip's rectangle (desktop coordinates): the middle half of the target.
 pub fn drop_box_rect(cue: &GestureCue, dpi: f32) -> Rect {
@@ -1317,5 +1428,493 @@ mod zone_side_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod slot_bar_tests {
+    use super::*;
+
+    #[test]
+    fn slot_bar_between_sits_on_the_target_edge_and_rotates_with_the_strip() {
+        // Landscape strip: insertion is along x, so the bar is a vertical line on the tile edge.
+        let land = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1140,
+        };
+        let tile = Rect {
+            x: 963,
+            y: 0,
+            w: 957,
+            h: 1140,
+        };
+        let leading = slot_bar_between(tile, land, true, false).expect("leading bar");
+        assert!(!leading.horizontal, "a landscape strip inserts along x");
+        assert_eq!(
+            leading.rect,
+            Rect {
+                x: 961,
+                y: 0,
+                w: SLOT_BAR_PX,
+                h: 1140
+            },
+            "bar centred on the tile's leading edge"
+        );
+        let trailing = slot_bar_between(tile, land, true, true).expect("trailing bar");
+        assert_eq!(
+            trailing.rect,
+            Rect {
+                x: 1916,
+                y: 0,
+                w: SLOT_BAR_PX,
+                h: 1140
+            }
+        );
+        // Portrait strip: insertion is along y, so the bar is a horizontal line.
+        let port = Rect {
+            x: 0,
+            y: 0,
+            w: 1080,
+            h: 1880,
+        };
+        let tall = Rect {
+            x: 0,
+            y: 943,
+            w: 1080,
+            h: 937,
+        };
+        let top = slot_bar_between(tall, port, false, false).expect("top bar");
+        assert!(top.horizontal, "a portrait strip inserts along y");
+        assert_eq!(
+            top.rect,
+            Rect {
+                x: 0,
+                y: 941,
+                w: 1080,
+                h: SLOT_BAR_PX
+            }
+        );
+        let bottom = slot_bar_between(tall, port, false, true).expect("bottom bar");
+        assert_eq!(
+            bottom.rect,
+            Rect {
+                x: 0,
+                y: 1876,
+                w: 1080,
+                h: SLOT_BAR_PX
+            }
+        );
+    }
+
+    #[test]
+    fn slot_bar_between_clips_to_the_work_area_and_rejects_a_tile_outside_it() {
+        let land = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1140,
+        };
+        // A tile spilling off the leading edge: the bar starts at the work area, cross extent clipped.
+        let spilling = Rect {
+            x: -50,
+            y: 10,
+            w: 200,
+            h: 100,
+        };
+        let bar = slot_bar_between(spilling, land, true, false).expect("clipped bar");
+        assert_eq!(
+            bar.rect,
+            Rect {
+                x: 0,
+                y: 10,
+                w: SLOT_BAR_PX,
+                h: 100
+            }
+        );
+        // A trailing edge past the monitor is clamped inside it.
+        let beyond = Rect {
+            x: 1900,
+            y: 0,
+            w: 100,
+            h: 100,
+        };
+        let bar = slot_bar_between(beyond, land, true, true).expect("clamped bar");
+        assert_eq!(
+            bar.rect,
+            Rect {
+                x: 1916,
+                y: 0,
+                w: SLOT_BAR_PX,
+                h: 100
+            }
+        );
+        // Clipped on the trailing side of the work area too.
+        let bar = slot_bar_between(beyond, land, true, false).expect("clipped leading bar");
+        assert_eq!(bar.rect.x, 1898);
+        assert_eq!(bar.rect.w, SLOT_BAR_PX);
+        // A tile on another monitor leaves nothing to draw on this one.
+        let other = Rect {
+            x: 1920,
+            y: 0,
+            w: 500,
+            h: 500,
+        };
+        assert_eq!(slot_bar_between(other, land, true, false), None);
+        assert_eq!(slot_bar_between(other, land, false, true), None);
+    }
+
+    #[test]
+    fn slot_bar_in_gap_centres_across_the_insertion_gap() {
+        let land = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1140,
+        };
+        // Landscape strip: a stack column inserts into a vertical gap, so the bar runs horizontally.
+        let gap = Rect {
+            x: 100,
+            y: 500,
+            w: 400,
+            h: 6,
+        };
+        let bar = slot_bar_in_gap(gap, true, land).expect("gap bar");
+        assert!(bar.horizontal);
+        assert_eq!(
+            bar.rect,
+            Rect {
+                x: 100,
+                y: 501,
+                w: 400,
+                h: SLOT_BAR_PX
+            }
+        );
+        // The gap clipped at the bottom edge keeps the bar inside the work area.
+        let bottom_gap = Rect {
+            x: 100,
+            y: 1138,
+            w: 400,
+            h: 6,
+        };
+        let bar = slot_bar_in_gap(bottom_gap, true, land).expect("clipped gap bar");
+        assert_eq!(bar.rect.y, 1136);
+        assert_eq!(bar.rect.y + bar.rect.h, 1140);
+        // Portrait strip: a lateral gap gives a vertical bar centred on the gap.
+        let port = Rect {
+            x: 0,
+            y: 0,
+            w: 1080,
+            h: 1880,
+        };
+        let side_gap = Rect {
+            x: 500,
+            y: 50,
+            w: 6,
+            h: 400,
+        };
+        let bar = slot_bar_in_gap(side_gap, false, port).expect("portrait gap bar");
+        assert!(!bar.horizontal);
+        assert_eq!(
+            bar.rect,
+            Rect {
+                x: 501,
+                y: 50,
+                w: SLOT_BAR_PX,
+                h: 400
+            }
+        );
+        // A gap outside the work area or touching it with zero area draws nothing.
+        assert_eq!(
+            slot_bar_in_gap(
+                Rect {
+                    x: 1920,
+                    y: 0,
+                    w: 10,
+                    h: 6
+                },
+                true,
+                land
+            ),
+            None
+        );
+        assert_eq!(
+            slot_bar_in_gap(
+                Rect {
+                    x: 0,
+                    y: 1140,
+                    w: 100,
+                    h: 0
+                },
+                true,
+                land
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn drop_box_draws_the_opened_slot_cell_and_extra_group_zones() {
+        let target = Rect {
+            x: 400,
+            y: 200,
+            w: 700,
+            h: 600,
+        };
+        let gap = Rect {
+            x: 599,
+            y: 260,
+            w: 120,
+            h: 80,
+        };
+        let cube = |slot: Option<Rect>, zones: Vec<Rect>| GestureCue {
+            slot,
+            zones,
+            zone_trailing: false,
+            incoming_rgb: 0x3B82F6,
+            monitor: "MON0".into(),
+            monitor_area: Rect {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1040,
+            },
+            held_rect: Rect {
+                x: 300,
+                y: 300,
+                w: 600,
+                h: 500,
+            },
+            target_rect: Some(target),
+            horizontal: true,
+            first_toward_end: false,
+            input: CueInput::Trackpad,
+            kind: CueKind::DropBox { rgb: 0xA855F7 },
+            started_at: Instant::now(),
+        };
+        let pal = CuePalette::from_system(true, 0);
+        let plain = evaluate_cue(&cube(None, Vec::new()), 0, pal, &[], 1.0);
+        assert_eq!(plain.elements.len(), 1, "drop box alone has one element");
+        let rect = plain.rect;
+        assert_eq!(
+            rect,
+            drop_box_rect(&cube(None, Vec::new()), 1.0),
+            "the scene rect is the drop box rect"
+        );
+        let with_slot = evaluate_cue(&cube(Some(gap), Vec::new()), 0, pal, &[], 1.0);
+        assert_eq!(
+            with_slot.elements.len(),
+            2,
+            "a rested pointer adds the incoming cell"
+        );
+        let SvgElem::RoundedRect {
+            x,
+            y,
+            w,
+            h,
+            rx,
+            fill,
+            stroke,
+        } = with_slot.elements[1]
+        else {
+            panic!("the slot cell must be a rounded rect");
+        };
+        assert_eq!(
+            (x, y, w, h, rx),
+            (
+                8.0,
+                (gap.y - rect.y) as f32 + 4.0,
+                rect.w as f32 - 16.0,
+                gap.h as f32 - 8.0,
+                5.0
+            ),
+            "the cell is inset inside the box at the gap's place along the column"
+        );
+        assert_eq!(fill, Some((0x3B82F6, 0.25)));
+        assert_eq!(stroke, Some((0x3B82F6, 1.0, 3.0)));
+        // Group mode: the primary zone is the drop box itself; every further zone is another box.
+        let primary = Rect {
+            x: 579,
+            y: 204,
+            w: 167,
+            h: 592,
+        };
+        let other = Rect {
+            x: 1000,
+            y: 300,
+            w: 100,
+            h: 100,
+        };
+        let third = Rect {
+            x: 1200,
+            y: 300,
+            w: 100,
+            h: 100,
+        };
+        let grouped = evaluate_cue(&cube(None, vec![primary, other, third]), 0, pal, &[], 1.0);
+        assert_eq!(
+            grouped.elements.len(),
+            3,
+            "the primary zone is not repeated; one box per further zone"
+        );
+        let SvgElem::RoundedRect {
+            x, y, w, h, fill, ..
+        } = grouped.elements[1]
+        else {
+            panic!("a group zone must be a rounded rect");
+        };
+        assert_eq!(
+            (x, y, w, h),
+            (
+                (other.x - rect.x) as f32,
+                (other.y - rect.y) as f32,
+                100.0,
+                100.0
+            )
+        );
+        assert_eq!(fill, Some((0xA855F7, 0.18)));
+        let SvgElem::RoundedRect { x, y, .. } = grouped.elements[2] else {
+            panic!("a group zone must be a rounded rect");
+        };
+        assert_eq!(
+            (x, y),
+            ((third.x - rect.x) as f32, (third.y - rect.y) as f32)
+        );
+    }
+
+    /// A degenerate or transient work area narrower than the bar (0..=SLOT_BAR_PX px on the bar's
+    /// thickness axis) never panics: it draws no bar when the bar cannot fit and a clipped bar that
+    /// stays inside the work area otherwise, on both axes.
+    #[test]
+    fn slot_bar_does_not_panic_on_a_work_area_narrower_than_the_bar() {
+        for size in 0..=SLOT_BAR_PX {
+            // Vertical bar (landscape strip / lateral gap): thickness along x.
+            let area_x = Rect {
+                x: 0,
+                y: 0,
+                w: size,
+                h: 100,
+            };
+            let target_x = Rect {
+                x: 0,
+                y: 0,
+                w: size,
+                h: 100,
+            };
+            let gap_x = Rect {
+                x: 0,
+                y: 10,
+                w: size,
+                h: 20,
+            };
+            for trailing in [false, true] {
+                let bar = slot_bar_between(target_x, area_x, true, trailing);
+                if size < SLOT_BAR_PX {
+                    assert_eq!(
+                        bar, None,
+                        "width {size}: a {SLOT_BAR_PX} px vertical bar cannot fit"
+                    );
+                } else {
+                    let bar = bar.expect("the bar fits at exactly its own thickness");
+                    assert_eq!(
+                        bar.rect,
+                        Rect {
+                            x: 0,
+                            y: 0,
+                            w: SLOT_BAR_PX,
+                            h: 100
+                        },
+                        "width {size}: the bar fills the degenerate work area"
+                    );
+                }
+            }
+            let gap_bar = slot_bar_in_gap(gap_x, false, area_x);
+            if size < SLOT_BAR_PX {
+                assert_eq!(gap_bar, None, "lateral gap in a {size} px wide work area");
+            } else {
+                assert_eq!(
+                    gap_bar.map(|b| b.rect),
+                    Some(Rect {
+                        x: 0,
+                        y: 10,
+                        w: SLOT_BAR_PX,
+                        h: 20
+                    })
+                );
+            }
+            // Horizontal bar (portrait strip / stacked gap): thickness along y.
+            let area_y = Rect {
+                x: 0,
+                y: 0,
+                w: 100,
+                h: size,
+            };
+            let target_y = Rect {
+                x: 0,
+                y: 0,
+                w: 100,
+                h: size,
+            };
+            let gap_y = Rect {
+                x: 10,
+                y: 0,
+                w: 20,
+                h: size,
+            };
+            for trailing in [false, true] {
+                let bar = slot_bar_between(target_y, area_y, false, trailing);
+                if size < SLOT_BAR_PX {
+                    assert_eq!(
+                        bar, None,
+                        "height {size}: a {SLOT_BAR_PX} px horizontal bar cannot fit"
+                    );
+                } else {
+                    let bar = bar.expect("the bar fits at exactly its own thickness");
+                    assert_eq!(
+                        bar.rect,
+                        Rect {
+                            x: 0,
+                            y: 0,
+                            w: 100,
+                            h: SLOT_BAR_PX
+                        },
+                        "height {size}: the bar fills the degenerate work area"
+                    );
+                }
+            }
+            let gap_bar = slot_bar_in_gap(gap_y, true, area_y);
+            if size < SLOT_BAR_PX {
+                assert_eq!(gap_bar, None, "stack gap in a {size} px tall work area");
+            } else {
+                assert_eq!(
+                    gap_bar.map(|b| b.rect),
+                    Some(Rect {
+                        x: 10,
+                        y: 0,
+                        w: 20,
+                        h: SLOT_BAR_PX
+                    })
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod cue_palette_tests {
+    use super::*;
+
+    /// DWM reports no accent colour as 0; the cue palette then uses the theme's own blue.
+    #[test]
+    fn cue_palette_falls_back_to_the_theme_accent_when_dwm_reports_none() {
+        let dark = CuePalette::from_system(true, 0);
+        let light = CuePalette::from_system(false, 0);
+        assert_eq!(dark.accent, 0x60A5FA);
+        assert_eq!(light.accent, 0x2563EB);
+        assert_ne!(dark.accent, light.accent);
+        // A real accent colour arrives as COLORREF 0x00BBGGRR and becomes 0xRRGGBB.
+        let accent = CuePalette::from_system(true, 0x00D47800);
+        assert_eq!(accent.accent, 0x0078D4);
     }
 }

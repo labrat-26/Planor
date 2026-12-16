@@ -118,6 +118,26 @@ impl Sentinel {
     }
     /// Create a sentinel with its top-left at physical virtual-desktop coordinates (x, y).
     fn at(index: usize, owner: isize, x: i32, y: i32) -> Self {
+        Self::at_rect(index, owner, x, y, 360, 240)
+    }
+    fn at_rect(index: usize, owner: isize, x: i32, y: i32, w: i32, h: i32) -> Self {
+        Self::spawn(index, owner, x, y, w, h, 0)
+    }
+    /// A starting app that does not pump its message loop for `stall_ms` after it shows its
+    /// window: the window is on screen at (x, y, w, h) but stays unpainted until the stall ends
+    /// (N-061). The handle comes back right after `ShowWindow`, before the stall.
+    fn slow_start(
+        index: usize,
+        owner: isize,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        stall_ms: u64,
+    ) -> Self {
+        Self::spawn(index, owner, x, y, w, h, stall_ms)
+    }
+    fn spawn(index: usize, owner: isize, x: i32, y: i32, w: i32, h: i32, stall_ms: u64) -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
         let marker = MARKER_NEXT.load(std::sync::atomic::Ordering::SeqCst);
         let plain = PLAIN_NEXT.load(std::sync::atomic::Ordering::SeqCst);
@@ -144,8 +164,8 @@ impl Sentinel {
                 WS_OVERLAPPEDWINDOW,
                 x,
                 y,
-                360,
-                240,
+                w,
+                h,
                 owner as _,
                 null_mut(),
                 inst,
@@ -158,8 +178,16 @@ impl Sentinel {
                 SetPropW(h, wide("Planor.Test.Marker").as_ptr(), 1 as HANDLE);
             }
             ShowWindow(h, SW_SHOW);
+            if stall_ms > 0 {
+                // Report the visible window, then stall like a starting app that does not pump:
+                // no UpdateWindow and no message loop, so the window stays unpainted.
+                tx.send(h as isize).unwrap();
+                thread::sleep(Duration::from_millis(stall_ms));
+            }
             UpdateWindow(h);
-            tx.send(h as isize).unwrap();
+            if stall_ms == 0 {
+                tx.send(h as isize).unwrap();
+            }
             let mut m = MSG::default();
             while !h.is_null() && GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
                 TranslateMessage(&m);
@@ -783,6 +811,43 @@ impl Capture {
                         }
                     }
                 }
+                self.ctx.Unmap(&copy, 0);
+                Ok(out)
+            })();
+            let _ = self.dupl.ReleaseFrame();
+            result
+        }
+    }
+    /// One frame's raw pixels (0x00RRGGBB) of output row `y` (0 = top of this output). The whole
+    /// row lets a test check exact colours at known x positions instead of whole-row bounding boxes.
+    fn row_pixels(&self, y: i32) -> windows::core::Result<Vec<u32>> {
+        unsafe {
+            let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+            let mut res = None;
+            self.dupl.AcquireNextFrame(250, &mut info, &mut res)?;
+            let result = (|| {
+                let tex: ID3D11Texture2D = res.unwrap().cast()?;
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                tex.GetDesc(&mut desc);
+                desc.Usage = D3D11_USAGE_STAGING;
+                desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as _;
+                desc.BindFlags = 0;
+                desc.MiscFlags = 0;
+                let mut copy = None;
+                self.dev.CreateTexture2D(&desc, None, Some(&mut copy))?;
+                let copy = copy.unwrap();
+                self.ctx.CopyResource(&copy, &tex);
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                self.ctx
+                    .Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+                let row = y.clamp(0, desc.Height as i32 - 1) as usize;
+                let line = std::slice::from_raw_parts(
+                    (mapped.pData as *const u8)
+                        .add(row * mapped.RowPitch as usize)
+                        .cast::<u32>(),
+                    desc.Width as usize,
+                );
+                let out: Vec<u32> = line.iter().map(|p| p & 0xffffff).collect();
                 self.ctx.Unmap(&copy, 0);
                 Ok(out)
             })();

@@ -1,0 +1,119 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="800" viewBox="0 0 1120 800" role="img" aria-labelledby="title desc">
+<title id="title">Planor Settings · Diagnostics — Section view</title>
+<desc id="desc">Diagnostics and Win+W are on. Continuous traces retain 60 seconds each side of a note. Video is off. Import replaces the active database.</desc>
+<style>text{font-family:"Segoe UI",Arial,sans-serif;font-variant-numeric:tabular-nums}</style>
+<g id="window">
+<rect x="0" y="0" width="1120" height="800" fill="#f4f6f9"/>
+<g transform="translate(16 10) scale(0.625)">
+<rect x="0" y="0" width="32" height="32" rx="7" fill="#3b82f6"/>
+<rect x="7" y="7" width="9" height="18" rx="2" fill="white"/>
+<rect x="18" y="7" width="8" height="8" rx="2" fill="white"/>
+<rect x="18" y="17" width="8" height="8" rx="2" fill="white"/>
+</g>
+<text x="46" y="25" font-size="14" fill="#192437" font-weight="600">Planor Settings</text>
+<path d="M1000 20h10m36 -5h10v10h-10z m46 0l10 10m-10 0l10 -10" stroke="#192437" stroke-width="1.15" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="0" y="39" width="1120" height="1" fill="#dce2ea"/>
+</g>
+<g id="navigation">
+<rect x="0" y="40" width="228" height="760" fill="#edf1f7"/>
+<rect x="227" y="40" width="1" height="760" fill="#dce2ea"/>
+<text x="28" y="80" font-size="14" fill="#536175" font-weight="600">Workspace</text>
+<text x="28" y="328" font-size="14" fill="#536175" font-weight="600">Input</text>
+<text x="28" y="524" font-size="14" fill="#536175" font-weight="600">Planor</text>
+<path d="M3 3H17V17H3Z M9 3V17 M9 10H17" stroke="#536175" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" transform="translate(28 108) scale(1)"/>
+<text x="64" y="123" font-size="16" fill="#192437">Layout</text>
+<path d="M3 6V3H6 M14 3H17V6 M17 14V17H14 M6 17H3V14 M6 6H14V14H6Z" stroke="#536175" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" transform="translate(28 156) scale(1)"/>
+<text x="64" y="171" font-size="16" fill="#192437">Borders</text>
+<path d="M3 5H6 M1 10H6 M3 15H6 M10 4L18 10L10 16Z" stroke="#536175" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" transform="translate(28 204) scale(1)"/>
+<text x="64" y="219" font-size="16" fill="#192437">Animation</text>
+<path d="M3 4H5V6H3Z M9 5H17 M3 13H5V15H3Z M9 14H17" stroke="#536175" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" transform="translate(28 252) scale(1)"/>
+<text x="64" y="267" font-size="16" fill="#192437">Rules</text>
+<path d="M2 4H18V16H2Z M2 12H18 M10 12V16" stroke="#536175" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" transform="translate(28 356) scale(1)"/>
+<text x="64" y="371" font-size="16" fill="#192437">Touchpad</text>
+<path d="M4 7A6 6 0 0 1 16 7V13A6 6 0 0 1 4 13Z M10 5V8" stroke="#536175" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" transform="translate(28 404) scale(1)"/>
+<text x="64" y="419" font-size="16" fill="#192437">Mouse</text>
+<path d="M2 4H18V16H2Z M5 8H5.3 M8 8H8.3 M11 8H11.3 M14 8H14.3 M6 12H14" stroke="#536175" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" transform="translate(28 452) scale(1)"/>
+<text x="64" y="467" font-size="16" fill="#192437">Hotkeys</text>
+<rect x="12" y="540" width="204" height="44" rx="7" fill="#d9e8ff"/>
+<rect x="12" y="550" width="4" height="24" rx="2" fill="#075db5"/>
+<path d="M1 10H5L8 3L12 17L15 10H19" stroke="#075db5" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" transform="translate(28 552) scale(1)"/>
+<text x="64" y="567" font-size="16" fill="#075db5" font-weight="600">Diagnostics</text>
+<path d="M4 2H16V13L11 18H4Z M11 18V13H16 M7 6H13 M7 9H11" stroke="#536175" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" transform="translate(28 600) scale(1)"/>
+<text x="64" y="615" font-size="16" fill="#192437">Notes</text>
+<path d="M10 2V12 M6 8L10 12L14 8 M3 12V17H17V12" stroke="#536175" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" transform="translate(28 648) scale(1)"/>
+<text x="64" y="663" font-size="16" fill="#192437">Install</text>
+<rect x="24" y="704" width="180" height="1" fill="#d3dbe7"/>
+<text x="28" y="735" font-size="14" fill="#536175">New diagnostic note</text>
+<rect x="28" y="749" width="44" height="24" rx="4" fill="#ffffff" stroke="#768396" stroke-width="1"/>
+<text x="50" y="766" font-size="12" fill="#192437" font-weight="600" text-anchor="middle">Win</text>
+<text x="78" y="766" font-size="14" fill="#536175">+</text>
+<rect x="94" y="749" width="28" height="24" rx="4" fill="#ffffff" stroke="#768396" stroke-width="1"/>
+<text x="108" y="766" font-size="12" fill="#192437" font-weight="600" text-anchor="middle">W</text>
+</g>
+<g id="header">
+<text x="260" y="94" font-size="28" fill="#192437" font-weight="600">Diagnostics</text>
+</g>
+<g id="saved">
+<path d="M3 10L8 15L17 5" stroke="#075db5" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" transform="translate(934 74) scale(1)"/>
+<text x="1088" y="89" font-size="14" fill="#536175" font-weight="500" text-anchor="end">Saved to planor.db</text>
+</g>
+<g id="master">
+<rect x="260" y="118" width="828" height="72" rx="9" fill="#ffffff" stroke="#dce2ea" stroke-width="1"/>
+<text x="280" y="148" font-size="16" fill="#192437" font-weight="600">Enable diagnostics</text>
+<text x="280" y="170" font-size="14" fill="#536175">Turning this off also disables Win+W and desktop recording.</text>
+<text x="1014" y="159" font-size="14" fill="#192437" text-anchor="end">On</text>
+<rect x="1024" y="142" width="44" height="24" rx="12" fill="#075db5"/>
+<circle cx="1056" cy="154" r="8" fill="white"/>
+</g>
+<text x="260" y="234" font-size="20" fill="#192437" font-weight="600">Incident capture</text>
+<g id="incident-capture">
+<rect x="260" y="250" width="828" height="252" rx="9" fill="#ffffff" stroke="#dce2ea" stroke-width="1"/>
+<text x="280" y="280" font-size="16" fill="#192437" font-weight="600">Win+W diagnostic notes</text>
+<text x="280" y="302" font-size="14" fill="#536175">Press Win+W, type a note, then press Enter to save it with a screenshot.</text>
+<text x="1014" y="291" font-size="14" fill="#192437" text-anchor="end">On</text>
+<rect x="1024" y="274" width="44" height="24" rx="12" fill="#075db5"/>
+<circle cx="1056" cy="286" r="8" fill="white"/>
+<rect x="280" y="322" width="788" height="1" fill="#dce2ea"/>
+<text x="280" y="354" font-size="16" fill="#192437" font-weight="600">Continuous traces</text>
+<text x="280" y="376" font-size="14" fill="#536175">Keep evidence from before and after a note.</text>
+<text x="1014" y="361" font-size="14" fill="#192437" text-anchor="end">On</text>
+<rect x="1024" y="344" width="44" height="24" rx="12" fill="#075db5"/>
+<circle cx="1056" cy="356" r="8" fill="white"/>
+<rect x="280" y="394" width="788" height="88" rx="7" fill="#f4f6f9"/>
+<text x="300" y="430" font-size="14" fill="#192437" font-weight="600">Before</text>
+<rect x="360" y="407" width="88" height="36" rx="5" fill="#ffffff" stroke="#768396" stroke-width="1"/>
+<text x="373" y="430" font-size="14" fill="#192437" font-weight="500">60</text>
+<text x="436" y="430" font-size="14" fill="#536175" text-anchor="end">s</text>
+<text x="886" y="430" font-size="14" fill="#192437" font-weight="600">After</text>
+<rect x="950" y="407" width="88" height="36" rx="5" fill="#ffffff" stroke="#768396" stroke-width="1"/>
+<text x="963" y="430" font-size="14" fill="#192437" font-weight="500">60</text>
+<text x="1026" y="430" font-size="14" fill="#536175" text-anchor="end">s</text>
+<rect x="484" y="424" width="364" height="3" rx="1.5" fill="#5f82ad"/>
+<circle cx="484" cy="425" r="4" fill="#5f82ad"/>
+<circle cx="848" cy="425" r="4" fill="#5f82ad"/>
+<circle cx="666" cy="425" r="9" fill="#075db5"/>
+<circle cx="666" cy="425" r="4" fill="white"/>
+<text x="666" y="463" font-size="14" fill="#075db5" font-weight="600" text-anchor="middle">Note saved</text>
+</g>
+<g id="video">
+<rect x="260" y="514" width="828" height="72" rx="9" fill="#ffffff" stroke="#dce2ea" stroke-width="1"/>
+<text x="280" y="544" font-size="16" fill="#192437" font-weight="600">Record desktop video</text>
+<text x="280" y="566" font-size="14" fill="#536175">Frames can contain private information. Planor stores them in planor.db.</text>
+<text x="1014" y="555" font-size="14" fill="#192437" text-anchor="end">Off</text>
+<rect x="1024" y="538" width="44" height="24" rx="12" fill="none" stroke="#768396" stroke-width="1.5"/>
+<circle cx="1036" cy="550" r="8" fill="#536175"/>
+</g>
+<text x="260" y="632" font-size="20" fill="#192437" font-weight="600">Database</text>
+<g id="database">
+<rect x="260" y="648" width="828" height="120" rx="9" fill="#ffffff" stroke="#dce2ea" stroke-width="1"/>
+<path d="M3 5C3 1 17 1 17 5S3 9 3 5V15C3 19 17 19 17 15V5 M3 10C3 14 17 14 17 10" stroke="#075db5" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" transform="translate(280 670) scale(1)"/>
+<text x="310" y="686" font-size="16" fill="#192437" font-weight="600">planor.db</text>
+<text x="280" y="715" font-size="14" fill="#536175">Exports can include screenshots, traces and video.</text>
+<text x="280" y="739" font-size="14" fill="#b1262e" font-weight="600">Import replaces the entire database and reloads Planor.</text>
+<rect x="790" y="690" width="128" height="36" rx="6" fill="#ffffff" stroke="#768396" stroke-width="1"/>
+<text x="854" y="713" font-size="14" fill="#192437" font-weight="600" text-anchor="middle">Export DB…</text>
+<rect x="932" y="690" width="136" height="36" rx="6" fill="#ffffff" stroke="#768396" stroke-width="1"/>
+<text x="1000" y="713" font-size="14" fill="#192437" font-weight="600" text-anchor="middle">Import DB…</text>
+</g>
+<rect x="1110" y="64" width="5" height="368" rx="2.5" fill="#a1acbc"/>
+</svg>

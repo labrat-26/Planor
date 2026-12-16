@@ -86,7 +86,7 @@ ${presets}
 Workflow & Maintenance:
   journal show [--limit 8]               Inspect AI work journal (build/ai-journal/CURRENT.md)
   journal log --step <s> --status <working|done|blocked|handoff> [--agent pi] [--details ...] [--verified ...] [--next ...]
-  notes check | generate | add --text <t> | close --id <N-xxx> --test <file::fn>
+  notes check                            Verify SQLite note schema and absence of the old JSON tracker
   clean [--keep-verify 3] [--dry-run] [--include-target]
   hooks install                          Install .git/hooks/pre-commit (enforces fmt, Rust/Node policy, tests, notes)
 `);
@@ -188,17 +188,7 @@ async function main(): Promise<void> {
       return;
     }
     case "notes": {
-      const sub = positionals[1] ?? "check";
-      console.log(
-        runNotes(ROOT, sub, {
-          id: strFlag(flags, "id"),
-          time: strFlag(flags, "time"),
-          text: strFlag(flags, "text"),
-          test: strFlag(flags, "test"),
-          commit: strFlag(flags, "commit"),
-          note: strFlag(flags, "note"),
-        }),
-      );
+      console.log(runNotes(ROOT, positionals[1] ?? "check"));
       return;
     }
     case "clean": {

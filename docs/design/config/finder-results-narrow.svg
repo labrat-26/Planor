@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="390" height="844" viewBox="0 0 390 844" role="img" aria-labelledby="title desc">
+<title id="title">Planor Settings · Finder — Filtered results</title>
+<desc id="desc">Find settings by name or key. A search for drag matches 7 saved values in 3 sections. Edge scroll zone has keyboard focus.</desc>
+<style>text{font-family:"Segoe UI",Arial,sans-serif;font-variant-numeric:tabular-nums}</style>
+<g id="window">
+<rect x="0" y="0" width="390" height="844" fill="#191d24"/>
+<g transform="translate(16 10) scale(0.625)">
+<rect x="0" y="0" width="32" height="32" rx="7" fill="#3b82f6"/>
+<rect x="7" y="7" width="9" height="18" rx="2" fill="white"/>
+<rect x="18" y="7" width="8" height="8" rx="2" fill="white"/>
+<rect x="18" y="17" width="8" height="8" rx="2" fill="white"/>
+</g>
+<text x="46" y="25" font-size="14" fill="#f5f7fb" font-weight="600">Planor Settings</text>
+<path d="M270 20h10m36 -5h10v10h-10z m46 0l10 10m-10 0l10 -10" stroke="#f5f7fb" stroke-width="1.15" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="0" y="39" width="390" height="1" fill="#414856"/>
+</g>
+<g id="toolbar">
+<text x="16" y="85" font-size="28" fill="#f5f7fb" font-weight="600">Settings</text>
+<text x="186" y="78" font-size="14" fill="#8ccaff" font-weight="600">Diagnostics</text>
+<path d="M4 2H16V13L11 18H4Z M11 18V13H16 M7 6H13 M7 9H11" stroke="#8ccaff" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" transform="translate(304 63) scale(1)"/>
+<text x="330" y="78" font-size="14" fill="#8ccaff" font-weight="600">Notes</text>
+<rect x="16" y="108" width="358" height="46" rx="6" fill="#1c2028" stroke="#818b9b" stroke-width="1"/>
+<path d="M14 8A6 6 0 1 1 2 8A6 6 0 1 1 14 8 M13 13L18 18" stroke="#bdc6d2" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" transform="translate(30 121) scale(1)"/>
+<text x="64" y="136" font-size="16" fill="#f5f7fb">drag</text>
+<path d="M343 125l12 12m0 -12l-12 12" stroke="#bdc6d2" stroke-width="1.75" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="16" y="168" width="148" height="44" rx="5" fill="#1c2028" stroke="#818b9b" stroke-width="1"/>
+<text x="29" y="195" font-size="14" fill="#f5f7fb" font-weight="500">All sections</text>
+<path d="M5 8L10 13L15 8" stroke="#bdc6d2" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" transform="translate(136 180) scale(1)"/>
+<rect x="174" y="168" width="200" height="44" rx="6" fill="#1c2028" stroke="#818b9b" stroke-width="1"/>
+<rect x="178" y="172" width="62" height="36" rx="4" fill="#243e59"/>
+<text x="209" y="195" font-size="14" fill="#8ccaff" font-weight="600" text-anchor="middle">All</text>
+<text x="304" y="195" font-size="14" fill="#bdc6d2" font-weight="600" text-anchor="middle">Non-default</text>
+</g>
+<g id="results">
+<text x="16" y="250" font-size="14" fill="#bdc6d2">7 results</text>
+<rect x="0" y="268" width="390" height="36" fill="#252a33"/>
+<path d="M5 8L10 13L15 8" stroke="#bdc6d2" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" transform="translate(16 276) scale(1)"/>
+<text x="48" y="291" font-size="14" fill="#f5f7fb" font-weight="600">Layout</text>
+<rect x="0" y="424" width="390" height="36" fill="#252a33"/>
+<path d="M5 8L10 13L15 8" stroke="#bdc6d2" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" transform="translate(16 432) scale(1)"/>
+<text x="48" y="447" font-size="14" fill="#f5f7fb" font-weight="600">Animation</text>
+<rect x="0" y="580" width="390" height="36" fill="#252a33"/>
+<path d="M5 8L10 13L15 8" stroke="#bdc6d2" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" transform="translate(16 588) scale(1)"/>
+<text x="48" y="603" font-size="14" fill="#f5f7fb" font-weight="600">Touchpad</text>
+<rect x="7" y="309" width="376" height="50" rx="6" fill="#243e59" stroke="#8ccaff" stroke-width="2"/>
+<text x="20" y="339" font-size="16" fill="#8ccaff" font-weight="600">Edge scroll zone</text>
+<text x="328" y="339" font-size="14" fill="#bdc6d2" font-weight="600" text-anchor="end">10%</text>
+<path d="M7 5L12 10L7 15" stroke="#bdc6d2" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" transform="translate(346 324) scale(1)"/>
+<rect x="16" y="423" width="358" height="1" fill="#414856"/>
+<text x="20" y="399" font-size="16" fill="#f5f7fb">Group modifier</text>
+<text x="328" y="399" font-size="14" fill="#bdc6d2" font-weight="600" text-anchor="end">Shift</text>
+<path d="M7 5L12 10L7 15" stroke="#bdc6d2" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" transform="translate(346 384) scale(1)"/>
+<rect x="16" y="519" width="358" height="1" fill="#414856"/>
+<text x="20" y="495" font-size="16" fill="#f5f7fb">Drag reflow</text>
+<text x="328" y="495" font-size="14" fill="#bdc6d2" font-weight="600" text-anchor="end">On</text>
+<path d="M7 5L12 10L7 15" stroke="#bdc6d2" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" transform="translate(346 480) scale(1)"/>
+<rect x="16" y="579" width="358" height="1" fill="#414856"/>
+<text x="20" y="555" font-size="16" fill="#f5f7fb">Drag opacity</text>
+<text x="328" y="555" font-size="14" fill="#bdc6d2" font-weight="600" text-anchor="end">0.85</text>
+<path d="M7 5L12 10L7 15" stroke="#bdc6d2" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" transform="translate(346 540) scale(1)"/>
+<rect x="16" y="675" width="358" height="1" fill="#414856"/>
+<text x="20" y="651" font-size="16" fill="#f5f7fb">Swipe drag gain</text>
+<text x="328" y="651" font-size="14" fill="#bdc6d2" font-weight="600" text-anchor="end">7.0</text>
+<path d="M7 5L12 10L7 15" stroke="#bdc6d2" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" transform="translate(346 636) scale(1)"/>
+<rect x="16" y="735" width="358" height="1" fill="#414856"/>
+<text x="20" y="711" font-size="16" fill="#f5f7fb">Drag axis lock</text>
+<text x="328" y="711" font-size="14" fill="#bdc6d2" font-weight="600" text-anchor="end">On</text>
+<path d="M7 5L12 10L7 15" stroke="#bdc6d2" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" transform="translate(346 696) scale(1)"/>
+<rect x="16" y="795" width="358" height="1" fill="#414856"/>
+<text x="20" y="771" font-size="16" fill="#f5f7fb">Swipe drag acceleration</text>
+<text x="328" y="771" font-size="14" fill="#bdc6d2" font-weight="600" text-anchor="end">0.15</text>
+<path d="M7 5L12 10L7 15" stroke="#bdc6d2" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" transform="translate(346 756) scale(1)"/>
+</g>
+<g id="note-access">
+<rect x="0" y="796" width="390" height="48" fill="#252a33"/>
+<rect x="20" y="808" width="66" height="24" rx="4" fill="#1c2028" stroke="#818b9b" stroke-width="1"/>
+<text x="53" y="825" font-size="12" fill="#f5f7fb" font-weight="600" text-anchor="middle">Win + W</text>
+<text x="100" y="825" font-size="14" fill="#bdc6d2">New diagnostic note</text>
+</g>
+</svg>

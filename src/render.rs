@@ -2,6 +2,8 @@ use super::*;
 use planor::Rect;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    ops::{Deref, DerefMut},
+    sync::OnceLock,
     time::{Duration, Instant},
 };
 use windows::{
@@ -99,6 +101,24 @@ pub struct Scene {
     /// Window animations Planor draws itself (open, close, minimize, restore, full screen): each is a snapshot of
     /// the window scaled, moved and faded on the GPU over the scene's duration. Empty when none play.
     pub sprites: Vec<planor::anim::Sprite>,
+    /// #190: opacity of Planor-drawn windows while they move (0.2..1, default 0.85).
+    pub drag_opacity: f32,
+    /// #202/#208/#209: honour Windows/Planor reduced motion (static visuals, no pulses or shimmers).
+    pub reduced_motion: bool,
+    /// #208: white insertion bar between target slot edges / monitor edge during drag and group mode.
+    pub slot_bar: Option<crate::cue::SlotBar>,
+    /// #206: live shadow copies of the stack layout while a drag is held still.
+    pub shadow_preview: Vec<ShadowTile>,
+}
+
+/// One live shadow copy of a window in the hold preview (#206): screen rect, window id and opacity.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShadowTile {
+    pub id: isize,
+    /// Recovery cookie of the window: the capture source key is `(id, cookie)`.
+    pub cookie: usize,
+    pub rect: Rect,
+    pub opacity: f32,
 }
 pub enum Message {
     Scene(Scene),
@@ -112,6 +132,8 @@ pub enum Message {
         colors: Vec<(isize, Option<u32>)>,
         cue: Option<crate::cue::GestureCue>,
         drag_border: Option<(Rect, u32)>,
+        slot_bar: Option<crate::cue::SlotBar>,
+        shadow_preview: Vec<ShadowTile>,
     },
     /// Monitors (name, bounds) to build overlay hosts for ahead of the first scene.
     Warm(Vec<(String, Rect)>),
@@ -125,9 +147,13 @@ pub(crate) fn apply_overlay_update(
     holes: std::sync::Arc<[Rect]>,
     colors: &[(isize, Option<u32>)],
     cue: Option<crate::cue::GestureCue>,
+    slot_bar: Option<crate::cue::SlotBar>,
+    shadow_preview: Vec<ShadowTile>,
 ) {
     scene.holes = holes;
     scene.cue = cue;
+    scene.slot_bar = slot_bar;
+    scene.shadow_preview = shadow_preview;
     for tile in &mut scene.tiles {
         if let Some(&(_, c)) = colors.iter().find(|&&(id, _)| id == tile.id) {
             tile.color = c;
@@ -153,23 +179,149 @@ use windows::{
     },
     Win32::System::WinRT::{Direct3D11::*, Graphics::Capture::*},
 };
-struct Source {
+/// Off-thread destructor for native handles whose `Drop` can block. `GraphicsCaptureSession::Close()`
+/// and `Direct3D11CaptureFramePool::Close()` are synchronous WinRT calls; called on the render thread
+/// (an STA, unlike the MTA capture worker that created them) they blocked for minutes in session 150
+/// (incidents 244-248: `STALL render ... span=render.hosts` growing to 241 s while the render thread
+/// sat in `host.pictures.retain`). `retire` only sends on an unbounded channel; workers block on
+/// `recv` when idle. Two workers keep one wedged drop from starving the rest of the cleanup.
+struct DropReaper<T: Send + 'static> {
+    tx: crossbeam_channel::Sender<T>,
+}
+impl<T: Send + 'static> DropReaper<T> {
+    fn new(threads: usize, name: &'static str) -> Self {
+        let (tx, rx) = crossbeam_channel::unbounded::<T>();
+        for i in 0..threads.max(1) {
+            let rx = rx.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("{name}{i}"))
+                .spawn(move || {
+                    // The WGC objects were created on the MTA capture worker; close them on MTA too.
+                    let _ = unsafe {
+                        windows::Win32::System::Com::CoInitializeEx(
+                            None,
+                            windows::Win32::System::Com::COINIT_MULTITHREADED,
+                        )
+                    };
+                    while let Ok(item) = rx.recv() {
+                        let started = Instant::now();
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                            drop(item);
+                        }));
+                        let ms = started.elapsed().as_millis();
+                        if ms >= 250 {
+                            crate::diag::trace(format!(
+                                "SLOW {name} drop: {ms} ms (worker thread, render not blocked)"
+                            ));
+                        }
+                    }
+                })
+                .ok();
+        }
+        Self { tx }
+    }
+    fn retire(&self, item: T) {
+        if let Err(crossbeam_channel::SendError(item)) = self.tx.send(item) {
+            // No worker could be started: never drop blocking handles on the caller (render) thread.
+            crate::diag::trace("drop reaper unavailable; retired handle left to process exit");
+            std::mem::forget(item);
+        }
+    }
+}
+static CAPTURE_REAPER: OnceLock<DropReaper<SourceCore>> = OnceLock::new();
+fn capture_reaper() -> &'static DropReaper<SourceCore> {
+    CAPTURE_REAPER.get_or_init(|| DropReaper::new(2, "Planor.CaptureReap"))
+}
+/// Wraps a value whose drop must happen on `reaper` instead of the thread that discards it. Used
+/// for capture source results travelling through channels: a queued or failed delivery dropped by
+/// receiver disconnect, send failure or render-state teardown retires its WGC core through
+/// `CAPTURE_REAPER`; it is never closed on the render thread. Generic so the drop paths are tested.
+struct ReapOnDrop<T: Send + 'static> {
+    value: Option<T>,
+    reaper: &'static DropReaper<T>,
+}
+impl<T: Send + 'static> ReapOnDrop<T> {
+    fn new(value: T, reaper: &'static DropReaper<T>) -> Self {
+        Self {
+            value: Some(value),
+            reaper,
+        }
+    }
+    /// Claim the value for the current thread; dropping the wrapper afterwards does not reap it.
+    fn take(&mut self) -> Option<T> {
+        self.value.take()
+    }
+}
+impl<T: Send + 'static> Drop for ReapOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(value) = self.value.take() {
+            self.reaper.retire(value);
+        }
+    }
+}
+/// WGC handles of one capture source: the only part whose destruction can block, so the only part
+/// handed to `CAPTURE_REAPER`. It must hold no Direct2D or D3D resource (see `Source`).
+struct SourceCore {
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     winrt: IDirect3DDevice,
     size: windows::Graphics::SizeInt32,
     hwnd: isize,
-    bitmap: Option<ID2D1Bitmap1>,
-    /// The GPU texture `bitmap` wraps; live frames are copied into it in place.
-    copy: Option<ID3D11Texture2D>,
 }
-impl Drop for Source {
+// The frame pool is free-threaded and the capture session is agile, so the core can cross from the
+// MTA capture worker to the render thread and on to the reaper.
+unsafe impl Send for SourceCore {}
+impl Drop for SourceCore {
     fn drop(&mut self) {
         let _ = self.session.Close();
         let _ = self.pool.Close();
     }
 }
-impl Source {
+/// Render-thread-owned picture of a capture source. `bitmap` is created from the render thread's
+/// single-threaded Direct2D device context (`D2D1_FACTORY_TYPE_SINGLE_THREADED`) and wraps `copy`,
+/// which live frames are copied into in place. Both belong to that render thread: `bitmap` must be
+/// released before `copy`, and both before `SourceCore` goes to the background WGC reaper.
+struct Source {
+    core: std::mem::ManuallyDrop<SourceCore>,
+    bitmap: Option<ID2D1Bitmap1>,
+    /// The GPU texture `bitmap` wraps; live frames are copied into it in place.
+    copy: Option<ID3D11Texture2D>,
+    /// `Source` owns a Direct2D bitmap on the single-threaded render context: never send it across
+    /// threads. Only `SourceCore` crosses to the render thread from the capture worker.
+    _render_thread_only: std::marker::PhantomData<*const ()>,
+}
+/// Release the render-thread-owned picture on this thread, then hand the WGC core to the reaper
+/// (non-blocking send). Generic so the ordering and drop threads are tested without GPU objects.
+fn retire_source<P, C>(picture: P, core: C, reaper: &DropReaper<C>)
+where
+    C: Send + 'static,
+{
+    drop(picture);
+    reaper.retire(core);
+}
+impl Drop for Source {
+    fn drop(&mut self) {
+        // Direct2D release must stay on the render thread; only the WGC handles go to the reaper.
+        // A tuple drops left to right: `bitmap` (which wraps `copy`) before its texture.
+        let picture = (self.bitmap.take(), self.copy.take());
+        let core = unsafe { std::mem::ManuallyDrop::take(&mut self.core) };
+        retire_source(picture, core, capture_reaper());
+    }
+}
+impl Deref for Source {
+    type Target = SourceCore;
+    fn deref(&self) -> &SourceCore {
+        &self.core
+    }
+}
+impl DerefMut for Source {
+    fn deref_mut(&mut self) -> &mut SourceCore {
+        &mut self.core
+    }
+}
+impl SourceCore {
+    /// Create the WGC frame pool and capture session. Called on the MTA capture worker; the core is
+    /// handed to the render thread, which owns its Direct2D picture.
     fn new(id: isize, gpu: &ID3D11Device) -> windows::core::Result<Self> {
         unsafe {
             let factory: IGraphicsCaptureItemInterop =
@@ -188,15 +340,25 @@ impl Source {
             let _ = session.SetIsCursorCaptureEnabled(false);
             let _ = session.SetIsBorderRequired(false);
             session.StartCapture()?;
-            Ok(Self {
+            Ok(SourceCore {
                 pool,
                 session,
                 winrt,
                 size,
                 hwnd: id,
-                bitmap: None,
-                copy: None,
             })
+        }
+    }
+}
+impl Source {
+    /// Wrap a core built on the capture worker. Only the render thread builds a `Source`, so every
+    /// `bitmap`/`copy` it allocates is released on that same thread in `Drop`.
+    fn from_core(core: SourceCore) -> Self {
+        Self {
+            core: std::mem::ManuallyDrop::new(core),
+            bitmap: None,
+            copy: None,
+            _render_thread_only: std::marker::PhantomData,
         }
     }
     fn update(&mut self, surface: &Surface, after: i64) -> windows::core::Result<()> {
@@ -311,7 +473,7 @@ impl Source {
             // Live updates (every drawn frame while windows move): copy into the texture the bitmap
             // already wraps when the size still matches, so a frame costs one GPU copy and no
             // allocation. The bitmap shows the new pixels without being recreated.
-            if let (Some(copy), Some(_)) = (&self.copy, &self.bitmap) {
+            if let Some(copy) = &self.copy {
                 let mut have = D3D11_TEXTURE2D_DESC::default();
                 copy.GetDesc(&mut have);
                 if have.Width == desc.Width
@@ -320,6 +482,11 @@ impl Source {
                 {
                     surface.gpu.GetImmediateContext()?.CopyResource(copy, &tex);
                     frame.Close()?;
+                    if self.bitmap.is_none() {
+                        // The picture was dropped (stale or rejected blank capture): wrap the same texture again.
+                        let dx: IDXGISurface = copy.cast()?;
+                        self.bitmap = Some(surface.context.CreateBitmapFromDxgiSurface(&dx, None)?);
+                    }
                     return Ok(());
                 }
             }
@@ -337,6 +504,91 @@ impl Source {
             self.bitmap = Some(surface.context.CreateBitmapFromDxgiSurface(&dx, None)?);
             self.copy = Some(copy);
             Ok(())
+        }
+    }
+    /// True when every probe pixel of `texture` is pure black (R=G=B=0): an uninitialized or
+    /// unpainted capture surface, the frame WGC can deliver first for a window parked off-screen
+    /// before it has painted (N-082, incident 366). One 1x1 copy per probe point into a tiny
+    /// staging texture, read back once; only used for an opening sprite that is not confirmed
+    /// painted yet, so no per-frame cost on settled windows.
+    fn picture_is_blank_black(gpu: &ID3D11Device, texture: &ID3D11Texture2D) -> bool {
+        unsafe {
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            texture.GetDesc(&mut desc);
+            if desc.Width < 2 || desc.Height < 2 || desc.SampleDesc.Count != 1 {
+                return false;
+            }
+            let axis = BLANK_PROBE_AXIS as u32;
+            let staging_desc = D3D11_TEXTURE2D_DESC {
+                Width: axis,
+                Height: axis,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: desc.Format,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut staging = None;
+            if gpu
+                .CreateTexture2D(&staging_desc, None, Some(&mut staging))
+                .is_err()
+            {
+                return false;
+            }
+            let Some(staging) = staging else {
+                return false;
+            };
+            let Ok(ctx) = gpu.GetImmediateContext() else {
+                return false;
+            };
+            for (i, (x, y)) in blank_probe_points(desc.Width as i32, desc.Height as i32)
+                .into_iter()
+                .enumerate()
+            {
+                let src = D3D11_BOX {
+                    left: x as u32,
+                    top: y as u32,
+                    front: 0,
+                    right: x as u32 + 1,
+                    bottom: y as u32 + 1,
+                    back: 1,
+                };
+                ctx.CopySubresourceRegion(
+                    &staging,
+                    0,
+                    (i as u32) % axis,
+                    (i as u32) / axis,
+                    0,
+                    texture,
+                    0,
+                    Some(&src),
+                );
+            }
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            if ctx
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .is_err()
+            {
+                return false;
+            }
+            let mut all_black = true;
+            for gy in 0..axis as usize {
+                let row = (mapped.pData as *const u8).add(gy * mapped.RowPitch as usize);
+                for gx in 0..axis as usize {
+                    let px = row.add(gx * 4);
+                    if *px != 0 || *px.add(1) != 0 || *px.add(2) != 0 {
+                        all_black = false;
+                    }
+                }
+            }
+            ctx.Unmap(&staging, 0);
+            all_black
         }
     }
 }
@@ -423,6 +675,8 @@ pub(crate) fn idle_scene_from_settled(mut settled: Scene) -> Scene {
     settled.live = false;
     settled.force_place = false;
     settled.cue = None;
+    settled.slot_bar = None;
+    settled.shadow_preview.clear();
     settled.sprites.clear();
     settled
 }
@@ -589,9 +843,6 @@ fn shared_devices() -> Result<(u64, ID3D11Device, IDCompositionDevice, ID2D1Devi
 /// D3D11 devices are free-threaded; the capture worker only uses this one to create its capture source.
 struct SendDevice(ID3D11Device);
 unsafe impl Send for SendDevice {}
-/// A capture source made on the worker (its frame pool is free-threaded, its session agile); handed over once.
-struct SendSource(Source);
-unsafe impl Send for SendSource {}
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct CardDraw {
     rect: Rect,
@@ -622,6 +873,17 @@ pub(crate) struct BorderLine {
 /// The carried window's border is drawn on ONE monitor: the one holding the window's centre. A window straddling
 /// monitors (or one whose frame grows when it crosses a DPI boundary) must not leave outline fragments on a
 /// neighbouring screen.
+/// #190: the configured drag opacity applies to direct-manipulation movement (drag reflow and scroll
+/// stand-ins). Window open/close/minimize/fullscreen effects keep their full-opacity contract so existing
+/// pixel checks (and the no-fade rule for a fullscreen switch) stay exact.
+pub(crate) fn moving_opacity_for_action(action: &str, drag_opacity: f32) -> f32 {
+    if matches!(action, "drag_reflow" | "scroll") {
+        drag_opacity.clamp(0.2, 1.0)
+    } else {
+        1.0
+    }
+}
+
 pub(crate) fn drag_border_belongs_here(frame: Rect, monitor: Rect) -> bool {
     let (cx, cy) = (frame.x + frame.w / 2, frame.y + frame.h / 2);
     cx >= monitor.x && cx < monitor.x + monitor.w && cy >= monitor.y && cy < monitor.y + monitor.h
@@ -804,18 +1066,39 @@ struct SpriteDraw {
 }
 struct DrawFrame<'a> {
     backdrops: &'a [(Rect, u32)],
-    pictures: &'a [(Rect, Rect, ID2D1Bitmap1)],
+    pictures: &'a [(Rect, Rect, ID2D1Bitmap1, f32)],
     sprites: &'a [SpriteDraw],
     /// Host-local rects of stationary live (non-proxy) tiles cleared over the underneath pass so real
     /// windows behind the overlay stay visually on top of underneath sprites/cards/borders.
     live_occluders: &'a [Rect],
     cue: Option<&'a CueDraw>,
+    slot_bar: Option<&'a SlotBarDraw>,
+    shadows: &'a [ShadowDraw],
     cards: &'a [CardDraw],
     lines: &'a [BorderLine],
     holes: &'a [Rect],
+    world_holes: &'a [Rect],
+    host_origin: (i32, i32),
+    dragged_hole: Option<usize>,
     width: f32,
     radius: f32,
     dpi: f32,
+    noise_ms: u64,
+    reduced_motion: bool,
+}
+/// Host-local white insertion bar draw data (#208).
+#[derive(Clone)]
+struct SlotBarDraw {
+    rect: Rect,
+    horizontal: bool,
+}
+/// Host-local live shadow copy in the hold preview (#206).
+#[derive(Clone)]
+struct ShadowDraw {
+    rect: Rect,
+    opacity: f32,
+    bitmap: Option<ID2D1Bitmap1>,
+    focused: bool,
 }
 struct Surface {
     device_gen: u64,
@@ -827,10 +1110,12 @@ struct Surface {
     brushes: HashMap<u32, ID2D1SolidColorBrush>,
     clear_brush: Option<ID2D1SolidColorBrush>,
     timer: crate::gpu::GpuTimer,
-    /// Cached `theme::system_is_dark()` and `theme::accent_color()` (registry/DWM reads):
-    /// refreshed at most once a second and only while a gesture cue is drawn (#102, #112).
+    /// Cached `theme::system_is_dark()`, `theme::accent_color()` and the placeholder card palette
+    /// (registry/DWM/system-colour reads): refreshed at most once a second while a draw happens, so
+    /// a theme switch reaches the next card or gesture cue (#102, #112).
     dark: bool,
     accent: u32,
+    cover_palette: crate::theme::CoverPalette,
     dark_at: Instant,
 }
 impl Surface {
@@ -884,6 +1169,7 @@ impl Surface {
                 timer: Default::default(),
                 dark: crate::theme::system_is_dark(),
                 accent: crate::theme::accent_color(),
+                cover_palette: crate::theme::system_cover_palette(),
                 dark_at: Instant::now(),
             })
         }
@@ -895,12 +1181,19 @@ impl Surface {
             sprites,
             live_occluders,
             cue,
+            slot_bar,
+            shadows,
             cards,
             lines,
             holes,
+            world_holes,
+            host_origin,
+            dragged_hole,
             width,
             radius,
             dpi,
+            noise_ms,
+            reduced_motion,
         } = frame;
         let (width, radius, dpi) = (*width, *radius, *dpi);
         unsafe {
@@ -926,6 +1219,127 @@ impl Surface {
                 rt.BeginDraw();
                 rt.Clear(Some(&D2D1_COLOR_F::default()));
 
+                // The Windows theme (light, dark, high contrast) and accent colour are registry,
+                // DWM and system-colour reads: cached on the surface and refreshed at most once a
+                // second, so a placeholder card and a gesture cue always match the current theme.
+                if self.dark_at.elapsed() >= Duration::from_secs(1) {
+                    self.dark = crate::theme::system_is_dark();
+                    self.accent = crate::theme::accent_color();
+                    self.cover_palette = crate::theme::system_cover_palette();
+                    self.dark_at = Instant::now();
+                }
+                let cover_palette = self.cover_palette;
+                let draw_shadow = |brushes: &mut HashMap<u32, ID2D1SolidColorBrush>,
+                                   sh: &ShadowDraw|
+                 -> Result<()> {
+                    let x = (sh.rect.x + off.x) as f32;
+                    let y = (sh.rect.y + off.y) as f32;
+                    let w = sh.rect.w as f32;
+                    let h = sh.rect.h as f32;
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: x,
+                            top: y,
+                            right: x + w,
+                            bottom: y + h,
+                        },
+                        radiusX: radius,
+                        radiusY: radius,
+                    };
+                    // Soft dark backing makes the shadow layout readable over any wallpaper.
+                    let bg = Self::brush_for(brushes, rt, 0x0B1220)?;
+                    bg.SetOpacity((sh.opacity * 0.42).clamp(0., 0.45));
+                    rt.FillRoundedRectangle(&rr, bg);
+                    if let Some(bitmap) = &sh.bitmap {
+                        rt.DrawBitmap(
+                            bitmap,
+                            Some(&D2D_RECT_F {
+                                left: x,
+                                top: y,
+                                right: x + w,
+                                bottom: y + h,
+                            }),
+                            sh.opacity.clamp(0., 1.),
+                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                            None,
+                        );
+                    }
+                    let rim =
+                        Self::brush_for(brushes, rt, if sh.focused { 0xFFFFFF } else { 0xD8E3F5 })?;
+                    rim.SetOpacity(if sh.focused { 0.92 } else { 0.58 });
+                    rt.DrawRoundedRectangle(&rr, rim, (1.5 * dpi).max(1.0), None);
+                    Ok(())
+                };
+                let draw_slot_bar = |brushes: &mut HashMap<u32, ID2D1SolidColorBrush>,
+                                     b: &SlotBarDraw|
+                 -> Result<()> {
+                    let x = (b.rect.x + off.x) as f32;
+                    let y = (b.rect.y + off.y) as f32;
+                    let w = b.rect.w.max(1) as f32;
+                    let h = b.rect.h.max(1) as f32;
+                    let t = crate::cue::SLOT_BAR_PX as f32 * dpi;
+                    let rad = (t * 0.5).max(1.0);
+                    let glow_pad = 5.0 * dpi;
+                    let glow_brush = Self::brush_for(brushes, rt, 0xFFFFFF)?;
+                    glow_brush.SetOpacity(if *reduced_motion { 0.14 } else { 0.20 });
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: x - glow_pad,
+                                top: y - glow_pad,
+                                right: x + w + glow_pad,
+                                bottom: y + h + glow_pad,
+                            },
+                            radiusX: rad + glow_pad,
+                            radiusY: rad + glow_pad,
+                        },
+                        glow_brush,
+                    );
+                    let core = Self::brush_for(brushes, rt, 0xFFFFFF)?;
+                    core.SetOpacity(0.96);
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: x,
+                                top: y,
+                                right: x + w,
+                                bottom: y + h,
+                            },
+                            radiusX: rad,
+                            radiusY: rad,
+                        },
+                        core,
+                    );
+                    if !*reduced_motion {
+                        // A soft highlight glides smoothly along the bar.
+                        let phase = (*noise_ms % 1400) as f32 / 1400.0;
+                        let span = if b.horizontal { w } else { h };
+                        let seg = (span * 0.28).max(12.0);
+                        let travel = (span - seg).max(0.0);
+                        let pos = travel * (0.5 - 0.5 * (phase * std::f32::consts::TAU).cos());
+                        let hi = Self::brush_for(brushes, rt, 0xFFFFFF)?;
+                        hi.SetOpacity(0.55);
+                        let (hx, hy, hw, hh) = if b.horizontal {
+                            (x + pos, y + h * 0.25, seg, (h * 0.5).max(1.0))
+                        } else {
+                            (x + w * 0.25, y + pos, (w * 0.5).max(1.0), seg)
+                        };
+                        rt.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F {
+                                    left: hx,
+                                    top: hy,
+                                    right: hx + hw,
+                                    bottom: hy + hh,
+                                },
+                                radiusX: 1.0,
+                                radiusY: 1.0,
+                            },
+                            hi,
+                        );
+                    }
+                    Ok(())
+                };
                 let draw_sprite = |brushes: &mut HashMap<u32, ID2D1SolidColorBrush>,
                                    sp: &SpriteDraw|
                  -> Result<()> {
@@ -1042,7 +1456,7 @@ impl Surface {
                     let y = (card.rect.y + off.y) as f32;
                     let w = card.rect.w as f32;
                     let h = card.rect.h as f32;
-                    let base = Self::brush_for(brushes, rt, 0x161B26)?;
+                    let base = Self::brush_for(brushes, rt, cover_palette.base)?;
                     base.SetOpacity(1.0);
                     rt.FillRoundedRectangle(
                         &D2D1_ROUNDED_RECT {
@@ -1060,7 +1474,7 @@ impl Surface {
                     let rim_w = 1.0 * dpi;
                     let rim_d = rim_w * 0.5;
                     let rim_r = (radius - rim_d).max(0.0);
-                    let rim = Self::brush_for(brushes, rt, 0x2A3347)?;
+                    let rim = Self::brush_for(brushes, rt, cover_palette.rim)?;
                     rim.SetOpacity(0.85);
                     rt.DrawRoundedRectangle(
                         &D2D1_ROUNDED_RECT {
@@ -1088,7 +1502,7 @@ impl Surface {
                         };
                         track.point.X = cx;
                         track.point.Y = cy;
-                        let track_brush = Self::brush_for(brushes, rt, 0x334155)?;
+                        let track_brush = Self::brush_for(brushes, rt, cover_palette.track)?;
                         track_brush.SetOpacity(0.35 * card.spinner_alpha);
                         rt.DrawEllipse(&track, track_brush, 2.2 * dpi, None);
                         for i in 0..12 {
@@ -1103,7 +1517,7 @@ impl Surface {
                             };
                             dot.point.X = cx + ring_r * theta.cos();
                             dot.point.Y = cy + ring_r * theta.sin();
-                            let dot_brush = Self::brush_for(brushes, rt, 0x60A5FA)?;
+                            let dot_brush = Self::brush_for(brushes, rt, cover_palette.dot)?;
                             dot_brush.SetOpacity((0.12 + 0.88 * frac * frac) * card.spinner_alpha);
                             rt.FillEllipse(&dot, dot_brush);
                         }
@@ -1175,7 +1589,7 @@ impl Surface {
                         brush,
                     );
                 }
-                for (dst, src, bitmap) in *pictures {
+                for (dst, src, bitmap, opacity) in *pictures {
                     let x = (dst.x + off.x) as f32;
                     let y = (dst.y + off.y) as f32;
                     rt.DrawBitmap(
@@ -1186,7 +1600,7 @@ impl Surface {
                             right: x + dst.w as f32,
                             bottom: y + dst.h as f32,
                         }),
-                        1.,
+                        opacity.clamp(0., 1.),
                         if src.w == 1 || src.h == 1 {
                             D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR
                         } else {
@@ -1246,14 +1660,7 @@ impl Surface {
                 }
                 // The cue is drawn AFTER the holes so it shows over the dragged window (whose own hole would erase it);
                 // unmanaged windows, flyouts and PiP are re-punched on top again, so they always stay above it.
-                // The theme and accent are registry/DWM reads: cached on the surface, refreshed at
-                // most once a second, and only while an animated SVG cue is drawn (#102, #112).
                 if let Some(cd) = *cue {
-                    if self.dark_at.elapsed() >= Duration::from_secs(1) {
-                        self.dark = crate::theme::system_is_dark();
-                        self.accent = crate::theme::accent_color();
-                        self.dark_at = Instant::now();
-                    }
                     let palette = crate::cue::CuePalette::from_system(self.dark, self.accent);
                     let svg = crate::cue::evaluate_cue(
                         &cd.cue,
@@ -1391,6 +1798,45 @@ impl Surface {
                             .SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
                     }
                 }
+                // #208: the white insertion bar and #206: live stack shadow copies paint over the
+                // holes (so they show over the dragged window and its neighbours), then unmanaged
+                // windows are re-punched above them.
+                if let Some(b) = *slot_bar {
+                    draw_slot_bar(&mut self.brushes, b)?;
+                }
+                for sh in *shadows {
+                    draw_shadow(&mut self.brushes, sh)?;
+                }
+                if (cue.is_some() || slot_bar.is_some() || !shadows.is_empty())
+                    && !world_holes.is_empty()
+                {
+                    let clear = match self.clear_brush.as_ref() {
+                        Some(b) => b,
+                        None => {
+                            let b = rt.CreateSolidColorBrush(&D2D1_COLOR_F::default(), None)?;
+                            self.clear_brush.insert(b)
+                        }
+                    };
+                    self.context.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
+                    for (i, h) in world_holes.iter().enumerate() {
+                        if Some(i) == *dragged_hole {
+                            continue;
+                        }
+                        let x = (h.x - host_origin.0 + off.x) as f32;
+                        let y = (h.y - host_origin.1 + off.y) as f32;
+                        rt.FillRectangle(
+                            &D2D_RECT_F {
+                                left: x,
+                                top: y,
+                                right: x + h.w as f32,
+                                bottom: y + h.h as f32,
+                            },
+                            clear,
+                        );
+                    }
+                    self.context
+                        .SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+                }
                 let end = rt.EndDraw(None, None);
                 self.context.SetTarget(None);
                 end?;
@@ -1409,6 +1855,7 @@ struct ThumbState {
     tile: Rect,
     clip: Rect,
     source_size: (i32, i32),
+    opacity: u8,
     visible: bool,
     /// The last (source, host-local destination) the thumbnail was set to (obs frame records).
     blit: Option<(Rect, Rect)>,
@@ -1565,7 +2012,7 @@ impl Host {
     /// the thumbnail again, and a thumbnail made visible in between was composed for a frame over everything,
     /// before the overlay's region holes are applied, covering topmost windows such as a PiP player. A thumbnail
     /// that is already visible stays visible (hiding it until the deferred show would blank the stand-in).
-    fn thumbnail(&mut self, id: isize, r: Rect, clip: Rect, show: bool) -> bool {
+    fn thumbnail(&mut self, id: isize, r: Rect, clip: Rect, show: bool, opacity: u8) -> bool {
         unsafe {
             let state = self.thumbs.entry(id).or_insert_with(|| {
                 let mut t = 0;
@@ -1578,6 +2025,7 @@ impl Host {
                     tile: r,
                     clip,
                     source_size: (0, 0),
+                    opacity,
                     visible: false,
                     blit: None,
                 }
@@ -1646,7 +2094,7 @@ impl Host {
                     right: src.x + src.w,
                     bottom: src.y + src.h,
                 },
-                opacity: 255,
+                opacity,
                 fVisible: (show || state.visible).into(),
                 fSourceClientAreaOnly: 0,
             };
@@ -1662,6 +2110,7 @@ impl Host {
             state.tile = r;
             state.clip = clip;
             state.source_size = src_size;
+            state.opacity = opacity;
             state.blit = Some((src, dst));
             state.visible |= show;
             true
@@ -1741,7 +2190,7 @@ impl Host {
                         right: src.x + src.w,
                         bottom: src.y + src.h,
                     },
-                    opacity: 255,
+                    opacity: state.opacity,
                     fVisible: 1,
                     fSourceClientAreaOnly: 0,
                 };
@@ -1925,6 +2374,59 @@ pub(crate) fn is_capture_stale(
         drawn_size
     };
     (capture_size.0 - target.0).abs() > 24 || (capture_size.1 - target.1).abs() > 24
+}
+
+/// Axis length of the grid sampled from a capture to tell an unpainted (pure black) surface
+/// from real window content.
+pub(crate) const BLANK_PROBE_AXIS: usize = 4;
+/// Sample points of the blank-capture probe on a `w` x `h` capture: a 4x4 grid at the centres of
+/// eighths, clamped inside the picture.
+pub(crate) fn blank_probe_points(w: i32, h: i32) -> Vec<(i32, i32)> {
+    let axis = BLANK_PROBE_AXIS as i32;
+    let mut pts = Vec::with_capacity(BLANK_PROBE_AXIS * BLANK_PROBE_AXIS);
+    for gy in 0..axis {
+        for gx in 0..axis {
+            let x = (w * (2 * gx + 1) / (2 * axis)).clamp(0, w.max(1) - 1);
+            let y = (h * (2 * gy + 1) / (2 * axis)).clamp(0, h.max(1) - 1);
+            pts.push((x, y));
+        }
+    }
+    pts
+}
+/// Whether a newborn opening window's captured picture may be drawn as its sprite. A window
+/// confirmed painted on screen at full size is always trusted; without that confirmation a
+/// capture whose probe pixels are all pure black is the uninitialized surface WGC delivers for a
+/// window parked off-screen before it has painted (N-082, incident 366) and must never be shown.
+pub(crate) fn open_capture_usable(confirmed_on_screen: bool, capture_blank: bool) -> bool {
+    confirmed_on_screen || !capture_blank
+}
+/// What to do with a freshly captured picture of an appearing window. The checks run in order: the
+/// blank probe first (only for a frame that would confirm a paint), then the dimension check. A
+/// picture that fails the dimension check is never drawn and never confirms a paint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AppearingFrame {
+    Draw { confirm_paint: bool },
+    Blank,
+    WrongSize,
+}
+/// Validate an appearing window's captured frame before it is drawn. `blank` is the black-frame
+/// probe result and `wrong_size` the dimension check against the window's visible size. Paint is
+/// confirmed only when both checks pass: a nonblack wrong-size capture must not mark the window
+/// painted, or the next full-size black frame would bypass the blank probe.
+pub(crate) fn validate_appearing_frame(
+    confirm_painted: bool,
+    blank: bool,
+    wrong_size: bool,
+) -> AppearingFrame {
+    if confirm_painted && !open_capture_usable(false, blank) {
+        AppearingFrame::Blank
+    } else if wrong_size {
+        AppearingFrame::WrongSize
+    } else {
+        AppearingFrame::Draw {
+            confirm_paint: confirm_painted,
+        }
+    }
 }
 
 /// Compute the off-screen parked placement rectangle for a proxy window.
@@ -2479,6 +2981,36 @@ pub(crate) fn needs_open_landing(
     origin != want || async_landing.contains(&(id, want))
 }
 
+/// Longest a starting app's still-native window is covered by the theme-coloured placeholder
+/// (N-061, owner-approved 2026-12-15). Bounded so a hung app never stays hidden behind it.
+pub(crate) const OPEN_NATIVE_PLACEHOLDER_MAX_MS: u64 = 600;
+
+/// The host-clipped rectangle of the theme-coloured placeholder over an opening window's real
+/// frame (N-061): `Some` when the window is the `Open` sprite, has no usable picture yet, is still
+/// visible on this monitor, is not sitting on its staging rect (that one already hides behind a
+/// covering stand-in), and the bounded wait has not expired. The foreign window is never
+/// re-cloaked or hidden: a card in the overlay covers its unpainted frame.
+pub(crate) fn open_native_placeholder(
+    effect: planor::anim::Effect,
+    has_picture: bool,
+    staged_at: Option<Rect>,
+    actual: Option<Rect>,
+    host: Rect,
+    elapsed_ms: u64,
+) -> Option<Rect> {
+    if !matches!(effect, planor::anim::Effect::Open)
+        || has_picture
+        || elapsed_ms >= OPEN_NATIVE_PLACEHOLDER_MAX_MS
+    {
+        return None;
+    }
+    let actual = actual?;
+    if staged_at.is_some_and(|r| rect_matches(actual, r)) {
+        return None;
+    }
+    intersect(actual, host)
+}
+
 /// Recompute 1:1 thumbnail
 /// asynchronously after settling. Returns `None` when unchanged.
 pub(crate) fn refresh_thumb_props_if_resized(
@@ -2593,6 +3125,20 @@ pub(crate) fn stand_in_rect(origin: Rect, current: Rect, t: f64, open_handoff: b
         current
     }
 }
+/// A free touchpad scroll parks every visible real window and draws live captured pictures. When the gesture
+/// ends the settle scene starts with origins already at the final rects, so the old motion checks think nothing
+/// moved: without this handoff the stand-ins would be dropped on the first frame and the still-parked real windows
+/// would be moved on screen before DWM paints them (the desktop-colour flash in Win+W 2026-12-14 #192/#207).
+/// Returns (keep real windows parked this frame, keep drawing the captured stand-in).
+pub(crate) fn post_live_scroll_stand_in(
+    was_live_proxy: bool,
+    t: f64,
+    open_handoff: bool,
+) -> (bool, bool) {
+    let keep = was_live_proxy && (t < 1. || open_handoff);
+    (keep && t < 1., keep)
+}
+
 /// Separate the drawing stand-in rect (`rs`) and its draw clip from the parking decision, which
 /// must be computed from `final_rect` against `bound`. Otherwise, a shrinking tile at `x > 0`
 /// during `open_handoff` overflows `bound` at its origin width and gets parked off-screen, while
@@ -2644,6 +3190,42 @@ pub(crate) fn shrink_clip_for_underneath(
         intersect(clip, current)
     } else {
         Some(clip)
+    }
+}
+/// A window that grows into the space a closing or minimizing neighbour leaves must be shown as the
+/// real window at its final rect at once. The stand-in resizing path can only paint its old 1:1 bitmap
+/// and fills the uncovered growth with a solid matte, which flashed as a dark band beside the closing
+/// window (#194). Appearing and vanishing windows have their own sprites; other motions keep the
+/// captured stand-in so drags and scrolls stay cheap.
+pub(crate) fn snap_growing_tile_for_handoff(
+    action: &str,
+    has_sprite: bool,
+    origin: Rect,
+    target: Rect,
+) -> bool {
+    let handoff = matches!(action, "open_close" | "minimize");
+    let grows = target.w > origin.w + 2 || target.h > origin.h + 2;
+    handoff
+        && !has_sprite
+        && grows
+        && origin.w > 0
+        && origin.h > 0
+        && intersect(target, origin) == Some(origin)
+}
+/// Resolve an underneath sprite's clip against its neighbour's visual rect. When the neighbour now
+/// covers the whole monitor (a remaining window snapped to the vacated space), clipping against its
+/// new rect would drop the closing sprite completely; keep the sprite drawn above that neighbour,
+/// clipped against its pre-close rect so the slide-under animation stays visible (#194).
+pub(crate) fn resolve_underneath_sprite_clip(
+    bound: Rect,
+    anchor_visual: Rect,
+    anchor_before: Rect,
+    side: planor::anim::ClipSide,
+) -> Option<(Rect, bool)> {
+    match planor::anim::clip_rect_for_underneath(bound, anchor_visual, side) {
+        Some(clip) => Some((clip, false)),
+        None => planor::anim::clip_rect_for_underneath(bound, anchor_before, side)
+            .map(|clip| (clip, true)),
     }
 }
 /// While a scene is actively animating (`t < 1.`), keep a parked resizing tile at its pre-scene
@@ -2960,6 +3542,16 @@ pub(crate) fn should_verify_reject(
     (w_over && min_track.0 > want.w + 1 && got.w <= min_track.0 + 2)
         || (h_over && min_track.1 > want.h + 1 && got.h <= min_track.1 + 2)
 }
+/// True when a responsive window keeps a smaller frame than the one requested on one axis while
+/// matching the requested size on the other axis (within 2 px). That is an aspect-ratio-locked or
+/// maximum-size-capped app (the Android emulator phone window): it applied the placement and only
+/// one dimension is constrained. A slow app that has not resized yet still sits at its old size on
+/// both axes and is not reported.
+pub(crate) fn should_verify_shrink(want: Rect, got: Rect) -> bool {
+    let narrower = got.w < want.w - 1 && (got.h - want.h).abs() <= 2;
+    let shorter = got.h < want.h - 1 && (got.w - want.w).abs() <= 2;
+    narrower || shorter
+}
 /// True if an `open_landing` item has arrived: either within 2 px of target position and at least
 /// `want - 2` in size, OR positioned within 2 px with a size that has *changed from `origin`* and
 /// stayed stable for 3 consecutive polls (handles character-grid terminals without prematurely
@@ -3063,6 +3655,50 @@ fn interpolate(a: Rect, b: Rect, t: f64) -> Rect {
     }
 }
 type Placement = (isize, Rect);
+/// True when an async landing for this exact scene epoch is already in flight: its scene is re-rendered only to
+/// keep the stand-ins visible, and re-issuing synchronous placements would repeat identical `PLACE` calls every
+/// frame for a slow app.
+pub(crate) fn landing_in_flight_for_epoch(
+    open_landing_epoch: Option<u64>,
+    scene_epoch: u64,
+) -> bool {
+    open_landing_epoch == Some(scene_epoch)
+}
+/// How long the same window+target placement is not sent again while an app has not yet shown it in its frame
+/// (slow Chromium/Explorer resizes). A new target, or returning to an earlier target, is always sent at once.
+pub(crate) const PLACEMENT_RETRY: Duration = Duration::from_millis(90);
+/// Coalesces repeated identical placement attempts for slow apps: overlay-only re-renders, duplicate verify
+/// passes and frame-rate re-renders must not flood an app with the same `SetWindowPos` every few milliseconds.
+#[derive(Default)]
+pub(crate) struct PlacementThrottle {
+    last: HashMap<isize, (Rect, Instant)>,
+}
+impl PlacementThrottle {
+    pub(crate) fn filter(
+        &mut self,
+        items: &[Placement],
+        now: Instant,
+        retry: Duration,
+    ) -> Vec<Placement> {
+        self.last
+            .retain(|_, (_, at)| now.saturating_duration_since(*at) < Duration::from_secs(2));
+        let mut out = Vec::with_capacity(items.len());
+        for &(id, rect) in items {
+            if let Some(&(prev, at)) = self.last.get(&id)
+                && prev == rect
+                && now.saturating_duration_since(at) < retry
+            {
+                continue;
+            }
+            self.last.insert(id, (rect, now));
+            out.push((id, rect));
+        }
+        out
+    }
+    pub(crate) fn clear(&mut self) {
+        self.last.clear();
+    }
+}
 struct OpenLanding {
     epoch: u64,
     started: Instant,
@@ -3077,22 +3713,67 @@ struct OpenLanding {
 struct VerifyState {
     epoch: u64,
     at: Instant,
+    /// When the settled scene's verify schedule started.
+    started: Instant,
+    /// Index into `VERIFY_POLL_MS` of the poll due at `at`.
+    poll: usize,
     items: Vec<Placement>,
     /// Fullscreen tiles of the verified scene and their nominal rect: judged against the window's current frame (see
     /// `verify_want`), not the one the scene was built with.
     fullscreen: HashMap<isize, Rect>,
     prev_frames: HashMap<isize, Rect>,
-    left: u8,
 }
+/// Delay of each post-settle verify poll after the settled scene was observed, in milliseconds. The first two polls
+/// are the original 250/400 ms checks. The later polls catch an app that accepts the requested frame first and only
+/// snaps back to its own size a few hundred milliseconds later (the Android emulator does this about 300 ms after a
+/// placement): only a frame that stays identical across two polls is adopted, and nothing is re-placed by then.
+const VERIFY_POLL_MS: [u64; 5] = [250, 400, 700, 1000, 1300];
 type SourceKey = (isize, usize);
 type SourceJob = (String, u64, SourceKey, SendDevice);
-type SourceDone = (
-    String,
-    u64,
-    SourceKey,
-    std::result::Result<SendSource, String>,
-    u128,
-);
+
+/// One capture creation result from the capture worker to the render thread. While unclaimed it
+/// owns the WGC core through `ReapOnDrop`, so a dropped delivery (receiver disconnected, channel
+/// send failed, render state torn down) retires the core through `CAPTURE_REAPER` instead of
+/// closing it on the dropping thread.
+struct SourceDelivery {
+    mon: String,
+    generation: u64,
+    key: SourceKey,
+    ms: u128,
+    made: Option<std::result::Result<ReapOnDrop<SourceCore>, String>>,
+}
+impl SourceDelivery {
+    fn new(
+        mon: String,
+        generation: u64,
+        key: SourceKey,
+        made: std::result::Result<SourceCore, String>,
+        ms: u128,
+    ) -> Self {
+        let made = match made {
+            Ok(core) => Ok(ReapOnDrop::new(core, capture_reaper())),
+            Err(e) => Err(e),
+        };
+        Self {
+            mon,
+            generation,
+            key,
+            ms,
+            made: Some(made),
+        }
+    }
+    /// Claim the result on the render thread. The wrapper no longer owns a core afterwards.
+    fn take_result(&mut self) -> std::result::Result<SourceCore, String> {
+        match self.made.take() {
+            Some(Ok(mut wrapped)) => wrapped
+                .take()
+                .ok_or_else(|| "capture core missing after delivery claim".to_string()),
+            Some(Err(e)) => Err(e),
+            None => Err("capture result already claimed".to_string()),
+        }
+    }
+}
+type SourceDone = SourceDelivery;
 
 fn warm_hosts(
     monitors: Vec<(String, Rect)>,
@@ -3166,7 +3847,7 @@ struct FrameScratch {
     verify_items: Vec<Placement>,
     lines: Vec<BorderLine>,
     backdrops: Vec<(Rect, u32)>,
-    backing: Vec<(Rect, Rect, ID2D1Bitmap1)>,
+    backing: Vec<(Rect, Rect, ID2D1Bitmap1, f32)>,
     /// Animated window snapshots drawn this frame (GPU `DrawBitmap` with opacity), host-local.
     sprites: Vec<SpriteDraw>,
     /// Windows whose fullscreen sprites were drawn on the current host.
@@ -3184,6 +3865,10 @@ struct FrameScratch {
     async_pre_resize: HashSet<isize>,
     host_hits: Vec<(Rect, isize)>,
     cue: Option<CueDraw>,
+    slot_bar: Option<SlotBarDraw>,
+    shadows: Vec<ShadowDraw>,
+    world_holes: Vec<Rect>,
+    dragged_hole: Option<usize>,
     mine: Vec<Rect>,
     local_holes: Vec<Rect>,
     thumb_rects: Vec<Rect>,
@@ -3203,6 +3888,9 @@ struct RenderState {
     current: HashMap<isize, Rect>,
     origins: HashMap<isize, Rect>,
     live_ids: HashSet<isize>,
+    /// Tiles drawn as live captured proxies in the previous live scroll frame; kept as stand-ins across the
+    /// settle scene until their real windows are placed and composed (see post_live_scroll_stand_in).
+    handoff_ids: HashSet<isize>,
     /// Minimized windows whose capture picture is kept for their unminimize slide (see `anim::KeptSnapshots`).
     kept_snaps: planor::anim::KeptSnapshots,
     last_live_present: Option<Instant>,
@@ -3246,6 +3934,7 @@ struct RenderState {
     parked_checked_epoch: u64,
     scene_moved: (u64, bool),
     verify: Option<VerifyState>,
+    placement_throttle: PlacementThrottle,
     qpc_hz: i64,
     tag: Vec<u16>,
     last_peeks: Option<Vec<(Rect, isize)>>,
@@ -3270,6 +3959,7 @@ impl RenderState {
             current: HashMap::new(),
             origins: HashMap::new(),
             live_ids: HashSet::new(),
+            handoff_ids: HashSet::new(),
             kept_snaps: Default::default(),
             last_live_present: None,
             open_landing: None,
@@ -3309,6 +3999,7 @@ impl RenderState {
             parked_checked_epoch: 0,
             scene_moved: (0, false),
             verify: None,
+            placement_throttle: PlacementThrottle::default(),
             qpc_hz,
             tag: wide("Planor.Recovery.Identity"),
             last_peeks: None,
@@ -3520,12 +4211,19 @@ impl RenderState {
                             sprites: &[],
                             live_occluders: &[],
                             cue: None,
+                            slot_bar: None,
+                            shadows: &[],
                             cards: &cards,
                             lines: &host.last_draw.lines,
                             holes: &host.last_draw.holes,
+                            world_holes: &[],
+                            host_origin: (host.b.x, host.b.y),
+                            dragged_hole: None,
                             width: f32::from_bits(host.last_draw.width_bits),
                             radius: f32::from_bits(host.last_draw.radius_bits),
                             dpi: f32::from_bits(host.last_draw.dpi_bits),
+                            noise_ms: 0,
+                            reduced_motion: false,
                         };
                         match s.draw(&frame) {
                             Ok(()) => {
@@ -3606,9 +4304,11 @@ impl RenderState {
         self.scene = None;
         self.last_settled_scene = None;
         self.current.clear();
+        self.handoff_ids.clear();
         self.open_landing = None;
         self.open_landed = None;
         self.open_timed_out = false;
+        self.placement_throttle.clear();
         self.anim_done = false;
         self.cover_landed.clear();
         self.cover_done.clear();
@@ -3632,8 +4332,11 @@ impl RenderState {
                     // Scene was superseded: drop stale verify state without placing or rejecting.
                 } else if Instant::now() < v.at {
                     self.verify = Some(v);
-                } else if v.left > 0 {
+                } else {
                     let _vspan = crate::perf::SpanGuard::new(crate::perf::SpanKind::RenderVerify);
+                    // The first two polls may re-place a window that has not arrived yet; the later polls only
+                    // observe (re-placing would restart a delayed snap-back such as the emulator's).
+                    let early = v.poll <= 1;
                     let mut constrained = Vec::new();
                     let mut drifted = false;
                     let mut redo: Vec<Placement> = Vec::with_capacity(v.items.len());
@@ -3643,47 +4346,64 @@ impl RenderState {
                             Some(g) => verify_want(want, v.fullscreen.get(&id).copied(), g),
                             None => want,
                         };
-                        redo.push((id, want));
-                        if let Some(got) = got
-                            && got != want
-                        {
-                            drifted = true;
-                            let prev = v.prev_frames.insert(id, got);
-                            if v.left == 1
-                                && (got.w > want.w + 1 || got.h > want.h + 1)
-                                && !win32::is_hung(id)
-                                && prev.is_some_and(|p| {
+                        match got {
+                            Some(got) if got != want => {
+                                drifted = true;
+                                // A frame that matches on one axis and is smaller on the other is the
+                                // aspect-lock / max-size shape: re-placing it would only restart the
+                                // app's snap-back (the emulator accepts the full width for ~300 ms
+                                // and then returns to its real width). Observe it instead.
+                                let shrink_shape = should_verify_shrink(want, got);
+                                if !shrink_shape {
+                                    redo.push((id, want));
+                                }
+                                let prev = v.prev_frames.insert(id, got);
+                                let stable = prev.is_some_and(|p| {
                                     (p.w - got.w).abs() <= 1 && (p.h - got.h).abs() <= 1
-                                })
-                            {
-                                let min_track =
-                                    (win32::minimum(id, true), win32::minimum(id, false));
-                                if should_verify_reject(
-                                    v.epoch,
-                                    current_epoch,
-                                    want,
-                                    prev,
-                                    got,
-                                    false,
-                                    min_track,
-                                ) {
-                                    constrained.push((id, got));
+                                });
+                                if v.poll >= 1 && stable && !win32::is_hung(id) {
+                                    let grew = got.w > want.w + 1 || got.h > want.h + 1;
+                                    if grew {
+                                        let min_track =
+                                            (win32::minimum(id, true), win32::minimum(id, false));
+                                        if should_verify_reject(
+                                            v.epoch,
+                                            current_epoch,
+                                            want,
+                                            prev,
+                                            got,
+                                            false,
+                                            min_track,
+                                        ) {
+                                            constrained.push((id, got));
+                                        }
+                                    } else if shrink_shape {
+                                        // The app stably accepts only a smaller frame (aspect lock or a
+                                        // maximum size): report it so the column adopts the real width
+                                        // instead of leaving an empty tile.
+                                        constrained.push((id, got));
+                                    }
                                 }
                             }
+                            Some(_) => {
+                                // The frame matches again: a later drift is not stable by itself.
+                                v.prev_frames.remove(&id);
+                            }
+                            None => {}
                         }
                     }
-                    if drifted {
+                    if early && drifted && !redo.is_empty() {
                         place_async_for_epoch(v.epoch, &redo);
-                        if !constrained.is_empty() {
-                            // Only report a real, responsive, minimum-confirmed constraint tagged
-                            // with the verified scene's own epoch.
-                            win32::emit(win32::Event::Rejected(v.epoch, constrained));
-                        }
-                        if v.left > 1 {
-                            v.at = Instant::now() + Duration::from_millis(150);
-                            v.left -= 1;
-                            self.verify = Some(v);
-                        }
+                    }
+                    if !constrained.is_empty() {
+                        // Only report a real, responsive, stable constraint tagged with the verified
+                        // scene's own epoch.
+                        win32::emit(win32::Event::Rejected(v.epoch, constrained));
+                    }
+                    if v.poll + 1 < VERIFY_POLL_MS.len() {
+                        v.poll += 1;
+                        v.at = v.started + Duration::from_millis(VERIFY_POLL_MS[v.poll]);
+                        self.verify = Some(v);
                     }
                 }
             }
@@ -3782,29 +4502,39 @@ impl RenderState {
                     self.open_landing = None;
                 }
             }
-            while let Ok((mon, generation, key, made, ms)) = self.source_done.try_recv() {
-                let Some(host) = self
+            while let Ok(mut delivery) = self.source_done.try_recv() {
+                let delivered = self
                     .hosts
-                    .get_mut(&mon)
-                    .filter(|h| accept_source_delivery(h.generation, generation))
-                else {
+                    .get_mut(&delivery.mon)
+                    .filter(|h| accept_source_delivery(h.generation, delivery.generation));
+                let Some(host) = delivered else {
+                    // Host gone (monitor removed or resized): do not claim the core. Dropping the
+                    // unclaimed delivery hands it to CAPTURE_REAPER via ReapOnDrop; it must never
+                    // be closed on the render thread.
                     continue;
                 };
-                host.pending_sources.remove(&key);
-                if ms >= 100 {
+                host.pending_sources.remove(&delivery.key);
+                if delivery.ms >= 100 {
                     diag::trace(format!(
-                        "capture source for {} took {ms} ms (worker thread, render not blocked)",
-                        key.0
+                        "capture source for {} took {} ms (worker thread, render not blocked)",
+                        delivery.key.0, delivery.ms
                     ));
                 }
-                match made {
-                    Ok(src) => {
-                        host.failed_sources.remove(&key);
-                        host.pictures.insert(key, src.0);
+                match delivery.take_result() {
+                    Ok(core) => {
+                        host.failed_sources.remove(&delivery.key);
+                        host.pictures.insert(delivery.key, Source::from_core(core));
                     }
                     Err(e) => {
-                        if host.failed_sources.insert(key, Instant::now()).is_none() {
-                            diag::trace(format!("WGC source creation failed for {}: {e}", key.0));
+                        if host
+                            .failed_sources
+                            .insert(delivery.key, Instant::now())
+                            .is_none()
+                        {
+                            diag::trace(format!(
+                                "WGC source creation failed for {}: {e}",
+                                delivery.key.0
+                            ));
                         }
                     }
                 }
@@ -3843,6 +4573,8 @@ impl RenderState {
         for (&k, &v) in &self.current {
             self.origins.insert(k, v);
         }
+        let sprite_ids: std::collections::HashSet<isize> =
+            s.sprites.iter().map(|sp| sp.id).collect();
         for t in &s.tiles {
             let o = *self
                 .origins
@@ -3854,6 +4586,9 @@ impl RenderState {
                 && (o.y - t.rect.y).abs() <= 2
                 && (o.w - t.rect.w).abs() <= 2
                 && (o.h - t.rect.h).abs() <= 2
+            {
+                self.origins.insert(t.id, t.rect);
+            } else if snap_growing_tile_for_handoff(s.action, sprite_ids.contains(&t.id), o, t.rect)
             {
                 self.origins.insert(t.id, t.rect);
             }
@@ -3876,17 +4611,32 @@ impl RenderState {
             self.kept_snaps.observe(&s.sprites, &tile_ids);
             let kept = &self.kept_snaps;
             for (name, host) in &mut self.hosts {
+                let shadow_here = |id: isize, c: usize| {
+                    s.shadow_preview.iter().any(|sh| {
+                        sh.id == id
+                            && sh.cookie == c
+                            && s.monitors.iter().any(|(n, _, b)| {
+                                n == name
+                                    && sh.rect.x + sh.rect.w / 2 >= b.x
+                                    && sh.rect.x + sh.rect.w / 2 < b.x + b.w
+                                    && sh.rect.y + sh.rect.h / 2 >= b.y
+                                    && sh.rect.y + sh.rect.h / 2 < b.y + b.h
+                            })
+                    })
+                };
                 host.pictures.retain(|&(id, c), _| {
                     s.sprites.iter().any(|sp| sp.id == id)
                         || kept.contains(id)
+                        || shadow_here(id, c)
                         || s.tiles
                             .iter()
                             .any(|t| t.id == id && t.cookie == c && &t.monitor == name)
                 });
                 host.failed_sources.retain(|&(id, c), _| {
-                    s.tiles
-                        .iter()
-                        .any(|t| t.id == id && t.cookie == c && &t.monitor == name)
+                    shadow_here(id, c)
+                        || s.tiles
+                            .iter()
+                            .any(|t| t.id == id && t.cookie == c && &t.monitor == name)
                 });
             }
             for (n, _, b) in s.monitors.iter() {
@@ -3933,6 +4683,42 @@ impl RenderState {
                     ));
                 }
             }
+            // #206: the hold preview also needs capture sources for the dragged window (it has no
+            // tile during the drag) so its shadow copy is live instead of a fallback panel.
+            for sh in &s.shadow_preview {
+                let (cx, cy) = (sh.rect.x + sh.rect.w / 2, sh.rect.y + sh.rect.h / 2);
+                let Some(mon) = s
+                    .monitors
+                    .iter()
+                    .find(|(_, _, b)| cx >= b.x && cx < b.x + b.w && cy >= b.y && cy < b.y + b.h)
+                    .map(|(n, _, _)| n.clone())
+                else {
+                    continue;
+                };
+                let Some(host) = self.hosts.get_mut(&mon) else {
+                    continue;
+                };
+                let key = (sh.id, sh.cookie);
+                if host.pictures.contains_key(&key)
+                    || host
+                        .failed_sources
+                        .get(&key)
+                        .is_some_and(|at| at.elapsed() < WGC_RETRY_COOLDOWN)
+                {
+                    continue;
+                }
+                if !host.pending_sources.contains(&key)
+                    && let Some(surface) = host.surface.as_ref()
+                {
+                    host.pending_sources.insert(key);
+                    let _ = self.source_tx.send((
+                        mon,
+                        host.generation,
+                        key,
+                        SendDevice(surface.gpu.clone()),
+                    ));
+                }
+            }
         }
         let sources_ms = handle_start.elapsed().as_millis();
         {
@@ -3970,6 +4756,17 @@ impl RenderState {
                 sources_ms - hosts_ms,
                 handle_start.elapsed().as_millis() - sources_ms
             ))
+        }
+        if s.live {
+            self.handoff_ids.clear();
+        } else if !self.live_ids.is_empty() {
+            // The next non-live scene after live touchpad scrolling owns a handoff for every tile that was drawn
+            // as a live captured proxy: keep its stand-in until the real window arrives and DWM composes it.
+            let mut ids = std::mem::take(&mut self.live_ids);
+            ids.retain(|id| s.tiles.iter().any(|t| t.id == *id));
+            self.handoff_ids = ids;
+        } else {
+            self.handoff_ids.clear();
         }
         if !s.live {
             self.live_ids.clear();
@@ -4038,16 +4835,13 @@ impl RenderState {
                     }
                     // A source with no picture yet also takes its first frame while the window is parked off
                     // screen (a drag hover parks the target before a static window ever delivered one).
-                    if (intersect(r, host.b) == Some(r) || source.bitmap.is_none())
+                    let no_bitmap = source.bitmap.is_none();
+                    if (intersect(r, host.b) == Some(r) || no_bitmap)
                         && let Err(e) = source.update(
                             surface,
                             // No picture yet: take any frame. A static window delivers no newer one, so a first frame
                             // older than `settled` must not be thrown away (the stand-in would stay empty).
-                            if stale || source.bitmap.is_none() {
-                                0
-                            } else {
-                                self.settled
-                            },
+                            if stale || no_bitmap { 0 } else { self.settled },
                         )
                         && (is_device_lost_hr(e.code().0)
                             || unsafe { surface.gpu.GetDeviceRemovedReason() }.is_err())
@@ -4072,6 +4866,9 @@ impl RenderState {
         key: (isize, usize),
         visible: Rect,
         t: f64,
+        moving_opacity: f32,
+        confirm_painted: bool,
+        painted_now: &mut bool,
     ) -> Option<SpriteDraw> {
         unsafe {
             let origin = (host.b.x, host.b.y);
@@ -4098,6 +4895,7 @@ impl RenderState {
             if fullscreen && source.bitmap.is_none() {
                 let _ = source.update(surface, 0);
             }
+            let mut blank_capture = false;
             if matches!(sp.effect, planor::anim::Effect::Open) {
                 // Drop a pre-resize newborn capture (e.g. 340x200) before updating so `update` allocates
                 // the full-size texture rather than `update_live` freezing on the small frame and stretching
@@ -4122,6 +4920,18 @@ impl RenderState {
                 if let Err(e) = live {
                     eprintln!("sprite frame: {e}");
                 }
+                if confirm_painted && source.bitmap.is_some() {
+                    // A newborn window that was never confirmed painted on screen (no covering
+                    // stand-in to stage it behind, e.g. the first window on an empty monitor)
+                    // can get a pure-black uninitialized surface from WGC while it waits parked
+                    // (N-082, incident 366). Never draw that picture: drop it and ask the window
+                    // for a paint, so a later painted frame is shown (or the window simply lands
+                    // at its slot when the animation ends).
+                    blank_capture = source
+                        .copy
+                        .as_ref()
+                        .is_none_or(|copy| Source::picture_is_blank_black(&surface.gpu, copy));
+                }
             } else if matches!(sp.effect, planor::anim::Effect::Restore) {
                 // Keep a crisp pre-minimize snapshot intact for the restore slide; only capture if missing/stale.
                 let need = source.bitmap.as_ref().is_none_or(|bm| {
@@ -4143,12 +4953,29 @@ impl RenderState {
             let bitmap = source.bitmap.clone()?;
             let px = bitmap.GetPixelSize();
             let size = (px.width as i32, px.height as i32);
-            // Never stretch a wrong-size (pre-resize or iconic) capture onto a full-size slide.
-            if !fullscreen
+            let wrong_size = !fullscreen
                 && sp.effect.appears()
-                && is_capture_stale(size, (visible.w, visible.h), None, true)
-            {
-                return None;
+                && is_capture_stale(size, (visible.w, visible.h), None, true);
+            match validate_appearing_frame(confirm_painted, blank_capture, wrong_size) {
+                AppearingFrame::Blank => {
+                    source.bitmap = None;
+                    source.copy = None;
+                    windows_sys::Win32::Graphics::Gdi::RedrawWindow(
+                        sp.id as _,
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        windows_sys::Win32::Graphics::Gdi::RDW_INVALIDATE
+                            | windows_sys::Win32::Graphics::Gdi::RDW_ALLCHILDREN,
+                    );
+                    return None;
+                }
+                // Never stretch a wrong-size (pre-resize or iconic) capture onto a full-size slide.
+                AppearingFrame::WrongSize => return None,
+                AppearingFrame::Draw { confirm_paint } => {
+                    if confirm_paint {
+                        *painted_now = true;
+                    }
+                }
             }
             let mut wr = RECT::default();
             let window_rect = (GetWindowRect(sp.id as _, &mut wr) != 0).then(|| win32::rect(wr));
@@ -4159,7 +4986,8 @@ impl RenderState {
                 window_rect,
                 win32::insets(sp.id).unwrap_or((0, 0)),
             );
-            let frame = planor::anim::sample(sp.effect, sp.from, sp.to, t);
+            let frame =
+                planor::anim::sample_with_opacity(sp.effect, sp.from, sp.to, t, moving_opacity);
             // Whole pixels only: a fractional offset made Direct2D resample the picture and smear the title bar.
             let frame = planor::anim::Frame {
                 rect: planor::anim::snap(sp.from, sp.to, frame.rect),
@@ -4208,6 +5036,7 @@ impl RenderState {
     }
     unsafe fn build_all_hosts(&mut self, s: &Scene, t: f64, park: i32, open_handoff: bool) -> bool {
         unsafe {
+            let scene_opacity = moving_opacity_for_action(s.action, s.drag_opacity);
             let scratch = &mut self.scratch;
             scratch.placements.clear();
             scratch.cover_placements.clear();
@@ -4230,6 +5059,10 @@ impl RenderState {
                     host.invalidate_gpu(&mut self.next_host_gen);
                 }
                 scratch.lines.clear();
+                scratch.slot_bar = None;
+                scratch.shadows.clear();
+                scratch.world_holes.clear();
+                scratch.dragged_hole = None;
                 scratch.backdrops.clear();
                 scratch.backing.clear();
                 scratch.sprites.clear();
@@ -4260,11 +5093,13 @@ impl RenderState {
                 // The zone is drawn over the dragged window, so that window's own hole must not cut the overlay's
                 // window region (a region cut removes the overlay there and hides the zone). Unmanaged windows and
                 // PiP keep theirs: the cue block re-punches them above the zone.
-                let skip = s
+                let dragged_rect = s
                     .cue
                     .as_ref()
                     .filter(|c| &c.monitor == name)
-                    .and_then(|c| dragged_hole_index(c.held_rect, &scratch.mine));
+                    .map(|c| c.held_rect)
+                    .or_else(|| s.drag_border.map(|(r, _)| r));
+                let skip = dragged_rect.and_then(|h| dragged_hole_index(h, &scratch.mine));
                 scratch.region_holes.clear();
                 for (i, h) in scratch.mine.iter().enumerate() {
                     if Some(i) != skip {
@@ -4618,7 +5453,26 @@ impl RenderState {
                         ) {
                             None
                         } else {
-                            Self::sprite_draw(host, sp, key, tile.rect, t.min(1.))
+                            // An opening window's picture is trusted only after an on-screen paint
+                            // confirmation (staging) or a previous capture of the same window.
+                            let confirm_painted = matches!(sp.effect, planor::anim::Effect::Open)
+                                && !self.open_painted.contains(&tile.id)
+                                && key.1 == tile.cookie;
+                            let mut painted_now = false;
+                            let draw = Self::sprite_draw(
+                                host,
+                                sp,
+                                key,
+                                tile.rect,
+                                t.min(1.),
+                                scene_opacity,
+                                confirm_painted,
+                                &mut painted_now,
+                            );
+                            if painted_now {
+                                self.open_painted.insert(tile.id);
+                            }
+                            draw
                         };
                         let fullscreen_effect = matches!(
                             sp.effect,
@@ -4626,6 +5480,42 @@ impl RenderState {
                                 | planor::anim::Effect::FullscreenExit
                         );
                         let fullscreen_waiting = fullscreen_effect && draw.is_none() && t < 1.;
+                        // N-061: a starting app that does not pump its message loop keeps its own
+                        // window on screen (still unpainted) until the queued park reaches it. Cover
+                        // that real frame with the theme-coloured placeholder; the card is clipped
+                        // to the monitor, stays below unmanaged-window holes, and ends as soon as
+                        // the window parks or the bounded wait expires.
+                        if !s.live && !tile.hidden && !tile.preview {
+                            let staged_at = match open_stage {
+                                Some(
+                                    OpenStage::ParkingFirst { rect }
+                                    | OpenStage::StagingOnScreen { rect }
+                                    | OpenStage::Capturing { rect, .. },
+                                ) => Some(rect),
+                                _ => None,
+                            };
+                            if let Some(r) = open_native_placeholder(
+                                sp.effect,
+                                draw.is_some(),
+                                staged_at,
+                                win32::frame(tile.id),
+                                host.b,
+                                self.scene_started.elapsed().as_millis() as u64,
+                            ) {
+                                scratch.cards.push(CardDraw {
+                                    rect: Rect {
+                                        x: r.x - host.b.x,
+                                        y: r.y - host.b.y,
+                                        w: r.w,
+                                        h: r.h,
+                                    },
+                                    spinner_alpha: 0.0,
+                                    spinner_angle_rad: 0.0,
+                                    clip: None,
+                                    underneath: false,
+                                });
+                            }
+                        }
                         // A missing or undersized fullscreen capture must not fall through to ordinary live resizing:
                         // hold the real window at its source rect while capture retries, then use the normal resize
                         // fallback only if the bounded wait expires. Appearing windows keep their existing wait behavior.
@@ -4762,7 +5652,13 @@ impl RenderState {
                         (orig, cur)
                     };
                     scratch.next.insert(tile.id, r);
-                    let moving = !skip_cover_motion && t < 1. && o != tile.rect;
+                    let was_live_proxy = self.handoff_ids.contains(&tile.id)
+                        && !tile.hidden
+                        && !tile.pinned
+                        && intersect(tile.rect, bound) == Some(tile.rect);
+                    let (post_live_park, post_live_stand_in) =
+                        post_live_scroll_stand_in(was_live_proxy, t, open_handoff);
+                    let moving = (!skip_cover_motion && t < 1. && o != tile.rect) || post_live_park;
                     let live_proxy = s.live
                         && !tile.pinned
                         && (self.live_ids.contains(&tile.id)
@@ -4779,7 +5675,7 @@ impl RenderState {
                     }
                     // Keep the drawing stand-in rect (`rs`) and the parking decision (`tile.rect` vs
                     // `bound`) separate, and restrict `open_handoff` stand-ins to tiles that moved.
-                    let (rs, clip, park_window, proxy) = tile_stand_in_and_park(
+                    let (rs, clip, park_window, proxy_motion) = tile_stand_in_and_park(
                         o,
                         r,
                         tile.rect,
@@ -4792,6 +5688,7 @@ impl RenderState {
                         tile.preview,
                         tile.hidden,
                     );
+                    let proxy = proxy_motion || post_live_stand_in;
                     let resizing_motion = !s.live
                         && !tile.pinned
                         && !tile.hidden
@@ -4925,7 +5822,12 @@ impl RenderState {
                                         x: dst_r.x + offset_x,
                                         ..dst_r
                                     };
-                                    scratch.backing.push((drawn, src_r, bitmap.clone()));
+                                    scratch.backing.push((
+                                        drawn,
+                                        src_r,
+                                        bitmap.clone(),
+                                        if moving { scene_opacity } else { 1.0 },
+                                    ));
                                 }
                                 host.hide_thumbnail(tile.id);
                                 scratch.keep.insert(tile.id);
@@ -4963,7 +5865,14 @@ impl RenderState {
                         {
                             host.apply_rgn_holes(&cut);
                         }
-                        let thumb_ok = proxy_thumb && host.thumbnail(tile.id, rs, c, !defer_show);
+                        let proxy_opacity = if moving || live_proxy {
+                            scene_opacity
+                        } else {
+                            1.0
+                        };
+                        let thumb_opacity = (proxy_opacity.clamp(0.2, 1.0) * 255.0).round() as u8;
+                        let thumb_ok = proxy_thumb
+                            && host.thumbnail(tile.id, rs, c, !defer_show, thumb_opacity);
                         let mut drew_backing = false;
                         if proxy
                             && should_draw_backing(moving, live_proxy, open_handoff, thumb_ok)
@@ -5042,7 +5951,12 @@ impl RenderState {
                                         } else {
                                             dst_r
                                         };
-                                    scratch.backing.push((drawn, src_r, bitmap.clone()));
+                                    scratch.backing.push((
+                                        drawn,
+                                        src_r,
+                                        bitmap.clone(),
+                                        proxy_opacity,
+                                    ));
                                     if crate::obs::frames_active() {
                                         let d = Rect {
                                             x: dst_r.x + host.b.x,
@@ -5177,8 +6091,18 @@ impl RenderState {
                             continue;
                         }
                         let key = host.pictures.keys().find(|k| k.0 == sp.id).copied();
+                        let mut painted_now = false;
                         if let Some(key) = key
-                            && let Some(draw) = Self::sprite_draw(host, sp, key, sp.from, t)
+                            && let Some(draw) = Self::sprite_draw(
+                                host,
+                                sp,
+                                key,
+                                sp.from,
+                                t,
+                                scene_opacity,
+                                false,
+                                &mut painted_now,
+                            )
                         {
                             let dst_rect = Rect {
                                 x: draw.dst.x as i32,
@@ -5233,9 +6157,12 @@ impl RenderState {
                         .get(&u.anchor)
                         .copied()
                         .unwrap_or(u.anchor_rect);
-                    let Some(clip_world) =
-                        planor::anim::clip_rect_for_underneath(clip_bound, anchor_vis, u.clip)
-                    else {
+                    let Some((clip_world, on_top)) = resolve_underneath_sprite_clip(
+                        clip_bound,
+                        anchor_vis,
+                        u.anchor_rect,
+                        u.clip,
+                    ) else {
                         continue;
                     };
                     draw.clip = Some(Rect {
@@ -5243,7 +6170,7 @@ impl RenderState {
                         y: clip_world.y - host.b.y,
                         ..clip_world
                     });
-                    draw.underneath = true;
+                    draw.underneath = !on_top;
                     if crate::obs::frames_active()
                         && let Some(vis) = intersect(at, clip_world)
                     {
@@ -5335,6 +6262,54 @@ impl RenderState {
                         phase_bucket: phase_ms,
                     }
                 });
+                scratch.slot_bar = s.slot_bar.and_then(|b| {
+                    let local = b.rect.intersect(host.b)?;
+                    Some(SlotBarDraw {
+                        rect: Rect {
+                            x: local.x - host.b.x,
+                            y: local.y - host.b.y,
+                            ..local
+                        },
+                        horizontal: b.horizontal,
+                    })
+                });
+                scratch.shadows.clear();
+                for st in &s.shadow_preview {
+                    let Some(local) = st.rect.intersect(host.b) else {
+                        continue;
+                    };
+                    // Keep the shadow copy live: pull the newest capture while the preview is shown.
+                    let bitmap = {
+                        let (pics, surface) = (&mut host.pictures, host.surface.as_ref());
+                        if let (Some((_, src)), Some(surface)) = (
+                            pics.iter_mut()
+                                .find(|(k, _)| k.0 == st.id && k.1 == st.cookie),
+                            surface,
+                        ) {
+                            if src.bitmap.is_some() {
+                                let _ = src.update_live(surface);
+                            } else {
+                                let _ = src.update(surface, 0);
+                            }
+                        }
+                        pics.iter()
+                            .find(|(k, _)| k.0 == st.id && k.1 == st.cookie)
+                            .and_then(|(_, src)| src.bitmap.clone())
+                    };
+                    scratch.shadows.push(ShadowDraw {
+                        rect: Rect {
+                            x: local.x - host.b.x,
+                            y: local.y - host.b.y,
+                            ..local
+                        },
+                        opacity: st.opacity,
+                        bitmap,
+                        focused: (st.opacity - s.drag_opacity).abs() < 0.01,
+                    });
+                }
+                scratch.world_holes = scratch.mine.clone();
+                scratch.dragged_hole =
+                    dragged_rect.and_then(|h| dragged_hole_index(h, &scratch.world_holes));
                 if let Some(dead_gen) = source_device_lost {
                     reset_shared_devices_if_generation(dead_gen);
                     invalidated_device_gen = Some(dead_gen);
@@ -5347,6 +6322,8 @@ impl RenderState {
                 let radius = s.radius * dpi;
                 let has_d2d = !scratch.lines.is_empty()
                     || scratch.cue.is_some()
+                    || scratch.slot_bar.is_some()
+                    || !scratch.shadows.is_empty()
                     || !scratch.cards.is_empty()
                     || !scratch.sprites.is_empty()
                     || !scratch.backing.is_empty();
@@ -5422,7 +6399,10 @@ impl RenderState {
                             width,
                             radius,
                             dpi,
-                            !scratch.backing.is_empty() || !scratch.sprites.is_empty(),
+                            !scratch.backing.is_empty()
+                                || !scratch.sprites.is_empty()
+                                || !scratch.shadows.is_empty()
+                                || scratch.slot_bar.is_some(),
                             false,
                         );
                     }
@@ -5430,6 +6410,8 @@ impl RenderState {
                     if let Some(surface) = host.surface.as_mut() {
                         let sig_matches = scratch.backing.is_empty()
                             && scratch.sprites.is_empty()
+                            && scratch.shadows.is_empty()
+                            && scratch.slot_bar.is_none()
                             && host.last_draw_valid
                             && host.last_draw.matches(
                                 scratch.cue.as_ref(),
@@ -5449,12 +6431,19 @@ impl RenderState {
                                 sprites: &scratch.sprites,
                                 live_occluders: &scratch.live_occluders,
                                 cue: scratch.cue.as_ref(),
+                                slot_bar: scratch.slot_bar.as_ref(),
+                                shadows: &scratch.shadows,
                                 cards: &scratch.cards,
                                 lines: &scratch.lines,
                                 holes: &scratch.local_holes,
+                                world_holes: &scratch.world_holes,
+                                host_origin: (host.b.x, host.b.y),
+                                dragged_hole: scratch.dragged_hole,
                                 width,
                                 radius,
                                 dpi,
+                                noise_ms: self.scene_started.elapsed().as_millis() as u64,
+                                reduced_motion: s.reduced_motion,
                             };
                             let draw_start = Instant::now();
                             let drawn = if removed_before_skip {
@@ -5509,12 +6498,19 @@ impl RenderState {
                                     sprites: &[],
                                     live_occluders: &[],
                                     cue: scratch.cue.as_ref(),
+                                    slot_bar: scratch.slot_bar.as_ref(),
+                                    shadows: &scratch.shadows,
                                     cards: &scratch.cards,
                                     lines: &scratch.lines,
                                     holes: &scratch.local_holes,
+                                    world_holes: &scratch.world_holes,
+                                    host_origin: (host.b.x, host.b.y),
+                                    dragged_hole: scratch.dragged_hole,
                                     width,
                                     radius,
                                     dpi,
+                                    noise_ms: self.scene_started.elapsed().as_millis() as u64,
+                                    reduced_motion: s.reduced_motion,
                                 };
                                 // Always retry borders on a surviving surface. Recreate a lost
                                 // surface immediately only on the first failure. A degraded draw must
@@ -5555,7 +6551,10 @@ impl RenderState {
                                     width,
                                     radius,
                                     dpi,
-                                    !scratch.backing.is_empty() || !scratch.sprites.is_empty(),
+                                    !scratch.backing.is_empty()
+                                        || !scratch.sprites.is_empty()
+                                        || !scratch.shadows.is_empty()
+                                        || scratch.slot_bar.is_some(),
                                     immediate_ok,
                                 );
                                 if immediate_ok && scratch.backing.is_empty() {
@@ -5596,7 +6595,10 @@ impl RenderState {
                                     width,
                                     radius,
                                     dpi,
-                                    !scratch.backing.is_empty() || !scratch.sprites.is_empty(),
+                                    !scratch.backing.is_empty()
+                                        || !scratch.sprites.is_empty()
+                                        || !scratch.shadows.is_empty()
+                                        || scratch.slot_bar.is_some(),
                                     true,
                                 );
                             }
@@ -5773,9 +6775,14 @@ impl RenderState {
                             }
                         }
                     }
-                    if let Err(e) = win32::place(&to_land) {
+                    let stamped =
+                        self.placement_throttle
+                            .filter(&to_land, Instant::now(), PLACEMENT_RETRY);
+                    if !stamped.is_empty()
+                        && let Err(e) = win32::place(&stamped)
+                    {
                         win32::record_place_error(
-                            to_land.first().map(|p| p.0),
+                            stamped.first().map(|p| p.0),
                             e.as_ref(),
                             "sprite landing placement failed",
                         );
@@ -5810,6 +6817,14 @@ impl RenderState {
                     win32::frame,
                 );
             let scene_moved = update_scene_moved(&mut self.scene_moved, s.epoch, frame_moved);
+            // An async landing for this epoch is already in flight (open/close, resize, fullscreen, drag reflow).
+            // Re-rendering the same scene while waiting (overlay-only updates or the landing wait loop) must not
+            // issue synchronous duplicate placements: that repeated identical `PLACE` lines every frame and made
+            // slow Explorer window resizes feel laggy. `poll_background_work` handles arrival, composition and
+            // the bounded timeout rescue.
+            if landing_in_flight_for_epoch(self.open_landing.as_ref().map(|ol| ol.epoch), s.epoch) {
+                return (0, 0, scene_moved);
+            }
             let mut retries = 0u32;
             let mut place_ok = false;
             scratch.rejected.clear();
@@ -5838,14 +6853,16 @@ impl RenderState {
                         .flatten()
                         .filter_map(|(id, rect)| {
                             let origin = self.origins.get(&id).copied().unwrap_or(rect);
-                            needs_open_landing(
-                                id,
-                                origin,
-                                rect,
-                                &scratch.async_landing,
-                                win32::frame(id),
-                                sync_sprite_landings.contains(&(id, rect)),
-                            )
+                            let post_live = self.handoff_ids.contains(&id);
+                            (post_live
+                                || needs_open_landing(
+                                    id,
+                                    origin,
+                                    rect,
+                                    &scratch.async_landing,
+                                    win32::frame(id),
+                                    sync_sprite_landings.contains(&(id, rect)),
+                                ))
                             .then_some((id, origin, rect))
                         })
                         .collect()
@@ -5967,9 +6984,21 @@ impl RenderState {
                 let result =
                     if scratch.landing.is_empty() || (animated_open_landing && retries == 0) {
                         Ok(())
-                    } else {
+                    } else if retries == 0 {
                         // Constraint/rejection handling remains synchronous, as does final placement for
-                        // every non-open/close action. The existing delayed verify corrects a timed-out handoff.
+                        // every non-open/close action. Coalesce identical retries while a slow app has not yet
+                        // applied the previous move; a changed target or a later retry is always sent.
+                        let to_place = self.placement_throttle.filter(
+                            &scratch.landing,
+                            Instant::now(),
+                            PLACEMENT_RETRY,
+                        );
+                        if to_place.is_empty() {
+                            Ok(())
+                        } else {
+                            win32::place(&to_place)
+                        }
+                    } else {
                         win32::place(&scratch.landing)
                     };
                 if placed_at.elapsed().as_millis() >= 100 {
@@ -6213,7 +7242,9 @@ impl RenderState {
                         .extend_from_slice(&self.scratch.cover_placements);
                     self.verify = Some(VerifyState {
                         epoch: s.epoch,
-                        at: Instant::now() + Duration::from_millis(250),
+                        at: Instant::now() + Duration::from_millis(VERIFY_POLL_MS[0]),
+                        started: Instant::now(),
+                        poll: 0,
                         items: std::mem::take(&mut self.scratch.verify_items),
                         fullscreen: s
                             .tiles
@@ -6222,7 +7253,6 @@ impl RenderState {
                             .map(|t| (t.id, t.rect))
                             .collect(),
                         prev_frames: HashMap::new(),
-                        left: 2,
                     });
                 }
                 // Keep the settled scene so future `Message::OverlayUpdate` patches can repaint
@@ -6239,6 +7269,7 @@ impl RenderState {
 impl RenderState {
     /// Patch holes, colours, cue and the carried window's border into the live scene (or the settled one, which
     /// is re-armed to paint it). A stale epoch is ignored.
+    #[allow(clippy::too_many_arguments)]
     fn apply_overlay(
         &mut self,
         seq: u64,
@@ -6246,17 +7277,19 @@ impl RenderState {
         colors: &[(isize, Option<u32>)],
         cue: Option<crate::cue::GestureCue>,
         drag_border: Option<(Rect, u32)>,
+        slot_bar: Option<crate::cue::SlotBar>,
+        shadow_preview: Vec<ShadowTile>,
     ) {
         if seq != EPOCH.load(std::sync::atomic::Ordering::Acquire) {
             return;
         }
         if let Some(active) = self.scene.as_mut().filter(|s| s.epoch == seq) {
             active.drag_border = drag_border;
-            apply_overlay_update(active, holes, colors, cue);
+            apply_overlay_update(active, holes, colors, cue, slot_bar, shadow_preview);
         } else if let Some(mut settled) = self.last_settled_scene.take().filter(|s| s.epoch == seq)
         {
             settled.drag_border = drag_border;
-            apply_overlay_update(&mut settled, holes, colors, cue);
+            apply_overlay_update(&mut settled, holes, colors, cue, slot_bar, shadow_preview);
             self.scene = Some(overlay_patched_settled_scene(settled));
         }
     }
@@ -6275,6 +7308,9 @@ pub fn start() -> crossbeam_channel::Sender<Message> {
         // The GPU devices are built once (~200 ms) on this thread; doing it now overlaps with the daemon's
         // first window scan instead of delaying the first overlay host.
         let _ = shared_devices();
+        // Start the capture-source reaper before the first scene so a Source drop never spawns threads
+        // inside a profiled render span.
+        let _ = capture_reaper();
         let (source_tx, source_jobs) = crossbeam_channel::unbounded::<SourceJob>();
         let (source_done_tx, source_done) = crossbeam_channel::unbounded::<SourceDone>();
         std::thread::Builder::new()
@@ -6286,13 +7322,15 @@ pub fn start() -> crossbeam_channel::Sender<Message> {
                 );
                 for (mon, generation, key, device) in source_jobs {
                     let t = Instant::now();
-                    let made = Source::new(key.0, &device.0)
-                        .map(SendSource)
-                        .map_err(|e| e.to_string());
-                    if source_done_tx
-                        .send((mon, generation, key, made, t.elapsed().as_millis()))
-                        .is_err()
+                    let made = SourceCore::new(key.0, &device.0).map_err(|e| e.to_string());
+                    let delivery =
+                        SourceDelivery::new(mon, generation, key, made, t.elapsed().as_millis());
+                    if let Err(crossbeam_channel::SendError(delivery)) =
+                        source_done_tx.send(delivery)
                     {
+                        // Receiver gone (render exited): dropping the unclaimed delivery retires
+                        // any WGC core through CAPTURE_REAPER, never on this thread.
+                        drop(delivery);
                         break;
                     }
                 }
@@ -6322,11 +7360,9 @@ pub fn start() -> crossbeam_channel::Sender<Message> {
             }
             let timeout = if state.scene.is_some() {
                 Duration::ZERO
-            } else if state
-                .last_settled_scene
-                .as_ref()
-                .is_some_and(|s| s.live || s.cue.is_some())
-            {
+            } else if state.last_settled_scene.as_ref().is_some_and(|s| {
+                s.live || s.cue.is_some() || s.slot_bar.is_some() || !s.shadow_preview.is_empty()
+            }) {
                 // Live stand-ins or animated SVG cues at display refresh cadence without driving layout.
                 Duration::from_micros(state.live_refresh_us.clamp(4_000., 33_000.) as u64)
                     .saturating_sub(live_polled.elapsed())
@@ -6364,9 +7400,19 @@ pub fn start() -> crossbeam_channel::Sender<Message> {
                     colors,
                     cue,
                     drag_border,
+                    slot_bar,
+                    shadow_preview,
                     ..
                 }) => {
-                    state.apply_overlay(seq, holes, &colors, cue, drag_border);
+                    state.apply_overlay(
+                        seq,
+                        holes,
+                        &colors,
+                        cue,
+                        drag_border,
+                        slot_bar,
+                        shadow_preview,
+                    );
                     // Every update paints a full frame (a DWM flush each), and they arrive faster than that: queued
                     // ones are folded into the newest so the border/cue never trails the window by a growing backlog.
                     while let Ok(next) = rx.try_recv() {
@@ -6377,8 +7423,18 @@ pub fn start() -> crossbeam_channel::Sender<Message> {
                                 colors,
                                 cue,
                                 drag_border,
+                                slot_bar,
+                                shadow_preview,
                                 ..
-                            } => state.apply_overlay(seq, holes, &colors, cue, drag_border),
+                            } => state.apply_overlay(
+                                seq,
+                                holes,
+                                &colors,
+                                cue,
+                                drag_border,
+                                slot_bar,
+                                shadow_preview,
+                            ),
                             other => {
                                 pending = Some(other);
                                 break;
@@ -6412,11 +7468,20 @@ pub fn start() -> crossbeam_channel::Sender<Message> {
                                 colors,
                                 cue,
                                 drag_border,
+                                slot_bar,
+                                shadow_preview,
                                 ..
                             } => {
                                 if s.epoch == seq {
                                     s.drag_border = drag_border;
-                                    apply_overlay_update(&mut s, holes, &colors, cue);
+                                    apply_overlay_update(
+                                        &mut s,
+                                        holes,
+                                        &colors,
+                                        cue,
+                                        slot_bar,
+                                        shadow_preview,
+                                    );
                                 }
                             }
                             Message::Warm(monitors) => {
@@ -6455,10 +7520,9 @@ pub fn start() -> crossbeam_channel::Sender<Message> {
                 // Fingers resting mid-swipe: the parked windows' stand-ins must keep playing. Redraw
                 // only when one of them actually delivered a new frame (a static window costs nothing).
                 let live = state.last_settled_scene.as_ref().is_some_and(|s| s.live);
-                let has_cue = state
-                    .last_settled_scene
-                    .as_ref()
-                    .is_some_and(|s| s.cue.is_some());
+                let has_cue = state.last_settled_scene.as_ref().is_some_and(|s| {
+                    s.cue.is_some() || s.slot_bar.is_some() || !s.shadow_preview.is_empty()
+                });
                 let period =
                     Duration::from_micros(state.live_refresh_us.clamp(4_000., 33_000.) as u64);
                 // Woken early by a message: wait for the period instead of polling again.
@@ -6580,9 +7644,11 @@ pub fn start() -> crossbeam_channel::Sender<Message> {
 mod tests {
     use super::thumbnail_clear_of_holes;
     use super::{
-        async_place_jitter_ms, choose_proxy_backing, is_capture_stale, open_landing_items,
-        parked_target_rect, partition_landing_placements, proxy_blit_rects,
-        refresh_thumb_props_if_resized, rescue_retry_due, should_draw_backing, wgc_capture_insets,
+        BLANK_PROBE_AXIS, async_place_jitter_ms, blank_probe_points, choose_proxy_backing,
+        is_capture_stale, open_capture_usable, open_landing_items, parked_target_rect,
+        partition_landing_placements, proxy_blit_rects, refresh_thumb_props_if_resized,
+        rescue_retry_due, resolve_underneath_sprite_clip, should_draw_backing,
+        snap_growing_tile_for_handoff, wgc_capture_insets,
     };
     use super::{holes_intersecting_rects, holes_needed_before_showing};
     use planor::Rect;
@@ -6603,6 +7669,36 @@ mod tests {
             last + Duration::from_millis(150)
         ));
         assert!(rescue_retry_due(None, last));
+    }
+
+    #[test]
+    fn post_live_scroll_handoff_keeps_parked_stand_ins_until_the_settled_frame_lands() {
+        use super::post_live_scroll_stand_in as h;
+        assert_eq!(
+            h(true, 0.0, false),
+            (true, true),
+            "settle animation start keeps park + proxy"
+        );
+        assert_eq!(
+            h(true, 0.6, false),
+            (true, true),
+            "mid settle keeps park + proxy"
+        );
+        assert_eq!(
+            h(true, 1.0, true),
+            (false, true),
+            "at t=1 the window may move on screen while the captured stand-in stays until composed"
+        );
+        assert_eq!(
+            h(true, 1.0, false),
+            (false, false),
+            "after landing/compose the real window shows"
+        );
+        assert_eq!(
+            h(false, 0.5, true),
+            (false, false),
+            "an ordinary tile is not held by live handoff"
+        );
     }
 
     #[test]
@@ -7188,6 +8284,193 @@ mod tests {
     }
 
     #[test]
+    fn blank_probe_points_cover_an_even_grid_inside_the_picture() {
+        let (w, h) = (1920, 1140);
+        let pts = blank_probe_points(w, h);
+        assert_eq!(pts.len(), BLANK_PROBE_AXIS * BLANK_PROBE_AXIS);
+        assert!(
+            pts.iter()
+                .all(|&(x, y)| (0..w).contains(&x) && (0..h).contains(&y))
+        );
+        let unique: HashSet<(i32, i32)> = pts.iter().copied().collect();
+        assert_eq!(unique.len(), pts.len(), "probe points must be distinct");
+        let min_x = pts.iter().map(|p| p.0).min().unwrap();
+        let max_x = pts.iter().map(|p| p.0).max().unwrap();
+        let min_y = pts.iter().map(|p| p.1).min().unwrap();
+        let max_y = pts.iter().map(|p| p.1).max().unwrap();
+        assert!(
+            min_x <= w / 8 && max_x >= w * 7 / 8,
+            "x should span the picture: {min_x}..{max_x}"
+        );
+        assert!(
+            min_y <= h / 8 && max_y >= h * 7 / 8,
+            "y should span the picture: {min_y}..{max_y}"
+        );
+        // A tiny picture clamps to its only pixel instead of producing out-of-range copies.
+        assert_eq!(
+            blank_probe_points(1, 1),
+            vec![(0, 0); BLANK_PROBE_AXIS * BLANK_PROBE_AXIS]
+        );
+    }
+
+    #[test]
+    fn open_native_placeholder_covers_the_unpainted_frame_only_while_visible_and_bounded() {
+        use planor::anim::Effect;
+        let host = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1200,
+        };
+        let native = Rect {
+            x: 133,
+            y: 100,
+            w: 1602,
+            h: 1026,
+        };
+        let staged = Rect {
+            x: 6,
+            y: 0,
+            w: 957,
+            h: 1200,
+        };
+        // A starting app that does not pump yet: its real window is still on screen at its own
+        // place and the open sprite has no usable picture. Cover it with the placeholder.
+        assert_eq!(
+            open_native_placeholder(Effect::Open, false, None, Some(native), host, 40),
+            Some(native)
+        );
+        // The window parked off-screen (or is hidden): nothing to cover.
+        let parked = Rect {
+            x: 2944,
+            y: 100,
+            w: 1602,
+            h: 1026,
+        };
+        assert_eq!(
+            open_native_placeholder(Effect::Open, false, None, Some(parked), host, 40),
+            None
+        );
+        assert_eq!(
+            open_native_placeholder(Effect::Open, false, None, None, host, 40),
+            None
+        );
+        // A usable picture (painted content) is drawn by the sprite itself.
+        assert_eq!(
+            open_native_placeholder(Effect::Open, true, None, Some(native), host, 40),
+            None
+        );
+        // A window sitting on its staging rect already hides behind a covering stand-in.
+        assert_eq!(
+            open_native_placeholder(Effect::Open, false, Some(staged), Some(staged), host, 40),
+            None
+        );
+        // Only a monitor-sized part of the frame is painted, never past the host.
+        let spilling = Rect {
+            x: 1700,
+            y: 100,
+            w: 600,
+            h: 400,
+        };
+        assert_eq!(
+            open_native_placeholder(Effect::Open, false, None, Some(spilling), host, 40),
+            Some(Rect {
+                x: 1700,
+                y: 100,
+                w: 220,
+                h: 400
+            })
+        );
+        // Other effects (close, minimize, restore, fullscreen) never get this placeholder.
+        for effect in [
+            Effect::Close,
+            Effect::Minimize,
+            Effect::Restore,
+            Effect::FullscreenEnter,
+            Effect::FullscreenExit,
+        ] {
+            assert_eq!(
+                open_native_placeholder(effect, false, None, Some(native), host, 40),
+                None,
+                "{effect:?}"
+            );
+        }
+        // Bounded lifetime: a hung app is not covered forever.
+        assert!(
+            open_native_placeholder(
+                Effect::Open,
+                false,
+                None,
+                Some(native),
+                host,
+                OPEN_NATIVE_PLACEHOLDER_MAX_MS - 1
+            )
+            .is_some()
+        );
+        assert_eq!(
+            open_native_placeholder(
+                Effect::Open,
+                false,
+                None,
+                Some(native),
+                host,
+                OPEN_NATIVE_PLACEHOLDER_MAX_MS
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_blank_open_capture_is_only_shown_after_an_on_screen_paint_or_real_content() {
+        // N-082 / incident 366: WGC first delivers a pure-black surface for a parked newborn
+        // window. That picture must never be drawn while the window is unconfirmed.
+        assert!(!open_capture_usable(false, true));
+        // Real (non-black) content is enough even without staging (first window on an empty monitor).
+        assert!(open_capture_usable(false, false));
+        // A window confirmed painted on screen at full size is trusted either way.
+        assert!(open_capture_usable(true, true));
+        assert!(open_capture_usable(true, false));
+    }
+
+    #[test]
+    fn a_wrong_size_nonblack_open_capture_does_not_confirm_paint_so_the_next_black_frame_is_probed()
+    {
+        use super::{AppearingFrame, validate_appearing_frame};
+        // Frame 1: nonblack but wrong-size (pre-resize/iconic) -> rejected without confirming paint.
+        let first = validate_appearing_frame(true, false, true);
+        assert_eq!(first, AppearingFrame::WrongSize);
+        let confirmed_after_first = matches!(
+            first,
+            AppearingFrame::Draw {
+                confirm_paint: true
+            }
+        );
+        assert!(
+            !confirmed_after_first,
+            "a wrong-size capture must not mark the window painted"
+        );
+        // Frame 2: the first full-size picture is pure black. Because frame 1 confirmed nothing,
+        // the blank probe still runs and rejects it (it would bypass the probe if frame 1 had
+        // set `open_painted`).
+        let second = validate_appearing_frame(!confirmed_after_first, true, false);
+        assert_eq!(second, AppearingFrame::Blank);
+        // A nonblack full-size frame is drawn and confirms the paint.
+        assert_eq!(
+            validate_appearing_frame(true, false, false),
+            AppearingFrame::Draw {
+                confirm_paint: true
+            }
+        );
+        // Once confirmed, a later full-size black frame is trusted (existing behaviour).
+        assert_eq!(
+            validate_appearing_frame(false, true, false),
+            AppearingFrame::Draw {
+                confirm_paint: false
+            }
+        );
+    }
+
+    #[test]
     fn stale_capture_decision_keeps_origin_bitmap_in_motion_and_drops_settled_mismatch() {
         // (a) Shrinking window in motion: stand-in `rs` keeps original 2560x1364 while OS window
         //     at `park` already shrunk to 1157x1364. Must KEEP the origin-size capture so the
@@ -7486,6 +8769,116 @@ mod tests {
     }
 
     #[test]
+    fn closing_neighbour_growth_snaps_the_real_window_and_keeps_the_sprite_visible() {
+        let bound = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1140,
+        };
+        let half = Rect {
+            x: 0,
+            y: 0,
+            w: 957,
+            h: 1140,
+        };
+        let right = Rect {
+            x: 963,
+            y: 0,
+            w: 957,
+            h: 1140,
+        };
+        let full = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1140,
+        };
+        // A remaining window that grows into the closed neighbour's space is snapped to its final
+        // rect instead of animating behind a matte backdrop.
+        assert!(snap_growing_tile_for_handoff(
+            "open_close",
+            false,
+            half,
+            full
+        ));
+        assert!(snap_growing_tile_for_handoff(
+            "minimize", false, right, full
+        ));
+        assert!(!snap_growing_tile_for_handoff(
+            "open_close",
+            true,
+            half,
+            full
+        ));
+        assert!(!snap_growing_tile_for_handoff(
+            "open_close",
+            false,
+            full,
+            full
+        ));
+        assert!(!snap_growing_tile_for_handoff(
+            "drag_reflow",
+            false,
+            half,
+            full
+        ));
+        assert!(!snap_growing_tile_for_handoff(
+            "open_close",
+            false,
+            half,
+            Rect {
+                x: 2000,
+                y: 0,
+                w: 1200,
+                h: 1140
+            }
+        ));
+        // Once the neighbour covers the monitor, clipping against its new rect would drop the
+        // closing sprite; draw it on top clipped to the old boundary instead.
+        assert_eq!(
+            resolve_underneath_sprite_clip(bound, full, half, planor::anim::ClipSide::RightOf),
+            Some((
+                Rect {
+                    x: 957,
+                    y: 0,
+                    w: 963,
+                    h: 1140
+                },
+                true
+            ))
+        );
+        // A neighbour that has not covered the monitor keeps the ordinary underneath layer and moving
+        // boundary (the clip uses the visual rect, not the pre-close rect).
+        assert_eq!(
+            resolve_underneath_sprite_clip(
+                bound,
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: 1400,
+                    h: 1140
+                },
+                half,
+                planor::anim::ClipSide::RightOf
+            ),
+            Some((
+                Rect {
+                    x: 1400,
+                    y: 0,
+                    w: 520,
+                    h: 1140
+                },
+                false
+            ))
+        );
+        assert_eq!(
+            resolve_underneath_sprite_clip(bound, right, right, planor::anim::ClipSide::RightOf),
+            None
+        );
+    }
+
+    #[test]
     fn stand_in_rect_holds_origin_size_during_motion_and_open_handoff() {
         let origin = Rect {
             x: 0,
@@ -7656,6 +9049,74 @@ mod tests {
         assert!(!valid);
         assert!(rgn_holes.is_empty());
         assert!(!should_draw_on_recovery(want_visible, &sig));
+    }
+
+    #[test]
+    fn capture_handles_drop_off_the_calling_thread_without_blocking() {
+        use super::DropReaper;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        enum Retired {
+            Blocking {
+                started: crossbeam_channel::Sender<()>,
+                release: crossbeam_channel::Receiver<()>,
+            },
+            Mark(Arc<AtomicUsize>),
+        }
+        impl Drop for Retired {
+            fn drop(&mut self) {
+                match self {
+                    Retired::Blocking { started, release } => {
+                        let _ = started.send(());
+                        let _ = release.recv_timeout(Duration::from_secs(5));
+                    }
+                    Retired::Mark(n) => {
+                        n.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+        let (started_tx, started_rx) = crossbeam_channel::unbounded();
+        let (release_tx, release_rx) = crossbeam_channel::unbounded();
+        let reaper = DropReaper::new(2, "Test.CaptureReap");
+        let t = Instant::now();
+        reaper.retire(Retired::Blocking {
+            started: started_tx,
+            release: release_rx,
+        });
+        assert!(
+            t.elapsed() < Duration::from_millis(100),
+            "retire must return without waiting for the drop"
+        );
+        started_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the first drop starts on a worker");
+        // While worker 1 is wedged in its drop, worker 2 still releases other retired handles.
+        let dropped = Arc::new(AtomicUsize::new(0));
+        reaper.retire(Retired::Mark(Arc::clone(&dropped)));
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while dropped.load(Ordering::Relaxed) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            dropped.load(Ordering::Relaxed),
+            1,
+            "a second worker must drop while the first is blocked"
+        );
+        // Releasing the wedged drop lets the queued handles drain normally.
+        let _ = release_tx.send(());
+        reaper.retire(Retired::Mark(Arc::clone(&dropped)));
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while dropped.load(Ordering::Relaxed) < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            dropped.load(Ordering::Relaxed),
+            2,
+            "all retired drops complete"
+        );
     }
 
     #[test]
@@ -8124,6 +9585,58 @@ mod tests {
     }
 
     #[test]
+    fn verify_shrink_accepts_one_axis_pinned_with_the_other_axis_matching() {
+        let want = Rect {
+            x: 963,
+            y: 0,
+            w: 957,
+            h: 1140,
+        };
+        // Android emulator phone window: kept the height, kept its aspect-pinned width.
+        assert!(should_verify_shrink(
+            want,
+            Rect {
+                x: 963,
+                y: 0,
+                w: 497,
+                h: 1139,
+            }
+        ));
+        // Portrait strip: the height is pinned shorter while the width matches.
+        assert!(should_verify_shrink(
+            want,
+            Rect {
+                x: 963,
+                y: 0,
+                w: 957,
+                h: 620,
+            }
+        ));
+        // A slow app still at its old size on both axes is not a constraint.
+        assert!(!should_verify_shrink(
+            want,
+            Rect {
+                x: 963,
+                y: 0,
+                w: 497,
+                h: 500,
+            }
+        ));
+        // A larger frame is the minimum-size rejection path, not a shrink.
+        assert!(!should_verify_shrink(
+            want,
+            Rect {
+                x: 963,
+                y: 0,
+                w: 1100,
+                h: 1140,
+            }
+        ));
+        // The requested frame itself is not a shrink.
+        assert!(!should_verify_shrink(want, want));
+    }
+
+    #[test]
     fn open_landing_accepts_exact_and_stable_character_grid_sizes() {
         let origin = Rect {
             x: 100,
@@ -8380,6 +9893,10 @@ mod tests {
             live: false,
             force_place: false,
             sprites: Vec::new(),
+            drag_opacity: 0.85,
+            reduced_motion: false,
+            slot_bar: None,
+            shadow_preview: Vec::new(),
         };
         let new_holes = std::sync::Arc::from([Rect {
             x: 200,
@@ -8392,6 +9909,8 @@ mod tests {
             std::sync::Arc::clone(&new_holes),
             &[(101, None)],
             None,
+            None,
+            Vec::new(),
         );
         assert_eq!(scene.epoch, 42);
         assert_eq!(scene.action, "open_close");
@@ -8485,6 +10004,10 @@ mod tests {
             live: true,
             force_place: true,
             sprites: Vec::new(),
+            drag_opacity: 0.85,
+            reduced_motion: false,
+            slot_bar: None,
+            shadow_preview: Vec::new(),
         };
         let idle = idle_scene_from_settled(settled);
         assert_eq!(idle.action, "idle");
@@ -8535,6 +10058,10 @@ mod tests {
             live,
             force_place: true,
             sprites: Vec::new(),
+            drag_opacity: 0.85,
+            reduced_motion: false,
+            slot_bar: None,
+            shadow_preview: Vec::new(),
         };
         let mut live = scene(true);
         let holes: std::sync::Arc<[Rect]> = std::sync::Arc::from([Rect {
@@ -8543,7 +10070,14 @@ mod tests {
             w: 50,
             h: 40,
         }]);
-        apply_overlay_update(&mut live, std::sync::Arc::clone(&holes), &[], None);
+        apply_overlay_update(
+            &mut live,
+            std::sync::Arc::clone(&holes),
+            &[],
+            None,
+            None,
+            Vec::new(),
+        );
         let live = overlay_patched_settled_scene(live);
         assert!(
             live.live,
@@ -10739,5 +12273,745 @@ mod sprite_layer_and_staging_tests {
             }
         );
         assert!(intersect(ptrim, pfg).is_none());
+    }
+}
+
+#[cfg(test)]
+mod moving_opacity_tests {
+    use super::moving_opacity_for_action;
+
+    #[test]
+    fn drag_and_scroll_use_the_configured_opacity_while_window_effects_stay_opaque() {
+        assert!((moving_opacity_for_action("drag_reflow", 0.85) - 0.85).abs() < 1e-6);
+        assert!((moving_opacity_for_action("scroll", 0.85) - 0.85).abs() < 1e-6);
+        assert_eq!(moving_opacity_for_action("open_close", 0.85), 1.0);
+        assert_eq!(moving_opacity_for_action("minimize", 0.85), 1.0);
+        assert_eq!(moving_opacity_for_action("fullscreen", 0.85), 1.0);
+        assert_eq!(moving_opacity_for_action("idle", 0.85), 1.0);
+        assert_eq!(moving_opacity_for_action("drag_reflow", 0.05), 0.2);
+        assert_eq!(moving_opacity_for_action("scroll", 2.0), 1.0);
+    }
+}
+
+#[cfg(test)]
+mod placement_throttle_tests {
+    use super::{PLACEMENT_RETRY, PlacementThrottle, landing_in_flight_for_epoch};
+    use planor::Rect;
+    use std::time::{Duration, Instant};
+
+    fn portrait_rect(width: i32, dpi_scale_pct: i32) -> Rect {
+        // Negative-X portrait monitor (1440x2560 at -1440,-1859) with a DPI-scaled visible frame.
+        let w = width * dpi_scale_pct / 100;
+        Rect {
+            x: -1440,
+            y: -1859,
+            w,
+            h: 2512,
+        }
+    }
+
+    #[test]
+    fn slow_app_identical_retry_is_coalesced_while_new_targets_and_interrupted_drags_are_immediate()
+    {
+        let mut throttle = PlacementThrottle::default();
+        let t0 = Instant::now();
+        let a = portrait_rect(720, 96);
+        let b = portrait_rect(780, 96);
+        let want = |items: Vec<(isize, Rect)>| items;
+
+        assert_eq!(
+            throttle.filter(&[(7, a)], t0, PLACEMENT_RETRY),
+            want(vec![(7, a)]),
+            "first target is always sent"
+        );
+        assert!(
+            throttle
+                .filter(&[(7, a)], t0 + Duration::from_millis(30), PLACEMENT_RETRY)
+                .is_empty(),
+            "same target within the retry window is not sent again to a slow app"
+        );
+        assert_eq!(
+            throttle.filter(&[(7, b)], t0 + Duration::from_millis(40), PLACEMENT_RETRY),
+            want(vec![(7, b)]),
+            "a new resize target (next wheel notch or drag step) is sent immediately"
+        );
+        assert!(
+            throttle
+                .filter(&[(7, b)], t0 + Duration::from_millis(45), PLACEMENT_RETRY)
+                .is_empty(),
+            "duplicate overlay re-render for the new target is coalesced"
+        );
+        assert_eq!(
+            throttle.filter(&[(7, a)], t0 + Duration::from_millis(50), PLACEMENT_RETRY),
+            want(vec![(7, a)]),
+            "returning to an earlier target after an interrupted drag/cancel is placed immediately"
+        );
+        assert!(
+            throttle
+                .filter(&[(7, a)], t0 + Duration::from_millis(100), PLACEMENT_RETRY)
+                .is_empty(),
+            "the repeated frame after the return is still coalesced"
+        );
+        assert_eq!(
+            throttle.filter(&[(7, a)], t0 + Duration::from_millis(150), PLACEMENT_RETRY),
+            want(vec![(7, a)]),
+            "after the retry window a still-unmoved slow app gets the target again"
+        );
+    }
+
+    #[test]
+    fn a_landing_already_in_flight_skips_duplicate_sync_placements_for_that_epoch_only() {
+        assert!(landing_in_flight_for_epoch(Some(33), 33));
+        assert!(!landing_in_flight_for_epoch(Some(32), 33));
+        assert!(!landing_in_flight_for_epoch(None, 33));
+    }
+
+    #[test]
+    fn fast_apps_dpi_scaled_portrait_targets_and_distinct_windows_are_never_dropped() {
+        let mut throttle = PlacementThrottle::default();
+        let t0 = Instant::now();
+        let at96 = portrait_rect(720, 96);
+        let at120 = portrait_rect(720, 120);
+        let at125 = portrait_rect(720, 125);
+        // Two windows on the same monitor: per-window tracking keeps both.
+        assert_eq!(
+            throttle.filter(&[(11, at96), (12, at96)], t0, PLACEMENT_RETRY),
+            vec![(11, at96), (12, at96)]
+        );
+        // A fast app answers within one refresh: a later step for one window is sent at once, and other windows
+        // keep their own retry state.
+        assert_eq!(
+            throttle.filter(
+                &[(11, at120)],
+                t0 + Duration::from_millis(16),
+                PLACEMENT_RETRY
+            ),
+            vec![(11, at120)],
+            "a 200% fast step is immediate"
+        );
+        assert_eq!(
+            throttle.filter(
+                &[(12, at125)],
+                t0 + Duration::from_millis(17),
+                PLACEMENT_RETRY
+            ),
+            vec![(12, at125)],
+            "a DPI-scaled target on the other window is independent"
+        );
+        assert!(
+            throttle
+                .filter(
+                    &[(11, at120)],
+                    t0 + Duration::from_millis(18),
+                    PLACEMENT_RETRY
+                )
+                .is_empty()
+        );
+        throttle.clear();
+        assert_eq!(
+            throttle.filter(
+                &[(11, at120)],
+                t0 + Duration::from_millis(19),
+                PLACEMENT_RETRY
+            ),
+            vec![(11, at120)],
+            "clear_state resets the throttle (stop/start or device loss)"
+        );
+    }
+}
+
+#[cfg(test)]
+mod source_retirement_tests {
+    use super::{DropReaper, ReapOnDrop, retire_source};
+    use std::{
+        sync::{Arc, Mutex, mpsc},
+        thread::{self, ThreadId},
+        time::Duration,
+    };
+
+    type Log = Arc<Mutex<Vec<(&'static str, ThreadId)>>>;
+
+    struct LoggedDrop {
+        name: &'static str,
+        log: Log,
+        done: Option<mpsc::Sender<()>>,
+    }
+    impl Drop for LoggedDrop {
+        fn drop(&mut self) {
+            self.log
+                .lock()
+                .unwrap()
+                .push((self.name, thread::current().id()));
+            if let Some(done) = self.done.take() {
+                let _ = done.send(());
+            }
+        }
+    }
+
+    #[test]
+    fn retire_source_releases_picture_on_caller_thread_before_reaping_core() {
+        let log: Log = Arc::default();
+        let (tx, rx) = mpsc::channel();
+        let reaper = DropReaper::new(1, "Planor.TestReap");
+        let picture = (
+            LoggedDrop {
+                name: "bitmap",
+                log: log.clone(),
+                done: None,
+            },
+            LoggedDrop {
+                name: "copy",
+                log: log.clone(),
+                done: None,
+            },
+        );
+        let core = LoggedDrop {
+            name: "core",
+            log: log.clone(),
+            done: Some(tx),
+        };
+        let caller = thread::current().id();
+        retire_source(picture, core, &reaper);
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("retired core must be dropped by a reaper worker");
+        let events = log.lock().unwrap();
+        let names: Vec<&str> = events.iter().map(|(name, _)| *name).collect();
+        assert_eq!(
+            names,
+            ["bitmap", "copy", "core"],
+            "the render-thread picture must be released, bitmap before its texture, before the core is reaped"
+        );
+        assert_eq!(events[0].1, caller, "bitmap must drop on the render thread");
+        assert_eq!(events[1].1, caller, "copy must drop on the render thread");
+        assert_ne!(
+            events[2].1, caller,
+            "WGC core must close off the render thread in the reaper"
+        );
+    }
+
+    fn leaked_reaper(name: &'static str) -> &'static DropReaper<LoggedDrop> {
+        Box::leak(Box::new(DropReaper::new(1, name)))
+    }
+
+    fn wait_log_len(log: &Log, n: usize) {
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while log.lock().unwrap().len() < n {
+            assert!(
+                std::time::Instant::now() < until,
+                "expected {n} retired drops, saw {:?}",
+                log.lock().unwrap()
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn unclaimed_capture_deliveries_retire_cores_on_disconnect_and_send_failure() {
+        let log: Log = Arc::default();
+        let reaper = leaked_reaper("Planor.TestDeliveryReap");
+        let caller = thread::current().id();
+
+        // Receiver disconnect (render thread exits) with queued deliveries: whatever thread drops
+        // the queued values, the cores must be retired through the reaper, never closed inline.
+        let (tx, rx) = crossbeam_channel::unbounded::<ReapOnDrop<LoggedDrop>>();
+        for name in ["queued1", "queued2"] {
+            tx.send(ReapOnDrop::new(
+                LoggedDrop {
+                    name,
+                    log: log.clone(),
+                    done: None,
+                },
+                reaper,
+            ))
+            .unwrap();
+        }
+        drop(rx);
+        drop(tx);
+        wait_log_len(&log, 2);
+
+        // Channel send failure after receiver disconnect: SendError owns the delivery until it is
+        // dropped; that drop must retire the core through the reaper too.
+        let (tx2, rx2) = crossbeam_channel::unbounded::<ReapOnDrop<LoggedDrop>>();
+        drop(rx2);
+        let err = tx2
+            .send(ReapOnDrop::new(
+                LoggedDrop {
+                    name: "send_failed",
+                    log: log.clone(),
+                    done: None,
+                },
+                reaper,
+            ))
+            .unwrap_err();
+        drop(err);
+        wait_log_len(&log, 3);
+
+        let events = log.lock().unwrap();
+        let names: Vec<&str> = events.iter().map(|(name, _)| *name).collect();
+        assert_eq!(
+            names,
+            ["queued1", "queued2", "send_failed"],
+            "all unclaimed deliveries must be dropped by reaper workers"
+        );
+        for (name, thread_id) in events.iter() {
+            assert_ne!(
+                *thread_id, caller,
+                "unclaimed delivery {name} was dropped on the posting thread instead of the reaper"
+            );
+        }
+    }
+
+    #[test]
+    fn claimed_capture_delivery_is_released_on_the_owner_thread() {
+        let log: Log = Arc::default();
+        let reaper = leaked_reaper("Planor.TestClaimReap");
+        let caller = thread::current().id();
+        let mut wrapper = ReapOnDrop::new(
+            LoggedDrop {
+                name: "claimed",
+                log: log.clone(),
+                done: None,
+            },
+            reaper,
+        );
+        let claimed = wrapper.take().expect("claimed value");
+        drop(wrapper);
+        assert!(
+            log.lock().unwrap().is_empty(),
+            "a claimed delivery must not be handed to the reaper"
+        );
+        drop(claimed);
+        let events = log.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, "claimed");
+        assert_eq!(events[0].1, caller, "the owner drops the claimed value");
+    }
+
+    #[test]
+    fn source_done_channel_wraps_pending_cores_in_reap_on_drop() {
+        let source = include_str!("render.rs").replace("\r\n", "\n");
+        assert!(
+            source.contains("type SourceDone = SourceDelivery;"),
+            "the capture completion channel must carry SourceDelivery wrappers"
+        );
+        let delivery = struct_body(&source, "struct SourceDelivery {\n");
+        assert!(
+            delivery.contains("ReapOnDrop<SourceCore>"),
+            "SourceDelivery must own an unclaimed core through ReapOnDrop<SourceCore>"
+        );
+        let capture_thread = source
+            .find("for (mon, generation, key, device) in source_jobs")
+            .expect("capture worker loop");
+        let send = &source[capture_thread..];
+        assert!(
+            send.starts_with("for (mon, generation, key, device) in source_jobs")
+                && send.contains("SourceDelivery::new(")
+                && send.contains("source_done_tx.send(delivery)"),
+            "the capture worker must wrap a source before sending and drop it on send failure"
+        );
+    }
+
+    fn struct_body<'a>(source: &'a str, header: &str) -> &'a str {
+        let start = source
+            .find(header)
+            .unwrap_or_else(|| panic!("missing `{header}`"))
+            + header.len();
+        let rest = &source[start..];
+        let end = rest.find("\n}").expect("unterminated struct");
+        &rest[..end]
+    }
+
+    #[test]
+    fn source_core_holds_no_direct2d_or_texture_and_source_retires_picture_first() {
+        // Windows checkouts can use CRLF even when the committed source uses LF.
+        let source = include_str!("render.rs").replace("\r\n", "\n");
+        assert!(
+            source.contains("D2D1_FACTORY_TYPE_SINGLE_THREADED"),
+            "the Direct2D factory is single-threaded: its bitmaps must stay on the render thread"
+        );
+        let core = struct_body(&source, "struct SourceCore {\n");
+        for forbidden in ["ID2D1", "ID3D11Texture2D", "IDXGISurface", "bitmap", "copy"] {
+            assert!(
+                !core.contains(forbidden),
+                "SourceCore is reaped off the render thread and must not own `{forbidden}`"
+            );
+        }
+        let reaper = source
+            .find("static CAPTURE_REAPER: OnceLock<DropReaper<SourceCore>>")
+            .expect("the capture reaper takes SourceCore only");
+        assert!(
+            source[reaper..].starts_with("static CAPTURE_REAPER: OnceLock<DropReaper<SourceCore>>")
+        );
+        let owned = struct_body(&source, "struct Source {\n");
+        assert!(owned.contains("bitmap: Option<ID2D1Bitmap1>"));
+        assert!(owned.contains("copy: Option<ID3D11Texture2D>"));
+        assert!(owned.contains("ManuallyDrop<SourceCore>"));
+        let drop = struct_body(&source, "impl Drop for Source {\n");
+        let bitmap = drop.find("self.bitmap.take()").expect("bitmap taken out");
+        let copy = drop.find("self.copy.take()").expect("copy taken out");
+        let core = drop
+            .find("ManuallyDrop::take(&mut self.core)")
+            .expect("core taken out");
+        let retire = drop.find("retire_source(").expect("retire_source used");
+        assert!(
+            bitmap < copy && copy < core && core < retire,
+            "Drop for Source must take bitmap and copy before the core, then retire the picture before the core"
+        );
+        assert_eq!(
+            drop.matches("capture_reaper()").count(),
+            1,
+            "the core is handed to the capture reaper once, after the picture is released"
+        );
+    }
+}
+
+#[cfg(test)]
+mod open_gate_and_theme_refresh_tests {
+    use super::{
+        AppearingFrame, OPEN_NATIVE_PLACEHOLDER_MAX_MS, open_native_placeholder,
+        validate_appearing_frame,
+    };
+    use planor::Rect;
+    use planor::anim::Effect;
+
+    /// The blank probe runs before the dimension check: a frame that would confirm a paint and is
+    /// both pure black and wrong-size is reported as blank and confirms nothing, so the next
+    /// full-size black frame is still probed.
+    #[test]
+    fn appearing_frame_gate_probes_blank_before_size_and_confirms_only_a_passing_frame() {
+        assert_eq!(
+            validate_appearing_frame(true, true, true),
+            AppearingFrame::Blank,
+            "the blank probe runs first for a frame that would confirm a paint"
+        );
+        assert_eq!(
+            validate_appearing_frame(true, true, false),
+            AppearingFrame::Blank
+        );
+        assert_eq!(
+            validate_appearing_frame(true, false, true),
+            AppearingFrame::WrongSize
+        );
+        // A frame that would not confirm a paint still cannot be drawn at the wrong size.
+        assert_eq!(
+            validate_appearing_frame(false, true, true),
+            AppearingFrame::WrongSize
+        );
+        assert_eq!(
+            validate_appearing_frame(false, true, false),
+            AppearingFrame::Draw {
+                confirm_paint: false
+            },
+            "a confirmed window keeps showing later black frames"
+        );
+        assert_eq!(
+            validate_appearing_frame(false, false, false),
+            AppearingFrame::Draw {
+                confirm_paint: false
+            }
+        );
+        for (blank, wrong_size) in [(false, false)] {
+            assert_eq!(
+                validate_appearing_frame(true, blank, wrong_size),
+                AppearingFrame::Draw {
+                    confirm_paint: true
+                },
+                "only a nonblank, right-size frame confirms the first paint"
+            );
+        }
+    }
+
+    #[test]
+    fn open_placeholder_tolerates_a_grazing_staging_rect_and_clips_negative_origins() {
+        let host = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1200,
+        };
+        let native = Rect {
+            x: 133,
+            y: 100,
+            w: 1602,
+            h: 1026,
+        };
+        let staged = Rect {
+            x: 6,
+            y: 0,
+            w: 957,
+            h: 1200,
+        };
+        // The window is only near its staging rect (within 2 px), not exactly on it: it already
+        // hides behind a covering stand-in, so no card is painted.
+        let near = Rect {
+            x: staged.x + 2,
+            ..staged
+        };
+        assert_eq!(
+            open_native_placeholder(Effect::Open, false, Some(staged), Some(near), host, 40),
+            None
+        );
+        // Three pixels off the staging rect is a different placement: the native frame shows.
+        let off = Rect {
+            x: staged.x + 3,
+            ..staged
+        };
+        assert_eq!(
+            open_native_placeholder(Effect::Open, false, Some(staged), Some(off), host, 40),
+            Some(off)
+        );
+        // A negative-origin monitor clips the card on its leading and top edges too.
+        let left_host = Rect {
+            x: -1440,
+            y: -1859,
+            w: 1440,
+            h: 2560,
+        };
+        let spilling_left = Rect {
+            x: -1500,
+            y: -1800,
+            w: 600,
+            h: 400,
+        };
+        assert_eq!(
+            open_native_placeholder(
+                Effect::Open,
+                false,
+                None,
+                Some(spilling_left),
+                left_host,
+                40
+            ),
+            Some(Rect {
+                x: -1440,
+                y: -1800,
+                w: 540,
+                h: 400
+            })
+        );
+        // One millisecond past the 600 ms bound the card is gone for good.
+        assert_eq!(
+            open_native_placeholder(
+                Effect::Open,
+                false,
+                None,
+                Some(native),
+                host,
+                OPEN_NATIVE_PLACEHOLDER_MAX_MS + 1
+            ),
+            None
+        );
+    }
+
+    /// The placeholder card palette is cached on the surface and refreshed at most once a second
+    /// while drawing, together with the theme and accent, so a theme switch reaches the next
+    /// card or cue without a registry read on every frame.
+    #[test]
+    fn surface_caches_theme_and_refreshes_palette_at_most_once_a_second() {
+        let source = include_str!("render.rs").replace("\r\n", "\n");
+        let new = source
+            .find("cover_palette: crate::theme::system_cover_palette(),")
+            .expect("Surface::new caches the placeholder palette");
+        let new_head = &source[new.saturating_sub(400)..new + 120];
+        assert!(
+            new_head.contains("dark: crate::theme::system_is_dark(),")
+                && new_head.contains("accent: crate::theme::accent_color(),")
+                && new_head.contains("dark_at: Instant::now(),"),
+            "Surface::new caches dark, accent, cover_palette and the refresh instant together"
+        );
+        let gate = "if self.dark_at.elapsed() >= Duration::from_secs(1) {";
+        let at = source
+            .find(gate)
+            .expect("the theme refresh is gated to at most once a second");
+        let close = source[at..]
+            .find("\n                }\n")
+            .expect("unterminated refresh block");
+        let block = &source[at..at + close];
+        for needed in [
+            "self.dark = crate::theme::system_is_dark();",
+            "self.accent = crate::theme::accent_color();",
+            "self.cover_palette = crate::theme::system_cover_palette();",
+            "self.dark_at = Instant::now();",
+        ] {
+            assert!(block.contains(needed), "refresh block misses `{needed}`");
+        }
+        assert!(
+            block.matches("system_cover_palette()").count() == 1,
+            "the palette is read once per refresh, not per frame"
+        );
+        let after = &source[at + close..];
+        assert!(
+            after[..after.len().min(120)].contains("let cover_palette = self.cover_palette;"),
+            "the draw uses the cached palette after the refresh"
+        );
+    }
+}
+
+#[cfg(test)]
+mod source_delivery_claim_tests {
+    use super::SourceDelivery;
+
+    fn delivery(
+        made: Option<std::result::Result<super::ReapOnDrop<super::SourceCore>, String>>,
+    ) -> SourceDelivery {
+        SourceDelivery {
+            mon: "MON0".into(),
+            generation: 7,
+            key: (42, 0),
+            ms: 12,
+            made,
+        }
+    }
+
+    /// A failed capture creation travels as an error, and a delivery can be claimed only once.
+    #[test]
+    fn source_delivery_reports_creation_failure_and_rejects_a_second_claim() {
+        let mut failed =
+            SourceDelivery::new("MON0".into(), 7, (42, 0), Err("no device".into()), 12);
+        assert_eq!(failed.mon, "MON0");
+        assert_eq!(failed.generation, 7);
+        assert_eq!(failed.key, (42, 0));
+        assert_eq!(failed.take_result().err().as_deref(), Some("no device"));
+        assert_eq!(
+            failed.take_result().err().as_deref(),
+            Some("capture result already claimed"),
+            "an error delivery is claimed once"
+        );
+        let mut none = delivery(None);
+        assert_eq!(
+            none.take_result().err().as_deref(),
+            Some("capture result already claimed")
+        );
+        // A delivery whose wrapper was taken before the claim owns nothing to retire.
+        let mut empty_ok = delivery(Some(Err("worker error".into())));
+        assert_eq!(
+            empty_ok.take_result().err().as_deref(),
+            Some("worker error")
+        );
+        assert!(empty_ok.made.is_none());
+    }
+}
+
+#[cfg(test)]
+mod reaper_resilience_tests {
+    use super::{DropReaper, ReapOnDrop};
+    use std::{
+        sync::{Arc, Mutex, mpsc},
+        thread::{self, ThreadId},
+        time::Duration,
+    };
+
+    type Log = Arc<Mutex<Vec<(&'static str, ThreadId)>>>;
+
+    struct LoggedDrop {
+        name: &'static str,
+        log: Log,
+        done: Option<mpsc::Sender<()>>,
+    }
+    impl Drop for LoggedDrop {
+        fn drop(&mut self) {
+            self.log
+                .lock()
+                .unwrap()
+                .push((self.name, thread::current().id()));
+            if let Some(done) = self.done.take() {
+                let _ = done.send(());
+            }
+        }
+    }
+
+    enum ReaperItem {
+        Panic,
+        Mark(mpsc::Sender<ThreadId>),
+    }
+    impl Drop for ReaperItem {
+        fn drop(&mut self) {
+            match self {
+                ReaperItem::Panic => panic!("drop panics in the reaper"),
+                ReaperItem::Mark(tx) => {
+                    let _ = tx.send(thread::current().id());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reaper_worker_survives_a_panicking_drop_and_continues_with_later_handles() {
+        let (tx, rx) = mpsc::channel();
+        let reaper = DropReaper::new(1, "Planor.TestPanicReap");
+        let caller = thread::current().id();
+        reaper.retire(ReaperItem::Panic);
+        reaper.retire(ReaperItem::Mark(tx));
+        let worker = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the worker must drop later handles after a panicking drop");
+        assert_ne!(
+            worker, caller,
+            "the later handle is still retired off the calling thread"
+        );
+    }
+
+    #[test]
+    fn reaper_with_zero_requested_threads_still_reaps_off_the_caller() {
+        let log: Log = Arc::default();
+        let (tx, rx) = mpsc::channel();
+        let reaper = DropReaper::new(0, "Planor.TestZeroReap");
+        let caller = thread::current().id();
+        reaper.retire(LoggedDrop {
+            name: "zero",
+            log: log.clone(),
+            done: Some(tx),
+        });
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("at least one reaper worker must exist");
+        let events = log.lock().unwrap();
+        assert_eq!(events[0].0, "zero");
+        assert_ne!(events[0].1, caller);
+    }
+
+    /// A reaper whose receiver is gone must forget the handle instead of closing a blocking WGC
+    /// object on the calling thread.
+    #[test]
+    fn closed_reaper_channel_forgets_the_handle_instead_of_dropping_it_inline() {
+        let (tx, rx) = crossbeam_channel::unbounded::<LoggedDrop>();
+        drop(rx);
+        let reaper = DropReaper { tx };
+        let log: Log = Arc::default();
+        reaper.retire(LoggedDrop {
+            name: "forgotten",
+            log: log.clone(),
+            done: None,
+        });
+        assert!(
+            log.lock().unwrap().is_empty(),
+            "retire must not drop the handle on the calling thread when no worker takes it"
+        );
+    }
+
+    #[test]
+    fn reap_on_drop_leaves_a_claimed_value_to_its_owner() {
+        let log: Log = Arc::default();
+        let reaper: &'static DropReaper<LoggedDrop> =
+            Box::leak(Box::new(DropReaper::new(1, "Planor.TestOwnerReap")));
+        let caller = thread::current().id();
+        let mut wrapper = ReapOnDrop::new(
+            LoggedDrop {
+                name: "owner",
+                log: log.clone(),
+                done: None,
+            },
+            reaper,
+        );
+        let owned = wrapper.take().expect("value");
+        // The wrapper now owns nothing: dropping it after the value was claimed is a no-op.
+        drop(wrapper);
+        assert!(log.lock().unwrap().is_empty());
+        drop(owned);
+        let events = log.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].1, caller,
+            "the owner thread drops the claimed core"
+        );
     }
 }
