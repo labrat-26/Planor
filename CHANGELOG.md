@@ -5,6 +5,8 @@ All notable changes to Planor and its developer tooling harness are documented h
 
 ## [0.16.1] - 2026-12-16
 
+**Hotfix for v0.16.0:** browser-class windows (Chrome, Edge, VS Code, Electron apps, Firefox) could come back from parking with their title bar clipped (tab strip and window buttons missing) and the region never cleared. v0.16.0 parks them at the work-area edge behind a hiding region; clearing it depended on a hash that did not match when the window was DPI-virtualized or the geometry differed, so Planor judged its own region to be the app's and kept it. Planor now records the exact rectangles it applied and clears a region that matches them, still never touching a region it cannot prove is its own. If a window in v0.16.0 is already clipped, restarting that app clears it.
+
 ### Fixed
 - Only the dragged window is translucent while you drag. Neighbours, group members, scroll windows and hold-preview copies of other windows stay fully opaque.
 - The dragged window itself is now drawn translucent (a temporary layered style). The original style is saved to the recovery journal first and restored on drop, cancel, crash, `planor stop` and the next start; elevated, Store, fullscreen and already-layered windows are skipped. `PLANOR_DRAG_ALPHA=0` turns it off.
@@ -16,7 +18,7 @@ All notable changes to Planor and its developer tooling harness are documented h
 - Every Win+W report and incident records the Planor version, build commit and exe path (database schema 3, additive migration).
 
 ### Known limits
-- The translucent dragged window and the Settings fix were not checked live with real Chrome, Edge, Firefox or Explorer before this release candidate.
+- The region fix, the translucent dragged window and the Settings fix were verified with unit and fake-backend tests plus real test windows, but the full live suite (real Chrome, Edge, Firefox, Explorer) was not rerun on this build because the PC was locked.
 
 ## [0.16.0] - 2026-12-16
 
