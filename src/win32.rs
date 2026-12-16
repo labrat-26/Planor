@@ -3612,10 +3612,44 @@ pub(crate) mod test_windows {
             rect: (i32, i32, i32, i32),
             region: Option<(i32, i32, i32, i32)>,
         ) -> Self {
+            Self::spawn_ex(class, title, rect, region, WS_POPUP, 0, false)
+        }
+
+        /// A hidden test window whose owning thread runs with the UNAWARE DPI awareness context,
+        /// simulating a DPI-virtualized target window (Region APIs convert/scale its coordinates).
+        pub(crate) fn spawn_class_unaware(
+            class: &str,
+            title: &str,
+            rect: (i32, i32, i32, i32),
+            region: Option<(i32, i32, i32, i32)>,
+        ) -> Self {
+            Self::spawn_ex(class, title, rect, region, WS_POPUP, 0, true)
+        }
+
+        /// A hidden test window with a standard overlapped frame (invisible thick-frame borders
+        /// give the same DWM frame insets as a browser window).
+        pub(crate) fn spawn_framed(class: &str, title: &str, rect: (i32, i32, i32, i32)) -> Self {
+            Self::spawn_ex(class, title, rect, None, WS_OVERLAPPEDWINDOW, 0, false)
+        }
+
+        pub(crate) fn spawn_ex(
+            class: &str,
+            title: &str,
+            rect: (i32, i32, i32, i32),
+            region: Option<(i32, i32, i32, i32)>,
+            style: u32,
+            ex_style: u32,
+            unaware: bool,
+        ) -> Self {
             let (ready_tx, ready_rx) = mpsc::channel::<(isize, u32, bool)>();
             let class = class.to_string();
             let title = title.to_string();
             let join = std::thread::spawn(move || unsafe {
+                if unaware {
+                    windows_sys::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(
+                        windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_UNAWARE,
+                    );
+                }
                 if class != "STATIC" {
                     let class_w = wide(&class);
                     let wc = WNDCLASSW {
@@ -3639,7 +3673,7 @@ pub(crate) mod test_windows {
                     }
                 }
                 let (_, _, w, h) = rect;
-                let hwnd = match create_guarded_window(&class, &title, WS_POPUP, 0, w, h) {
+                let hwnd = match create_guarded_window(&class, &title, style, ex_style, w, h) {
                     Ok(h) => h,
                     Err(_) => {
                         let _ = ready_tx.send((0, 0, false));
@@ -5422,6 +5456,187 @@ mod region_policy_tests {
                 );
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
+        });
+    }
+
+    /// Park a browser-class window at the work-area edge, check the exact hiding-region rects,
+    /// simulate the mismatch cleanup that removes the marker/hash while keeping the region, and
+    /// verify unpark clears the region through the coordinator's recorded geometry.
+    #[test]
+    fn work_area_edge_park_region_rects_clear_after_marker_and_hash_are_removed() {
+        with_region_park(true, || {
+            let win = test_windows::PumpWindow::spawn_framed(
+                "Chrome_WidgetWin_PlanorRegionTest",
+                "planor-a3-roundtrip",
+                (-3000, -3000, 973, 1148),
+            );
+            let id = win.id;
+            let bounds = monitor_bounds_cached();
+            assert!(!bounds.is_empty(), "a monitor is required");
+            let far = Rect {
+                x: park_threshold(&bounds) + 20,
+                y: bounds[0].y,
+                w: 957,
+                h: 1140,
+            };
+            let moved = prepare_move_inner(id, far).expect("park target");
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while !crate::region::has_parked_region(id) || region_kind(id) == 0 {
+                assert!(
+                    std::time::Instant::now() < until,
+                    "region park did not install marker and region"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            while crate::region::coordinator_busy(id)
+                || !crate::region::coordinator_owns_for_test(id)
+            {
+                assert!(
+                    std::time::Instant::now() < until,
+                    "region coordinator did not record the installed owner"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            let shape = crate::region::RegionShape {
+                outer: moved,
+                bounds: bounds.clone(),
+            };
+            let expected = crate::region::shape_rects_for_test(&shape);
+            assert_eq!(
+                crate::region::current_rects_for_test(id),
+                Some(expected.clone()),
+                "installed region rects match the parked A3 shape"
+            );
+            if bounds[0]
+                == (Rect {
+                    x: 0,
+                    y: 0,
+                    w: 1920,
+                    h: 1200,
+                })
+                && moved
+                    == (Rect {
+                        x: -8,
+                        y: 1139,
+                        w: 973,
+                        h: 1148,
+                    })
+            {
+                assert_eq!(
+                    expected,
+                    vec![(0, 0, 8, 61), (0, 61, 973, 1148)],
+                    "the exact owner incident region rects"
+                );
+            }
+            // Simulate the hash-mismatch cleanup: marker, OwnerPid and hash were removed while
+            // the region stayed on the window.
+            let tag = crate::region::parked_region_tag();
+            let hash_tag = crate::region::parked_region_hash_tag();
+            let pid_tag = crate::region::owner_pid_tag_for_test();
+            unsafe {
+                RemovePropW(id as _, tag.as_ptr());
+                RemovePropW(id as _, hash_tag.as_ptr());
+                RemovePropW(id as _, pid_tag.as_ptr());
+            }
+            assert!(!crate::region::has_parked_region(id));
+            unpark(id);
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while crate::region::current_rects_for_test(id) == Some(expected.clone())
+                || crate::region::has_parked_region(id)
+            {
+                assert!(
+                    std::time::Instant::now() < until,
+                    "the unmarked Planor region was not cleared on unpark: rects={:?} marker={} owns={} busy={} quiescent={}",
+                    crate::region::current_rects_for_test(id),
+                    marker(id),
+                    crate::region::coordinator_owns_for_test(id),
+                    crate::region::coordinator_busy(id),
+                    crate::region::restore_quiescent(id)
+                );
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !crate::region::restore_quiescent(id) {
+                assert!(
+                    std::time::Instant::now() < until,
+                    "coordinator did not settle after clearing the unmarked region"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        });
+    }
+
+    /// A DPI-virtualized target window (its owning thread runs UNAWARE) reads its region back in
+    /// scaled coordinates, so the built-shape hash differs from the live region. The recorded
+    /// applied rects still prove ownership, and unpark clears the region instead of releasing the
+    /// marker and keeping it forever.
+    #[test]
+    fn dpi_virtualized_window_region_clears_tolerantly() {
+        with_region_park(true, || {
+            let dpi = unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForSystem() };
+            if dpi <= 96 {
+                return;
+            }
+            let win = test_windows::PumpWindow::spawn_class_unaware(
+                "Chrome_WidgetWin_PlanorRegionTest",
+                "planor-dpi-unaware",
+                (-3000, -3000, 957, 1140),
+                None,
+            );
+            let id = win.id;
+            let areas = monitors();
+            let (_, work, bounds) = &areas[0];
+            let shape = crate::region::RegionShape {
+                outer: Rect {
+                    x: bounds.x - 8,
+                    y: work.y + work.h - 1,
+                    w: 957 + 16,
+                    h: 1140 + 8,
+                },
+                bounds: vec![*bounds],
+            };
+            let token = crate::region::next_region_token();
+            crate::region::request_install(id, token, shape.clone());
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while marker(id) as u64 != token || region_kind(id) == 0 {
+                assert!(
+                    std::time::Instant::now() < until,
+                    "region install did not finish (marker {:#x}, kind {})",
+                    marker(id),
+                    region_kind(id)
+                );
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            while crate::region::coordinator_busy(id)
+                || !crate::region::coordinator_owns_for_test(id)
+            {
+                assert!(
+                    std::time::Instant::now() < until,
+                    "region coordinator did not record the installed owner"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            let readback = crate::region::current_rects_for_test(id).expect("region readback");
+            let built = crate::region::shape_rects_for_test(&shape);
+            assert_ne!(
+                readback, built,
+                "DPI-virtualized target readback must be scaled at {dpi} DPI"
+            );
+            unpark(id);
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while crate::region::has_parked_region(id)
+                || crate::region::current_rects_for_test(id) == Some(readback.clone())
+                || !crate::region::restore_quiescent(id)
+            {
+                assert!(
+                    std::time::Instant::now() < until,
+                    "the DPI-scaled Planor region was not cleared: marker={} rects={:?}",
+                    crate::region::has_parked_region(id),
+                    crate::region::current_rects_for_test(id)
+                );
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            assert!(!has_hash(id), "the region hash property is removed");
         });
     }
 }
