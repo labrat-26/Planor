@@ -731,8 +731,15 @@ pub fn monitors() -> Vec<(String, Rect, Rect)> {
     unsafe { EnumDisplayMonitors(null_mut(), null(), Some(cb), &mut v as *mut _ as isize) };
     {
         // A changed monitor layout invalidates every physical park spot (a window parked on a monitor that went away
-        // was moved by Windows): forget the parked bookkeeping and the hiding regions so the daemon re-places them.
-        let new: Vec<Rect> = v.iter().map(|m| m.2).collect();
+        // was moved by Windows, and a moved/resized/auto-hidden taskbar changes the work-area park edge): forget
+        // the parked bookkeeping and the hiding regions so the daemon re-places them.
+        let new: Vec<MonitorArea> = v
+            .iter()
+            .map(|m| MonitorArea {
+                work: m.1,
+                bounds: m.2,
+            })
+            .collect();
         let changed = MONITOR_CACHE
             .lock()
             .map(|c| c.as_ref().is_some_and(|(_, old)| *old != new))
@@ -744,7 +751,15 @@ pub fn monitors() -> Vec<(String, Rect, Rect)> {
         }
     }
     if let Ok(mut c) = MONITOR_CACHE.lock() {
-        *c = Some((std::time::Instant::now(), v.iter().map(|m| m.2).collect()));
+        *c = Some((
+            std::time::Instant::now(),
+            v.iter()
+                .map(|m| MonitorArea {
+                    work: m.1,
+                    bounds: m.2,
+                })
+                .collect(),
+        ));
     }
     v
 }
@@ -1735,9 +1750,10 @@ fn place_batch_continue(
 }
 /// A parked browser/video-class window keeps its rectangle on a monitor: apps (Chromium, Edge, Firefox,
 /// video players) stop painting a window whose rectangle touches no monitor, so the default park overlaps
-/// its own monitor by 1 px, with a hardened window region that hides every on-monitor pixel (invisible,
-/// click-through). The hidden opt-out `PLANOR_REGION_PARK=0` forces far-away parking for every window
-/// (browsers may then stop painting; not the default).
+/// its own monitor's work area by 1 px (on an exposed edge, not the taskbar edge), with a hardened window
+/// region that hides every on-monitor pixel (invisible, click-through). The hidden opt-out
+/// `PLANOR_REGION_PARK=0` forces far-away parking for every window (browsers may then stop painting; not
+/// the default).
 ///
 /// Residual risk accepted by the owner: an app can install its own region in the microsecond gap between
 /// our `GetWindowRgn` check and `SetWindowRgn`, or install an identical region shape. Win32 has no atomic
@@ -1766,9 +1782,16 @@ static TOPO_CHANGED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::M
 /// and the DPI they were measured at.
 type DeltaRecord = (isize, (i32, i32, i32, i32), bool, u32);
 static DELTAS: std::sync::Mutex<Vec<DeltaRecord>> = std::sync::Mutex::new(Vec::new());
-static MONITOR_CACHE: std::sync::Mutex<Option<(std::time::Instant, Vec<Rect>)>> =
+/// One display's park geometry: its work area (the monitor minus the taskbar and app bars) and its full
+/// monitor bounds. Park edges are chosen on the work area; neighbour-collision checks use monitor bounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MonitorArea {
+    pub work: Rect,
+    pub bounds: Rect,
+}
+static MONITOR_CACHE: std::sync::Mutex<Option<(std::time::Instant, Vec<MonitorArea>)>> =
     std::sync::Mutex::new(None);
-fn monitor_bounds_cached() -> Vec<Rect> {
+fn monitor_areas_cached() -> Vec<MonitorArea> {
     {
         let g = MONITOR_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((at, v)) = g.as_ref()
@@ -1779,7 +1802,18 @@ fn monitor_bounds_cached() -> Vec<Rect> {
     }
     // `monitors()` refreshes the cache itself (and drops stale park state on a layout change): it must run
     // without the cache lock held.
-    monitors().into_iter().map(|m| m.2).collect()
+    monitors()
+        .into_iter()
+        .map(|(_, work, bounds)| MonitorArea { work, bounds })
+        .collect()
+}
+/// Monitor bounds only, for tests and non-park geometry callers.
+#[cfg(test)]
+fn monitor_bounds_cached() -> Vec<Rect> {
+    monitor_areas_cached()
+        .into_iter()
+        .map(|m| m.bounds)
+        .collect()
 }
 /// First x of the park column: right of every monitor, plus the daemon's margin.
 pub(crate) fn park_threshold(bounds: &[Rect]) -> i32 {
@@ -1835,30 +1869,45 @@ pub(crate) fn with_region_park<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// Where a parked window really sits in region-park mode: overlapping its own monitor (the one nearest to its
-/// logical park rectangle, which the daemon chose to be its own) by a 1 px strip, on an edge where no other
-/// monitor lies, so it keeps its DPI and touches no other screen. None when every edge has a neighbour or
-/// when the `PLANOR_REGION_PARK=0` opt-out disables region parking: the window then parks far away.
-pub(crate) fn physical_park_rect(logical: Rect, bounds: &[Rect]) -> Option<Rect> {
-    let mon = bounds
+/// Where a parked window really sits in region-park mode: overlapping its own monitor's work area (the one
+/// nearest to its logical park rectangle, which the daemon chose to be its own) by a 1 px strip, on an edge
+/// where no other monitor lies, so it keeps its DPI and touches no other screen. The park edges are relative
+/// to the work area (monitor minus taskbar and app bars): a 1 px strip on the taskbar edge is hidden by the
+/// taskbar and Chromium stops painting the window (measured on Windows 11 26H2 at 125 %; see
+/// `docs/PARKING_EXPERIMENTS.md`). None when every edge has a neighbour, when the opt-out disables region
+/// parking, or when no monitor exists: the window then parks far away.
+pub(crate) fn physical_park_rect(logical: Rect, monitors: &[MonitorArea]) -> Option<Rect> {
+    let own_index = monitors
         .iter()
-        .min_by_key(|m| crate::render::rect_dist_sq(logical, **m))
-        .copied()?;
+        .enumerate()
+        .min_by_key(|(_, m)| crate::render::rect_dist_sq(logical, m.bounds))
+        .map(|(i, _)| i)?;
+    let own = monitors[own_index];
+    let work = if own.work.w > 0 && own.work.h > 0 {
+        own.work
+    } else {
+        own.bounds
+    };
     let (w, h) = (logical.w, logical.h);
     // Bottom and top first: a Chromium window parked on the right edge intermittently stopped painting (Edge, about 1
     // run in 6 to 10) and painted again once moved to the bottom edge (see `a_parked_window_prefers_a_horizontal_edge`).
+    // Each candidate is relative to the work area: bottom edge y = work.bottom - 1, then top edge
+    // y = work.top + 1 - h, then right and left edges as before.
     let candidates = [
-        (mon.x, mon.y + mon.h - 1),
-        (mon.x, mon.y + 1 - h),
-        (mon.x + mon.w - 1, mon.y),
-        (mon.x + 1 - w, mon.y),
+        (work.x, work.y + work.h - 1),
+        (work.x, work.y + 1 - h),
+        (work.x + work.w - 1, work.y),
+        (work.x + 1 - w, work.y),
     ];
     let touches = |c: Rect, m: &Rect| {
         c.x < m.x + m.w && c.x + c.w > m.x && c.y < m.y + m.h && c.y + c.h > m.y
     };
     candidates.into_iter().find_map(|(x, y)| {
         let c = Rect { x, y, w, h };
-        let only_own = bounds.iter().all(|m| *m == mon || !touches(c, m));
+        let only_own = monitors
+            .iter()
+            .enumerate()
+            .all(|(i, m)| i == own_index || !touches(c, &m.bounds));
         only_own.then_some(c)
     })
 }
@@ -2418,7 +2467,8 @@ fn prepare_move_for_place(id: isize, r: Rect) -> (Option<Rect>, bool) {
 fn prepare_move_inner(id: isize, r: Rect) -> Option<Rect> {
     unsafe {
         // First, so a changed monitor layout drops owned hiding regions before any border inset is measured.
-        let bounds = monitor_bounds_cached();
+        let areas = monitor_areas_cached();
+        let bounds: Vec<Rect> = areas.iter().map(|m| m.bounds).collect();
         let r = fault_shift(r);
         // A marker left by a previous Planor process is NOT cleared automatically here: this process
         // has no ownership token for it. The startup sweep reports it and `planor repair-regions
@@ -2486,11 +2536,11 @@ fn prepare_move_inner(id: isize, r: Rect) -> Option<Rect> {
         // parks far away instead.
         let candidate = if region_park_enabled()
             && !settling
-            && !bounds.is_empty()
+            && !areas.is_empty()
             && r.x >= park_threshold(&bounds)
             && paints_only_when_on_a_monitor(&class_of(id))
         {
-            physical_park_rect(r, &bounds)
+            physical_park_rect(r, &areas)
         } else {
             None
         };
@@ -2540,7 +2590,7 @@ fn prepare_move_inner(id: isize, r: Rect) -> Option<Rect> {
                 // sends a cross-thread message and blocked the daemon ~120 ms on a starting browser
                 // (#185), and the 2 ms responsiveness probe cannot guarantee a later call will not
                 // block on a hung window. Placement never waits for the region or its worker. The
-                // physical park rect is still offscreen (behind the taskbar/edge).
+                // physical park rect is still offscreen (behind the work-area edge/taskbar).
                 if let Some(x) = DELTAS
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -3077,44 +3127,57 @@ mod park_tests {
     fn r(x: i32, y: i32, w: i32, h: i32) -> Rect {
         Rect { x, y, w, h }
     }
+    fn area(bounds: Rect, work: Rect) -> MonitorArea {
+        MonitorArea { work, bounds }
+    }
+    fn auto(bounds: Rect) -> MonitorArea {
+        MonitorArea {
+            work: bounds,
+            bounds,
+        }
+    }
     fn touch(c: Rect, b: &Rect) -> bool {
         c.x < b.x + b.w && c.x + c.w > b.x && c.y < b.y + b.h && c.y + c.h > b.y
     }
     #[test]
     fn a_parked_window_overlaps_only_its_own_monitor_by_one_pixel() {
-        let m = vec![r(0, 0, 1920, 1080), r(0, -1080, 1920, 1080)];
+        let m = vec![auto(r(0, 0, 1920, 1080)), auto(r(0, -1080, 1920, 1080))];
         let p = physical_park_rect(r(2944, -1080, 957, 1032), &m).expect("a free edge exists");
         assert_eq!((p.w, p.h), (957, 1032), "no resize on park");
         assert!(
-            touch(p, &m[1]),
+            touch(p, &m[1].bounds),
             "touches its own monitor so the app keeps painting"
         );
-        assert!(!touch(p, &m[0]), "and no other monitor (no DPI change)");
-        let sw = (p.x + p.w).min(m[1].x + m[1].w) - p.x.max(m[1].x);
-        let sh = (p.y + p.h).min(m[1].y + m[1].h) - p.y.max(m[1].y);
+        assert!(
+            !touch(p, &m[0].bounds),
+            "and no other monitor (no DPI change)"
+        );
+        let sw = (p.x + p.w).min(m[1].bounds.x + m[1].bounds.w) - p.x.max(m[1].bounds.x);
+        let sh = (p.y + p.h).min(m[1].bounds.y + m[1].bounds.h) - p.y.max(m[1].bounds.y);
         assert!(sw == 1 || sh == 1, "a 1 px strip only: {sw}x{sh}");
     }
     #[test]
     fn a_window_with_no_free_edge_falls_back_to_the_far_park() {
         let m = vec![
-            r(0, 0, 100, 100),
-            r(100, 0, 100, 100),
-            r(0, 100, 100, 100),
-            r(-100, 0, 100, 100),
-            r(0, -100, 100, 100),
+            auto(r(0, 0, 100, 100)),
+            auto(r(100, 0, 100, 100)),
+            auto(r(0, 100, 100, 100)),
+            auto(r(-100, 0, 100, 100)),
+            auto(r(0, -100, 100, 100)),
         ];
         assert!(physical_park_rect(r(10, 10, 50, 50), &m).is_none());
     }
     #[test]
     fn a_parked_window_prefers_a_horizontal_edge() {
-        // The owner's rig: primary 1920x1200 at 0,0 with a monitor above it and a portrait one on its left, so the
-        // primary's right and bottom edges are free. Live (scn_video::edge_keeps_painting_while_parked) Edge stopped
-        // painting at the right edge in about 1 run in 6 to 10 (also with a 4 px strip), and painted again at once when
-        // moved to the bottom edge. Park on the bottom or top edge first.
+        // The owner's rig (auto-hide/no taskbar inset here, so work == monitor bounds): primary 1920x1200 at 0,0
+        // with a monitor above it and a portrait one on its left, so the primary's right and bottom edges are free.
+        // Live (scn_video::edge_keeps_painting_while_parked) Edge stopped painting at the right edge in about 1 run
+        // in 6 to 10 (also with a 4 px strip), and painted again at once when moved to the bottom edge. Park on the
+        // bottom or top edge first.
         let m = vec![
-            r(0, 0, 1920, 1200),
-            r(0, -1440, 2560, 1440),
-            r(-1440, -1859, 1440, 2560),
+            auto(r(0, 0, 1920, 1200)),
+            auto(r(0, -1440, 2560, 1440)),
+            auto(r(-1440, -1859, 1440, 2560)),
         ];
         let p = physical_park_rect(r(3584, 1712, 957, 1140), &m).expect("a free edge exists");
         assert_eq!(
@@ -3122,7 +3185,7 @@ mod park_tests {
             (0, 1200 - 1),
             "the bottom edge of its own monitor, not the right edge: {p:?}"
         );
-        assert!(!touch(p, &m[1]) && !touch(p, &m[2]));
+        assert!(!touch(p, &m[1].bounds) && !touch(p, &m[2].bounds));
     }
     #[test]
     fn each_monitor_of_the_rig_parks_on_its_own_free_edge() {
@@ -3130,23 +3193,27 @@ mod park_tests {
         // (expected rects at y=-1440 in that run). Every window must park touching only the monitor its logical park
         // rectangle belongs to, on each monitor of the owner's rig.
         let m = vec![
-            r(0, 0, 1920, 1200),
-            r(0, -1440, 2560, 1440),
-            r(-1440, -1859, 1440, 2560),
+            auto(r(0, 0, 1920, 1200)),
+            auto(r(0, -1440, 2560, 1440)),
+            auto(r(-1440, -1859, 1440, 2560)),
         ];
+        let bounds: Vec<Rect> = m.iter().map(|m| m.bounds).collect();
         // The daemon's logical park rect for a tile of each monitor: x = park column, y from park_y_for_monitor.
         for (i, mon) in m.iter().enumerate() {
-            let y = crate::render::park_y_for_monitor(3584, *mon, *mon, &m);
-            let logical = r(3584, y, 957.min(mon.w), 1140.min(mon.h));
+            let y = crate::render::park_y_for_monitor(3584, mon.bounds, mon.bounds, &bounds);
+            let logical = r(3584, y, 957.min(mon.bounds.w), 1140.min(mon.bounds.h));
             let p = physical_park_rect(logical, &m)
                 .unwrap_or_else(|| panic!("monitor {i} has a free edge"));
             assert!(
-                touch(p, mon),
+                touch(p, &mon.bounds),
                 "monitor {i}: parks on its own monitor: {p:?}"
             );
             for (j, other) in m.iter().enumerate() {
                 if j != i {
-                    assert!(!touch(p, other), "monitor {i}: touches monitor {j}: {p:?}");
+                    assert!(
+                        !touch(p, &other.bounds),
+                        "monitor {i}: touches monitor {j}: {p:?}"
+                    );
                 }
             }
         }
@@ -3155,6 +3222,130 @@ mod park_tests {
     fn the_park_threshold_matches_the_daemon_park_column() {
         let m = vec![r(0, 0, 1920, 1080)];
         assert_eq!(park_threshold(&m), 1920 + 1024 - 2);
+    }
+
+    #[test]
+    fn taskbar_on_bottom_parks_on_the_work_area_bottom_edge() {
+        let bounds = r(0, 0, 1920, 1080);
+        let work = r(0, 0, 1920, 1020);
+        let m = vec![area(bounds, work)];
+        let p = physical_park_rect(r(2942, 0, 957, 1000), &m).expect("a free edge exists");
+        assert_eq!(p, r(0, 1020 - 1, 957, 1000));
+        assert_eq!(p.y, work.y + work.h - 1);
+        assert!(p.y < bounds.y + bounds.h - 1, "not the monitor edge: {p:?}");
+    }
+
+    #[test]
+    fn exact_measured_case_1920x1200_work_1920x1140_parks_at_y_1139() {
+        let bounds = r(0, 0, 1920, 1200);
+        let work = r(0, 0, 1920, 1140);
+        let p = physical_park_rect(r(2942, 0, 957, 1140), &[area(bounds, work)])
+            .expect("the work-area bottom edge is free");
+        assert_eq!(p, r(0, 1139, 957, 1140));
+        assert_eq!(p.y, work.y + work.h - 1);
+        assert_ne!(
+            p.y,
+            bounds.y + bounds.h - 1,
+            "not behind the bottom taskbar"
+        );
+    }
+
+    #[test]
+    fn taskbar_on_top_parks_on_the_top_work_edge_when_the_bottom_is_blocked() {
+        let bounds = r(0, 0, 1920, 1200);
+        let work = r(0, 40, 1920, 1160);
+        let below = r(0, 1200, 1920, 1080);
+        let m = vec![area(bounds, work), auto(below)];
+        let logical = r(2942, 0, 957, 500);
+        let p = physical_park_rect(logical, &m).expect("the work-area top edge is free");
+        assert_eq!(p, r(0, work.y + 1 - 500, 957, 500));
+        assert_eq!(p.y + p.h, work.y + 1, "1 px strip below the top taskbar");
+        assert_ne!(
+            p.y,
+            bounds.y + 1 - 500,
+            "not the old monitor top edge behind the top taskbar"
+        );
+        assert!(!touch(p, &below), "does not touch the neighbour below");
+    }
+
+    #[test]
+    fn taskbar_on_left_parks_at_the_work_area_left_edge() {
+        let bounds = r(0, 0, 1920, 1200);
+        let work = r(60, 0, 1860, 1200);
+        let m = vec![area(bounds, work)];
+        let p = physical_park_rect(r(2942, 0, 957, 500), &m).expect("the work-area bottom is free");
+        assert_eq!(p, r(60, 1199, 957, 500));
+        assert_eq!(p.x, work.x, "clears the left taskbar");
+        assert_ne!(
+            p.x, bounds.x,
+            "not the old monitor left edge under the taskbar"
+        );
+    }
+
+    #[test]
+    fn taskbar_on_right_parks_at_the_work_area_right_edge_when_horizontal_edges_are_blocked() {
+        let bounds = r(0, 0, 1920, 1200);
+        let work = r(0, 0, 1860, 1200);
+        let above = r(0, -1080, 1920, 1080);
+        let below = r(0, 1200, 1920, 1080);
+        let m = vec![area(bounds, work), auto(above), auto(below)];
+        let p = physical_park_rect(r(2942, 100, 957, 1032), &m)
+            .expect("the work-area right edge is free");
+        assert_eq!(p, r(work.x + work.w - 1, 0, 957, 1032));
+        assert_ne!(
+            p.x,
+            bounds.x + bounds.w - 1,
+            "not the old monitor right edge under the right taskbar"
+        );
+        assert!(!touch(p, &above) && !touch(p, &below));
+    }
+
+    #[test]
+    fn auto_hide_taskbar_work_equals_bounds_keeps_the_old_bounds_edge() {
+        let bounds = r(0, 0, 1920, 1200);
+        let work = bounds;
+        let m = vec![area(bounds, work)];
+        let p = physical_park_rect(r(2942, 0, 957, 640), &m).expect("a free edge exists");
+        assert_eq!(p, r(0, bounds.y + bounds.h - 1, 957, 640));
+    }
+
+    #[test]
+    fn two_monitors_side_by_side_use_each_monitors_work_area() {
+        let left_bounds = r(0, 0, 1920, 1200);
+        let left_work = r(0, 0, 1920, 1140);
+        let right_bounds = r(1920, 0, 1920, 1200);
+        let right_work = r(1920, 40, 1920, 1160);
+        let m = vec![area(left_bounds, left_work), area(right_bounds, right_work)];
+        let left = physical_park_rect(r(100, 0, 957, 1140), &m).expect("left edge free");
+        assert_eq!(left, r(0, 1139, 957, 1140));
+        assert!(touch(left, &left_bounds));
+        assert!(
+            !touch(left, &right_bounds),
+            "left park touches no neighbour"
+        );
+        let right = physical_park_rect(r(2500, 0, 957, 1140), &m).expect("right edge free");
+        assert_eq!(right, r(1920, 1199, 957, 1140));
+        assert!(touch(right, &right_bounds));
+        assert!(
+            !touch(right, &left_bounds),
+            "right park touches no neighbour"
+        );
+    }
+
+    #[test]
+    fn portrait_monitor_uses_its_work_area_edges() {
+        let bounds = r(0, 0, 1080, 1920);
+        let work = r(0, 0, 1080, 1860);
+        let p = physical_park_rect(r(2104, 0, 900, 800), &[area(bounds, work)])
+            .expect("the portrait work-area bottom is free");
+        assert_eq!(p, r(0, 1859, 900, 800));
+        assert!(touch(p, &bounds));
+        assert_eq!(p.y, work.y + work.h - 1);
+        let work_right_taskbar = r(0, 0, 1030, 1920);
+        let p2 = physical_park_rect(r(2104, 0, 900, 800), &[area(bounds, work_right_taskbar)])
+            .expect("the portrait work-area bottom is free");
+        assert_eq!(p2, r(0, 1919, 900, 800));
+        assert_eq!(p2.y, work_right_taskbar.y + work_right_taskbar.h - 1);
     }
 }
 
