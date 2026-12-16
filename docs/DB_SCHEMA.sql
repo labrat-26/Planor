@@ -1,5 +1,5 @@
 -- =============================================================================
--- Planor Unified SQLite Schema (schema_version = 1)
+-- Planor Unified SQLite Schema (schema_version = 3)
 -- =============================================================================
 -- Single-file SQLite database (`planor.db`) holding ALL Planor runtime state:
 --   1.  Metadata & versioning             (`meta`)
@@ -36,10 +36,18 @@
 --     pinning incoming rows until `T + 60s` (then sets `incidents.status = 'complete'`).
 --   - Overlapping Win+W windows work naturally without duplicating rows.
 --
+-- Schema migrations (additive & idempotent; applied by `open_or_create` before this file):
+--   - v1 -> v2: `verification_findings` columns and `incidents.kind = 'flag'`.
+--   - v2 -> v3: `incidents` and `notes` gain `app_version`, `build_commit` and `exe_path`
+--     (the Planor build that created the row; existing rows are backfilled from `sessions`
+--     where known, else stay NULL), and `v_incident_summary` is recreated with
+--     `app_version` and `build_commit`.
+--
 -- Export & Import:
 --   - Export: online SQLite backup (`VACUUM INTO` / Backup API) -> clean single `.db`.
 --   - Import: validates integrity & `schema_version`, pauses writer, backs up active DB,
 --     replaces `planor.db` (clearing stale `-wal`/`-shm`), reopens & hot-reloads daemon.
+--     Older databases (schema_version <= current) are migrated on reopen.
 -- =============================================================================
 
 -- auto_vacuum must be set before the journal mode and the first table: SQLite ignores it once the database
@@ -60,7 +68,7 @@ CREATE TABLE IF NOT EXISTS meta (
 );
 
 -- Seeded keys:
---   'schema_version' -> '1'
+--   'schema_version' -> '3'
 --   'config_version' -> '1' (incremented on every settings/rules save or DB import)
 --   'created_at_ms'  -> Unix epoch milliseconds
 --   'app_version'    -> Cargo package version
@@ -392,6 +400,9 @@ CREATE TABLE IF NOT EXISTS incidents (
     session_id          INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     kind                TEXT NOT NULL CHECK (kind IN ('note', 'stall', 'manual', 'crash', 'flag')),
     slug                TEXT NOT NULL,
+    app_version         TEXT,                   -- Planor crate version when the incident was created
+    build_commit        TEXT,                   -- short git commit (+ '-dirty'), or 'unknown' without git
+    exe_path            TEXT,                   -- running planor.exe path (installed vs dev build)
     created_at_ms       INTEGER NOT NULL,
     trigger_qpc_us      INTEGER NOT NULL,
     window_start_qpc_us INTEGER NOT NULL,       -- default trigger_qpc_us - 60_000_000
@@ -420,6 +431,9 @@ CREATE TABLE IF NOT EXISTS notes (
     trigger_qpc_us  INTEGER NOT NULL,
     slug            TEXT NOT NULL,
     text            TEXT NOT NULL,
+    app_version     TEXT,                   -- Planor crate version when the note was filed
+    build_commit    TEXT,                   -- short git commit (+ '-dirty'), or 'unknown' without git
+    exe_path        TEXT,                   -- running planor.exe path (installed vs dev build)
     status          TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'triaged', 'resolved', 'archived')),
     tags_json       TEXT NOT NULL DEFAULT '[]'
     -- Trigger snapshot (screenshot_png, state_json, perf_json) lives once on `incidents`.
@@ -537,7 +551,9 @@ SELECT
         AND rf.qpc_us BETWEEN i.window_start_qpc_us AND i.window_end_qpc_us) AS render_frame_count,
     (SELECT COUNT(*) FROM video_frames vf
       WHERE vf.session_id = i.session_id
-        AND vf.qpc_us BETWEEN i.window_start_qpc_us AND i.window_end_qpc_us) AS video_frame_count
+        AND vf.qpc_us BETWEEN i.window_start_qpc_us AND i.window_end_qpc_us) AS video_frame_count,
+    i.app_version,
+    i.build_commit
 FROM incidents i
 LEFT JOIN notes n ON n.incident_id = i.id;
 
