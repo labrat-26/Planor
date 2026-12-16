@@ -580,11 +580,21 @@ fn restore_clears_deadline() -> std::time::Duration {
 fn restore_placement_only(id: isize, s: &Saved) -> bool {
     unsafe {
         let h = id as HWND;
+        // SetWindowPlacement applies showCmd to visibility. A window the app hid itself (a closed Chrome window
+        // kept alive in background mode leaves WS_VISIBLE cleared) must stay hidden: Planor never shows a window
+        // the app hid. A visible window must never be hidden by a stale SW_HIDE placement either.
+        let show = if IsWindowVisible(h) == 0 {
+            SW_HIDE as u32
+        } else if s.show == SW_HIDE as u32 {
+            SW_SHOWNORMAL as u32
+        } else {
+            s.show
+        };
         let [left, top, right, bottom] = s.normal;
         let p = WINDOWPLACEMENT {
             length: size_of::<WINDOWPLACEMENT>() as _,
             flags: s.flags,
-            showCmd: s.show,
+            showCmd: show,
             ptMinPosition: POINT {
                 x: s.min[0],
                 y: s.min[1],
@@ -605,7 +615,7 @@ fn restore_placement_only(id: isize, s: &Saved) -> bool {
         }
         let [x, y, r, b] = s.rect;
         let flags = SWP_NOACTIVATE
-            | if s.show == SW_SHOWNORMAL as u32 {
+            | if show == SW_SHOWNORMAL as u32 || show == SW_HIDE as u32 {
                 0
             } else {
                 SWP_NOMOVE | SWP_NOSIZE
@@ -993,7 +1003,9 @@ pub(crate) mod sim {
         fn get_window_placement(&self, id: isize) -> Option<WindowPlacementInfo> {
             let g = self.0.lock().unwrap();
             let w = g.windows.get(&id)?;
-            let show = if w.iconic {
+            let show = if !w.visible {
+                SW_HIDE as u32
+            } else if w.iconic {
                 SW_SHOWMINIMIZED as u32
             } else if w.zoomed {
                 SW_SHOWMAXIMIZED as u32
@@ -1052,10 +1064,20 @@ pub(crate) mod sim {
                 w: r - l,
                 h: b - t,
             };
-            w.iconic = s.show == SW_SHOWMINIMIZED as u32
-                || s.show == SW_SHOWMINNOACTIVE as u32
-                || s.show == SW_MINIMIZE as u32;
-            w.zoomed = s.show == SW_SHOWMAXIMIZED as u32;
+            // Mirrors restore_placement_only: a hidden window stays hidden and a visible window is never hidden.
+            let show = if !w.visible {
+                SW_HIDE as u32
+            } else if s.show == SW_HIDE as u32 {
+                SW_SHOWNORMAL as u32
+            } else {
+                s.show
+            };
+            w.iconic = show == SW_SHOWMINIMIZED as u32
+                || show == SW_SHOWMINNOACTIVE as u32
+                || show == SW_MINIMIZE as u32;
+            w.zoomed = show == SW_SHOWMAXIMIZED as u32;
+            // Real SetWindowPlacement applies showCmd to visibility: SW_HIDE keeps/hides, anything else shows.
+            w.visible = show != SW_HIDE as u32;
             w.topmost = s.topmost;
             !w.region_unconfirmed
         }
