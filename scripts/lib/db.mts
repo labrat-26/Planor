@@ -72,6 +72,7 @@ export interface DoctorReport {
   recent_exceptions: SqlRow[];
   recent_stalls: SqlRow[];
   recent_flags: SqlRow[];
+  recent_notes: SqlRow[];
   worst_spans: SqlRow[];
   counter_peaks: SqlRow | null;
 }
@@ -280,6 +281,43 @@ export function runDoctor(root: string, dbPath: string): DoctorReport {
       [],
       8,
     );
+    // Attach the creating build when the database has the v3 columns (older exports stay readable).
+    const flagIncidentIds = [
+      ...new Set(recentFlags.map((f) => Number(f.incident_id)).filter((id) => Number.isFinite(id) && id > 0)),
+    ];
+    if (flagIncidentIds.length > 0) {
+      const versions = queryRows(
+        db,
+        `SELECT id, app_version, build_commit FROM incidents WHERE id IN (${flagIncidentIds.join(",")})`,
+        [],
+        flagIncidentIds.length,
+      );
+      const byId = new Map(versions.map((v) => [Number(v.id), v]));
+      for (const f of recentFlags) {
+        const v = byId.get(Number(f.incident_id));
+        if (v) {
+          f.app_version = v.app_version;
+          f.build_commit = v.build_commit;
+        }
+      }
+    }
+
+    let recentNotes = queryRows(
+      db,
+      `SELECT id, kind, slug, status, app_version, build_commit, created_at_ms
+       FROM v_incident_summary ORDER BY created_at_ms DESC LIMIT 8`,
+      [],
+      8,
+    );
+    if (recentNotes.length === 0) {
+      recentNotes = queryRows(
+        db,
+        `SELECT id, kind, slug, status, created_at_ms
+         FROM v_incident_summary ORDER BY created_at_ms DESC LIMIT 8`,
+        [],
+        8,
+      );
+    }
 
     const worstSpans = queryRows(
       db,
@@ -320,6 +358,7 @@ export function runDoctor(root: string, dbPath: string): DoctorReport {
       recent_exceptions: recentExceptions,
       recent_stalls: recentStalls,
       recent_flags: recentFlags,
+      recent_notes: recentNotes,
       worst_spans: worstSpans,
       counter_peaks: counterPeaks,
     };
@@ -776,7 +815,15 @@ export function formatDbDigest(root: string, dbPath: string): string[] {
   if (doc.recent_flags.length > 0) {
     lines.push("Recent auto-flagger violations:");
     for (const f of doc.recent_flags) {
-      lines.push(`  #${f.id} [${f.severity}/${f.layer}] ${f.rule_code} x${f.occurrences} (${f.process_name ?? "?"}): ${f.detail}`);
+      lines.push(
+        `  #${f.id} [${f.severity}/${f.layer}] ${f.rule_code} x${f.occurrences} (${f.process_name ?? "?"}) v=${f.app_version ?? "?"} (${f.build_commit ?? "?"}): ${f.detail}`,
+      );
+    }
+  }
+  if (doc.recent_notes.length > 0) {
+    lines.push("Recent notes/incidents:");
+    for (const n of doc.recent_notes) {
+      lines.push(`  #${n.id} [${n.kind}] ${n.slug} (${n.status}) v=${n.app_version ?? "?"} (${n.build_commit ?? "?"})`);
     }
   }
   if (doc.recent_stalls.length > 0) {
