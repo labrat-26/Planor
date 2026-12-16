@@ -10,6 +10,7 @@ import {
 } from "./lib/db.mts";
 import { extractFrames } from "./lib/frames.mts";
 import { cleanSessions, compareRuns, rebuildDaemon, runVerify } from "./lib/verify.mts";
+import { desktopGuardWarning } from "./lib/desktop_guard.mts";
 import { installGitHooks, journalLog, journalShow, runDigest, runNotes } from "./lib/workflow.mts";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -87,6 +88,7 @@ Workflow & Maintenance:
   journal show [--limit 8]               Inspect AI work journal (build/ai-journal/CURRENT.md)
   journal log --step <s> --status <working|done|blocked|handoff> [--agent pi] [--details ...] [--verified ...] [--next ...]
   notes check                            Verify SQLite note schema and absence of the old JSON tracker
+  desktop-guard                          Warn if a unit test may create or show a real desktop window
   clean [--keep-verify 3] [--dry-run] [--include-target]
   hooks install                          Install .git/hooks/pre-commit (enforces fmt, Rust/Node policy, tests, notes)
 `);
@@ -189,6 +191,15 @@ async function main(): Promise<void> {
     }
     case "notes": {
       console.log(runNotes(ROOT, positionals[1] ?? "check"));
+      return;
+    }
+    case "desktop-guard": {
+      const warning = desktopGuardWarning(ROOT);
+      console.log(
+        warning
+          ? `WARNING: ${warning}`
+          : "desktop guard ok: no visible-window tests in the unit tier",
+      );
       return;
     }
     case "clean": {

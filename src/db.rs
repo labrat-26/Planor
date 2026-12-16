@@ -29,7 +29,18 @@ use std::{
 };
 
 pub const SCHEMA_SQL: &str = include_str!("../docs/DB_SCHEMA.sql");
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
+/// Crate version embedded at compile time; stored on every Win+W note and incident.
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Short git commit embedded by `build.rs` (`<hash>`, `<hash>-dirty`, or `unknown` without git).
+pub const BUILD_COMMIT: &str = env!("PLANOR_BUILD_COMMIT");
+
+/// Path of the running executable, stored on notes and incidents to tell installed and dev builds apart.
+pub fn current_exe_path() -> Option<String> {
+    std::env::current_exe()
+        .ok()
+        .map(|p| p.to_string_lossy().to_string())
+}
 const EVENT_QUEUE_CAP: usize = 65_536;
 const BATCH_INTERVAL_MS: u64 = 50;
 const PRUNE_INTERVAL_SECS: u64 = 5;
@@ -1015,6 +1026,7 @@ pub fn open_or_create(path: &Path) -> Result<Connection> {
     let mut conn = Connection::open(path)?;
     if !is_new {
         migrate_v1_to_v2(&mut conn)?;
+        migrate_v2_to_v3(&mut conn)?;
     }
     conn.execute_batch(SCHEMA_SQL)?;
     ensure_seeded(&mut conn, is_new)?;
@@ -1128,6 +1140,72 @@ fn migrate_v1_to_v2(conn: &mut Connection) -> Result<()> {
              PRAGMA foreign_keys = ON;",
         )?;
     }
+    Ok(())
+}
+
+/// v2 -> v3: add `app_version`, `build_commit` and `exe_path` to `incidents` and `notes`, backfill
+/// them from `sessions` where known, and drop `v_incident_summary` so `DB_SCHEMA.sql` recreates it
+/// with the new columns. Additive and idempotent: existing values are never overwritten, and a
+/// missing table or session leaves the column NULL.
+fn migrate_v2_to_v3(conn: &mut Connection) -> Result<()> {
+    let table_exists = |conn: &Connection, table: &str| -> bool {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+            params![table],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+            != 0
+    };
+    let columns_of =
+        |conn: &Connection, table: &str| -> Result<std::collections::HashSet<String>> {
+            let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+            let cols = stmt
+                .query_map([], |r| r.get::<_, String>(1))?
+                .flatten()
+                .collect();
+            Ok(cols)
+        };
+    for table in ["incidents", "notes"] {
+        if !table_exists(conn, table) {
+            continue;
+        }
+        let existing = columns_of(conn, table)?;
+        for (col, decl) in [
+            ("app_version", "TEXT"),
+            ("build_commit", "TEXT"),
+            ("exe_path", "TEXT"),
+        ] {
+            if !existing.contains(col) {
+                conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {col} {decl}"), [])?;
+            }
+        }
+    }
+    if table_exists(conn, "sessions") {
+        let session_cols = columns_of(conn, "sessions")?;
+        if session_cols.contains("app_version") && session_cols.contains("exe_path") {
+            for table in ["incidents", "notes"] {
+                if !table_exists(conn, table) {
+                    continue;
+                }
+                conn.execute(
+                    &format!(
+                        "UPDATE {table} SET
+                           app_version = CASE WHEN app_version IS NULL THEN
+                               (SELECT NULLIF(s.app_version, '') FROM sessions s WHERE s.id = {table}.session_id)
+                             ELSE app_version END,
+                           exe_path = CASE WHEN exe_path IS NULL THEN
+                               (SELECT NULLIF(s.exe_path, '') FROM sessions s WHERE s.id = {table}.session_id)
+                             ELSE exe_path END
+                         WHERE app_version IS NULL OR exe_path IS NULL"
+                    ),
+                    [],
+                )?;
+            }
+        }
+    }
+    // A changed view definition needs DROP VIEW, then DB_SCHEMA.sql's CREATE VIEW IF NOT EXISTS.
+    conn.execute_batch("DROP VIEW IF EXISTS v_incident_summary;")?;
     Ok(())
 }
 
@@ -2201,7 +2279,7 @@ fn insert_session(conn: &Connection) -> Result<i64> {
             crate::instance(),
             exe,
             cwd,
-            env!("CARGO_PKG_VERSION"),
+            APP_VERSION,
             if crate::install::running_is_installed() {
                 1
             } else {
@@ -2946,18 +3024,23 @@ fn insert_incident_and_pin(
         "complete"
     };
     let now = now_unix_ms();
+    let exe_path = current_exe_path();
 
     let tx = conn.transaction().map_err(|e| e.to_string())?;
     tx.execute(
         "INSERT INTO incidents
-         (session_id, kind, slug, created_at_ms, trigger_qpc_us, window_start_qpc_us, window_end_qpc_us,
+         (session_id, kind, slug, app_version, build_commit, exe_path,
+          created_at_ms, trigger_qpc_us, window_start_qpc_us, window_end_qpc_us,
           status, state_json, perf_json, screenshot_png, screenshot_w, screenshot_h,
           thread_name, stall_ms, stall_span)
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
         params![
             session_id,
             req.kind,
             req.slug,
+            APP_VERSION,
+            BUILD_COMMIT,
+            exe_path.as_deref(),
             now,
             req.trigger_qpc_us,
             start_us,
@@ -2978,15 +3061,19 @@ fn insert_incident_and_pin(
 
     if let Some(note_text) = &req.note_text {
         tx.execute(
-            "INSERT INTO notes(session_id, incident_id, created_at_ms, trigger_qpc_us, slug, text)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO notes(session_id, incident_id, created_at_ms, trigger_qpc_us, slug, text,
+                              app_version, build_commit, exe_path)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 session_id,
                 incident_id,
                 now,
                 req.trigger_qpc_us,
                 req.slug,
-                note_text
+                note_text,
+                APP_VERSION,
+                BUILD_COMMIT,
+                exe_path.as_deref()
             ],
         )
         .map_err(|e| e.to_string())?;
@@ -3306,7 +3393,8 @@ pub fn build_summary(path: &Path) -> Result<DbSummary> {
 
     let mut recent_notes = Vec::new();
     if let Ok(mut st) = conn.prepare(
-        "SELECT id, kind, slug, COALESCE(note_text, ''), status, trace_count, mark_count, render_frame_count, video_frame_count
+        "SELECT id, kind, slug, COALESCE(note_text, ''), status, trace_count, mark_count, render_frame_count, video_frame_count,
+                app_version, build_commit
          FROM v_incident_summary ORDER BY created_at_ms DESC LIMIT 8",
     )
         && let Ok(rows) = st.query_map([], |r| {
@@ -3320,6 +3408,8 @@ pub fn build_summary(path: &Path) -> Result<DbSummary> {
                 "marks": r.get::<_, i64>(6)?,
                 "render_frames": r.get::<_, i64>(7)?,
                 "video_frames": r.get::<_, i64>(8)?,
+                "app_version": r.get::<_, Option<String>>(9)?,
+                "build_commit": r.get::<_, Option<String>>(10)?,
             }))
         }) {
             for row in rows.flatten() {
@@ -3409,11 +3499,13 @@ pub fn format_summary_text(s: &DbSummary) -> String {
         out.push_str("Recent incidents/notes:\n");
         for n in &s.recent_notes {
             out.push_str(&format!(
-                "  #{} [{}] {} ({}) traces={} marks={} rf={} vf={} {}\n",
+                "  #{} [{}] {} ({}) v={} ({}) traces={} marks={} rf={} vf={} {}\n",
                 n["id"],
                 n["kind"].as_str().unwrap_or(""),
                 n["slug"].as_str().unwrap_or(""),
                 n["status"].as_str().unwrap_or(""),
+                n["app_version"].as_str().unwrap_or("?"),
+                n["build_commit"].as_str().unwrap_or("?"),
                 n["traces"],
                 n["marks"],
                 n["render_frames"],
@@ -4262,8 +4354,17 @@ pub fn run_doctor(path: &Path) -> Result<String> {
     )?;
     let recent_flags = query_conn_rows(
         &conn,
-        "SELECT id, rule_code, severity, layer, process_name, window_hwnd, occurrences, incident_id, detail
-         FROM verification_findings ORDER BY id DESC LIMIT 8",
+        "SELECT f.id, f.rule_code, f.severity, f.layer, f.process_name, f.window_hwnd, f.occurrences,
+                f.incident_id, i.app_version, i.build_commit, f.detail
+         FROM verification_findings f
+         LEFT JOIN incidents i ON i.id = f.incident_id
+         ORDER BY f.id DESC LIMIT 8",
+        8,
+    )?;
+    let recent_notes = query_conn_rows(
+        &conn,
+        "SELECT id, kind, slug, status, app_version, build_commit, created_at_ms
+         FROM v_incident_summary ORDER BY created_at_ms DESC LIMIT 8",
         8,
     )?;
     let findings_count: i64 = conn
@@ -4307,6 +4408,7 @@ pub fn run_doctor(path: &Path) -> Result<String> {
         "recent_exceptions": recent_exceptions,
         "recent_stalls": recent_stalls,
         "recent_flags": recent_flags,
+        "recent_notes": recent_notes,
         "worst_spans": worst_spans,
         "counter_peaks": counter_peaks,
     });
@@ -5561,5 +5663,453 @@ mod tests {
         assert_eq!(value, "900", "a chosen value must not be overwritten");
         drop(conn);
         let _ = fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    /// Recreate the pre-v3 layout on a freshly seeded database: no `app_version`, `build_commit`
+    /// or `exe_path` columns on `incidents`/`notes`, the old view shape, and `schema_version = 2`.
+    fn downgrade_to_v2(conn: &Connection) {
+        conn.execute_batch(
+            "DROP VIEW IF EXISTS v_incident_summary;
+             ALTER TABLE incidents DROP COLUMN app_version;
+             ALTER TABLE incidents DROP COLUMN build_commit;
+             ALTER TABLE incidents DROP COLUMN exe_path;
+             ALTER TABLE notes DROP COLUMN app_version;
+             ALTER TABLE notes DROP COLUMN build_commit;
+             ALTER TABLE notes DROP COLUMN exe_path;
+             CREATE VIEW v_incident_summary AS
+             SELECT i.id, i.session_id, i.kind, i.slug, n.text AS note_text, i.created_at_ms, i.status,
+                    i.trigger_qpc_us, i.window_start_qpc_us, i.window_end_qpc_us,
+                    (i.screenshot_png IS NOT NULL) AS has_screenshot,
+                    0 AS trace_count, 0 AS mark_count, 0 AS render_frame_count, 0 AS video_frame_count
+             FROM incidents i LEFT JOIN notes n ON n.incident_id = i.id;
+             UPDATE meta SET value = '2' WHERE key = 'schema_version';",
+        )
+        .unwrap();
+    }
+
+    fn request(kind: &str, slug: &str, note_text: Option<&str>, trigger: i64) -> IncidentRequest {
+        IncidentRequest {
+            kind: kind.into(),
+            slug: slug.into(),
+            note_text: note_text.map(str::to_string),
+            trigger_qpc_us: trigger,
+            state_json: None,
+            perf_json: None,
+            screenshot_png: None,
+            screenshot_w: None,
+            screenshot_h: None,
+            thread_name: (kind == "stall").then(|| "daemon".to_string()),
+            stall_ms: (kind == "stall").then_some(120),
+            stall_span: (kind == "stall").then(|| "layout".to_string()),
+        }
+    }
+
+    fn identity_of(
+        conn: &Connection,
+        sql: &str,
+        id: i64,
+    ) -> (Option<String>, Option<String>, Option<String>) {
+        conn.query_row(sql, params![id], |r| {
+            Ok((
+                r.get::<_, Option<String>>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })
+        .unwrap()
+    }
+
+    fn identity_by_slug(
+        conn: &Connection,
+        table: &str,
+        slug: &str,
+    ) -> (Option<String>, Option<String>, Option<String>) {
+        conn.query_row(
+            &format!("SELECT app_version, build_commit, exe_path FROM {table} WHERE slug = ?1"),
+            params![slug],
+            |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn note_stall_manual_and_flag_rows_record_build_identity() {
+        let p = temp_db("build_identity");
+        let mut conn = open_or_create(&p).unwrap();
+        let sid = insert_session(&conn).unwrap();
+        let diag = DiagnosticsConfig::default();
+        let exe = current_exe_path().expect("test executable path");
+        let mut note_rows = 0usize;
+        for (i, kind) in ["note", "stall", "manual", "flag"].into_iter().enumerate() {
+            let note_text = (kind == "note" || kind == "flag").then(|| format!("{kind} text"));
+            let (inc_id, _) = insert_incident_and_pin(
+                &mut conn,
+                sid,
+                &diag,
+                &request(
+                    kind,
+                    &format!("{kind}-slug"),
+                    note_text.as_deref(),
+                    10_000_000 * (i as i64 + 1),
+                ),
+            )
+            .unwrap();
+            let inc = identity_of(
+                &conn,
+                "SELECT app_version, build_commit, exe_path FROM incidents WHERE id = ?1",
+                inc_id,
+            );
+            assert_eq!(
+                inc.0.as_deref(),
+                Some(APP_VERSION),
+                "{kind} incident version"
+            );
+            assert_eq!(
+                inc.1.as_deref(),
+                Some(BUILD_COMMIT),
+                "{kind} incident commit"
+            );
+            assert_eq!(inc.2.as_deref(), Some(exe.as_str()), "{kind} incident exe");
+            if note_text.is_some() {
+                note_rows += 1;
+                let note = identity_of(
+                    &conn,
+                    "SELECT app_version, build_commit, exe_path FROM notes WHERE incident_id = ?1",
+                    inc_id,
+                );
+                assert_eq!(note.0.as_deref(), Some(APP_VERSION), "{kind} note version");
+                assert_eq!(note.1.as_deref(), Some(BUILD_COMMIT), "{kind} note commit");
+                assert_eq!(note.2.as_deref(), Some(exe.as_str()), "{kind} note exe");
+            }
+        }
+        let notes: i64 = conn
+            .query_row("SELECT COUNT(*) FROM notes", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(notes as usize, note_rows);
+        assert!(!APP_VERSION.is_empty());
+        assert!(!BUILD_COMMIT.is_empty());
+        drop(conn);
+        let _ = fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn v2_database_migrates_backfills_and_never_overwrites() {
+        let p = temp_db("migrate_v2_v3");
+        {
+            let conn = Connection::open(&p).unwrap();
+            conn.execute_batch(SCHEMA_SQL).unwrap();
+            let sid_known = insert_session(&conn).unwrap();
+            conn.execute(
+                "UPDATE sessions SET app_version = '0.15.0', exe_path = 'C:\\Old\\planor.exe' WHERE id = ?1",
+                params![sid_known],
+            )
+            .unwrap();
+            let sid_unknown = insert_session(&conn).unwrap();
+            conn.execute(
+                "UPDATE sessions SET app_version = '', exe_path = '' WHERE id = ?1",
+                params![sid_unknown],
+            )
+            .unwrap();
+            downgrade_to_v2(&conn);
+            conn.execute(
+                "INSERT INTO incidents(session_id, kind, slug, created_at_ms, trigger_qpc_us,
+                                       window_start_qpc_us, window_end_qpc_us, status)
+                 VALUES(?1, 'note', 'old-note', 1000, 10, 0, 20, 'complete')",
+                params![sid_known],
+            )
+            .unwrap();
+            let inc_known = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO notes(session_id, incident_id, created_at_ms, trigger_qpc_us, slug, text)
+                 VALUES(?1, ?2, 1000, 10, 'old-note', 'kept text')",
+                params![sid_known, inc_known],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO incidents(session_id, kind, slug, created_at_ms, trigger_qpc_us,
+                                       window_start_qpc_us, window_end_qpc_us, status)
+                 VALUES(?1, 'manual', 'no-session-info', 2000, 30, 0, 40, 'complete')",
+                params![sid_unknown],
+            )
+            .unwrap();
+        }
+
+        let conn = open_or_create(&p).unwrap();
+        for table in ["incidents", "notes"] {
+            let cols: std::collections::HashSet<String> = conn
+                .prepare(&format!("PRAGMA table_info({table})"))
+                .unwrap()
+                .query_map([], |r| r.get::<_, String>(1))
+                .unwrap()
+                .flatten()
+                .collect();
+            for col in ["app_version", "build_commit", "exe_path"] {
+                assert!(cols.contains(col), "{table}.{col} missing after migration");
+            }
+        }
+        let inc_known = identity_by_slug(&conn, "incidents", "old-note");
+        assert_eq!(inc_known.0.as_deref(), Some("0.15.0"));
+        assert_eq!(inc_known.1, None, "build_commit cannot be backfilled");
+        assert_eq!(inc_known.2.as_deref(), Some("C:\\Old\\planor.exe"));
+        let note_text: String = conn
+            .query_row("SELECT text FROM notes WHERE slug = 'old-note'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(note_text, "kept text");
+        let note_identity: (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT app_version, exe_path FROM notes WHERE slug = 'old-note'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(note_identity.0.as_deref(), Some("0.15.0"));
+        assert_eq!(note_identity.1.as_deref(), Some("C:\\Old\\planor.exe"));
+        let unknown: (Option<String>, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT app_version, build_commit, exe_path FROM incidents WHERE slug = 'no-session-info'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(unknown, (None, None, None), "unknown stays NULL");
+        let v: (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT app_version, build_commit FROM v_incident_summary WHERE id = (SELECT id FROM incidents WHERE slug = 'old-note')",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(v.0.as_deref(), Some("0.15.0"));
+        assert_eq!(v.1, None);
+        let version: String = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'schema_version'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION.to_string());
+
+        // A later value is not overwritten by another open, and repeated opens are idempotent.
+        conn.execute(
+            "UPDATE incidents SET app_version = '9.9.9', build_commit = 'deadbee' WHERE slug = 'old-note'",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        let conn = open_or_create(&p).unwrap();
+        let kept = identity_by_slug(&conn, "incidents", "old-note");
+        assert_eq!(kept.0.as_deref(), Some("9.9.9"));
+        assert_eq!(kept.1.as_deref(), Some("deadbee"));
+        assert_eq!(kept.2.as_deref(), Some("C:\\Old\\planor.exe"));
+        drop(conn);
+        let _ = fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn empty_database_has_build_identity_columns_and_view_columns() {
+        let p = temp_db("empty_v3");
+        let conn = open_or_create(&p).unwrap();
+        for table in ["incidents", "notes"] {
+            let cols: std::collections::HashSet<String> = conn
+                .prepare(&format!("PRAGMA table_info({table})"))
+                .unwrap()
+                .query_map([], |r| r.get::<_, String>(1))
+                .unwrap()
+                .flatten()
+                .collect();
+            for col in ["app_version", "build_commit", "exe_path"] {
+                assert!(cols.contains(col), "{table}.{col} missing on a new DB");
+            }
+        }
+        let rows = query_conn_rows(
+            &conn,
+            "SELECT app_version, build_commit FROM v_incident_summary",
+            5,
+        )
+        .unwrap();
+        assert!(rows.is_empty());
+        drop(conn);
+        let _ = fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn export_and_import_roundtrip_preserves_build_identity() {
+        let p = temp_db("identity_export");
+        let dest = p.parent().unwrap().join("identity-export.db");
+        let exe = current_exe_path().expect("test executable path");
+        {
+            let mut conn = open_or_create(&p).unwrap();
+            let sid = insert_session(&conn).unwrap();
+            insert_incident_and_pin(
+                &mut conn,
+                sid,
+                &DiagnosticsConfig::default(),
+                &request("note", "saved-note", Some("saved text"), 50_000_000),
+            )
+            .unwrap();
+        }
+        export_db_file(&p, &dest).unwrap();
+        {
+            let c = Connection::open(&dest).unwrap();
+            let row = identity_by_slug(&c, "notes", "saved-note");
+            assert_eq!(row.0.as_deref(), Some(APP_VERSION));
+            assert_eq!(row.1.as_deref(), Some(BUILD_COMMIT));
+            assert_eq!(row.2.as_deref(), Some(exe.as_str()));
+        }
+        let q = temp_db("identity_import");
+        drop(open_or_create(&q).unwrap());
+        import_db_file_offline(&q, &dest).unwrap();
+        let c = open_or_create(&q).unwrap();
+        let row = identity_by_slug(&c, "incidents", "saved-note");
+        assert_eq!(row.0.as_deref(), Some(APP_VERSION));
+        assert_eq!(row.1.as_deref(), Some(BUILD_COMMIT));
+        assert_eq!(row.2.as_deref(), Some(exe.as_str()));
+        let v: (Option<String>, Option<String>) = c
+            .query_row(
+                "SELECT app_version, build_commit FROM v_incident_summary WHERE slug = 'saved-note'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(v.0.as_deref(), Some(APP_VERSION));
+        assert_eq!(v.1.as_deref(), Some(BUILD_COMMIT));
+        drop(c);
+        let _ = fs::remove_dir_all(p.parent().unwrap());
+        let _ = fs::remove_dir_all(q.parent().unwrap());
+    }
+
+    #[test]
+    fn import_accepts_older_database_and_migrates_it() {
+        let old = temp_db("old_import_src");
+        {
+            let conn = open_or_create(&old).unwrap();
+            let sid = insert_session(&conn).unwrap();
+            conn.execute(
+                "UPDATE sessions SET app_version = '0.14.0', exe_path = 'C:\\Old\\planor.exe' WHERE id = ?1",
+                params![sid],
+            )
+            .unwrap();
+            downgrade_to_v2(&conn);
+            conn.execute(
+                "INSERT INTO incidents(session_id, kind, slug, created_at_ms, trigger_qpc_us,
+                                       window_start_qpc_us, window_end_qpc_us, status)
+                 VALUES(?1, 'note', 'imported-note', 1000, 10, 0, 20, 'complete')",
+                params![sid],
+            )
+            .unwrap();
+            let inc_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO notes(session_id, incident_id, created_at_ms, trigger_qpc_us, slug, text)
+                 VALUES(?1, ?2, 1000, 10, 'imported-note', 'from v2')",
+                params![sid, inc_id],
+            )
+            .unwrap();
+        }
+        let active = temp_db("old_import_active");
+        drop(open_or_create(&active).unwrap());
+        import_db_file_offline(&active, &old).unwrap();
+        let conn = open_or_create(&active).unwrap();
+        let row = identity_by_slug(&conn, "notes", "imported-note");
+        assert_eq!(row.0.as_deref(), Some("0.14.0"));
+        assert_eq!(row.1, None);
+        assert_eq!(row.2.as_deref(), Some("C:\\Old\\planor.exe"));
+        let note_text: String = conn
+            .query_row(
+                "SELECT text FROM notes WHERE slug = 'imported-note'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(note_text, "from v2");
+        let view_row: (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT app_version, build_commit FROM v_incident_summary WHERE slug = 'imported-note'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(view_row.0.as_deref(), Some("0.14.0"));
+        drop(conn);
+        let _ = fs::remove_dir_all(old.parent().unwrap());
+        let _ = fs::remove_dir_all(active.parent().unwrap());
+    }
+
+    #[test]
+    fn notes_incident_presets_and_doctor_show_build_identity() {
+        let p = temp_db("preset_identity");
+        let mut conn = open_or_create(&p).unwrap();
+        let sid = insert_session(&conn).unwrap();
+        let (note_inc, _) = insert_incident_and_pin(
+            &mut conn,
+            sid,
+            &DiagnosticsConfig::default(),
+            &request("note", "preset-note", Some("preset text"), 20_000_000),
+        )
+        .unwrap();
+        let (flag_inc, _) = insert_incident_and_pin(
+            &mut conn,
+            sid,
+            &DiagnosticsConfig::default(),
+            &request("flag", "flag-overlap", Some("flag text"), 30_000_000),
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO verification_findings(session_id, monitor_index, seq, present_qpc_us, kind, detail, incident_id)
+             VALUES(?1, 0, 1, 30_000_000, 'overlap', 'flag detail', ?2)",
+            params![sid, flag_inc],
+        )
+        .unwrap();
+        drop(conn);
+
+        let notes: serde_json::Value =
+            serde_json::from_str(&run_premade_query(&p, "notes", None, 50).unwrap()).unwrap();
+        let rows = notes["rows"].as_array().unwrap();
+        let row = rows
+            .iter()
+            .find(|r| r["id"].as_i64() == Some(note_inc))
+            .expect("note row in notes preset");
+        assert_eq!(row["app_version"].as_str(), Some(APP_VERSION));
+        assert_eq!(row["build_commit"].as_str(), Some(BUILD_COMMIT));
+
+        let incident: serde_json::Value =
+            serde_json::from_str(&run_premade_query(&p, "incident", Some(note_inc), 50).unwrap())
+                .unwrap();
+        assert_eq!(
+            incident["incident"]["app_version"].as_str(),
+            Some(APP_VERSION)
+        );
+        assert_eq!(
+            incident["incident"]["build_commit"].as_str(),
+            Some(BUILD_COMMIT)
+        );
+
+        let doctor: serde_json::Value = serde_json::from_str(&run_doctor(&p).unwrap()).unwrap();
+        let recent_notes = doctor["recent_notes"].as_array().unwrap();
+        let doctor_note = recent_notes
+            .iter()
+            .find(|r| r["id"].as_i64() == Some(note_inc))
+            .expect("recent note in doctor");
+        assert_eq!(doctor_note["app_version"].as_str(), Some(APP_VERSION));
+        assert_eq!(doctor_note["build_commit"].as_str(), Some(BUILD_COMMIT));
+        let recent_flags = doctor["recent_flags"].as_array().unwrap();
+        let doctor_flag = recent_flags.first().expect("recent flag in doctor");
+        assert_eq!(doctor_flag["app_version"].as_str(), Some(APP_VERSION));
+        assert_eq!(doctor_flag["build_commit"].as_str(), Some(BUILD_COMMIT));
+
+        let summary = build_summary(&p).unwrap();
+        let text = format_summary_text(&summary);
+        assert!(
+            text.contains(&format!("v={APP_VERSION} ({BUILD_COMMIT})")),
+            "summary text names the build: {text}"
+        );
     }
 }

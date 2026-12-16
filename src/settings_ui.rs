@@ -271,6 +271,9 @@ const RA_CLICK: usize = 7;
 const RA_DBLCLICK: usize = 8;
 const FA_RESTORE: usize = 1;
 const FA_SHIFT_TAB: usize = 2;
+/// Smallest client area the window may be sized to, in logical pixels (narrow layout, scrolls).
+const MIN_CLIENT_LOGICAL_W: i32 = 360;
+const MIN_CLIENT_LOGICAL_H: i32 = 320;
 
 struct Fonts {
     title: HFONT,
@@ -1215,33 +1218,11 @@ fn build_setting_rows(st: &mut State, start_y: i32) -> i32 {
     y
 }
 
-fn build_page(st: &mut State) {
-    // Quiet first: destroying the focused edit sends EN_KILLFOCUS back into row_command.
-    st.quiet = true;
-    let focus_hwnd = unsafe { GetFocus() };
-    let search_focused = !st.search_box.is_null() && focus_hwnd == st.search_box;
-    let focus_id = unsafe {
-        if !focus_hwnd.is_null() && GetParent(focus_hwnd) == st.page {
-            GetDlgCtrlID(focus_hwnd)
-        } else {
-            0
-        }
-    };
-    // Freeze viewport redraws while tearing down and recreating child controls so switching
-    // screens or reloading never flashes blank/white controls (#81).
-    unsafe { SendMessageW(st.viewport, WM_SETREDRAW, 0, 0) };
-    clear_page(st);
+/// The search box is a persistent child of the page, so typing never loses its focus or caret.
+/// Returns whether the box is visible in the current view.
+fn place_search_box(st: &mut State) -> bool {
     let dpi = st.dpi;
     let s = |px: i32| mul(px, dpi);
-    if st.browser.mode == ViewMode::Results {
-        st.browser.refresh_results(&st.model);
-        if let Some(e) = st.browser.editing
-            && !st.browser.results.contains(&e)
-        {
-            st.browser.editing = None;
-        }
-    }
-    // The search box is a persistent child of the page, so typing never loses its focus or caret.
     let search_rc = search_box_rect(st);
     st.search_rc = search_rc;
     let search_visible = search_rc.right > search_rc.left && search_rc.bottom > search_rc.top;
@@ -1271,47 +1252,89 @@ fn build_page(st: &mut State) {
             );
         }
     }
-    let mut y;
-    match st.browser.mode {
-        ViewMode::Sections => {
-            let page = st.pages[st.selected].clone();
-            st.back_rc = rect(0, 0, 0, 0);
-            y = content_top(st);
-            if page == INSTALL_PAGE {
-                y = build_install(st, y);
-            } else if page == RULES_PAGE {
-                y = build_rules(st, y);
-            } else if page == NOTES_PAGE {
-                y = build_notes(st, y);
-            } else {
-                y = build_setting_rows(st, y);
-            }
-            if st.narrow {
-                let mrc = menu_button_rect(st);
-                let b = child(
-                    st,
-                    "BUTTON",
-                    "",
-                    BS_OWNERDRAW as u32 | WS_TABSTOP,
-                    0,
-                    mrc,
-                    MENU_ID,
-                    st.fonts.body,
-                );
-                unsafe { SetWindowSubclass(b, Some(hover_proc), 2, 0) };
-                st.menu_btn = b;
-            }
+    search_visible
+}
+
+/// Build the page for the current view. When the vertical scrollbar appears or vanishes it
+/// changes the viewport's client width: the page is built again at the new width, so every row
+/// and control stays inside the visible part of the viewport.
+fn build_page(st: &mut State) {
+    // Quiet first: destroying the focused edit sends EN_KILLFOCUS back into row_command.
+    st.quiet = true;
+    let focus_hwnd = unsafe { GetFocus() };
+    let search_focused = !st.search_box.is_null() && focus_hwnd == st.search_box;
+    let focus_id = unsafe {
+        if !focus_hwnd.is_null() && GetParent(focus_hwnd) == st.page {
+            GetDlgCtrlID(focus_hwnd)
+        } else {
+            0
         }
-        ViewMode::Results => {
-            y = build_results(st);
-        }
-        ViewMode::Editor => {
-            y = build_editor_page(st);
+    };
+    // Freeze viewport redraws while tearing down and recreating child controls so switching
+    // screens or reloading never flashes blank/white controls (#81).
+    unsafe { SendMessageW(st.viewport, WM_SETREDRAW, 0, 0) };
+    clear_page(st);
+    let dpi = st.dpi;
+    let s = |px: i32| mul(px, dpi);
+    if st.browser.mode == ViewMode::Results {
+        st.browser.refresh_results(&st.model);
+        if let Some(e) = st.browser.editing
+            && !st.browser.results.contains(&e)
+        {
+            st.browser.editing = None;
         }
     }
-    st.content_h = y + s(24);
+    let mut search_visible = false;
+    for pass in 0..=3 {
+        search_visible = place_search_box(st);
+        // View rectangles are rebuilt by the active view only; drop stale ones from the last view.
+        st.results_rect = rect(0, 0, 0, 0);
+        st.panel_rect = rect(0, 0, 0, 0);
+        st.filter_all_rc = rect(0, 0, 0, 0);
+        st.filter_nd_rc = rect(0, 0, 0, 0);
+        st.filter_outer_rc = rect(0, 0, 0, 0);
+        st.back_rc = rect(0, 0, 0, 0);
+        let bottom = match st.browser.mode {
+            ViewMode::Sections => {
+                let page = st.pages[st.selected].clone();
+                let y = content_top(st);
+                let y = if page == INSTALL_PAGE {
+                    build_install(st, y)
+                } else if page == RULES_PAGE {
+                    build_rules(st, y)
+                } else if page == NOTES_PAGE {
+                    build_notes(st, y)
+                } else {
+                    build_setting_rows(st, y)
+                };
+                if st.narrow {
+                    let mrc = menu_button_rect(st);
+                    let b = child(
+                        st,
+                        "BUTTON",
+                        "",
+                        BS_OWNERDRAW as u32 | WS_TABSTOP,
+                        0,
+                        mrc,
+                        MENU_ID,
+                        st.fonts.body,
+                    );
+                    unsafe { SetWindowSubclass(b, Some(hover_proc), 2, 0) };
+                    st.menu_btn = b;
+                }
+                y
+            }
+            ViewMode::Results => build_results(st),
+            ViewMode::Editor => build_editor_page(st),
+        };
+        st.content_h = bottom + s(24);
+        // A scrollbar (dis)appearing changes the viewport width once; rebuild at the new width.
+        if !apply_scroll(st) || pass == 3 {
+            break;
+        }
+        clear_page(st);
+    }
     st.quiet = false;
-    apply_scroll(st);
     unsafe {
         SendMessageW(st.viewport, WM_SETREDRAW, 1, 0);
         RedrawWindow(
@@ -2081,7 +2104,10 @@ fn build_install(st: &mut State, mut y: i32) -> i32 {
     y + g.h + gap
 }
 
-fn apply_scroll(st: &mut State) {
+/// Position the page inside the viewport and sync the vertical scrollbar.
+/// Returns true when the scrollbar appeared or vanished and so changed the viewport's client
+/// width: the page was then built at the old width, and the caller must build it again.
+fn apply_scroll(st: &mut State) -> bool {
     unsafe {
         let mut rc: RECT = std::mem::zeroed();
         GetClientRect(st.viewport, &mut rc);
@@ -2106,20 +2132,54 @@ fn apply_scroll(st: &mut State) {
             nTrackPos: 0,
         };
         SetScrollInfo(st.viewport, SB_VERT, &info, 1);
+        let mut vr: RECT = std::mem::zeroed();
+        GetClientRect(st.viewport, &mut vr);
+        if vr.right == st.page_w {
+            return false;
+        }
+        // The scrollbar took or gave back part of the viewport width: keep the page exactly as
+        // wide as the visible viewport and the scroll range right for the new view height.
+        st.page_w = vr.right;
+        st.scroll = st.scroll.clamp(0, (st.content_h - vr.bottom).max(0));
+        SetWindowPos(
+            st.page,
+            std::ptr::null_mut(),
+            0,
+            -st.scroll,
+            st.page_w,
+            st.content_h,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        let info = SCROLLINFO {
+            nPos: st.scroll,
+            ..info
+        };
+        SetScrollInfo(st.viewport, SB_VERT, &info, 1);
+        true
     }
 }
 
 fn layout(st: &mut State) {
-    unsafe {
+    let (w, h) = unsafe {
         let mut rc: RECT = std::mem::zeroed();
         GetClientRect(st.hwnd, &mut rc);
+        (rc.right, rc.bottom)
+    };
+    layout_for(st, w, h);
+}
+
+/// Lay out the banner, rail and viewport for a client rectangle of `client_w` x `client_h`
+/// pixels at `st.dpi`. The viewport keeps its scrollbar width out of the page width; callers
+/// build the page afterwards and `apply_scroll` settles the scrollbar state.
+fn layout_for(st: &mut State, client_w: i32, client_h: i32) {
+    unsafe {
         let dpi = st.dpi;
         let banner_h = if st.banner_text.is_empty() {
             0
         } else {
             mul(44, dpi)
         };
-        let narrow = is_narrow_logical_width(logical_width(rc.right, dpi));
+        let narrow = is_narrow_logical_width(logical_width(client_w, dpi));
         if narrow != st.narrow {
             st.narrow = narrow;
             st.scroll = 0;
@@ -2129,24 +2189,38 @@ fn layout(st: &mut State) {
             st.banner,
             mul(16, dpi),
             mul(6, dpi),
-            rc.right - mul(32, dpi),
+            client_w - mul(32, dpi),
             banner_h.max(1) - mul(8, dpi).min(banner_h.max(1) - 1),
             1,
         );
         ShowWindow(st.banner, if banner_h == 0 { SW_HIDE } else { SW_SHOW });
-        MoveWindow(st.nav, 0, banner_h, nav_w.max(1), rc.bottom - banner_h, 1);
+        MoveWindow(st.nav, 0, banner_h, nav_w.max(1), client_h - banner_h, 1);
         ShowWindow(st.nav, if st.narrow { SW_HIDE } else { SW_SHOW });
         MoveWindow(
             st.viewport,
             nav_w,
             banner_h,
-            rc.right - nav_w,
-            rc.bottom - banner_h,
+            client_w - nav_w,
+            client_h - banner_h,
             1,
         );
         let mut vr: RECT = std::mem::zeroed();
         GetClientRect(st.viewport, &mut vr);
         st.page_w = vr.right;
+    }
+}
+
+/// Scale the fonts to `dpi` (on `WM_DPICHANGED`). The caller lays out and rebuilds the page.
+fn set_dpi(st: &mut State, dpi: u32) {
+    if dpi == 0 || st.dpi == dpi {
+        return;
+    }
+    st.dpi = dpi;
+    unsafe {
+        delete_fonts(&st.fonts);
+        st.fonts = make_fonts(st.dpi);
+        SendMessageW(st.banner, WM_SETFONT, st.fonts.body as usize, 1);
+        SendMessageW(st.search_box, WM_SETFONT, st.fonts.body as usize, 1);
     }
 }
 
@@ -5851,6 +5925,26 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         let s = &mut *p;
         match msg {
+            WM_GETMINMAXINFO => {
+                let r = DefWindowProcW(hwnd, msg, wp, lp);
+                let mm = &mut *(lp as *mut MINMAXINFO);
+                let dpi = GetDpiForWindow(hwnd).max(96);
+                let mut outer = rect(
+                    0,
+                    0,
+                    mul(MIN_CLIENT_LOGICAL_W, dpi),
+                    mul(MIN_CLIENT_LOGICAL_H, dpi),
+                );
+                AdjustWindowRectEx(
+                    &mut outer,
+                    WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                    0,
+                    WS_EX_CONTROLPARENT,
+                );
+                mm.ptMinTrackSize.x = mm.ptMinTrackSize.x.max(outer.right - outer.left);
+                mm.ptMinTrackSize.y = mm.ptMinTrackSize.y.max(outer.bottom - outer.top);
+                r
+            }
             WM_SIZE => {
                 if wp as u32 != SIZE_MINIMIZED {
                     layout(s);
@@ -5967,7 +6061,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 0
             }
             WM_DPICHANGED => {
-                s.dpi = hi(wp);
+                set_dpi(s, hi(wp));
                 let r = &*(lp as *const RECT);
                 SetWindowPos(
                     hwnd,
@@ -5979,10 +6073,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
                 let s = &mut *p; // SetWindowPos re-entered this procedure (WM_SIZE): take the state again
-                delete_fonts(&s.fonts);
-                s.fonts = make_fonts(s.dpi);
-                SendMessageW(s.banner, WM_SETFONT, s.fonts.body as usize, 1);
-                SendMessageW(s.search_box, WM_SETFONT, s.fonts.body as usize, 1);
+                KillTimer(hwnd, TIMER_REBUILD);
                 layout(s);
                 build_page(s);
                 InvalidateRect(s.nav, std::ptr::null(), 1);
@@ -6080,15 +6171,24 @@ fn create_settings_window(
         let style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
         let mut outer = rect(0, 0, mul(width_logical, dpi), mul(height_logical, dpi));
         AdjustWindowRectEx(&mut outer, style, 0, WS_EX_CONTROLPARENT);
+        let (win_w, win_h) = (outer.right - outer.left, outer.bottom - outer.top);
+        // Unit/UI tests create a real top-level window: keep it hidden, off-screen, tool-window
+        // and non-activating so it can never cover, steal focus from or appear over the desktop.
+        #[cfg(test)]
+        let (style, ex_style, win_x, win_y) =
+            crate::win32::test_windows::safe_test_window_params(style, WS_EX_CONTROLPARENT)
+                .expect("safe settings test window");
+        #[cfg(not(test))]
+        let (ex_style, win_x, win_y) = (WS_EX_CONTROLPARENT, CW_USEDEFAULT, CW_USEDEFAULT);
         let hwnd = CreateWindowExW(
-            WS_EX_CONTROLPARENT,
+            ex_style,
             wide("PlanorSettings").as_ptr(),
             wide("Planor Settings").as_ptr(),
             style,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            outer.right - outer.left,
-            outer.bottom - outer.top,
+            win_x,
+            win_y,
+            win_w,
+            win_h,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             instance,
@@ -6096,6 +6196,11 @@ fn create_settings_window(
         );
         if hwnd.is_null() {
             return Err("cannot create the settings window".into());
+        }
+        #[cfg(test)]
+        if let Err(e) = crate::win32::test_windows::certify_test_window(hwnd, "settings-ui", true) {
+            DestroyWindow(hwnd);
+            return Err(e.into());
         }
         let mk = |class: &str, style: u32, ex: u32, id: usize| {
             CreateWindowExW(
@@ -6798,7 +6903,9 @@ mod tests {
     unsafe fn destroy_settings(ptr: *mut State) {
         let s = unsafe { &mut *ptr };
         if !s.hwnd.is_null() {
+            crate::win32::test_windows::verify_test_window_safe(s.hwnd as isize, "settings-ui");
             unsafe { DestroyWindow(s.hwnd) };
+            crate::win32::test_windows::forget_test_window(s.hwnd as isize);
         }
         STATE.store(std::ptr::null_mut(), Ordering::Relaxed);
         drop(unsafe { Box::from_raw(ptr) });
@@ -7541,5 +7648,572 @@ mod tests {
         assert_eq!(model_bool(&m, "layout", "gap_px"), None);
         assert_eq!(model_bool(&m, "layout", "missing"), None);
         assert_eq!(model_bool(&m, "missing", "peek_enabled"), None);
+    }
+
+    /// Resize the hidden window so its client rect is exactly `cw` x `ch` pixels.
+    fn resize_client(st: &mut State, cw: i32, ch: i32) {
+        unsafe {
+            let mut wr: RECT = std::mem::zeroed();
+            let mut cr: RECT = std::mem::zeroed();
+            GetWindowRect(st.hwnd, &mut wr);
+            GetClientRect(st.hwnd, &mut cr);
+            let fw = (wr.right - wr.left) - cr.right;
+            let fh = (wr.bottom - wr.top) - cr.bottom;
+            SetWindowPos(
+                st.hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                cw + fw,
+                ch + fh,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    /// Dispatch queued messages (including the 120 ms rebuild timer) for `ms` milliseconds.
+    fn pump_messages_for(ms: u64) {
+        let start = Instant::now();
+        unsafe {
+            let mut msg: MSG = std::mem::zeroed();
+            while start.elapsed() < Duration::from_millis(ms) {
+                while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    /// Every place where the page built at `client_w` x `client_h` puts a control outside the
+    /// visible viewport, or where the vertical scroll range cannot reach it. Empty means sound.
+    fn page_problems(st: &State, client_w: i32, client_h: i32, label: &str) -> Vec<String> {
+        let mut probs: Vec<String> = Vec::new();
+        unsafe {
+            let mut vc: RECT = std::mem::zeroed();
+            GetClientRect(st.viewport, &mut vc);
+            let vis_w = vc.right;
+            let view_h = vc.bottom;
+            let banner_h = if st.banner_text.is_empty() {
+                0
+            } else {
+                mul(44, st.dpi)
+            };
+            let nav_w = if st.narrow { 0 } else { mul(228, st.dpi) };
+            if nav_w + vis_w > client_w {
+                probs.push(format!(
+                    "{label}: nav {nav_w} + viewport {vis_w} > client {client_w}"
+                ));
+            }
+            if view_h + banner_h != client_h {
+                probs.push(format!(
+                    "{label}: viewport height {view_h} + banner {banner_h} != client {client_h}"
+                ));
+            }
+            if st.page_w != vis_w {
+                probs.push(format!(
+                    "{label}: page_w {} != viewport client width {vis_w}",
+                    st.page_w
+                ));
+            }
+            let max_scroll = (st.content_h - view_h).max(0);
+            // The scrollbar must expose exactly the scrollable range.
+            let mut si: SCROLLINFO = std::mem::zeroed();
+            si.cbSize = std::mem::size_of::<SCROLLINFO>() as u32;
+            si.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
+            if GetScrollInfo(st.viewport, SB_VERT, &mut si) != 0 {
+                if max_scroll > 0 && si.nPage as i32 != view_h {
+                    probs.push(format!(
+                        "{label}: scroll page {} != view height {view_h}",
+                        si.nPage
+                    ));
+                }
+                if max_scroll > 0 && si.nMax < st.content_h {
+                    probs.push(format!(
+                        "{label}: scroll max {} < content_h {}",
+                        si.nMax, st.content_h
+                    ));
+                }
+            }
+            fn check(
+                probs: &mut Vec<String>,
+                label: &str,
+                what: &str,
+                r: RECT,
+                vis_w: i32,
+                max_scroll: i32,
+                view_h: i32,
+                content_h: i32,
+            ) {
+                if r.left < 0 || r.right > vis_w || r.right <= r.left || r.bottom <= r.top {
+                    probs.push(format!(
+                        "{label}: {what} {},{}..{},{} outside visible 0..{vis_w}",
+                        r.left, r.top, r.right, r.bottom
+                    ));
+                }
+                if r.bottom - max_scroll > view_h {
+                    probs.push(format!("{label}: {what} bottom {} unreachable (max scroll {max_scroll}, view {view_h})", r.bottom));
+                }
+                if r.bottom > content_h {
+                    probs.push(format!(
+                        "{label}: {what} bottom {} > content_h {content_h}",
+                        r.bottom
+                    ));
+                }
+            }
+            if !(st.narrow && st.browser.mode == ViewMode::Editor) {
+                check(
+                    &mut probs,
+                    label,
+                    "search box",
+                    st.search_rc,
+                    vis_w,
+                    max_scroll,
+                    view_h,
+                    st.content_h,
+                );
+            }
+            for (i, row) in st.rows.iter().enumerate() {
+                check(
+                    &mut probs,
+                    label,
+                    &format!("row {i} card"),
+                    row.card,
+                    vis_w,
+                    max_scroll,
+                    view_h,
+                    st.content_h,
+                );
+                check(
+                    &mut probs,
+                    label,
+                    &format!("row {i} title"),
+                    row.title_rc,
+                    vis_w,
+                    max_scroll,
+                    view_h,
+                    st.content_h,
+                );
+                check(
+                    &mut probs,
+                    label,
+                    &format!("row {i} description"),
+                    row.desc_rc,
+                    vis_w,
+                    max_scroll,
+                    view_h,
+                    st.content_h,
+                );
+                if row.title_rc.right > row.card.right - mul(4, st.dpi)
+                    || row.desc_rc.right > row.card.right - mul(4, st.dpi)
+                {
+                    probs.push(format!("{label}: row {i} text crosses the card edge"));
+                }
+                if !row.ctl.is_null() && style_visible(row.ctl) {
+                    let r = control_rect(st, row.ctl);
+                    check(
+                        &mut probs,
+                        label,
+                        &format!("row {i} control"),
+                        r,
+                        vis_w,
+                        max_scroll,
+                        view_h,
+                        st.content_h,
+                    );
+                    if r.left < row.card.left
+                        || r.right > row.card.right
+                        || r.top < row.card.top
+                        || r.bottom > row.card.bottom
+                    {
+                        probs.push(format!(
+                            "{label}: row {i} control {},{}..{},{} outside card {},{}..{},{}",
+                            r.left,
+                            r.top,
+                            r.right,
+                            r.bottom,
+                            row.card.left,
+                            row.card.top,
+                            row.card.right,
+                            row.card.bottom
+                        ));
+                    }
+                }
+                if !row.reset.is_null() && style_visible(row.reset) {
+                    let r = control_rect(st, row.reset);
+                    check(
+                        &mut probs,
+                        label,
+                        &format!("row {i} reset"),
+                        r,
+                        vis_w,
+                        max_scroll,
+                        view_h,
+                        st.content_h,
+                    );
+                    if r.left < row.card.left || r.right > row.card.right {
+                        probs.push(format!("{label}: row {i} reset outside card"));
+                    }
+                }
+            }
+            for &k in &st.kids {
+                if !k.is_null() && style_visible(k) {
+                    check(
+                        &mut probs,
+                        label,
+                        "control",
+                        control_rect(st, k),
+                        vis_w,
+                        max_scroll,
+                        view_h,
+                        st.content_h,
+                    );
+                }
+            }
+            for (what, r) in [("results list", st.results_rect), ("panel", st.panel_rect)] {
+                if r.right > r.left && r.bottom > r.top {
+                    check(
+                        &mut probs,
+                        label,
+                        what,
+                        r,
+                        vis_w,
+                        max_scroll,
+                        view_h,
+                        st.content_h,
+                    );
+                }
+            }
+            for (what, r) in [
+                ("filter all", st.filter_all_rc),
+                ("filter non-default", st.filter_nd_rc),
+                ("filter bar", st.filter_outer_rc),
+                ("back arrow", st.back_rc),
+            ] {
+                if r.right > r.left {
+                    check(
+                        &mut probs,
+                        label,
+                        what,
+                        r,
+                        vis_w,
+                        max_scroll,
+                        view_h,
+                        st.content_h,
+                    );
+                }
+            }
+        }
+        probs
+    }
+
+    /// Lay out the hidden window at a virtual client size (bigger than the test desktop is allowed
+    /// to be) and rebuild the page exactly as a resize does.
+    fn lay_out_at(st: &mut State, logical_w: i32, logical_h: i32, dpi: u32) {
+        set_dpi(st, dpi);
+        layout_for(st, mul(logical_w, dpi), mul(logical_h, dpi));
+        build_page(st);
+    }
+
+    fn section_index(st: &State, name: &str) -> usize {
+        st.pages
+            .iter()
+            .position(|p| p == name)
+            .expect("section page")
+    }
+
+    /// Every control of every page, in Sections, Results and Editor views, must sit inside the
+    /// visible viewport (never clipped by the window or its scrollbar) for client widths 700, 900,
+    /// 1100, 1400 and 1920 logical pixels at 100, 125, 150 and 200 percent DPI.
+    #[test]
+    fn layout_keeps_every_control_inside_the_viewport_at_every_size_and_dpi() {
+        let _lock = WINDOW_TEST_LOCK.lock().unwrap();
+        isolated_env();
+        let token = start_gdiplus();
+        let db = temp_db("bounds");
+        seed_visual_db(&db);
+        let ptr = create_settings_window(&db, 1100, 760).unwrap();
+        let s = unsafe { &mut *ptr };
+        let pages = s.pages.clone();
+        let mut failures: Vec<String> = Vec::new();
+        let mut cases = 0usize;
+        for dpi in [96u32, 120, 144, 192] {
+            for logical_w in [700i32, 900, 1100, 1400, 1920] {
+                for logical_h in [760i32, 520] {
+                    let (cw, ch) = (mul(logical_w, dpi), mul(logical_h, dpi));
+                    cases += 1;
+                    // Sections: every page of the settings window.
+                    for pi in 0..pages.len() {
+                        s.selected = pi;
+                        s.browser.mode = ViewMode::Sections;
+                        s.scroll = 0;
+                        lay_out_at(s, logical_w, logical_h, dpi);
+                        if s.narrow != is_narrow_logical_width(logical_w) {
+                            failures.push(format!(
+                                "dpi {dpi} {logical_w}x{logical_h} {}: narrow={} for logical width {logical_w}",
+                                pages[pi], s.narrow
+                            ));
+                        }
+                        failures.extend(page_problems(
+                            s,
+                            cw,
+                            ch,
+                            &format!("dpi {dpi} {logical_w}x{logical_h} section {}", pages[pi]),
+                        ));
+                    }
+                    // Results and the editor, in the wide and the narrow layout.
+                    let mouse = section_index(s, "mouse");
+                    s.selected = mouse;
+                    s.browser.mode = ViewMode::Sections;
+                    s.scroll = 0;
+                    lay_out_at(s, logical_w, logical_h, dpi);
+                    apply_search_query(s, "wheel".into());
+                    lay_out_at(s, logical_w, logical_h, dpi);
+                    failures.extend(page_problems(
+                        s,
+                        cw,
+                        ch,
+                        &format!("dpi {dpi} {logical_w}x{logical_h} results"),
+                    ));
+                    let entry = s
+                        .model
+                        .entries
+                        .iter()
+                        .position(|e| e.section == "mouse" && e.key == "win_wheel_step_px")
+                        .expect("mouse wheel step setting");
+                    open_editor_action(s, entry);
+                    lay_out_at(s, logical_w, logical_h, dpi);
+                    failures.extend(page_problems(
+                        s,
+                        cw,
+                        ch,
+                        &format!("dpi {dpi} {logical_w}x{logical_h} editor"),
+                    ));
+                    clear_search_and_filter(s);
+                }
+            }
+        }
+        assert!(cases >= 40, "all size and DPI combinations ran: {cases}");
+        assert!(
+            failures.is_empty(),
+            "{} layout violations:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+        unsafe {
+            destroy_settings(ptr);
+            GdiplusShutdown(token);
+        }
+    }
+
+    /// A real resize (WM_SIZE, then the rebuild timer) and a DPI change (WM_DPICHANGED) lay out
+    /// every control again inside the new client rect, without clipping.
+    #[test]
+    fn resize_and_dpi_change_relayout_every_control_inside_the_client() {
+        let _lock = WINDOW_TEST_LOCK.lock().unwrap();
+        isolated_env();
+        let token = start_gdiplus();
+        let db = temp_db("resize");
+        seed_visual_db(&db);
+        let ptr = create_settings_window(&db, 1100, 760).unwrap();
+        let s = unsafe { &mut *ptr };
+        let base_dpi = s.dpi;
+        let mouse = section_index(s, "mouse");
+        let borders = section_index(s, "borders");
+        s.selected = mouse;
+        s.browser.mode = ViewMode::Sections;
+        s.scroll = 0;
+        lay_out_at(s, 1100, 760, base_dpi);
+        // Only widths that fit the desktop can be given to a real window.
+        let mut tried = 0;
+        for logical_w in [700i32, 900, 1100] {
+            let (cw, ch) = (mul(logical_w, base_dpi), mul(520, base_dpi));
+            if cw > 1860 || ch > 1100 {
+                continue;
+            }
+            tried += 1;
+            resize_client(s, cw, ch);
+            pump_messages_for(250);
+            let mut rc: RECT = unsafe { std::mem::zeroed() };
+            unsafe { GetClientRect(s.hwnd, &mut rc) };
+            assert_eq!(
+                rc.right, cw,
+                "resize delivered the requested width {logical_w}"
+            );
+            assert_eq!(
+                rc.bottom, ch,
+                "resize delivered the requested height {logical_w}"
+            );
+            assert_eq!(
+                s.narrow,
+                is_narrow_logical_width(logical_w),
+                "the narrow rule compares the logical width {logical_w}"
+            );
+            let probs = page_problems(
+                s,
+                rc.right,
+                rc.bottom,
+                &format!("resize to {logical_w} logical"),
+            );
+            assert!(probs.is_empty(), "{probs:?}");
+            // A section tall enough to show the scrollbar after the resize: the page must be
+            // rebuilt at the narrower viewport width, never a scrollbar wider than the view.
+            s.selected = borders;
+            s.scroll = 0;
+            build_page(s);
+            let probs = page_problems(
+                s,
+                rc.right,
+                rc.bottom,
+                &format!("borders section after resize to {logical_w} logical"),
+            );
+            assert!(probs.is_empty(), "{probs:?}");
+            s.selected = mouse;
+            build_page(s);
+        }
+        assert!(tried >= 2, "at least two real resize sizes were exercised");
+
+        // DPI change through the real message: new fonts, new layout, page rebuilt.
+        let new_dpi = match base_dpi {
+            96 => 120,
+            120 => 144,
+            _ => 96,
+        };
+        let mut outer = rect(0, 0, mul(900, new_dpi), mul(560, new_dpi));
+        unsafe {
+            AdjustWindowRectEx(
+                &mut outer,
+                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                0,
+                WS_EX_CONTROLPARENT,
+            );
+            SendMessageW(
+                s.hwnd,
+                WM_DPICHANGED,
+                ((new_dpi << 16) | (new_dpi & 0xFFFF)) as usize,
+                &outer as *const RECT as isize,
+            );
+            pump_messages_for(250);
+        }
+        let s = unsafe { &mut *ptr }; // the message dispatched through STATE
+        assert_eq!(
+            s.dpi, new_dpi,
+            "WM_DPICHANGED scaled the window to the new DPI"
+        );
+        let mut rc: RECT = unsafe { std::mem::zeroed() };
+        unsafe { GetClientRect(s.hwnd, &mut rc) };
+        let probs = page_problems(s, rc.right, rc.bottom, &format!("dpi change to {new_dpi}"));
+        let logical = logical_width(rc.right, new_dpi);
+        assert!(probs.is_empty(), "{probs:?}");
+        assert_eq!(
+            s.narrow,
+            is_narrow_logical_width(logical),
+            "the narrow rule compares the logical width at {new_dpi} dpi"
+        );
+        assert_eq!(
+            !s.menu_btn.is_null(),
+            s.narrow,
+            "the narrow menu button exists exactly in the narrow layout"
+        );
+        let mouse = section_index(s, "mouse");
+        s.selected = mouse;
+        s.browser.mode = ViewMode::Sections;
+        s.scroll = 0;
+        layout(s);
+        build_page(s);
+        let probs = page_problems(s, rc.right, rc.bottom, "sections after dpi change");
+        assert!(probs.is_empty(), "{probs:?}");
+        // A section that scrolls at the new DPI: still every control inside the viewport.
+        s.selected = borders;
+        s.scroll = 0;
+        build_page(s);
+        let probs = page_problems(s, rc.right, rc.bottom, "scrolling section after dpi change");
+        assert!(probs.is_empty(), "{probs:?}");
+        unsafe {
+            destroy_settings(ptr);
+            GdiplusShutdown(token);
+        }
+    }
+
+    /// A page taller than the window scrolls vertically: the scroll range covers the whole page and
+    /// the last row's control is reachable at the bottom of the scroll.
+    #[test]
+    fn content_scrolls_vertically_and_the_last_control_is_reachable() {
+        let _lock = WINDOW_TEST_LOCK.lock().unwrap();
+        isolated_env();
+        let token = start_gdiplus();
+        let db = temp_db("scroll");
+        seed_visual_db(&db);
+        let ptr = create_settings_window(&db, 1100, 760).unwrap();
+        let s = unsafe { &mut *ptr };
+        let layout_page = section_index(s, "layout");
+        for (dpi, logical_w) in [(120u32, 700i32), (120, 1100), (192, 700), (192, 1920)] {
+            s.selected = layout_page;
+            s.browser.mode = ViewMode::Sections;
+            s.scroll = 0;
+            lay_out_at(s, logical_w, 420, dpi);
+            let mut vc: RECT = unsafe { std::mem::zeroed() };
+            unsafe { GetClientRect(s.viewport, &mut vc) };
+            let view_h = vc.bottom;
+            assert!(
+                s.content_h > view_h,
+                "dpi {dpi} width {logical_w}: the layout page is taller than the view ({0} > {view_h})",
+                s.content_h
+            );
+            let mut si: SCROLLINFO = unsafe { std::mem::zeroed() };
+            si.cbSize = std::mem::size_of::<SCROLLINFO>() as u32;
+            si.fMask = SIF_RANGE | SIF_PAGE;
+            assert_ne!(unsafe { GetScrollInfo(s.viewport, SB_VERT, &mut si) }, 0);
+            assert_eq!(
+                si.nPage as i32, view_h,
+                "the scroll page is the view height"
+            );
+            assert!(
+                si.nMax >= s.content_h,
+                "the scroll range covers the content height"
+            );
+            // Find the end of the page and check the last row became visible.
+            s.scroll = i32::MAX;
+            assert!(!apply_scroll(s));
+            let last = s.rows.last().expect("rows on the layout page");
+            assert_eq!(
+                s.scroll,
+                (s.content_h - view_h).max(0),
+                "clamped to the end of the page"
+            );
+            let card = last.card;
+            assert!(
+                card.top >= s.scroll && card.bottom - s.scroll <= view_h,
+                "dpi {dpi} width {logical_w}: last card {},{}..{} not inside the view at scroll {} (view {view_h})",
+                card.top,
+                card.bottom,
+                card.right,
+                s.scroll
+            );
+            let ctl = unsafe {
+                let mut wr: RECT = std::mem::zeroed();
+                let mut pr: RECT = std::mem::zeroed();
+                GetWindowRect(last.ctl, &mut wr);
+                GetWindowRect(s.page, &mut pr);
+                rect(
+                    wr.left - pr.left,
+                    wr.top - pr.top,
+                    wr.right - pr.left,
+                    wr.bottom - pr.top,
+                )
+            };
+            assert!(
+                ctl.bottom - s.scroll <= view_h && ctl.top >= s.scroll,
+                "dpi {dpi} width {logical_w}: last control {}..{} not inside the view at scroll {}",
+                ctl.top,
+                ctl.bottom,
+                s.scroll
+            );
+        }
+        unsafe {
+            destroy_settings(ptr);
+            GdiplusShutdown(token);
+        }
     }
 }

@@ -826,7 +826,8 @@ fn non_empty_close_slides_underneath_neighbour_and_last_close_keeps_edge_slide()
     let left = r(0, 0, 957, 1032);
     let right = r(963, 0, 957, 1032);
 
-    // Closing right window with left neighbour remaining: slides left underneath left neighbour.
+    // Closing right window while the left neighbour grows to fill the monitor: stays on top
+    // and slides out the monitor edge (Win+W 2026-12-16 #5), not underneath the neighbour.
     let close_right = resolve(
         &[Request {
             id: 2,
@@ -843,17 +844,11 @@ fn non_empty_close_slides_underneath_neighbour_and_last_close_keeps_edge_slide()
         MAX_CONCURRENT,
     );
     assert_eq!(close_right[0].from, right);
-    assert_eq!(close_right[0].to, left);
-    assert_eq!(
-        close_right[0].underneath,
-        Some(Underneath {
-            anchor: 1,
-            anchor_rect: left,
-            clip: ClipSide::RightOf,
-        })
-    );
+    assert_eq!(close_right[0].to, open_from(right, MON, Entry::Top));
+    assert_eq!(close_right[0].underneath, None);
 
-    // Closing leftmost window with right neighbour remaining: slides right underneath right neighbour.
+    // Closing leftmost window while the right neighbour grows to fill the monitor: same top-layer
+    // edge slide.
     let close_left = resolve(
         &[Request {
             id: 1,
@@ -870,15 +865,8 @@ fn non_empty_close_slides_underneath_neighbour_and_last_close_keeps_edge_slide()
         MAX_CONCURRENT,
     );
     assert_eq!(close_left[0].from, left);
-    assert_eq!(close_left[0].to, right);
-    assert_eq!(
-        close_left[0].underneath,
-        Some(Underneath {
-            anchor: 2,
-            anchor_rect: right,
-            clip: ClipSide::LeftOf,
-        })
-    );
+    assert_eq!(close_left[0].to, open_from(left, MON, Entry::Top));
+    assert_eq!(close_left[0].underneath, None);
 
     // Closing the last window on the monitor (origin: None): keeps current top-edge slide.
     let full = r(0, 0, 1920, 1032);
@@ -896,6 +884,142 @@ fn non_empty_close_slides_underneath_neighbour_and_last_close_keeps_edge_slide()
     assert_eq!(close_last[0].from, full);
     assert_eq!(close_last[0].to, open_from(full, MON, Entry::Top));
     assert_eq!(close_last[0].underneath, None);
+}
+
+#[test]
+fn coalesced_closes_use_the_top_layer_edge_slide_not_a_closing_or_offscreen_anchor() {
+    let full = r(0, 0, 1920, 1032);
+    let left_off = r(-963, 0, 957, 1032);
+    let mid = r(0, 0, 957, 1032);
+    let right = r(963, 0, 957, 1032);
+    // Two closes in one scene: middle and right close, leaving the leftmost window grown to the
+    // full monitor. The first close's origin is a closing window; the second's anchor was scrolled
+    // off-monitor. Both must stay on top and slide out the monitor edge, not tuck under anything.
+    let closes = resolve(
+        &[
+            Request {
+                id: 2,
+                effect: Effect::Close,
+                origin: Some(1),
+            },
+            Request {
+                id: 3,
+                effect: Effect::Close,
+                origin: Some(2),
+            },
+        ],
+        |id| match id {
+            1 => Some(left_off),
+            2 => Some(mid),
+            3 => Some(right),
+            _ => None,
+        },
+        |id| (id == 1).then_some(full),
+        |_| Some(mon()),
+        MAX_CONCURRENT,
+    );
+    assert_eq!(closes.len(), 2, "both closing windows animate: {closes:?}");
+    for sp in &closes {
+        assert_eq!(
+            sp.underneath, None,
+            "a coalesced close stays on top of the growing neighbour: {sp:?}"
+        );
+        assert_eq!(sp.to, open_from(sp.from, MON, Entry::Top));
+    }
+
+    // Four windows: closing the rightmost pair leaves two half tiles in view. Both closes stay on
+    // top so neither is clipped out while the remaining tiles scroll in.
+    let left_off_2 = r(-1926, 0, 957, 1032);
+    let right_off = r(-963, 0, 957, 1032);
+    let pair = resolve(
+        &[
+            Request {
+                id: 3,
+                effect: Effect::Close,
+                origin: Some(2),
+            },
+            Request {
+                id: 4,
+                effect: Effect::Close,
+                origin: Some(2),
+            },
+        ],
+        |id| match id {
+            1 => Some(left_off_2),
+            2 => Some(right_off),
+            3 => Some(mid),
+            4 => Some(right),
+            _ => None,
+        },
+        |id| match id {
+            1 => Some(mid),
+            2 => Some(right),
+            _ => None,
+        },
+        |_| Some(mon()),
+        MAX_CONCURRENT,
+    );
+    assert_eq!(pair.len(), 2);
+    for sp in &pair {
+        assert_eq!(sp.underneath, None, "both closes stay on top: {sp:?}");
+        assert_eq!(sp.to, open_from(sp.from, MON, Entry::Top));
+    }
+
+    // A single close beside a neighbour that fills the monitor uses the edge slide even when the
+    // anchor's old rectangle was scrolled off-monitor / clipped.
+    let single = resolve(
+        &[Request {
+            id: 2,
+            effect: Effect::Close,
+            origin: Some(1),
+        }],
+        |id| match id {
+            1 => Some(left_off),
+            2 => Some(mid),
+            _ => None,
+        },
+        |id| (id == 1).then_some(full),
+        |_| Some(mon()),
+        MAX_CONCURRENT,
+    );
+    assert_eq!(single.len(), 1);
+    assert_eq!(single[0].underneath, None);
+    assert_eq!(single[0].to, open_from(mid, MON, Entry::Top));
+
+    // Portrait: two stacked closes leaving the top window grown to the portrait work area.
+    let pmon = (r(0, 0, 1080, 1920), Entry::Left);
+    let pfull = r(0, 0, 1080, 1872);
+    let ptop_off = r(0, -939, 1080, 933);
+    let pmid = r(0, 0, 1080, 933);
+    let pbottom = r(0, 939, 1080, 933);
+    let portrait = resolve(
+        &[
+            Request {
+                id: 2,
+                effect: Effect::Close,
+                origin: Some(1),
+            },
+            Request {
+                id: 3,
+                effect: Effect::Close,
+                origin: Some(2),
+            },
+        ],
+        |id| match id {
+            1 => Some(ptop_off),
+            2 => Some(pmid),
+            3 => Some(pbottom),
+            _ => None,
+        },
+        |id| (id == 1).then_some(pfull),
+        |_| Some(pmon),
+        MAX_CONCURRENT,
+    );
+    assert_eq!(portrait.len(), 2);
+    for sp in &portrait {
+        assert_eq!(sp.underneath, None);
+        assert_eq!(sp.to, open_from(sp.from, pmon.0, pmon.1));
+    }
 }
 
 #[test]
@@ -942,15 +1066,11 @@ fn portrait_non_empty_open_and_close_slide_underneath_vertically() {
         |_| Some(pmon),
         MAX_CONCURRENT,
     );
-    assert_eq!((closed[0].from, closed[0].to), (bottom, top));
     assert_eq!(
-        closed[0].underneath,
-        Some(Underneath {
-            anchor: 1,
-            anchor_rect: top,
-            clip: ClipSide::Below,
-        })
+        (closed[0].from, closed[0].to),
+        (bottom, open_from(bottom, pmon.0, pmon.1))
     );
+    assert_eq!(closed[0].underneath, None);
 }
 
 #[test]

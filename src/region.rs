@@ -265,6 +265,142 @@ pub(crate) struct RegionShape {
 pub(crate) struct OwnedRegion {
     pub token: RegionToken,
     pub shape: RegionShape,
+    /// Canonical rect list that `GetWindowRgn` returned right after this install applied the
+    /// region (falls back to the shape's canonical rects). A DPI-virtualized target or a GDI
+    /// decomposition difference can make the read-back differ from the built shape; the
+    /// recorded applied rects still identify our region tolerantly, without relying on a hash.
+    pub applied: RegionRects,
+}
+
+pub(crate) type RegionRect = (i32, i32, i32, i32);
+
+/// Canonical, decomposition-independent rectangle list of a GDI region (rows merged vertically).
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub(crate) struct RegionRects(pub Vec<RegionRect>);
+
+impl RegionRects {
+    pub(crate) fn from_rects(rects: impl IntoIterator<Item = RegionRect>) -> Self {
+        Self(canonicalize_rects(rects))
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// Canonicalize a rect list into maximal horizontal bands with merged x intervals, so two
+/// decompositions of the same geometric region compare equal.
+fn canonicalize_rects(rects: impl IntoIterator<Item = RegionRect>) -> Vec<RegionRect> {
+    let rects: Vec<RegionRect> = rects
+        .into_iter()
+        .filter(|&(l, t, r, b)| r > l && b > t)
+        .collect();
+    if rects.is_empty() {
+        return Vec::new();
+    }
+    let mut ys: Vec<i32> = rects.iter().flat_map(|r| [r.1, r.3]).collect();
+    ys.sort_unstable();
+    ys.dedup();
+    let mut bands: Vec<(i32, i32, Vec<(i32, i32)>)> = Vec::new();
+    for pair in ys.windows(2) {
+        let (y0, y1) = (pair[0], pair[1]);
+        if y1 <= y0 {
+            continue;
+        }
+        let mut ints: Vec<(i32, i32)> = rects
+            .iter()
+            .filter(|r| r.1 <= y0 && r.3 >= y1)
+            .map(|r| (r.0, r.2))
+            .collect();
+        if ints.is_empty() {
+            continue;
+        }
+        ints.sort_unstable();
+        let mut merged: Vec<(i32, i32)> = Vec::new();
+        for (l, r) in ints {
+            if let Some(last) = merged.last_mut()
+                && l <= last.1
+            {
+                if r > last.1 {
+                    last.1 = r;
+                }
+            } else {
+                merged.push((l, r));
+            }
+        }
+        if let Some(prev) = bands.last_mut()
+            && prev.1 == y0
+            && prev.2 == merged
+        {
+            prev.1 = y1;
+        } else {
+            bands.push((y0, y1, merged));
+        }
+    }
+    let mut out = Vec::new();
+    for (y0, y1, ints) in bands {
+        for (l, r) in ints {
+            out.push((l, y0, r, y1));
+        }
+    }
+    out
+}
+
+/// Canonical rect list of the region a [`RegionShape`] builds (window minus every cut rect),
+/// computed purely from the geometry so it works for every backend.
+pub(crate) fn shape_rects(shape: &RegionShape) -> RegionRects {
+    let w = shape.outer.w.max(1);
+    let h = shape.outer.h.max(1);
+    let cuts: Vec<RegionRect> = shape
+        .bounds
+        .iter()
+        .map(|m| {
+            (
+                m.x - shape.outer.x,
+                m.y - shape.outer.y,
+                m.x + m.w - shape.outer.x,
+                m.y + m.h - shape.outer.y,
+            )
+        })
+        .filter(|&(l, t, r, b)| r > l && b > t)
+        .collect();
+    if cuts.is_empty() {
+        return RegionRects::from_rects([(0, 0, w, h)]);
+    }
+    let mut xs = vec![0, w];
+    let mut ys = vec![0, h];
+    for &(l, t, r, b) in &cuts {
+        for x in [l, r] {
+            if x > 0 && x < w {
+                xs.push(x);
+            }
+        }
+        for y in [t, b] {
+            if y > 0 && y < h {
+                ys.push(y);
+            }
+        }
+    }
+    xs.sort_unstable();
+    xs.dedup();
+    ys.sort_unstable();
+    ys.dedup();
+    let mut cells = Vec::new();
+    for yw in ys.windows(2) {
+        for xw in xs.windows(2) {
+            let (x0, x1, y0, y1) = (xw[0], xw[1], yw[0], yw[1]);
+            if x1 <= x0 || y1 <= y0 {
+                continue;
+            }
+            let covered = cuts
+                .iter()
+                .any(|&(l, t, r, b)| x0 >= l && x0 < r && y0 >= t && y0 < b);
+            if !covered {
+                cells.push((x0, y0, x1, y1));
+            }
+        }
+    }
+    RegionRects::from_rects(cells)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -311,9 +447,20 @@ pub(crate) enum InstallOutcome {
 }
 
 pub(crate) trait RegionBackend: Send + Sync + 'static {
-    fn install_region(&self, id: isize, token: RegionToken, shape: &RegionShape) -> InstallOutcome;
+    fn install_region(
+        &self,
+        id: isize,
+        token: RegionToken,
+        shape: &RegionShape,
+        known_owner: Option<&OwnedRegion>,
+    ) -> InstallOutcome;
+    /// Canonical rect list of the window's current region after an install (None when absent or
+    /// unreadable). This is the region the system actually applied (it can differ in scale from
+    /// the built shape for a DPI-virtualized target window).
+    fn applied_region_rects(&self, id: isize) -> Option<RegionRects>;
     /// Clear a hiding region owned by this process. `owner` is the coordinator's proof; the
-    /// backend verifies marker token, stored hash and current region hash before changing anything.
+    /// backend verifies marker token, stored hash and current region against the recorded
+    /// applied rects / shape before changing anything.
     fn clear_region(&self, id: isize, owner: &OwnedRegion) -> RegionOutcome;
     /// Clear a Planor-marked region without an ownership proof. ONLY the user-confirmed
     /// `planor repair-regions --confirm` command calls this; no automatic path may call it.
@@ -349,8 +496,8 @@ fn fnv_mix(h: &mut u64, bytes: &[u8]) {
     }
 }
 
-/// 64-bit FNV-1a hash of the normalized (sorted, non-empty) rectangles of a GDI region.
-fn region_hash_from_rgn(rgn: windows_sys::Win32::Graphics::Gdi::HRGN) -> Option<u64> {
+/// Canonical rect list of a GDI region, read from `GetRegionData`.
+fn region_rects_from_rgn(rgn: windows_sys::Win32::Graphics::Gdi::HRGN) -> Option<RegionRects> {
     unsafe {
         let size = GetRegionData(rgn, 0, std::ptr::null_mut());
         if size == 0 {
@@ -376,24 +523,32 @@ fn region_hash_from_rgn(rgn: windows_sys::Win32::Graphics::Gdi::HRGN) -> Option<
             return None;
         }
         let rects_ptr = data.add(std::mem::size_of::<RGNDATAHEADER>()) as *const WinRect;
-        let mut rects: Vec<(i32, i32, i32, i32)> = Vec::with_capacity(count);
+        let mut rects: Vec<RegionRect> = Vec::with_capacity(count);
         for i in 0..count {
             let r = *rects_ptr.add(i);
             if r.right > r.left && r.bottom > r.top {
                 rects.push((r.left, r.top, r.right, r.bottom));
             }
         }
-        rects.sort_unstable();
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        fnv_mix(&mut h, &(rects.len() as u32).to_le_bytes());
-        for (l, t, r, b) in rects {
-            fnv_mix(&mut h, &l.to_le_bytes());
-            fnv_mix(&mut h, &t.to_le_bytes());
-            fnv_mix(&mut h, &r.to_le_bytes());
-            fnv_mix(&mut h, &b.to_le_bytes());
-        }
-        Some(h.max(1))
+        Some(RegionRects::from_rects(rects))
     }
+}
+
+fn hash_region_rects(rects: &RegionRects) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    fnv_mix(&mut h, &(rects.0.len() as u32).to_le_bytes());
+    for &(l, t, r, b) in &rects.0 {
+        fnv_mix(&mut h, &l.to_le_bytes());
+        fnv_mix(&mut h, &t.to_le_bytes());
+        fnv_mix(&mut h, &r.to_le_bytes());
+        fnv_mix(&mut h, &b.to_le_bytes());
+    }
+    h.max(1)
+}
+
+/// 64-bit FNV-1a hash of the normalized (canonical) rectangles of a GDI region.
+fn region_hash_from_rgn(rgn: windows_sys::Win32::Graphics::Gdi::HRGN) -> Option<u64> {
+    region_rects_from_rgn(rgn).map(|r| hash_region_rects(&r))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -403,24 +558,72 @@ enum CurrentRegion {
     Error,
 }
 
-fn current_region_hash(id: isize) -> CurrentRegion {
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CurrentRects {
+    NoRegion,
+    Rects(RegionRects),
+    Error,
+}
+
+fn current_region_rects(id: isize) -> CurrentRects {
     unsafe {
         let probe = CreateRectRgn(0, 0, 1, 1);
         if probe.is_null() {
-            return CurrentRegion::Error;
+            return CurrentRects::Error;
         }
         let kind = GetWindowRgn(id as _, probe);
-        if kind == 0 {
+        // ERROR (0): no region; NULLREGION (1): empty region, nothing to clear.
+        if kind == 0 || kind == 1 {
             DeleteObject(probe as _);
-            return CurrentRegion::NoRegion;
+            return CurrentRects::NoRegion;
         }
-        let hash = region_hash_from_rgn(probe);
+        let rects = region_rects_from_rgn(probe);
         DeleteObject(probe as _);
-        match hash {
-            Some(h) => CurrentRegion::Hash(h),
-            None => CurrentRegion::Error,
+        match rects {
+            Some(r) => CurrentRects::Rects(r),
+            None => CurrentRects::Error,
         }
     }
+}
+
+fn current_region_hash(id: isize) -> CurrentRegion {
+    match current_region_rects(id) {
+        CurrentRects::NoRegion => CurrentRegion::NoRegion,
+        CurrentRects::Rects(r) => CurrentRegion::Hash(hash_region_rects(&r)),
+        CurrentRects::Error => CurrentRegion::Error,
+    }
+}
+
+/// Clear the window region and verify the region we meant to clear is gone. Windows can return
+/// success for the first cross-thread `SetWindowRgn(NULL)` while the previous region is still
+/// reported on the window; a bounded retry makes the clear deterministic. A different region
+/// appearing (for example the system's default rounded-corner region) means our region is gone.
+fn clear_window_region(id: isize, still_ours: impl Fn(&RegionRects) -> bool) -> bool {
+    for _ in 0..2 {
+        if unsafe { SetWindowRgn(id as _, std::ptr::null_mut(), 1) } == 0 {
+            return false;
+        }
+        match current_region_rects(id) {
+            CurrentRects::NoRegion => return true,
+            CurrentRects::Rects(r) if !still_ours(&r) => return true,
+            CurrentRects::Rects(_) => continue,
+            CurrentRects::Error => return false,
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+pub(crate) fn current_rects_for_test(id: isize) -> Option<Vec<RegionRect>> {
+    match current_region_rects(id) {
+        CurrentRects::Rects(r) => Some(r.0),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn shape_rects_for_test(shape: &RegionShape) -> Vec<RegionRect> {
+    shape_rects(shape).0
 }
 
 fn shape_hash(shape: &RegionShape) -> Option<u64> {
@@ -514,7 +717,11 @@ enum ExistingRegion {
     Fail,
 }
 
-fn precheck_existing_region(id: isize, cleanup_own_mismatch: bool) -> ExistingRegion {
+fn precheck_existing_region(
+    id: isize,
+    cleanup_own_mismatch: bool,
+    known_owner: Option<&OwnedRegion>,
+) -> ExistingRegion {
     if let Some(m) = marker_value(id) {
         if !marker_is_local(id, m) {
             // Legacy marker value, another Planor process, or a reused PID (identity or OwnerPid
@@ -526,9 +733,9 @@ fn precheck_existing_region(id: isize, cleanup_own_mismatch: bool) -> ExistingRe
             return ExistingRegion::Preserve;
         };
         let pid = std::process::id();
-        match current_region_hash(id) {
-            CurrentRegion::Error => ExistingRegion::Fail,
-            CurrentRegion::NoRegion => {
+        match current_region_rects(id) {
+            CurrentRects::Error => ExistingRegion::Fail,
+            CurrentRects::NoRegion => {
                 // Marker+hash but no region: stale partial state from this process. Remove only our
                 // properties and park far away.
                 if cleanup_own_mismatch
@@ -540,24 +747,34 @@ fn precheck_existing_region(id: isize, cleanup_own_mismatch: bool) -> ExistingRe
                 }
                 ExistingRegion::Preserve
             }
-            CurrentRegion::Hash(cur) if cur != stored => {
-                // Another process/app replaced the region after our marker: remove only our marker,
-                // OwnerPid and hash, keep the app region, park far away.
-                if cleanup_own_mismatch
-                    && (!remove_marker_if_token(id, m)
-                        || !remove_owner_pid_if_value(id, pid)
-                        || !remove_hash_if_value(id, stored))
-                {
-                    return ExistingRegion::Fail;
+            CurrentRects::Rects(cur) => {
+                let hash_matches = hash_region_rects(&cur) == stored;
+                // Tolerant ownership: the same geometry Planor recorded for this owner (or built
+                // from its shape) is ours even when the hash property disagrees or GetWindowRgn
+                // returns scaled rects for a DPI-virtualized target window.
+                let owner_matches = known_owner.is_some_and(|o| {
+                    o.token == m && (cur == o.applied || cur == shape_rects(&o.shape))
+                });
+                if hash_matches || owner_matches {
+                    ExistingRegion::Installable
+                } else {
+                    // Another process/app replaced the region after our marker: remove only our
+                    // marker, OwnerPid and hash, keep the app region, park far away.
+                    if cleanup_own_mismatch
+                        && (!remove_marker_if_token(id, m)
+                            || !remove_owner_pid_if_value(id, pid)
+                            || !remove_hash_if_value(id, stored))
+                    {
+                        return ExistingRegion::Fail;
+                    }
+                    ExistingRegion::Preserve
                 }
-                ExistingRegion::Preserve
             }
-            CurrentRegion::Hash(_) => ExistingRegion::Installable,
         }
     } else {
-        match current_region_hash(id) {
-            CurrentRegion::Error => ExistingRegion::Fail,
-            CurrentRegion::NoRegion => {
+        match current_region_rects(id) {
+            CurrentRects::Error => ExistingRegion::Fail,
+            CurrentRects::NoRegion => {
                 if cleanup_own_mismatch {
                     if stored_hash_value(id).is_some()
                         && !remove_prop_checked(id, &parked_region_hash_tag())
@@ -572,7 +789,30 @@ fn precheck_existing_region(id: isize, cleanup_own_mismatch: bool) -> ExistingRe
                 }
                 ExistingRegion::Installable
             }
-            CurrentRegion::Hash(_) => ExistingRegion::Preserve,
+            CurrentRects::Rects(cur) => {
+                // Unmarked region: only install over it when the coordinator's own confirmed owner
+                // matches the current geometry (Planor's region lost its marker); otherwise it is
+                // the application's region and stays untouched.
+                let owner_matches =
+                    known_owner.is_some_and(|o| cur == o.applied || cur == shape_rects(&o.shape));
+                if owner_matches {
+                    if cleanup_own_mismatch {
+                        if stored_hash_value(id).is_some()
+                            && !remove_prop_checked(id, &parked_region_hash_tag())
+                        {
+                            return ExistingRegion::Fail;
+                        }
+                        if owner_pid_value(id).is_some()
+                            && !remove_prop_checked(id, &parked_region_owner_pid_tag())
+                        {
+                            return ExistingRegion::Fail;
+                        }
+                    }
+                    ExistingRegion::Installable
+                } else {
+                    ExistingRegion::Preserve
+                }
+            }
         }
     }
 }
@@ -592,7 +832,7 @@ fn preflight_region_park(id: isize) -> bool {
         return false;
     }
     matches!(
-        precheck_existing_region(id, false),
+        precheck_existing_region(id, false, None),
         ExistingRegion::Installable
     )
 }
@@ -604,7 +844,13 @@ pub(crate) fn can_region_park(id: isize) -> bool {
 struct Win32RegionOps;
 
 impl RegionBackend for Win32RegionOps {
-    fn install_region(&self, id: isize, token: RegionToken, shape: &RegionShape) -> InstallOutcome {
+    fn install_region(
+        &self,
+        id: isize,
+        token: RegionToken,
+        shape: &RegionShape,
+        known_owner: Option<&OwnedRegion>,
+    ) -> InstallOutcome {
         #[cfg(test)]
         if let Some(outcome) = test_hooks::take_forced_install(id) {
             return outcome;
@@ -615,8 +861,9 @@ impl RegionBackend for Win32RegionOps {
             return InstallOutcome::ProbeFailed;
         }
         // Precheck: keep an unmarked app region, a legacy/foreign marker, or a same-process marker
-        // whose current region hash differs from its stored hash; park far away instead.
-        match precheck_existing_region(id, true) {
+        // whose current region hash differs from its stored hash and from our recorded region;
+        // park far away instead.
+        match precheck_existing_region(id, true, known_owner) {
             ExistingRegion::Fail => return InstallOutcome::Failed,
             ExistingRegion::Preserve => return InstallOutcome::PreservedApp,
             ExistingRegion::Installable => {}
@@ -724,6 +971,13 @@ impl RegionBackend for Win32RegionOps {
         InstallOutcome::Installed
     }
 
+    fn applied_region_rects(&self, id: isize) -> Option<RegionRects> {
+        match current_region_rects(id) {
+            CurrentRects::Rects(r) => Some(r),
+            _ => None,
+        }
+    }
+
     fn clear_region(&self, id: isize, owned: &OwnedRegion) -> RegionOutcome {
         #[cfg(test)]
         if let Some(outcome) = test_hooks::take_forced_clear(id) {
@@ -735,8 +989,36 @@ impl RegionBackend for Win32RegionOps {
             return RegionOutcome::ProbeFailed;
         }
         let pid = std::process::id();
+        let live = current_region_rects(id);
+        let expected_shape = shape_rects(&owned.shape);
+        let matches_owned = |cur: &RegionRects| {
+            (!owned.applied.is_empty() && cur == &owned.applied) || cur == &expected_shape
+        };
         let Some(marker) = marker_value(id) else {
-            // No marker. Remove an orphan hash/OwnerPid of ours if present; never touch the region.
+            // No marker. If the coordinator's confirmed owner still proves the current region is
+            // exactly what Planor installed (its marker was removed by a hash-mismatch cleanup
+            // while the region stayed), clear it. Otherwise remove only an orphan hash/OwnerPid
+            // of ours and never touch the region.
+            if let CurrentRects::Rects(cur) = &live
+                && matches_owned(cur)
+            {
+                if !clear_window_region(id, |r| r == cur || matches_owned(r)) {
+                    return RegionOutcome::Failed;
+                }
+                if let Some(h) = stored_hash_value(id) {
+                    if Some(h) == shape_hash(&owned.shape)
+                        && !remove_prop_checked(id, &parked_region_hash_tag())
+                    {
+                        return RegionOutcome::Failed;
+                    }
+                }
+                if owner_pid_value(id) == Some(pid)
+                    && !remove_prop_checked(id, &parked_region_owner_pid_tag())
+                {
+                    return RegionOutcome::Failed;
+                }
+                return RegionOutcome::Cleared;
+            }
             if let Some(h) = stored_hash_value(id) {
                 if Some(h) == shape_hash(&owned.shape)
                     && !remove_prop_checked(id, &parked_region_hash_tag())
@@ -760,15 +1042,9 @@ impl RegionBackend for Win32RegionOps {
             // Legacy/no-proof marker: never cleared automatically.
             return RegionOutcome::Unknown;
         };
-        let Some(expected) = shape_hash(&owned.shape) else {
-            return RegionOutcome::Unknown;
-        };
-        if stored != expected {
-            return RegionOutcome::Unknown;
-        }
-        match current_region_hash(id) {
-            CurrentRegion::Error => RegionOutcome::Unknown,
-            CurrentRegion::NoRegion => {
+        match live {
+            CurrentRects::Error => RegionOutcome::Unknown,
+            CurrentRects::NoRegion => {
                 // Region already gone (partial clear/crash): remove our properties marker-last.
                 if !remove_marker_if_token(id, owned.token) {
                     return RegionOutcome::Failed;
@@ -781,23 +1057,24 @@ impl RegionBackend for Win32RegionOps {
                 }
                 RegionOutcome::Cleared
             }
-            CurrentRegion::Hash(cur) if cur != stored => {
-                // The app replaced our hiding region after we marked it: remove only our properties
-                // and keep the app region.
-                if !remove_marker_if_token(id, owned.token) {
-                    return RegionOutcome::Failed;
+            CurrentRects::Rects(cur) => {
+                let ours = hash_region_rects(&cur) == stored || matches_owned(&cur);
+                if !ours {
+                    // The app replaced our hiding region after we marked it: remove only our
+                    // properties and keep the app region.
+                    if !remove_marker_if_token(id, owned.token) {
+                        return RegionOutcome::Failed;
+                    }
+                    if !remove_owner_pid_if_value(id, pid) {
+                        return RegionOutcome::Failed;
+                    }
+                    if !remove_hash_if_value(id, stored) {
+                        return RegionOutcome::Failed;
+                    }
+                    return RegionOutcome::PreservedApp;
                 }
-                if !remove_owner_pid_if_value(id, pid) {
-                    return RegionOutcome::Failed;
-                }
-                if !remove_hash_if_value(id, stored) {
-                    return RegionOutcome::Failed;
-                }
-                RegionOutcome::PreservedApp
-            }
-            CurrentRegion::Hash(_) => {
                 // Clear order: SetWindowRgn(NULL), then marker, OwnerPid, hash.
-                if unsafe { SetWindowRgn(id as _, std::ptr::null_mut(), 1) } == 0 {
+                if !clear_window_region(id, |r| r == &cur || matches_owned(r)) {
                     // Keep properties for a retry: a region without its marker must not be left.
                     return RegionOutcome::Failed;
                 }
@@ -1525,6 +1802,19 @@ impl<B: RegionBackend> RegionSystem<B> {
                 self.execute(id, &job.op)
             }))
             .unwrap_or(RegionOutcome::Failed);
+            // Read the region actually applied before taking the coordinator lock.
+            let install_applied = match &job.op {
+                Op::Install { shape, .. }
+                    if matches!(outcome, RegionOutcome::Installed | RegionOutcome::Failed) =>
+                {
+                    Some(
+                        self.backend
+                            .applied_region_rects(id)
+                            .unwrap_or_else(|| shape_rects(shape)),
+                    )
+                }
+                _ => None,
+            };
             let mut resolves = Vec::new();
             let mut retry_scheduled = false;
             {
@@ -1540,10 +1830,15 @@ impl<B: RegionBackend> RegionSystem<B> {
                         Op::Install { token, shape } => match outcome {
                             RegionOutcome::Installed => {
                                 // Confirmed install becomes the last confirmed owner (apart from
-                                // the newest requested token).
+                                // the newest requested token). Record the rect list the system
+                                // actually applied (read back from GetWindowRgn) so clears decide
+                                // ownership by geometry, not by a hash that can differ for the
+                                // same region (DPI-virtualized target, GDI normalization).
+                                let applied = install_applied.unwrap_or_else(|| shape_rects(shape));
                                 ws.owner = Some(OwnedRegion {
                                     token: *token,
                                     shape: shape.clone(),
+                                    applied,
                                 });
                                 ws.unknown = false;
                             }
@@ -1566,6 +1861,8 @@ impl<B: RegionBackend> RegionSystem<B> {
                                     ws.owner = Some(OwnedRegion {
                                         token: *token,
                                         shape: shape.clone(),
+                                        applied: install_applied
+                                            .unwrap_or_else(|| shape_rects(shape)),
                                     });
                                 }
                                 ws.unknown = true;
@@ -1642,12 +1939,21 @@ impl<B: RegionBackend> RegionSystem<B> {
 
     fn execute(&self, id: isize, op: &Op) -> RegionOutcome {
         match op {
-            Op::Install { token, shape } => match self.backend.install_region(id, *token, shape) {
-                InstallOutcome::Installed => RegionOutcome::Installed,
-                InstallOutcome::PreservedApp => RegionOutcome::PreservedApp,
-                InstallOutcome::ProbeFailed => RegionOutcome::ProbeFailed,
-                InstallOutcome::Failed => RegionOutcome::Failed,
-            },
+            Op::Install { token, shape } => {
+                let known_owner = {
+                    let g = self.lock_inner();
+                    g.windows.get(&id).and_then(|ws| ws.owner.clone())
+                };
+                match self
+                    .backend
+                    .install_region(id, *token, shape, known_owner.as_ref())
+                {
+                    InstallOutcome::Installed => RegionOutcome::Installed,
+                    InstallOutcome::PreservedApp => RegionOutcome::PreservedApp,
+                    InstallOutcome::ProbeFailed => RegionOutcome::ProbeFailed,
+                    InstallOutcome::Failed => RegionOutcome::Failed,
+                }
+            }
             Op::Clear(ClearKind::Owned(_expected)) => {
                 // An accepted owned clear clears the LAST CONFIRMED owner, including a newest
                 // token requested by a failed/canceled repark. The stale-token guard in
@@ -2147,6 +2453,14 @@ mod tests {
         fn replace_region_with_app_shape(&self, id: isize, app: RegionShape) {
             self.0.state.lock().unwrap().regions.insert(id, app);
         }
+        fn drop_marker_and_hash(&self, id: isize) {
+            let mut s = self.0.state.lock().unwrap();
+            s.markers.remove(&id);
+            s.hashes.remove(&id);
+        }
+        fn overwrite_hash(&self, id: isize, hash: u64) {
+            self.0.state.lock().unwrap().hashes.insert(id, hash);
+        }
         fn plant_legacy_marker(&self, id: isize, token: RegionToken, shape: RegionShape) {
             let mut s = self.0.state.lock().unwrap();
             s.markers.insert(id, token);
@@ -2219,6 +2533,7 @@ mod tests {
             id: isize,
             token: RegionToken,
             shape: &RegionShape,
+            known_owner: Option<&OwnedRegion>,
         ) -> InstallOutcome {
             {
                 let hung = self.0.gate.state.lock().unwrap().hung.contains(&id);
@@ -2246,9 +2561,19 @@ mod tests {
                 return outcome;
             }
             // Mirror Win32RegionOps precheck: legacy/foreign marker, app region, or same-process
-            // marker whose current region hash differs -> keep app region, park far away.
+            // marker whose current region differs from both its recorded hash and our confirmed
+            // owner geometry -> keep app region, park far away.
             {
                 let mut s = self.0.state.lock().unwrap();
+                let geometry_matches = |cur: &RegionShape| {
+                    known_owner.is_some_and(|o| {
+                        let cur_rects = shape_rects(cur);
+                        cur_rects == o.applied || cur_rects == shape_rects(&o.shape)
+                    })
+                };
+                let owner_matches = |m: RegionToken, cur: &RegionShape| {
+                    known_owner.is_some_and(|o| o.token == m) && geometry_matches(cur)
+                };
                 if let Some(&m) = s.markers.get(&id) {
                     if !is_local_token(m) {
                         return InstallOutcome::PreservedApp;
@@ -2256,14 +2581,21 @@ mod tests {
                     let Some(stored) = s.hashes.get(&id).copied() else {
                         return InstallOutcome::PreservedApp;
                     };
-                    let current = s.regions.get(&id).map(fake_shape_hash);
-                    if current != Some(stored) {
+                    let current_shape = s.regions.get(&id).cloned();
+                    let hash_matches = current_shape.as_ref().map(fake_shape_hash) == Some(stored);
+                    let geo_matches = current_shape
+                        .as_ref()
+                        .is_some_and(|cur| owner_matches(m, cur));
+                    if !hash_matches && !geo_matches {
                         s.markers.remove(&id);
                         s.hashes.remove(&id);
                         return InstallOutcome::PreservedApp;
                     }
-                } else if s.regions.contains_key(&id) {
-                    return InstallOutcome::PreservedApp;
+                } else if let Some(cur) = s.regions.get(&id).cloned() {
+                    if !geometry_matches(&cur) {
+                        return InstallOutcome::PreservedApp;
+                    }
+                    s.hashes.remove(&id);
                 } else if let Some(&h) = s.hashes.get(&id) {
                     if h == fake_shape_hash(shape) {
                         s.hashes.remove(&id);
@@ -2295,6 +2627,10 @@ mod tests {
             InstallOutcome::Installed
         }
 
+        fn applied_region_rects(&self, id: isize) -> Option<RegionRects> {
+            self.region(id).map(|s| shape_rects(&s))
+        }
+
         fn clear_region(&self, id: isize, owned: &OwnedRegion) -> RegionOutcome {
             {
                 let mut s = self.0.state.lock().unwrap();
@@ -2314,9 +2650,23 @@ mod tests {
                 self.0.gate.enter(id);
             }
             let expected = fake_shape_hash(&owned.shape);
+            let expected_rects = shape_rects(&owned.shape);
+            let matches_owned = |cur: &RegionShape| {
+                let cur_rects = shape_rects(cur);
+                cur_rects == owned.applied || cur_rects == expected_rects
+            };
             let marker = self.marker(id);
             let Some(marker) = marker else {
                 let mut s = self.0.state.lock().unwrap();
+                if let Some(cur) = s.regions.get(&id).cloned()
+                    && matches_owned(&cur)
+                {
+                    s.regions.remove(&id);
+                    if s.hashes.get(&id) == Some(&expected) {
+                        s.hashes.remove(&id);
+                    }
+                    return RegionOutcome::Cleared;
+                }
                 if s.hashes.get(&id) == Some(&expected) {
                     s.hashes.remove(&id);
                 }
@@ -2328,24 +2678,22 @@ mod tests {
             let Some(stored) = self.hash(id) else {
                 return RegionOutcome::Unknown;
             };
-            if stored != expected {
-                return RegionOutcome::Unknown;
-            }
-            let current = self.region(id).map(|s| fake_shape_hash(&s));
-            match current {
+            let current_shape = self.region(id);
+            match current_shape {
                 None => {
                     let mut s = self.0.state.lock().unwrap();
                     s.markers.remove(&id);
                     s.hashes.remove(&id);
                     RegionOutcome::Cleared
                 }
-                Some(cur) if cur != stored => {
-                    let mut s = self.0.state.lock().unwrap();
-                    s.markers.remove(&id);
-                    s.hashes.remove(&id);
-                    RegionOutcome::PreservedApp
-                }
-                Some(_) => {
+                Some(cur) => {
+                    let hash_matches = fake_shape_hash(&cur) == stored;
+                    if !hash_matches && !matches_owned(&cur) {
+                        let mut s = self.0.state.lock().unwrap();
+                        s.markers.remove(&id);
+                        s.hashes.remove(&id);
+                        return RegionOutcome::PreservedApp;
+                    }
                     // Clear order: region, marker, hash.
                     self.0.state.lock().unwrap().regions.remove(&id);
                     if self.take_crash(id, 4) {
@@ -2407,6 +2755,23 @@ mod tests {
                 x: x + 10,
                 y: 0,
                 w: 10,
+                h: 64,
+            }],
+        }
+    }
+
+    fn app_shape(x: i32) -> RegionShape {
+        RegionShape {
+            outer: Rect {
+                x,
+                y: 0,
+                w: 64,
+                h: 64,
+            },
+            bounds: vec![Rect {
+                x,
+                y: 0,
+                w: 30,
                 h: 64,
             }],
         }
@@ -2604,7 +2969,7 @@ mod tests {
         let token = next_region_token();
         sys.request_install(id, token, shape(0));
         wait_installed(&ops, id, token, &shape(0));
-        let app = shape(900);
+        let app = app_shape(0);
         ops.replace_region_with_app_shape(id, app.clone());
 
         let ticket = sys.request_clear(id, token, true).expect("ticket");
@@ -2630,7 +2995,7 @@ mod tests {
         let first = next_region_token();
         sys.request_install(id, first, shape(0));
         wait_installed(&ops, id, first, &shape(0));
-        let app = shape(900);
+        let app = app_shape(0);
         ops.replace_region_with_app_shape(id, app.clone());
 
         let second = next_region_token();
@@ -2688,11 +3053,80 @@ mod tests {
         let owned = OwnedRegion {
             token,
             shape: shape(0),
+            applied: RegionRects::default(),
         };
         let outcome = ops.clear_region(id, &owned);
         assert_eq!(outcome, RegionOutcome::Unknown);
         assert_eq!(ops.marker(id), Some(token), "legacy no-hash marker stays");
         assert_eq!(ops.region(id), Some(shape(0)), "its region stays");
+    }
+
+    /// The marker/hash can be removed by a mismatched-hash cleanup while the region stays; the
+    /// coordinator's recorded geometry still proves the region is Planor's, so unpark clears it.
+    #[test]
+    fn marker_removed_region_with_recorded_rects_clears_on_unpark() {
+        let ops = FakeOps::new();
+        let sys = RegionSystem::new(ops.clone());
+        let id = 73isize;
+        let token = next_region_token();
+        sys.request_install(id, token, shape(0));
+        wait_installed(&ops, id, token, &shape(0));
+        ops.drop_marker_and_hash(id);
+        assert_eq!(ops.marker(id), None);
+        assert!(ops.region(id).is_some(), "region is still installed");
+
+        let ticket = sys.request_clear(id, token, true).expect("ticket");
+        assert!(
+            sys.wait_clear(ticket, Duration::from_secs(1)),
+            "the recorded geometry proves the unmarked region is ours"
+        );
+        assert_eq!(ops.region(id), None, "Planor's region is cleared");
+        assert_eq!(ops.marker(id), None);
+        assert_eq!(ops.hash(id), None);
+    }
+
+    /// A hash mismatch over the same recorded geometry no longer blocks the clear: the recorded
+    /// rects decide ownership.
+    #[test]
+    fn hash_mismatch_with_same_recorded_rects_clears_on_unpark() {
+        let ops = FakeOps::new();
+        let sys = RegionSystem::new(ops.clone());
+        let id = 74isize;
+        let token = next_region_token();
+        sys.request_install(id, token, shape(0));
+        wait_installed(&ops, id, token, &shape(0));
+        ops.overwrite_hash(id, 0xdead_beef);
+
+        let ticket = sys.request_clear(id, token, true).expect("ticket");
+        assert!(
+            sys.wait_clear(ticket, Duration::from_secs(1)),
+            "same recorded rects decide ownership despite a changed hash"
+        );
+        assert_eq!(ops.region(id), None);
+        assert_eq!(ops.marker(id), None);
+        assert_eq!(ops.hash(id), None);
+    }
+
+    /// A repark whose stored hash disagrees but whose current region equals the coordinator's
+    /// recorded owner geometry is installable (never treated as an app region).
+    #[test]
+    fn repark_with_hash_mismatch_and_same_owner_geometry_installs() {
+        let ops = FakeOps::new();
+        let sys = RegionSystem::new(ops.clone());
+        let id = 75isize;
+        let first = next_region_token();
+        sys.request_install(id, first, shape(0));
+        wait_installed(&ops, id, first, &shape(0));
+        ops.overwrite_hash(id, 0xdead_beef);
+        let second = next_region_token();
+        sys.request_install(id, second, shape(0));
+        wait_marker(&ops, id, Some(second));
+        assert_eq!(
+            ops.region(id),
+            Some(shape(0)),
+            "the recorded geometry stays ours across a repark"
+        );
+        assert_eq!(sys.owner_token_for_test(id), Some(second));
     }
 
     #[test]

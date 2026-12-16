@@ -101,11 +101,17 @@ unsafe fn paint(h: HWND) {
             },
             DT_LEFT | DT_VCENTER,
         );
+        // The confirmation line names the running build, so a saved note says which version filed it.
+        let hint = format!(
+            "Planor v{} ({}) · saved with a screenshot, the layout and the recent trace",
+            crate::db::APP_VERSION,
+            crate::db::BUILD_COMMIT
+        );
         text_at(
             dc,
             small,
             pal.subtext,
-            "Saved with a screenshot, the layout and the recent trace",
+            &hint,
             RECT {
                 left: s(24),
                 top: s(42),

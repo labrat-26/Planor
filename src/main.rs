@@ -1,4 +1,8 @@
+mod alpha;
 mod backend;
+// Shared with build.rs through #[path]; compiled here for the unit tests only.
+#[cfg(test)]
+mod build_info;
 mod config_watch;
 mod cue;
 mod daemon;
@@ -1065,15 +1069,25 @@ fn handle_repair_regions(confirm: bool) -> Result<()> {
     let outcomes = win32::repair_marked_regions(confirm);
     if outcomes.is_empty() {
         println!("no windows with a Planor hiding-region marker");
-        return Ok(());
+    } else {
+        for outcome in &outcomes {
+            println!("{}", outcome.line(confirm));
+        }
+        if !confirm {
+            println!(
+                "report only; rerun with --confirm to clear these {} window(s)",
+                outcomes.len()
+            );
+        }
     }
-    for outcome in &outcomes {
-        println!("{}", outcome.line(confirm));
+    let alpha_lines = daemon::repair_journal_drag_alpha(confirm)?;
+    for line in &alpha_lines {
+        println!("{line}");
     }
-    if !confirm {
+    if !confirm && !alpha_lines.is_empty() {
         println!(
-            "report only; rerun with --confirm to clear these {} window(s)",
-            outcomes.len()
+            "report only; rerun with --confirm to restore these {} drag-opacity journal entries",
+            alpha_lines.len()
         );
     }
     Ok(())

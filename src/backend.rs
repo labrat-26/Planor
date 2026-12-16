@@ -97,6 +97,32 @@ pub(crate) trait WindowBackend {
     fn process_name(&self, _id: isize) -> String {
         String::new()
     }
+    /// Whether the window's process is elevated. `Some(false)` explicitly means normal integrity;
+    /// `None` or `Some(true)` means the dragged-window alpha must skip it (UIPI).
+    fn window_is_elevated(&self, _id: isize) -> Option<bool> {
+        Some(false)
+    }
+    /// Capture the exact original ex-style/layered attributes for dragged-window translucency.
+    /// `None` when unsafe: color-key or per-pixel layered window, or a failed query.
+    fn drag_alpha_capture(&self, _id: isize) -> Option<crate::alpha::DragAlphaSaved> {
+        None
+    }
+    /// Request drawing the dragged window at `alpha`; must not block the caller. Returns false
+    /// when the request was refused (probe failure) and no write was queued.
+    fn drag_alpha_apply(
+        &self,
+        _id: isize,
+        _saved: &crate::alpha::DragAlphaSaved,
+        _alpha: u8,
+    ) -> bool {
+        false
+    }
+    /// Request restoring the exact original ex-style and layered attributes without blocking.
+    fn drag_alpha_restore(&self, _id: isize, _saved: &crate::alpha::DragAlphaSaved) {}
+    /// Whether the window currently has the exact original state (or is gone / HWND reused).
+    fn drag_alpha_restored(&self, _id: isize, _saved: &crate::alpha::DragAlphaSaved) -> bool {
+        true
+    }
     /// Whether Windows has "Animation effects" on. Reduced motion reads as false.
     fn os_animations_enabled(&self) -> bool {
         true
@@ -203,6 +229,29 @@ impl WindowBackend for Win32Backend {
         if items.is_empty() {
             return Vec::new();
         }
+        // Queue every journaled dragged-window alpha restore first; they run on the bounded alpha
+        // worker. The wait below is bounded (like the region clear wait) so a hung app keeps its
+        // journal entry for the next start/stop instead of freezing shutdown.
+        for &(id, saved) in items {
+            if let Some(alpha) = &saved.drag_alpha
+                && !crate::alpha::restored_settled(id, alpha)
+            {
+                crate::alpha::request_restore(id, alpha.clone());
+            }
+        }
+        let alpha_deadline = std::time::Instant::now() + restore_clears_deadline();
+        loop {
+            let pending = items.iter().any(|(id, saved)| {
+                saved
+                    .drag_alpha
+                    .as_ref()
+                    .is_some_and(|a| !crate::alpha::restored_settled(*id, a))
+            });
+            if !pending || std::time::Instant::now() >= alpha_deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
         // Set per-HWND fences first: no new installs are accepted while restore is in progress.
         // Collect in-process park tokens and enqueue all clear requests before waiting once.
         let mut tokens: Vec<(isize, Option<crate::region::RegionToken>)> = Vec::new();
@@ -220,9 +269,14 @@ impl WindowBackend for Win32Backend {
         let mut results = Vec::with_capacity(items.len());
         for ((id, saved), (_, token)) in items.iter().zip(tokens.iter()) {
             let id = *id;
-            // Confirmed requires the fenced coordinator to be quiescent AND the marker absent.
+            // Confirmed requires the fenced coordinator to be quiescent AND the marker absent,
+            // and any journaled drag alpha restored to its exact original state.
             let clear_ok = token.is_none() || confirmed.contains(&id);
-            let ready = clear_ok && win32::restore_confirmed(id);
+            let alpha_ok = saved
+                .drag_alpha
+                .as_ref()
+                .is_none_or(|a| crate::alpha::restored_settled(id, a));
+            let ready = clear_ok && win32::restore_confirmed(id) && alpha_ok;
             if ready
                 && !win32::is_hung(id)
                 && win32::responds_within(id, 20)
@@ -474,6 +528,34 @@ impl WindowBackend for Win32Backend {
         win32::process_name(id)
     }
 
+    fn window_is_elevated(&self, id: isize) -> Option<bool> {
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(id as HWND, &mut pid) };
+        if pid == 0 {
+            return None;
+        }
+        crate::db::is_process_elevated(pid)
+    }
+
+    fn drag_alpha_capture(&self, id: isize) -> Option<crate::alpha::DragAlphaSaved> {
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(id as HWND, &mut pid) };
+        crate::alpha::capture_original(id, pid)
+    }
+
+    fn drag_alpha_apply(&self, id: isize, saved: &crate::alpha::DragAlphaSaved, alpha: u8) -> bool {
+        crate::alpha::request_apply(id, saved.clone(), alpha);
+        true
+    }
+
+    fn drag_alpha_restore(&self, id: isize, saved: &crate::alpha::DragAlphaSaved) {
+        crate::alpha::request_restore(id, saved.clone());
+    }
+
+    fn drag_alpha_restored(&self, id: isize, saved: &crate::alpha::DragAlphaSaved) -> bool {
+        crate::alpha::restored_settled(id, saved)
+    }
+
     fn os_animations_enabled(&self) -> bool {
         win32::os_animations_enabled()
     }
@@ -692,6 +774,12 @@ pub(crate) mod sim {
         /// Simulates a visible owned tool palette sticking out past the window's right edge by this
         /// many pixels (the Android emulator's side toolbar).
         pub owned_right: i32,
+        /// Original extended style (mirrors `GWL_EXSTYLE`).
+        pub ex_style: u32,
+        /// Current layered attributes when the window already uses `WS_EX_LAYERED`.
+        pub layered: Option<crate::alpha::LayeredAttributes>,
+        /// Simulates a window that does not answer the 2 ms `WM_NULL` probe.
+        pub probe_fails: bool,
     }
 
     impl SimWindow {
@@ -729,6 +817,9 @@ pub(crate) mod sim {
                 hung: false,
                 region_unconfirmed: false,
                 refuse_move_code: None,
+                ex_style: 0,
+                layered: None,
+                probe_fails: false,
             }
         }
     }
@@ -752,6 +843,8 @@ pub(crate) mod sim {
         /// The window animations Planor draws this scene (GPU sprites in the real renderer).
         pub sprites: Vec<planor::anim::Sprite>,
         pub drag_opacity: f32,
+        /// The window carried by the active drag: the only one allowed to use `drag_opacity`.
+        pub dragged_id: Option<isize>,
         pub reduced_motion: bool,
         pub slot_bar: Option<crate::cue::SlotBar>,
         pub shadow_preview: Vec<render::ShadowTile>,
@@ -789,6 +882,8 @@ pub(crate) mod sim {
         pub global_animations_disabled: bool,
         /// Batched restore calls received, one entry per restore_window_batch invocation.
         pub restore_batches: Vec<Vec<isize>>,
+        /// Every `(hwnd, alpha)` applied through the fake drag-alpha hook.
+        pub alpha_applied: Vec<(isize, u8)>,
     }
 
     impl SimDesktop {
@@ -817,6 +912,7 @@ pub(crate) mod sim {
                 async_places: Vec::new(),
                 global_animations_disabled: false,
                 restore_batches: Vec::new(),
+                alpha_applied: Vec::new(),
             }
         }
 
@@ -931,6 +1027,7 @@ pub(crate) mod sim {
                 cue: scene.cue.clone(),
                 drag_border: scene.drag_border,
                 drag_opacity: scene.drag_opacity,
+                dragged_id: scene.dragged_id,
                 reduced_motion: scene.reduced_motion,
                 slot_bar: scene.slot_bar,
                 shadow_preview: scene.shadow_preview.clone(),
@@ -1037,6 +1134,9 @@ pub(crate) mod sim {
                 .push(items.iter().map(|(id, _)| *id).collect());
             let mut out = Vec::with_capacity(items.len());
             for (id, s) in items {
+                if let Some(alpha) = &s.drag_alpha {
+                    self.drag_alpha_restore(*id, alpha);
+                }
                 out.push(self.restore_window_placement(*id, s));
             }
             out
@@ -1044,6 +1144,14 @@ pub(crate) mod sim {
 
         fn restore_window_placement(&self, id: isize, s: &Saved) -> bool {
             let mut g = self.0.lock().unwrap();
+            if let Some(alpha) = &s.drag_alpha
+                && let Some(w) = g.windows.get_mut(&id)
+                && !w.hung
+                && !w.probe_fails
+            {
+                w.ex_style = alpha.ex_style;
+                w.layered = alpha.layered.clone();
+            }
             let Some(w) = g.windows.get_mut(&id) else {
                 return false;
             };
@@ -1459,6 +1567,87 @@ pub(crate) mod sim {
                 .get(&id)
                 .map(|w| w.process.to_ascii_lowercase())
                 .unwrap_or_default()
+        }
+
+        fn window_is_elevated(&self, id: isize) -> Option<bool> {
+            self.0.lock().unwrap().windows.get(&id).map(|w| w.elevated)
+        }
+
+        fn drag_alpha_capture(&self, id: isize) -> Option<crate::alpha::DragAlphaSaved> {
+            let g = self.0.lock().unwrap();
+            let w = g.windows.get(&id)?;
+            const LWA_ALPHA: u32 = 0x2;
+            const LWA_COLORKEY: u32 = 0x1;
+            const WS_EX_LAYERED: u32 = 0x0008_0000;
+            if w.ex_style & WS_EX_LAYERED != 0 {
+                let layered = w.layered.clone()?;
+                if layered.flags & LWA_COLORKEY != 0
+                    || layered.flags & LWA_ALPHA == 0
+                    || layered.flags & !(LWA_ALPHA | LWA_COLORKEY) != 0
+                {
+                    return None;
+                }
+                return Some(crate::alpha::DragAlphaSaved {
+                    pid: w.pid,
+                    ex_style: w.ex_style,
+                    layered: Some(layered),
+                });
+            }
+            if w.layered.is_some() {
+                return None;
+            }
+            Some(crate::alpha::DragAlphaSaved {
+                pid: w.pid,
+                ex_style: w.ex_style,
+                layered: None,
+            })
+        }
+
+        fn drag_alpha_apply(
+            &self,
+            id: isize,
+            _saved: &crate::alpha::DragAlphaSaved,
+            alpha: u8,
+        ) -> bool {
+            let mut g = self.0.lock().unwrap();
+            let Some(w) = g.windows.get_mut(&id) else {
+                return false;
+            };
+            if w.hung || w.probe_fails {
+                return false;
+            }
+            const LWA_ALPHA: u32 = 0x2;
+            const WS_EX_LAYERED: u32 = 0x0008_0000;
+            w.ex_style |= WS_EX_LAYERED;
+            w.layered = Some(crate::alpha::LayeredAttributes {
+                flags: LWA_ALPHA,
+                color_key: 0,
+                alpha,
+            });
+            g.alpha_applied.push((id, alpha));
+            true
+        }
+
+        fn drag_alpha_restore(&self, id: isize, saved: &crate::alpha::DragAlphaSaved) {
+            let mut g = self.0.lock().unwrap();
+            if let Some(w) = g.windows.get_mut(&id)
+                && !w.hung
+                && !w.probe_fails
+            {
+                w.ex_style = saved.ex_style;
+                w.layered = saved.layered.clone();
+            }
+        }
+
+        fn drag_alpha_restored(&self, id: isize, saved: &crate::alpha::DragAlphaSaved) -> bool {
+            let g = self.0.lock().unwrap();
+            let Some(w) = g.windows.get(&id) else {
+                return true;
+            };
+            if saved.pid != 0 && w.pid != saved.pid {
+                return true;
+            }
+            w.ex_style == saved.ex_style && w.layered == saved.layered
         }
 
         fn os_animations_enabled(&self) -> bool {

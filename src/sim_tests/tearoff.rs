@@ -1495,3 +1495,84 @@ fn no_poll_between_button_down_and_up_tiles_the_window_at_once() {
     assert_clean_layout(&h, &[101, 201], "no poll between button down and up");
     h.stop_clean();
 }
+
+/// Win+W 2026-12-16 #7: a torn-off tab window must start its Open animation from the carried
+/// frame under the cursor at the drop, not from the source window's rectangle and not from the
+/// rect where the window first appeared while the cursor was still carrying it.
+#[test]
+fn a_torn_tab_that_moves_while_held_opens_from_its_carried_drop_rect_not_the_source_window() {
+    let mut cfg = note_cfg();
+    cfg["animation"]["enabled"] = toml::Value::Boolean(true);
+    cfg["animation"]["native_replacement"] = toml::Value::Boolean(true);
+    let mut h = SimHarness::with_setup(primary_only_rig(), cfg, move |sim| {
+        sim.os_animations = true;
+        sim.add_window(SimWindow::new(
+            101,
+            Rect {
+                x: 0,
+                y: 0,
+                w: 1900,
+                h: 1000,
+            },
+        ));
+        sim.foreground = 101;
+    });
+    let key = key_mon0();
+    let source_rect = h.rect(101);
+    press_button(&mut h);
+    cursor_at(&mut h, inside(TORN).0, inside(TORN).1);
+    add_window(&mut h, 201, TORN);
+    h.engine.event(Event::Window(EVENT_OBJECT_SHOW, 201));
+    h.engine
+        .event(Event::Window(EVENT_SYSTEM_MOVESIZESTART, 201));
+    h.settle_quiet();
+    assert!(
+        !tiled(&h, 201),
+        "the torn window stays unmanaged while held"
+    );
+    // The user carries the window to the drop position; the cursor is inside it at the drop.
+    let carried = Rect {
+        x: 321,
+        y: 159,
+        w: 1879,
+        h: 1110,
+    };
+    {
+        let mut g = h.desktop.0.lock().unwrap();
+        g.windows.get_mut(&201).unwrap().rect = carried;
+        g.cursor = (421, 181);
+    }
+    h.engine
+        .event(Event::Window(EVENT_OBJECT_LOCATIONCHANGE, 201));
+    h.settle_quiet();
+    let scenes_release = h.desktop.0.lock().unwrap().scenes.len();
+    release_with_drop(&mut h, 201);
+    h.engine.tick().unwrap();
+    h.settle();
+    assert!(
+        tiled(&h, 201),
+        "the dropped torn window is tiled, strips {:?}",
+        strip_ids(&h, &key)
+    );
+    let sprites = sprites_for(&h, scenes_release, 201);
+    let open = sprites
+        .iter()
+        .find(|s| s.effect == planor::anim::Effect::Open)
+        .unwrap_or_else(|| panic!("expected an Open sprite for 201, got {sprites:?}"));
+    assert_eq!(
+        open.from, carried,
+        "the open sprite starts at the carried frame under the cursor at the drop"
+    );
+    assert_ne!(
+        open.from, source_rect,
+        "the open sprite must not start from the source window's rectangle"
+    );
+    assert_ne!(
+        open.from, TORN,
+        "the open sprite uses the drop-time carried frame, not the birth frame"
+    );
+    assert_eq!(open.to, h.rect(201));
+    assert_eq!(open.underneath, None);
+    assert_clean_layout(&h, &[101, 201], "carried drop rect");
+    h.stop_clean();
+}

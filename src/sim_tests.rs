@@ -14554,7 +14554,9 @@ fn anim_empty_screen_uses_edge_slide_and_non_empty_slides_underneath_neighbour()
         "precondition: anchor shrank"
     );
 
-    // Closing the leftmost window (201) while 202 remains slides 201 right underneath 202.
+    // Closing the leftmost window (201) while 202 remains: 202 grows to fill the monitor, so the
+    // closing window stays on top and slides out the monitor edge, not underneath 202
+    // (Win+W 2026-12-16 #5).
     let before = scene_count(&h);
     h.desktop.0.lock().unwrap().windows.remove(&201);
     h.engine.event(Event::Window(EVENT_OBJECT_DESTROY, 201));
@@ -14563,14 +14565,16 @@ fn anim_empty_screen_uses_edge_slide_and_non_empty_slides_underneath_neighbour()
     assert_eq!(sc1.len(), 1, "non-empty close emits one sprite: {sc1:?}");
     assert_eq!(sc1[0].effect, planor::anim::Effect::Close);
     assert_eq!(sc1[0].from, w1_rect);
-    assert_eq!(sc1[0].to.x, w2_rect.x, "tucks behind 202's left edge");
     assert_eq!(
-        sc1[0].underneath,
-        Some(planor::anim::Underneath {
-            anchor: 202,
-            anchor_rect: w2_rect,
-            clip: planor::anim::ClipSide::LeftOf,
-        })
+        sc1[0].underneath, None,
+        "closing above the growing neighbour keeps the top-layer edge slide"
+    );
+    assert_eq!(sc1[0].to.x, w1_rect.x);
+    assert_eq!(sc1[0].to.w, w1_rect.w);
+    assert!(
+        sc1[0].to.y + sc1[0].to.h <= 0,
+        "closing landscape window slides off top: {:?}",
+        sc1[0]
     );
 
     // Closing the last remaining window (202) leaves the monitor empty -> keeps edge slide.
@@ -17236,6 +17240,87 @@ fn a_rejected_window_that_is_still_maximized_is_restored_so_it_can_tile() {
     h.stop_clean();
 }
 
+/// Win+W 2026-12-16 #4: a window whose minimum could not be queried when it was tiled got a 1 px
+/// cached column minimum. After the wheel shrank the column below the app's real minimum, the
+/// verified `Event::Rejected` grew the column but left the minimum at 1 px, so the next wheel
+/// shrink went below the minimum again. Raising the minimum on rejection stops that.
+#[test]
+fn a_rejected_growing_frame_raises_the_column_minimum_so_resize_cannot_shrink_below_it() {
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), |sim| {
+        for (i, id) in [101isize, 102].into_iter().enumerate() {
+            let mut w = SimWindow::new(
+                id,
+                Rect {
+                    x: 100 + 300 * i as i32,
+                    y: 100,
+                    w: 600,
+                    h: 400,
+                },
+            );
+            w.min_w = 1; // app did not answer WM_GETMINMAXINFO when first tiled
+            sim.add_window(w);
+        }
+        sim.foreground = 101;
+    });
+    let key = (1, "MON0".to_string());
+    focus(&mut h, 102);
+    h.settle();
+    let col = h.engine.strips[&key].locate(102).unwrap().0;
+    let zone = h
+        .engine
+        .edge_zones()
+        .into_iter()
+        .find(|z| z.1 == key && z.2 == col)
+        .expect("resize border of the focused column");
+    let c = (zone.0.x + zone.0.w / 2, zone.0.y + zone.0.h / 2);
+    h.desktop.0.lock().unwrap().cursor = c;
+    for _ in 0..12 {
+        h.engine.event(Event::Wheel {
+            delta: -120,
+            tilt: false,
+            shift: false,
+            x: c.0,
+            y: c.1,
+        });
+        h.settle_quiet();
+    }
+    let shrunk = h.engine.strips[&key].columns[col].length;
+    assert!(
+        shrunk < 627,
+        "precondition: column shrank below the app's real minimum, got {shrunk}"
+    );
+    // The app now proves a 627 px minimum; the renderer verified the refused frame against
+    // WM_GETMINMAXINFO and emits it as Event::Rejected for the current scene.
+    h.desktop
+        .0
+        .lock()
+        .unwrap()
+        .windows
+        .get_mut(&102)
+        .unwrap()
+        .min_w = 627;
+    let cur = h.rect(102);
+    let seq = h.engine.seq;
+    h.engine
+        .event(Event::Rejected(seq, vec![(102, Rect { w: 627, ..cur })]));
+    h.settle_quiet();
+    assert_eq!(
+        h.engine.strips[&key].columns[col].length, 627,
+        "the rejected grow still widens the column"
+    );
+    h.engine
+        .strips
+        .get_mut(&key)
+        .unwrap()
+        .resize(col, 100, false);
+    let after = h.engine.strips[&key].columns[col].length;
+    assert!(
+        after >= 627,
+        "a resize after rejection must stop at the app's verified minimum 627, got {after}"
+    );
+    h.stop_clean();
+}
+
 // ---- 2026-12-10 note #16: "explorer crashed and window became unresponsive" ----
 //
 // While explorer.exe is down the virtual-desktop query fails (`None`). The tick treated that as a desktop switch:
@@ -17623,6 +17708,84 @@ fn rules_reload_releases_and_retiles_windows_without_a_restart() {
     h.stop_clean();
 }
 
+/// Owner rule: only the dragged window may use `animation.drag_opacity`; every other window in the
+/// scene (neighbours, carried group members, stand-ins, open/close sprites and the other hold-preview
+/// copies) stays fully opaque for every drag kind.
+fn assert_only_dragged_window_is_translucent(
+    scene: &crate::backend::sim::SimSceneSummary,
+    label: &str,
+) {
+    let drag_opacity = scene.drag_opacity.clamp(0.2, 1.0);
+    for (id, _) in &scene.tiles {
+        for moving in [true, false] {
+            let expected = if moving && scene.dragged_id == Some(*id) {
+                drag_opacity
+            } else {
+                1.0
+            };
+            let got = render::drawn_window_opacity(
+                *id,
+                scene.dragged_id,
+                scene.drag_opacity,
+                scene.action,
+                moving,
+            );
+            assert!(
+                (got - expected).abs() < 1e-6,
+                "{label}: tile {id} moving={moving} opacity {got} != {expected} (action {})",
+                scene.action
+            );
+        }
+    }
+    for sp in &scene.sprites {
+        let moving_opacity = render::drawn_window_opacity(
+            sp.id,
+            scene.dragged_id,
+            scene.drag_opacity,
+            scene.action,
+            true,
+        );
+        let frame =
+            planor::anim::sample_with_opacity(sp.effect, sp.from, sp.to, 0.4, moving_opacity);
+        let fullscreen = matches!(
+            sp.effect,
+            planor::anim::Effect::FullscreenEnter | planor::anim::Effect::FullscreenExit
+        );
+        let expected = if scene.dragged_id == Some(sp.id) && !fullscreen {
+            drag_opacity
+        } else {
+            1.0
+        };
+        assert!(
+            (frame.opacity - expected).abs() < 1e-6,
+            "{label}: sprite {} {:?} opacity {} != {expected} (action {})",
+            sp.id,
+            sp.effect,
+            frame.opacity,
+            scene.action
+        );
+    }
+    for sh in &scene.shadow_preview {
+        let expected = if scene.dragged_id == Some(sh.id) {
+            drag_opacity
+        } else {
+            1.0
+        };
+        assert_eq!(
+            sh.dragged,
+            scene.dragged_id == Some(sh.id),
+            "{label}: hold-preview copy {} must be marked dragged only for the dragged window",
+            sh.id
+        );
+        assert!(
+            (sh.opacity - expected).abs() < 1e-6,
+            "{label}: hold-preview copy {} opacity {} != {expected}",
+            sh.id,
+            sh.opacity
+        );
+    }
+}
+
 /// #206: a stationary drag held for the configured hold time shows the complete live stack shadow layout,
 /// with the dragged window translucent at drag_opacity; moving clears it again. Reduced motion keeps the
 /// preview static (the scene reports the reduced-motion flag).
@@ -17669,15 +17832,18 @@ fn a_two_second_hold_shows_the_live_stack_shadow_preview_with_dragged_transparen
         "dragged shadow is translucent at drag_opacity: {}",
         held.opacity
     );
+    assert!(held.dragged, "the dragged shadow copy is marked dragged");
     assert!(shadows.iter().any(|s| s.id == 102));
     assert!(shadows.iter().any(|s| s.id == 103));
     assert!(
         shadows
             .iter()
             .filter(|s| s.id != 101)
-            .all(|s| s.opacity < held.opacity),
-        "other shadow copies are softer than the dragged one"
+            .all(|s| !s.dragged && s.opacity == 1.0),
+        "other shadow copies stay fully opaque: {:?}",
+        scene.shadow_preview
     );
+    assert_only_dragged_window_is_translucent(&scene, "held drag");
     // Moving the pointer clears the preview and restarts the hold timer.
     h.desktop.0.lock().unwrap().cursor = (at.0 + 24, at.1);
     h.engine.tick().unwrap();
@@ -18160,9 +18326,10 @@ fn rules_reload_mid_drag_and_repeated_reloads_stay_stable() {
     h.stop_clean();
 }
 
-/// #206: at the minimum `drag_opacity` (0.2) the other shadow copies stay softer than the dragged one.
+/// #206: at the minimum `drag_opacity` (0.2) only the dragged shadow copy is translucent; the other
+/// shadow copies stay fully opaque.
 #[test]
-fn hold_preview_shadows_stay_softer_at_the_minimum_drag_opacity() {
+fn hold_preview_shadows_stay_opaque_at_the_minimum_drag_opacity() {
     let mut cfg = note_cfg();
     cfg["animation"]["drag_opacity"] = toml::Value::Float(0.2);
     let mut h = SimHarness::with_setup(three_monitor_rig(), cfg, three_per_monitor);
@@ -18196,20 +18363,909 @@ fn hold_preview_shadows_stay_softer_at_the_minimum_drag_opacity() {
         .find(|s| s.id == 101)
         .expect("dragged shadow");
     assert!((held.opacity - 0.2).abs() < 1e-6);
+    assert!(held.dragged);
     assert!(
         scene
             .shadow_preview
             .iter()
             .filter(|s| s.id != 101)
-            .all(|s| s.opacity < held.opacity - 0.01),
-        "others must stay visibly softer at the opacity floor: {:?}",
+            .all(|s| !s.dragged && s.opacity == 1.0),
+        "others must stay fully opaque at the opacity floor: {:?}",
         scene.shadow_preview
     );
+    assert_only_dragged_window_is_translucent(&scene, "held drag at floor");
     h.desktop.0.lock().unwrap().keys_down.remove(&0x01);
     drop_now(&mut h, 101);
     let after = h.desktop.0.lock().unwrap().scenes.last().cloned().unwrap();
     assert!(after.shadow_preview.is_empty(), "drop clears the preview");
     h.stop_clean();
+}
+
+/// Owner rule: during a mouse click-drag only the dragged window may use `drag_opacity`; the
+/// neighbours that move aside stay fully opaque, even in a `drag_reflow` scene.
+#[test]
+fn mouse_click_drag_keeps_moving_neighbours_opaque() {
+    let mut cfg = note_cfg();
+    cfg["animation"]["enabled"] = toml::Value::Boolean(true);
+    cfg["animation"]["duration_ms"] = toml::Value::Integer(180);
+    cfg["animation"]["drag_reflow"] = toml::Value::Boolean(true);
+    cfg["animation"]["drag_opacity"] = toml::Value::Float(0.6);
+    let mut h = SimHarness::with_setup(three_monitor_rig(), cfg, three_per_monitor);
+    h.engine.group_mode = true;
+    focus(&mut h, 101);
+    let before = scene_count(&h);
+    let b = visible_rect(
+        &h,
+        102,
+        Rect {
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+        },
+    );
+    let at = (b.x + b.w * 3 / 8, b.y + b.h / 2);
+    mouse_hold(&mut h, 101, at);
+    h.settle_quiet();
+    let scenes = h.desktop.0.lock().unwrap().scenes[before..].to_vec();
+    let drag_scene = scenes
+        .iter()
+        .rev()
+        .find(|s| s.action == "drag_reflow")
+        .unwrap_or_else(|| panic!("the drag reflows neighbours: {scenes:?}"));
+    assert_eq!(
+        drag_scene.dragged_id,
+        Some(101),
+        "the carried window is the only dragged window"
+    );
+    assert!(
+        drag_scene.tiles.iter().any(|(id, _)| *id == 102),
+        "the neighbour is drawn while it makes room"
+    );
+    assert!(
+        !drag_scene.tiles.iter().any(|(id, _)| *id == 101),
+        "the dragged window is the real OS window with its own hole"
+    );
+    assert_eq!(
+        render::drawn_window_opacity(102, Some(101), 0.6, "drag_reflow", true),
+        1.0,
+        "the moving neighbour is fully opaque"
+    );
+    for s in &scenes {
+        assert_only_dragged_window_is_translucent(s, "mouse click-drag");
+    }
+    h.desktop.0.lock().unwrap().keys_down.remove(&0x01);
+    h.engine.event(Event::Window(EVENT_SYSTEM_MOVESIZEEND, 101));
+    h.settle();
+    h.stop_clean();
+}
+
+/// Owner rule: in a group drag the members carried behind the dragged window stay fully opaque;
+/// only the primary dragged window may use `drag_opacity`.
+#[test]
+fn group_drag_carried_members_stay_opaque() {
+    let mut cfg = note_cfg();
+    cfg["animation"]["enabled"] = toml::Value::Boolean(true);
+    cfg["animation"]["duration_ms"] = toml::Value::Integer(180);
+    cfg["animation"]["drag_reflow"] = toml::Value::Boolean(true);
+    cfg["animation"]["drag_opacity"] = toml::Value::Float(0.6);
+    let mut h = SimHarness::with_setup(three_monitor_rig(), cfg, three_per_monitor);
+    make_group(&mut h, "MON0", &[102, 103]);
+    let key = (1, "MON0".to_string());
+    let (active, other) = {
+        let s = &h.engine.strips[&key];
+        let c = &s.columns[s.locate(102).unwrap().0];
+        let a = s.active().unwrap();
+        (a, *c.members.iter().find(|m| **m != a).unwrap())
+    };
+    let before = scene_count(&h);
+    let b = visible_rect(
+        &h,
+        101,
+        Rect {
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+        },
+    );
+    mouse_hold(&mut h, active, (b.x + b.w * 3 / 8, b.y + b.h / 2));
+    h.settle_quiet();
+    let scenes = h.desktop.0.lock().unwrap().scenes[before..].to_vec();
+    let lead = h.desktop.0.lock().unwrap().windows[&active].rect;
+    let drag_scene = scenes
+        .iter()
+        .rev()
+        .find(|s| s.dragged_id == Some(active))
+        .unwrap_or_else(|| panic!("the group drag names the dragged window: {scenes:?}"));
+    assert_eq!(
+        drag_scene
+            .tiles
+            .iter()
+            .find(|(id, _)| *id == other)
+            .map(|(_, r)| *r),
+        Some(lead),
+        "the carried member folds behind the dragged window"
+    );
+    assert_eq!(
+        render::drawn_window_opacity(other, Some(active), 0.6, "drag_reflow", true),
+        1.0,
+        "the folded group member is fully opaque"
+    );
+    for s in &scenes {
+        assert_only_dragged_window_is_translucent(s, "group drag");
+    }
+    h.desktop.0.lock().unwrap().keys_down.remove(&0x01);
+    h.engine
+        .event(Event::Window(EVENT_SYSTEM_MOVESIZEEND, active));
+    h.settle();
+    h.stop_clean();
+}
+
+/// Owner rule: a touchpad (pad) drag keeps every other window opaque; only the carried window
+/// is identified as dragged.
+#[test]
+fn touchpad_drag_keeps_other_windows_opaque() {
+    let mut cfg = note_cfg();
+    cfg["animation"]["enabled"] = toml::Value::Boolean(true);
+    cfg["animation"]["duration_ms"] = toml::Value::Integer(180);
+    cfg["animation"]["drag_reflow"] = toml::Value::Boolean(true);
+    cfg["animation"]["drag_opacity"] = toml::Value::Float(0.6);
+    cfg["touchpad"]["swipe_fling_enabled"] = toml::Value::Boolean(false);
+    cfg["touchpad"]["drag_axis_lock"] = toml::Value::Boolean(false);
+    let mut h = SimHarness::with_setup(three_monitor_rig(), cfg, three_per_monitor);
+    h.engine.group_mode = true;
+    focus(&mut h, 101);
+    let before = scene_count(&h);
+    h.engine.event(Event::Contacts(four(500., 500.)));
+    for i in 1..=20 {
+        h.engine
+            .event(Event::Contacts(four(500. + 6. * i as f64, 500.)));
+        h.engine.tick().unwrap();
+        if h.engine.pad.is_some() {
+            break;
+        }
+    }
+    assert!(h.engine.pad.is_some(), "the pad drag started");
+    let drag_id = h.engine.drag.as_ref().expect("pad drag session").id;
+    let b = visible_rect(
+        &h,
+        102,
+        Rect {
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+        },
+    );
+    let at = (b.x + b.w * 3 / 8, b.y + b.h / 2);
+    h.desktop.0.lock().unwrap().cursor = at;
+    if let Some(p) = h.engine.pad.as_mut() {
+        p.cursor = (at.0 as f64, at.1 as f64);
+    }
+    h.engine.tick().unwrap();
+    h.settle_quiet();
+    h.engine
+        .advance_drag_timers_for_test(Duration::from_millis(300));
+    h.engine.fast_tick();
+    h.settle_quiet();
+    let scenes = h.desktop.0.lock().unwrap().scenes[before..].to_vec();
+    assert!(
+        scenes.iter().any(|s| s.action == "drag_reflow"),
+        "the pad drag previews and reflows"
+    );
+    let drag_scene = scenes
+        .iter()
+        .rev()
+        .find(|s| s.dragged_id == Some(drag_id))
+        .unwrap_or_else(|| panic!("the pad-dragged window is identified: {scenes:?}"));
+    assert_eq!(drag_scene.dragged_id, Some(drag_id));
+    for s in &scenes {
+        assert_only_dragged_window_is_translucent(s, "touchpad drag");
+    }
+    h.engine.event(Event::Contacts(vec![]));
+    h.settle();
+    h.stop_clean();
+}
+
+/// Owner rule: a tab tear-off opens the new window's sprite while the source window is being
+/// dragged; the new window's sprite stays fully opaque, and only the dragged source is marked.
+#[test]
+fn tab_tearoff_open_sprite_stays_opaque_while_the_source_is_dragged() {
+    let mut cfg = anim_cfg();
+    cfg["animation"]["duration_ms"] = toml::Value::Integer(180);
+    cfg["animation"]["drag_reflow"] = toml::Value::Boolean(true);
+    cfg["animation"]["drag_opacity"] = toml::Value::Float(0.6);
+    let mut h = SimHarness::with_setup(primary_only_rig(), cfg, |sim| {
+        sim.add_window(SimWindow::new(
+            101,
+            Rect {
+                x: 0,
+                y: 0,
+                w: 900,
+                h: 1000,
+            },
+        ));
+        sim.add_window(SimWindow::new(
+            102,
+            Rect {
+                x: 960,
+                y: 0,
+                w: 900,
+                h: 1000,
+            },
+        ));
+        sim.foreground = 101;
+    });
+    h.engine.group_mode = true;
+    focus(&mut h, 101);
+    let before = scene_count(&h);
+    let b = visible_rect(
+        &h,
+        102,
+        Rect {
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+        },
+    );
+    mouse_hold(&mut h, 101, (b.x + b.w * 3 / 8, b.y + b.h / 2));
+    h.settle_quiet();
+    assert!(
+        h.engine.drag.is_some(),
+        "the source window is still dragged"
+    );
+    let torn_id = h.desktop.0.lock().unwrap().add_window(SimWindow::new(
+        201,
+        Rect {
+            x: 400,
+            y: 200,
+            w: 800,
+            h: 600,
+        },
+    ));
+    h.engine.event(Event::Window(EVENT_OBJECT_SHOW, torn_id));
+    h.settle_quiet();
+    let scenes = h.desktop.0.lock().unwrap().scenes[before..].to_vec();
+    let torn_scene = scenes
+        .iter()
+        .rev()
+        .find(|s| s.sprites.iter().any(|sp| sp.id == torn_id))
+        .unwrap_or_else(|| panic!("the torn-off window opens with a sprite: {scenes:?}"));
+    assert_eq!(
+        torn_scene.dragged_id,
+        Some(101),
+        "the source window stays the only dragged window"
+    );
+    assert!(
+        torn_scene
+            .sprites
+            .iter()
+            .all(|sp| sp.id != torn_scene.dragged_id.unwrap()),
+        "the torn-off window is not the dragged window"
+    );
+    for s in &scenes {
+        assert_only_dragged_window_is_translucent(s, "tab tear-off");
+    }
+    h.desktop.0.lock().unwrap().keys_down.remove(&0x01);
+    h.engine
+        .event(Event::Window(EVENT_SYSTEM_MOVESIZEEND, torn_id));
+    h.settle_quiet();
+    h.stop_clean();
+}
+
+/// Owner rule: scroll stand-ins are fully opaque; `drag_opacity` is not a scroll effect.
+#[test]
+fn scroll_stand_ins_stay_opaque() {
+    let mut cfg = note_cfg();
+    cfg["animation"]["enabled"] = toml::Value::Boolean(true);
+    cfg["animation"]["duration_ms"] = toml::Value::Integer(180);
+    cfg["animation"]["drag_opacity"] = toml::Value::Float(0.6);
+    let mut h = SimHarness::with_setup(three_monitor_rig(), cfg, three_per_monitor);
+    focus(&mut h, 101);
+    let before = scene_count(&h);
+    h.engine.event(Event::Contacts(vec![(300., 300.); 3]));
+    for i in 1..=10 {
+        h.engine
+            .event(Event::Contacts(vec![(300. - 10. * i as f64, 300.); 3]));
+        h.engine.tick().unwrap();
+    }
+    h.settle_quiet();
+    let scenes = h.desktop.0.lock().unwrap().scenes[before..].to_vec();
+    assert!(
+        scenes.iter().any(|s| s.action == "scroll"),
+        "the touchpad scroll emitted scroll scenes"
+    );
+    for s in &scenes {
+        assert_eq!(s.dragged_id, None, "no window is dragged during a scroll");
+        assert_only_dragged_window_is_translucent(s, "scroll");
+    }
+    h.engine.event(Event::Contacts(vec![]));
+    h.settle();
+    h.stop_clean();
+}
+
+fn sim_alpha_state(
+    h: &SimHarness,
+) -> std::collections::BTreeMap<isize, (u32, Option<crate::alpha::LayeredAttributes>)> {
+    let g = h.desktop.0.lock().unwrap();
+    g.windows
+        .iter()
+        .map(|(&id, w)| (id, (w.ex_style, w.layered.clone())))
+        .collect()
+}
+
+fn assert_only_dragged_alpha(
+    h: &SimHarness,
+    dragged: isize,
+    expected_alpha: u8,
+    before: &std::collections::BTreeMap<isize, (u32, Option<crate::alpha::LayeredAttributes>)>,
+    label: &str,
+) {
+    let g = h.desktop.0.lock().unwrap();
+    for (&id, w) in &g.windows {
+        if id == dragged {
+            assert_ne!(
+                w.ex_style & 0x0008_0000,
+                0,
+                "{label}: dragged hwnd {id} must have WS_EX_LAYERED"
+            );
+            let layered = w
+                .layered
+                .as_ref()
+                .unwrap_or_else(|| panic!("{label}: dragged hwnd {id} must have layered alpha"));
+            assert_eq!(
+                layered.alpha, expected_alpha,
+                "{label}: dragged hwnd {id} alpha"
+            );
+            assert_eq!(layered.flags & 0x2, 0x2, "{label}: LWA_ALPHA set");
+        } else {
+            let (ex, layered) = before.get(&id).cloned().unwrap_or((0, None));
+            assert_eq!(
+                w.ex_style, ex,
+                "{label}: non-dragged hwnd {id} ex-style must stay unchanged"
+            );
+            assert_eq!(
+                w.layered, layered,
+                "{label}: non-dragged hwnd {id} layered attributes must stay unchanged"
+            );
+        }
+    }
+    assert!(
+        g.alpha_applied
+            .iter()
+            .all(|(id, a)| *id == dragged && *a == expected_alpha),
+        "{label}: only the dragged window gets alpha: {:?}",
+        g.alpha_applied
+    );
+}
+
+fn assert_all_alpha_original(
+    h: &SimHarness,
+    before: &std::collections::BTreeMap<isize, (u32, Option<crate::alpha::LayeredAttributes>)>,
+    label: &str,
+) {
+    let g = h.desktop.0.lock().unwrap();
+    for (&id, w) in &g.windows {
+        let (ex, layered) = before.get(&id).cloned().unwrap_or((0, None));
+        assert_eq!(w.ex_style, ex, "{label}: hwnd {id} ex-style restored");
+        assert_eq!(
+            w.layered, layered,
+            "{label}: hwnd {id} layered attributes restored"
+        );
+    }
+}
+
+/// Owner request: a mouse click-drag makes ONLY the dragged window translucent (the exact
+/// `animation.drag_opacity` alpha), and dropping restores its exact original style.
+#[test]
+fn mouse_drag_alpha_targets_only_the_dragged_window_and_restores() {
+    let mut cfg = note_cfg();
+    cfg["animation"]["drag_opacity"] = toml::Value::Float(0.6);
+    let mut h = SimHarness::with_setup(three_monitor_rig(), cfg, three_per_monitor);
+    focus(&mut h, 101);
+    let before = sim_alpha_state(&h);
+    let b = visible_rect(
+        &h,
+        102,
+        Rect {
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+        },
+    );
+    mouse_hold(&mut h, 101, (b.x + b.w * 3 / 8, b.y + b.h / 2));
+    h.settle_quiet();
+    assert!(h.engine.drag.is_some());
+    assert_only_dragged_alpha(&h, 101, 153, &before, "mouse click-drag");
+    let saved = h
+        .engine
+        .journal
+        .entries
+        .get(&101)
+        .and_then(|s| s.drag_alpha.clone())
+        .expect("original ex-style recorded in journal before the write");
+    assert_eq!(saved.ex_style, before[&101].0);
+    assert_eq!(saved.layered, before[&101].1);
+    h.desktop.0.lock().unwrap().keys_down.remove(&0x01);
+    h.engine.event(Event::Window(EVENT_SYSTEM_MOVESIZEEND, 101));
+    h.settle_quiet();
+    assert_all_alpha_original(&h, &before, "mouse click-drag drop");
+    assert!(
+        h.engine
+            .journal
+            .entries
+            .get(&101)
+            .is_none_or(|s| s.drag_alpha.is_none()),
+        "the drag-alpha journal record clears after restore"
+    );
+    h.stop_clean();
+}
+
+/// Owner request: a touchpad drag makes ONLY the carried window translucent and restores it on lift.
+#[test]
+fn touchpad_drag_alpha_targets_only_the_dragged_window_and_restores() {
+    let mut cfg = note_cfg();
+    cfg["animation"]["drag_opacity"] = toml::Value::Float(0.6);
+    cfg["touchpad"]["swipe_fling_enabled"] = toml::Value::Boolean(false);
+    cfg["touchpad"]["drag_axis_lock"] = toml::Value::Boolean(false);
+    let mut h = SimHarness::with_setup(three_monitor_rig(), cfg, three_per_monitor);
+    focus(&mut h, 101);
+    let before = sim_alpha_state(&h);
+    h.engine.event(Event::Contacts(four(500., 500.)));
+    for i in 1..=20 {
+        h.engine
+            .event(Event::Contacts(four(500. + 6. * i as f64, 500.)));
+        h.engine.tick().unwrap();
+        if h.engine.pad.is_some() {
+            break;
+        }
+    }
+    assert!(h.engine.pad.is_some(), "the pad drag started");
+    let drag_id = h.engine.drag.as_ref().expect("pad drag").id;
+    h.settle_quiet();
+    assert_only_dragged_alpha(&h, drag_id, 153, &before, "touchpad drag");
+    h.engine.event(Event::Contacts(vec![]));
+    h.settle();
+    assert_all_alpha_original(&h, &before, "touchpad lift");
+    h.stop_clean();
+}
+
+/// Owner request: in a group drag only the primary dragged window is translucent; the folded group
+/// members stay fully opaque, and the drop restores the primary.
+#[test]
+fn group_drag_alpha_targets_only_the_primary_window() {
+    let mut cfg = note_cfg();
+    cfg["animation"]["drag_opacity"] = toml::Value::Float(0.6);
+    let mut h = SimHarness::with_setup(three_monitor_rig(), cfg, three_per_monitor);
+    make_group(&mut h, "MON0", &[102, 103]);
+    let key = (1, "MON0".to_string());
+    let active = h.engine.strips[&key].active().unwrap();
+    let before = sim_alpha_state(&h);
+    let b = visible_rect(
+        &h,
+        101,
+        Rect {
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+        },
+    );
+    mouse_hold(&mut h, active, (b.x + b.w * 3 / 8, b.y + b.h / 2));
+    h.settle_quiet();
+    assert_only_dragged_alpha(&h, active, 153, &before, "group drag");
+    h.desktop.0.lock().unwrap().keys_down.remove(&0x01);
+    h.engine
+        .event(Event::Window(EVENT_SYSTEM_MOVESIZEEND, active));
+    h.settle();
+    assert_all_alpha_original(&h, &before, "group drop");
+    h.stop_clean();
+}
+
+/// Owner request: during a tab tear-off only the dragged source window is translucent; the new torn-off
+/// window and neighbours stay fully opaque, and the drag end restores the source.
+#[test]
+fn tab_tearoff_alpha_targets_only_the_dragged_source() {
+    let mut cfg = note_cfg();
+    cfg["animation"]["drag_opacity"] = toml::Value::Float(0.6);
+    let mut h = SimHarness::with_setup(primary_only_rig(), cfg, |sim| {
+        sim.add_window(SimWindow::new(
+            101,
+            Rect {
+                x: 0,
+                y: 0,
+                w: 900,
+                h: 1000,
+            },
+        ));
+        sim.add_window(SimWindow::new(
+            102,
+            Rect {
+                x: 960,
+                y: 0,
+                w: 900,
+                h: 1000,
+            },
+        ));
+        sim.foreground = 101;
+    });
+    focus(&mut h, 101);
+    let before = sim_alpha_state(&h);
+    let b = visible_rect(
+        &h,
+        102,
+        Rect {
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+        },
+    );
+    mouse_hold(&mut h, 101, (b.x + b.w * 3 / 8, b.y + b.h / 2));
+    h.settle_quiet();
+    assert_only_dragged_alpha(&h, 101, 153, &before, "tab tear-off source");
+    let torn_id = h.desktop.0.lock().unwrap().add_window(SimWindow::new(
+        201,
+        Rect {
+            x: 400,
+            y: 200,
+            w: 800,
+            h: 600,
+        },
+    ));
+    h.engine.event(Event::Window(EVENT_OBJECT_SHOW, torn_id));
+    h.settle_quiet();
+    let before_all = before.clone();
+    assert_only_dragged_alpha(&h, 101, 153, &before_all, "tab tear-off new window");
+    assert_eq!(
+        h.desktop.0.lock().unwrap().windows[&torn_id].ex_style & 0x0008_0000,
+        0,
+        "the torn-off window is never layered"
+    );
+    h.desktop.0.lock().unwrap().keys_down.remove(&0x01);
+    h.engine
+        .event(Event::Window(EVENT_SYSTEM_MOVESIZEEND, torn_id));
+    h.settle_quiet();
+    let g = h.desktop.0.lock().unwrap();
+    let orig = &before[&101];
+    assert_eq!(g.windows[&101].ex_style, orig.0);
+    assert_eq!(g.windows[&101].layered, orig.1);
+    assert_eq!(g.windows[&torn_id].ex_style & 0x0008_0000, 0);
+    drop(g);
+    h.stop_clean();
+}
+
+fn drag_alpha_skip_case(label: &str, cfg: toml::Value, mutate: impl FnOnce(&mut SimDesktop)) {
+    let mut h = SimHarness::with_setup(three_monitor_rig(), cfg, three_per_monitor);
+    focus(&mut h, 101);
+    mutate(&mut h.desktop.0.lock().unwrap());
+    let before = sim_alpha_state(&h);
+    let b = visible_rect(
+        &h,
+        102,
+        Rect {
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+        },
+    );
+    mouse_hold(&mut h, 101, (b.x + b.w * 3 / 8, b.y + b.h / 2));
+    h.settle_quiet();
+    assert!(h.engine.drag.is_some());
+    let g = h.desktop.0.lock().unwrap();
+    for (&id, w) in &g.windows {
+        let (ex, layered) = before.get(&id).cloned().unwrap_or((0, None));
+        assert_eq!(
+            (w.ex_style, w.layered.clone()),
+            (ex, layered),
+            "{label}: skipped hwnd {id} must stay unchanged"
+        );
+    }
+    assert!(
+        g.alpha_applied.is_empty(),
+        "{label}: no alpha write may happen: {:?}",
+        g.alpha_applied
+    );
+    drop(g);
+    assert!(
+        h.engine
+            .journal
+            .entries
+            .get(&101)
+            .is_none_or(|s| s.drag_alpha.is_none()),
+        "{label}: skipped drag leaves no drag-alpha journal record"
+    );
+    h.stopped = true;
+    h.desktop.0.lock().unwrap().keys_down.remove(&0x01);
+    h.engine.event(Event::Window(EVENT_SYSTEM_MOVESIZEEND, 101));
+    h.settle_quiet();
+}
+
+/// Safety rules: elevated (UIPI), UWP/ApplicationFrameHost, already layered with a color key or
+/// per-pixel alpha, hung, and unresponsive (2 ms probe) windows are skipped with no write.
+#[test]
+fn drag_alpha_skips_unsafe_windows() {
+    let cfg = |opacity: f64| {
+        let mut c = note_cfg();
+        c["animation"]["drag_opacity"] = toml::Value::Float(opacity);
+        c
+    };
+    drag_alpha_skip_case("elevated", cfg(0.6), |sim| {
+        sim.windows.get_mut(&101).unwrap().elevated = true;
+    });
+    drag_alpha_skip_case("ApplicationFrameHost", cfg(0.6), |sim| {
+        sim.windows.get_mut(&101).unwrap().process = "ApplicationFrameHost.exe".into();
+    });
+    drag_alpha_skip_case("ApplicationFrameWindow class", cfg(0.6), |sim| {
+        sim.windows.get_mut(&101).unwrap().class = "ApplicationFrameWindow".into();
+    });
+    drag_alpha_skip_case("color-key layered", cfg(0.6), |sim| {
+        let w = sim.windows.get_mut(&101).unwrap();
+        w.ex_style = 0x0008_0000;
+        w.layered = Some(crate::alpha::LayeredAttributes {
+            flags: 0x3,
+            color_key: 0x0011_2233,
+            alpha: 128,
+        });
+    });
+    drag_alpha_skip_case("per-pixel layered", cfg(0.6), |sim| {
+        let w = sim.windows.get_mut(&101).unwrap();
+        w.ex_style = 0x0008_0000;
+        w.layered = None;
+    });
+    drag_alpha_skip_case("hung", cfg(0.6), |sim| {
+        sim.windows.get_mut(&101).unwrap().hung = true;
+    });
+    drag_alpha_skip_case("probe failed", cfg(0.6), |sim| {
+        sim.windows.get_mut(&101).unwrap().probe_fails = true;
+    });
+    drag_alpha_skip_case("drag_opacity 1.0", cfg(1.0), |_sim| {});
+}
+
+/// Safety rule: a fullscreen window is skipped.
+#[test]
+fn drag_alpha_skips_fullscreen_window() {
+    let mut cfg = note_cfg();
+    cfg["animation"]["drag_opacity"] = toml::Value::Float(0.6);
+    let mut h = SimHarness::with_setup(three_monitor_rig(), cfg, three_per_monitor);
+    focus(&mut h, 101);
+    h.settle();
+    let bounds = h.engine.displays.iter().find(|m| m.0 == "MON0").unwrap().2;
+    {
+        let mut g = h.desktop.0.lock().unwrap();
+        let w = g.windows.get_mut(&101).unwrap();
+        w.rect = bounds;
+        w.caption = false;
+    }
+    h.engine
+        .event(Event::Window(EVENT_OBJECT_LOCATIONCHANGE, 101));
+    h.settle();
+    assert_eq!(
+        h.engine.strips[&(1, "MON0".into())].fullscreen_id(),
+        Some(101)
+    );
+    let before = sim_alpha_state(&h);
+    mouse_hold(&mut h, 101, (600, 400));
+    h.settle_quiet();
+    assert!(h.engine.drag.is_some());
+    assert!(
+        h.desktop.0.lock().unwrap().alpha_applied.is_empty(),
+        "a fullscreen window is not made translucent"
+    );
+    let g = h.desktop.0.lock().unwrap();
+    for (&id, w) in &g.windows {
+        let (ex, layered) = before.get(&id).cloned().unwrap_or((0, None));
+        assert_eq!((w.ex_style, w.layered.clone()), (ex, layered));
+    }
+    drop(g);
+    h.stopped = true;
+    h.desktop.0.lock().unwrap().keys_down.remove(&0x01);
+    h.engine.event(Event::Window(EVENT_SYSTEM_MOVESIZEEND, 101));
+    h.settle_quiet();
+}
+
+/// Crash recovery: a daemon killed mid-drag leaves the original ex-style in the journal; the next
+/// start restores it exactly.
+#[test]
+fn crash_mid_drag_restores_drag_alpha_on_next_start() {
+    let mut cfg = note_cfg();
+    cfg["animation"]["drag_opacity"] = toml::Value::Float(0.6);
+    let mut h = SimHarness::with_setup(three_monitor_rig(), cfg, three_per_monitor);
+    focus(&mut h, 101);
+    let before = sim_alpha_state(&h);
+    let b = visible_rect(
+        &h,
+        102,
+        Rect {
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+        },
+    );
+    mouse_hold(&mut h, 101, (b.x + b.w * 3 / 8, b.y + b.h / 2));
+    h.settle_quiet();
+    assert_only_dragged_alpha(&h, 101, 153, &before, "crash mid-drag");
+    let path = h.engine.journal.path.clone();
+    let mut journal = Journal::open(path).expect("journal reopened like next start");
+    assert!(
+        journal
+            .entries
+            .get(&101)
+            .is_some_and(|s| s.drag_alpha.is_some()),
+        "journal persisted the original style before the write"
+    );
+    let backend = FakeBackend(h.desktop.0.clone());
+    journal
+        .restore(&backend)
+        .expect("next-start journal restore succeeds");
+    assert_all_alpha_original(&h, &before, "next-start restore");
+    assert!(!journal.entries.contains_key(&101));
+    h.stopped = true;
+    drop(h);
+}
+
+/// `planor repair-regions --confirm`: a journaled drag-alpha record can be reported without
+/// mutation and restored with confirm while the placement journal entry stays for normal restore.
+#[test]
+fn repair_journal_drag_alpha_reports_and_restores() {
+    let mut cfg = note_cfg();
+    cfg["animation"]["drag_opacity"] = toml::Value::Float(0.6);
+    let mut h = SimHarness::with_setup(three_monitor_rig(), cfg, three_per_monitor);
+    focus(&mut h, 101);
+    let before = sim_alpha_state(&h);
+    let b = visible_rect(
+        &h,
+        102,
+        Rect {
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+        },
+    );
+    mouse_hold(&mut h, 101, (b.x + b.w * 3 / 8, b.y + b.h / 2));
+    h.settle_quiet();
+    assert_only_dragged_alpha(&h, 101, 153, &before, "before repair");
+    let backend = FakeBackend(h.desktop.0.clone());
+    let mut journal = Journal::open(h.engine.journal.path.clone()).unwrap();
+    let report =
+        crate::daemon::repair_journal_drag_alpha_with(&mut journal, &backend, false, false)
+            .expect("report only");
+    assert!(
+        report
+            .iter()
+            .any(|l| l.contains("would restore drag opacity")),
+        "report lists the journaled alpha: {report:?}"
+    );
+    assert_only_dragged_alpha(&h, 101, 153, &before, "report must not mutate");
+    let live = crate::daemon::repair_journal_drag_alpha_with(&mut journal, &backend, true, true)
+        .expect("live daemon skip");
+    assert!(live.iter().any(|l| l.contains("SKIPPED")), "{live:?}");
+    assert_only_dragged_alpha(&h, 101, 153, &before, "live daemon skipped");
+    let restored =
+        crate::daemon::repair_journal_drag_alpha_with(&mut journal, &backend, true, false)
+            .expect("confirmed repair");
+    assert!(
+        restored
+            .iter()
+            .any(|l| l.contains("restored exact original")),
+        "{restored:?}"
+    );
+    assert_all_alpha_original(&h, &before, "repair-regions restore");
+    let entry = journal.entries.get(&101).expect("placement entry stays");
+    assert!(entry.drag_alpha.is_none(), "only drag-alpha field cleared");
+    h.stopped = true;
+    drop(h);
+}
+
+/// Stop restores the dragged window's exact original style before the journal entry is dropped.
+#[test]
+fn stop_restores_drag_alpha_exactly() {
+    let mut cfg = note_cfg();
+    cfg["animation"]["drag_opacity"] = toml::Value::Float(0.6);
+    let mut h = SimHarness::with_setup(three_monitor_rig(), cfg, three_per_monitor);
+    focus(&mut h, 101);
+    let before = sim_alpha_state(&h);
+    let b = visible_rect(
+        &h,
+        102,
+        Rect {
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+        },
+    );
+    mouse_hold(&mut h, 101, (b.x + b.w * 3 / 8, b.y + b.h / 2));
+    h.settle_quiet();
+    assert_only_dragged_alpha(&h, 101, 153, &before, "before stop");
+    let path = h.engine.journal.path.clone();
+    let _ = h.cmd(Command::Stop);
+    h.stopped = true;
+    assert_all_alpha_original(&h, &before, "stop restore");
+    assert!(!path.exists(), "the recovery journal is cleared on stop");
+}
+
+/// Closing the dragged window during the drag clears the journal record and restores other windows.
+#[test]
+fn closing_dragged_window_mid_drag_clears_alpha_record() {
+    let mut cfg = note_cfg();
+    cfg["animation"]["drag_opacity"] = toml::Value::Float(0.6);
+    let mut h = SimHarness::with_setup(three_monitor_rig(), cfg, three_per_monitor);
+    focus(&mut h, 101);
+    let before = sim_alpha_state(&h);
+    let b = visible_rect(
+        &h,
+        102,
+        Rect {
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+        },
+    );
+    mouse_hold(&mut h, 101, (b.x + b.w * 3 / 8, b.y + b.h / 2));
+    h.settle_quiet();
+    assert_only_dragged_alpha(&h, 101, 153, &before, "before close");
+    h.desktop.0.lock().unwrap().windows.remove(&101);
+    h.engine.event(Event::Window(EVENT_OBJECT_DESTROY, 101));
+    h.engine.tick().unwrap();
+    h.settle_quiet();
+    let g = h.desktop.0.lock().unwrap();
+    for (&id, w) in &g.windows {
+        if id == 101 {
+            continue;
+        }
+        let (ex, layered) = before.get(&id).cloned().unwrap_or((0, None));
+        assert_eq!((w.ex_style, w.layered.clone()), (ex, layered));
+    }
+    drop(g);
+    assert!(
+        h.engine
+            .journal
+            .entries
+            .get(&101)
+            .is_none_or(|s| s.drag_alpha.is_none()),
+        "closed dragged window leaves no drag-alpha journal record"
+    );
+    assert!(h.engine.drag_alpha.is_none());
+    h.stopped = true;
+    drop(h);
+}
+
+/// A monitor topology change during the drag restores the dragged window's exact style.
+#[test]
+fn topology_change_during_drag_restores_alpha() {
+    let mut cfg = note_cfg();
+    cfg["animation"]["drag_opacity"] = toml::Value::Float(0.6);
+    let mut h = SimHarness::with_setup(three_monitor_rig(), cfg, three_per_monitor);
+    focus(&mut h, 101);
+    let before = sim_alpha_state(&h);
+    let b = visible_rect(
+        &h,
+        102,
+        Rect {
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+        },
+    );
+    mouse_hold(&mut h, 101, (b.x + b.w * 3 / 8, b.y + b.h / 2));
+    h.settle_quiet();
+    assert_only_dragged_alpha(&h, 101, 153, &before, "before topology");
+    h.engine.event(Event::Topology);
+    h.engine.tick().unwrap();
+    h.settle_quiet();
+    assert_all_alpha_original(&h, &before, "topology change");
+    assert!(h.engine.drag_alpha.is_none());
+    h.stopped = true;
+    drop(h);
 }
 
 /// #206/#208 on a negative-X portrait monitor: a held cross-monitor drag previews the destination strip, and the
@@ -18450,4 +19506,147 @@ fn startup_scan_does_not_broadcast_native_animation_changes_for_existing_windows
         !g.global_animations_disabled,
         "the startup scan does not touch the system animation setting"
     );
+}
+
+/// Win+W 2026-12-16 #5 follow-up: two windows that close together reflow the strip around them.
+/// The closing windows must keep top-layer edge-slide sprites (never tucked under a neighbour that
+/// is closing, scrolling in, or growing), and a surviving single window must fill the work area so
+/// no animation frame is left blank.
+#[test]
+fn closing_two_windows_at_once_puts_both_closes_on_top_and_keeps_the_screen_covered() {
+    let cases: &[(usize, &[(usize, usize)])] = &[
+        (3, &[(0, 1), (1, 2), (0, 2)]),
+        (4, &[(0, 1), (1, 2), (2, 3), (0, 3)]),
+        (5, &[(0, 1), (2, 3), (3, 4)]),
+    ];
+    for &(n, pairs) in cases {
+        for &(a, b) in pairs {
+            let mut h = SimHarness::with_setup(primary_only_rig(), anim_cfg(), move |sim| {
+                for i in 0..n {
+                    sim.add_window(SimWindow::new(
+                        101 + i as isize,
+                        Rect {
+                            x: 100 + 100 * i as i32,
+                            y: 70,
+                            w: 360,
+                            h: 240,
+                        },
+                    ));
+                }
+                sim.foreground = 101 + (n - 1) as isize;
+            });
+            h.settle();
+            let work = h.engine.displays[0].1;
+            let ids: Vec<isize> = (0..n).map(|i| 101 + i as isize).collect();
+            let closing = [ids[a], ids[b]];
+            let before = scene_count(&h);
+            for id in closing {
+                h.desktop
+                    .0
+                    .lock()
+                    .unwrap()
+                    .windows
+                    .get_mut(&id)
+                    .unwrap()
+                    .visible = false;
+                h.engine.event(Event::Window(EVENT_OBJECT_HIDE, id));
+                h.desktop.0.lock().unwrap().windows.remove(&id);
+                h.engine.event(Event::Window(EVENT_OBJECT_DESTROY, id));
+            }
+            h.settle();
+            let scenes = h.desktop.0.lock().unwrap().scenes[before..].to_vec();
+            let scene = scenes.last().expect("a scene after the closes");
+            assert_eq!(
+                scene.tiles.len(),
+                n - 2,
+                "n={n} pair=({a},{b}): remaining tiles"
+            );
+            if n == 3 {
+                let only = scene.tiles[0].1;
+                assert_eq!(
+                    only, work,
+                    "n=3 pair=({a},{b}): the last remaining window fills the work area"
+                );
+            }
+            let closes: Vec<_> = scene
+                .sprites
+                .iter()
+                .filter(|sp| sp.effect == planor::anim::Effect::Close)
+                .collect();
+            assert_eq!(
+                closes.len(),
+                2,
+                "n={n} pair=({a},{b}): both closing windows animate: {:?}",
+                scene.sprites
+            );
+            for sp in closes {
+                assert_eq!(
+                    sp.underneath, None,
+                    "n={n} pair=({a},{b}): a coalesced close stays on top: {sp:?}"
+                );
+                assert_eq!(sp.to.x, sp.from.x, "slides straight out the top edge");
+                assert_eq!(sp.to.w, sp.from.w);
+                assert_eq!(sp.to.h, sp.from.h);
+                assert!(
+                    sp.to.y + sp.to.h <= work.y,
+                    "the closing window ends fully above the monitor: {sp:?}"
+                );
+            }
+            h.stop_clean();
+        }
+    }
+}
+
+#[test]
+fn closes_one_frame_apart_never_anchor_a_sprite_on_a_window_that_is_gone() {
+    for n in [3usize, 4] {
+        let mut h = SimHarness::with_setup(primary_only_rig(), anim_cfg(), move |sim| {
+            for i in 0..n {
+                sim.add_window(SimWindow::new(
+                    101 + i as isize,
+                    Rect {
+                        x: 100 + 100 * i as i32,
+                        y: 70,
+                        w: 360,
+                        h: 240,
+                    },
+                ));
+            }
+            sim.foreground = 101 + (n - 1) as isize;
+        });
+        h.settle();
+        let ids: Vec<isize> = (0..n).map(|i| 101 + i as isize).collect();
+        let before = scene_count(&h);
+        for id in [ids[n - 2], ids[n - 1]] {
+            h.desktop
+                .0
+                .lock()
+                .unwrap()
+                .windows
+                .get_mut(&id)
+                .unwrap()
+                .visible = false;
+            h.engine.event(Event::Window(EVENT_OBJECT_HIDE, id));
+            h.desktop.0.lock().unwrap().windows.remove(&id);
+            h.engine.event(Event::Window(EVENT_OBJECT_DESTROY, id));
+            h.settle();
+        }
+        let scenes = h.desktop.0.lock().unwrap().scenes[before..].to_vec();
+        for scene in &scenes {
+            for sp in scene
+                .sprites
+                .iter()
+                .filter(|sp| sp.effect == planor::anim::Effect::Close)
+            {
+                if let Some(u) = sp.underneath {
+                    assert!(
+                        scene.tiles.iter().any(|t| t.0 == u.anchor),
+                        "n={n}: a close sprite must not tuck under a window that is no longer a tile: {sp:?} tiles={:?}",
+                        scene.tiles
+                    );
+                }
+            }
+        }
+        h.stop_clean();
+    }
 }

@@ -6,7 +6,9 @@ This guide is the canonical reference for all LLMs and developers working on Pla
 - **Scripting language**: **Node.js native TypeScript (`.mts`)** executed directly by Node without compilation or `node_modules` (`node scripts/planor.mts <cmd>`). All legacy PowerShell `.ps1` scripts have been retired and `.git/hooks/pre-commit` blocks adding new `.ps1` files.
 - **Persistence**: **One portable SQLite file (`planor.db`)** holds all runtime state — settings (with default/min/max bounds), window rules, crash recovery, OS backups, sessions (admin elevation, OS build, CPU cores, monitors, theme), full screen topology (`screens`), observed windows (`windows_seen` with exe path, admin/UIPI, DPI, styles, min/max bounds), panics/errors (`exceptions`), traces, profiler spans, marks, OS/GPU counters, frame telemetry, overlay render frames, embedded DXGI video frames, Win+W notes, 2-minute continuous-trace incidents, recorded gestures, and verification findings.
 
-Full schema DDL: [`docs/DB_SCHEMA.sql`](DB_SCHEMA.sql) (26 tables, 36 indexes, 4 views).
+Full schema DDL: [`docs/DB_SCHEMA.sql`](DB_SCHEMA.sql) (26 tables, 36 indexes, 4 views, schema_version 3).
+
+Every Win+W note and incident records the running build: `app_version` (crate version), `build_commit` (short git commit embedded by `build.rs`, `-dirty` when tracked files had changes, `unknown` without git) and `exe_path` (installed vs dev executable). Existing rows are backfilled from `sessions` where known when an older database is opened; older exports import and migrate on reopen.
 
 ---
 
@@ -41,7 +43,7 @@ Run any preset via **Node TypeScript** (`node scripts/planor.mts q <preset>`) or
 | Preset | What It Returns |
 | --- | --- |
 | `list` | Catalog of all built-in diagnostic presets |
-| `health` | Same as `doctor`: integrity, size, daemon status, latest session, screens, elevated apps, crashes, stalls, counter peaks, worst spans |
+| `health` | Same as `doctor`: integrity, size, daemon status, latest session, screens, elevated apps, crashes, stalls, recent flags/notes with build version, counter peaks, worst spans |
 | `screens` | Full display topology: resolution, work area, DPI/scale%, refresh Hz, orientation (`landscape`/`portrait`), primary flag, taskbar edge & thickness px, park edge |
 | `apps` | Observed windows (`windows_seen`): `hwnd`, `pid`, `process_name`, full `exe_path`, `is_elevated` (admin), DPI, styles, min/max size bounds, rule |
 | `elevated` | Elevated/Administrator windows only (instant UIPI triage) |
@@ -49,8 +51,8 @@ Run any preset via **Node TypeScript** (`node scripts/planor.mts q <preset>`) or
 | `stalls` | Watchdog `STALL`, `SLOW`, `JANK`, and `INVARIANT` marks |
 | `spans` | Min / avg / max profiler span latencies (`v_span_stats`) |
 | `counters` | Min / avg / max CPU %, RAM, GDI/USER/handles, VRAM, DWM compose FPS (`v_counter_stats`) |
-| `notes` | Win+W notes and incidents with 2-minute evidence counts (`v_incident_summary`), the stall thread/span, and for an `interrupted` incident `interrupted_by`: how the session ended and how long after the trigger (a `planor stop` right after a stall is a clean exit, not a lost incident) |
-| `incident` | Relative-ms trace & mark timeline around `--incident <id>` |
+| `notes` | Win+W notes and incidents with 2-minute evidence counts (`v_incident_summary`), the creating build (`app_version`, `build_commit`), the stall thread/span, and for an `interrupted` incident `interrupted_by`: how the session ended and how long after the trigger (a `planor stop` right after a stall is a clean exit, not a lost incident) |
+| `incident` | Relative-ms trace & mark timeline around `--incident <id>`, including the incident's `app_version` and `build_commit` |
 | `latency` | Worst render-flush to screen-present latencies (`v_frame_latency`) |
 | `settings` | Non-default settings (value vs default/min/max) and active `window_rules` |
 | `timeline` | Unified chronological timeline of exceptions, marks, and notes |
