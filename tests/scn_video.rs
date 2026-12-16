@@ -1128,6 +1128,7 @@ fn fullscreen_borderless_d3d11_video_window_scroll_preserves_frame() {
         "setup: the borderless video's client is the h - 1 frame"
     );
     let presents = video.presents();
+    let work = primary_work();
 
     let parked_seen = Cell::new(false);
     let samples = Cell::new(0usize);
@@ -1138,10 +1139,11 @@ fn fullscreen_borderless_d3d11_video_window_scroll_preserves_frame() {
             (w - mon_w).abs() <= 2 && (h - mon_h).abs() <= 2,
             "{when}: the fullscreen video frame {w}x{h} must stay within 2 px of the monitor {mon_w}x{mon_h}"
         );
-        // Parked = at most a 2 px sliver of the window is left on this monitor (it stays on a monitor so the app
-        // keeps painting, hidden by an empty window region), or none at all.
-        let sliver_x = (r.right.min(mon.right) - r.left.max(mon.left)).max(0);
-        let sliver_y = (r.bottom.min(mon.bottom) - r.top.max(mon.top)).max(0);
+        // Parked = at most a 2 px sliver of the window is left on the monitor work area (its park edge is
+        // the work-area edge above the taskbar, so it stays on a monitor and the app keeps painting, hidden
+        // by an empty window region), or none at all.
+        let sliver_x = (r.right.min(work.right) - r.left.max(work.left)).max(0);
+        let sliver_y = (r.bottom.min(work.bottom) - r.top.max(work.top)).max(0);
         if sliver_x <= 2 || sliver_y <= 2 {
             parked_seen.set(true);
         }
@@ -1886,8 +1888,8 @@ fn parked_video_restores_visible_after_clean_stop_and_restart_adoption() {
         tile_of(&daemon_state(&d), video.hwnd).is_some_and(|t| t["parked"].as_bool() == Some(true)),
         "setup: the video never got parked"
     );
-    // Default parking keeps the browser-class video on its monitor's 1 px strip behind the
-    // hardened hiding region (marker + region hash + region), so it keeps painting.
+    // Default parking keeps the browser-class video on its monitor work area's 1 px strip behind
+    // the hardened hiding region (marker + region hash + region), so it keeps painting.
     assert!(
         wait_until(Duration::from_secs(2), || {
             window_region_kind(video.hwnd) != 0
@@ -2014,7 +2016,6 @@ fn parked_video_restores_visible_after_clean_stop_and_restart_adoption() {
 #[ignore]
 fn parked_video_keeps_painting_with_default_region_park() {
     aware();
-    let mon = primary_monitor_bounds();
     let s0 = Sentinel::at(0, 0, 40, 40);
     let s1 = Sentinel::at(1, 0, 120, 160);
     let video = VideoWindow::new(320, 80, 640, 480);
@@ -2045,12 +2046,15 @@ fn parked_video_keeps_painting_with_default_region_park() {
         "parked video must have a Planor marker, region hash and hiding region"
     );
     let r = video.rect();
-    let strip_w = (r.right.min(mon.right) - r.left.max(mon.left)).max(0);
-    let strip_h = (r.bottom.min(mon.bottom) - r.top.max(mon.top)).max(0);
+    let (mon, work) = monitor_rects_for_window(video.hwnd);
+    let strip = intersect_rect(r, work);
+    let strip_w = (strip.right - strip.left).max(0);
+    let strip_h = (strip.bottom - strip.top).max(0);
     assert!(
         (strip_w <= 2 || strip_h <= 2) && strip_w > 0 && strip_h > 0,
-        "default region parking keeps only a 1 px strip on its monitor: {:?} vs {:?}",
+        "default region parking keeps only a 1 px strip on its work area: {:?} vs work {:?} (monitor {:?})",
         (r.left, r.top, r.right, r.bottom),
+        (work.left, work.top, work.right, work.bottom),
         (mon.left, mon.top, mon.right, mon.bottom)
     );
     let before = video.presents();
