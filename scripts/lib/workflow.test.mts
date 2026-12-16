@@ -5,6 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
+import { desktopGuardWarning } from "./desktop_guard.mts";
 import { runNotes } from "./workflow.mts";
 
 /** A throwaway repository root with a docs folder; removed when the test ends. */
@@ -115,4 +116,30 @@ test("the retired tracker commands are refused before anything is read", (t) => 
   }
   fs.writeFileSync(path.join(root, "docs", "notes.json"), '{"notes":[]}\n', "utf8");
   assert.throws(() => runNotes(root, "add"), /JSON note tracking is retired/);
+});
+
+test("desktop guard warns about a non-ignored test that shows a real window", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "planor-guard-test-"));
+  fs.mkdirSync(path.join(root, "src"), { recursive: true });
+  fs.writeFileSync(
+    path.join(root, "src", "sample.rs"),
+    "#[test]\nfn safe_test() { assert_eq!(1, 1); }\n#[test]\nfn bad_test() { unsafe { ShowWindow(hwnd, SW_SHOW); } }\n",
+    "utf8",
+  );
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const warning = desktopGuardWarning(root);
+  assert.ok(warning);
+  assert.match(warning, /src\/sample\.rs:3 bad_test \(ShowWindow\)/);
+});
+
+test("desktop guard ignores pure tests, ignored tests and test-window helper internals", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "planor-guard-test-"));
+  fs.mkdirSync(path.join(root, "src"), { recursive: true });
+  fs.writeFileSync(
+    path.join(root, "src", "win32.rs"),
+    "#[test]\nfn pure_test() { assert_eq!(1, 1); }\n#[test]\n#[ignore]\nfn live_test() { unsafe { ShowWindow(hwnd, SW_SHOW); } }\n#[cfg(test)]\nmod test_windows {\n    fn helper() { unsafe { CreateWindowExW(0, c, t, 0, x, y, w, h, p, m, i, l); } }\n}\n",
+    "utf8",
+  );
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  assert.equal(desktopGuardWarning(root), null);
 });

@@ -207,11 +207,16 @@ for f in src/backend.rs src/daemon.rs src/render.rs src/win32.rs src/perf.rs src
   fi
 done
 
+# The unit tier must not create, show or focus real desktop windows.
+export PLANOR_UNIT_NO_DESKTOP=1
+echo "[pre-commit] checking for visible-window tests in the unit tier..."
+node scripts/planor.mts desktop-guard
+
 echo "[pre-commit] running core, property & simulated daemon unit tests..."
-cargo test --test core --quiet
-cargo test --test prop_core --quiet
-cargo test --test anim --quiet
-cargo test --bin planor sim_tests --quiet
+PLANOR_UNIT_NO_DESKTOP=1 cargo test --test core --quiet
+PLANOR_UNIT_NO_DESKTOP=1 cargo test --test prop_core --quiet
+PLANOR_UNIT_NO_DESKTOP=1 cargo test --test anim --quiet
+PLANOR_UNIT_NO_DESKTOP=1 cargo test --bin planor sim_tests --quiet
 
 echo "[pre-commit] running Node script tests (node --test scripts/lib/workflow.test.mts)..."
 node --test --test-reporter=dot scripts/lib/workflow.test.mts

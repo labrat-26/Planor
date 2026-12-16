@@ -2211,6 +2211,10 @@ pub(crate) fn window_title(id: isize) -> String {
 pub(crate) fn marked_windows() -> Vec<MarkedWindowInfo> {
     unsafe extern "system" fn cb(h: HWND, l: isize) -> i32 {
         let id = h as isize;
+        #[cfg(test)]
+        if !crate::win32::test_windows::allow_test_desktop_read(id) {
+            return 1;
+        }
         if crate::region::has_parked_region(id) {
             unsafe { (*(l as *mut Vec<isize>)).push(id) };
         }
@@ -3366,6 +3370,221 @@ mod park_class_tests {
 pub(crate) mod test_windows {
     use super::*;
     use std::sync::mpsc;
+    use std::sync::{Mutex, OnceLock};
+
+    pub(crate) const UNIT_NO_DESKTOP_ENV: &str = "PLANOR_UNIT_NO_DESKTOP";
+    pub(crate) const DESKTOP_GUARD_MARKER: &str = "PLANOR_UNIT_NO_DESKTOP_VIOLATION";
+    pub(crate) const TEST_WINDOW_X: i32 = -32000;
+    pub(crate) const TEST_WINDOW_Y: i32 = -32000;
+    const SAFE_TEST_EX_STYLE: u32 = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+
+    static TEST_HWNDS: OnceLock<Mutex<Vec<isize>>> = OnceLock::new();
+    static GUARD_REPORT_SUPPRESSED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    fn test_hwnds() -> &'static Mutex<Vec<isize>> {
+        TEST_HWNDS.get_or_init(|| Mutex::new(Vec::new()))
+    }
+
+    pub(crate) fn unit_no_desktop() -> bool {
+        std::env::var(UNIT_NO_DESKTOP_ENV).is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    }
+
+    fn report_violation(message: &str) {
+        if !GUARD_REPORT_SUPPRESSED.load(std::sync::atomic::Ordering::Relaxed) {
+            eprintln!("{DESKTOP_GUARD_MARKER}: {message}");
+        }
+    }
+
+    struct SuppressGuardReport;
+
+    impl SuppressGuardReport {
+        fn new() -> Self {
+            GUARD_REPORT_SUPPRESSED.store(true, std::sync::atomic::Ordering::Relaxed);
+            Self
+        }
+    }
+
+    impl Drop for SuppressGuardReport {
+        fn drop(&mut self) {
+            GUARD_REPORT_SUPPRESSED.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Parameters for a test-owned top-level window: always hidden (no WS_VISIBLE), off-screen
+    /// (-32000,-32000), tool-window and non-activating, never topmost. A test that asks for a
+    /// visible or topmost window is refused (and reported to the unit-tier scripts).
+    pub(crate) fn safe_test_window_params(
+        style: u32,
+        ex_style: u32,
+    ) -> std::result::Result<(u32, u32, i32, i32), String> {
+        let unit_mode = unit_no_desktop();
+        let mut problems = Vec::new();
+        if style & WS_VISIBLE != 0 {
+            problems.push(if unit_mode {
+                "WS_VISIBLE under PLANOR_UNIT_NO_DESKTOP=1"
+            } else {
+                "WS_VISIBLE"
+            });
+        }
+        if ex_style & WS_EX_TOPMOST != 0 {
+            problems.push(if unit_mode {
+                "WS_EX_TOPMOST under PLANOR_UNIT_NO_DESKTOP=1"
+            } else {
+                "WS_EX_TOPMOST"
+            });
+        }
+        if !problems.is_empty() {
+            let msg = format!("test window requested {}", problems.join(" and "));
+            report_violation(&msg);
+            return Err(msg);
+        }
+        let style = style & !WS_VISIBLE;
+        let ex_style = (ex_style & !WS_EX_TOPMOST) | SAFE_TEST_EX_STYLE;
+        Ok((style, ex_style, TEST_WINDOW_X, TEST_WINDOW_Y))
+    }
+
+    unsafe fn window_is_safe(
+        hwnd: HWND,
+        require_offscreen: bool,
+    ) -> std::result::Result<(), String> {
+        if hwnd.is_null() {
+            return Err("null window handle".into());
+        }
+        let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 };
+        let mut problems = Vec::new();
+        if unsafe { IsWindowVisible(hwnd) } != 0 {
+            problems.push("visible".to_string());
+        }
+        if ex & WS_EX_TOPMOST != 0 {
+            problems.push("topmost".to_string());
+        }
+        if ex & SAFE_TEST_EX_STYLE != SAFE_TEST_EX_STYLE {
+            problems.push(format!("ex-style {ex:#x} lacks tool/noactivate"));
+        }
+        if unsafe { GetForegroundWindow() } == hwnd {
+            problems.push("foreground".to_string());
+        }
+        if require_offscreen {
+            let mut r = RECT::default();
+            if unsafe { GetWindowRect(hwnd, &mut r) } != 0 {
+                let offscreen = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) }.is_null();
+                if !offscreen || r.left > TEST_WINDOW_X + 100 {
+                    problems.push(format!(
+                        "not off-screen (rect {},{} {}x{})",
+                        r.left,
+                        r.top,
+                        r.right - r.left,
+                        r.bottom - r.top
+                    ));
+                }
+            }
+        }
+        if problems.is_empty() {
+            Ok(())
+        } else {
+            Err(problems.join(", "))
+        }
+    }
+
+    /// Check a real test-created top-level window is hidden, non-activating, tool-window, not
+    /// topmost and not foreground, then record it so test helpers can consult the registry.
+    pub(crate) unsafe fn certify_test_window(
+        hwnd: HWND,
+        label: &str,
+        require_offscreen: bool,
+    ) -> std::result::Result<(), String> {
+        if let Err(e) = unsafe { window_is_safe(hwnd, require_offscreen) } {
+            let msg = format!("{label} created an unsafe test window: {e}");
+            report_violation(&msg);
+            return Err(msg);
+        }
+        let id = hwnd as isize;
+        let mut g = test_hwnds().lock().unwrap_or_else(|e| e.into_inner());
+        if !g.contains(&id) {
+            g.push(id);
+        }
+        Ok(())
+    }
+
+    /// Create a real test window through the guarded path: hidden, off-screen, tool-window,
+    /// non-activating and never topmost. Fails when a test requests a visible/topmost window.
+    pub(crate) unsafe fn create_guarded_window(
+        class: &str,
+        title: &str,
+        style: u32,
+        ex_style: u32,
+        width: i32,
+        height: i32,
+    ) -> std::result::Result<HWND, String> {
+        let (style, ex_style, x, y) = safe_test_window_params(style, ex_style)?;
+        let hwnd = unsafe {
+            CreateWindowExW(
+                ex_style,
+                wide(class).as_ptr(),
+                wide(title).as_ptr(),
+                style,
+                x,
+                y,
+                width,
+                height,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(null()),
+                null(),
+            )
+        };
+        if hwnd.is_null() {
+            let msg = format!(
+                "CreateWindowExW failed for guarded test window {title:?}: {}",
+                io::Error::last_os_error()
+            );
+            report_violation(&msg);
+            return Err(msg);
+        }
+        if let Err(e) = unsafe { certify_test_window(hwnd, title, true) } {
+            unsafe { DestroyWindow(hwnd) };
+            return Err(e);
+        }
+        Ok(hwnd)
+    }
+
+    pub(crate) fn forget_test_window(id: isize) {
+        test_hwnds()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|&h| h != id);
+    }
+
+    pub(crate) fn is_registered_test_window(id: isize) -> bool {
+        test_hwnds()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&id)
+    }
+
+    /// Unit-test-only enumeration filter: a test binary may only inspect windows its own test
+    /// harness created (so `marked_windows` never probes the owner's real windows).
+    pub(crate) fn allow_test_desktop_read(id: isize) -> bool {
+        is_registered_test_window(id)
+    }
+
+    /// Verify a test window is still safe before it is destroyed; reports a guard marker if not.
+    pub(crate) fn verify_test_window_safe(id: isize, label: &str) -> bool {
+        unsafe {
+            let hwnd = id as HWND;
+            if IsWindow(hwnd) == 0 {
+                return true;
+            }
+            match window_is_safe(hwnd, false) {
+                Ok(()) => true,
+                Err(e) => {
+                    report_violation(&format!("{label} window {id:#x} became unsafe: {e}"));
+                    false
+                }
+            }
+        }
+    }
 
     /// Real top-level window on a thread that pumps messages. Cross-thread Win32 calls
     /// (`SetWindowRgn`, `GetWindowRgn`, `SetWindowPlacement`) complete promptly on it, like an
@@ -3419,21 +3638,14 @@ pub(crate) mod test_windows {
                         );
                     }
                 }
-                let (x, y, w, h) = rect;
-                let hwnd = CreateWindowExW(
-                    0,
-                    wide(&class).as_ptr(),
-                    wide(&title).as_ptr(),
-                    WS_POPUP,
-                    x,
-                    y,
-                    w,
-                    h,
-                    null_mut(),
-                    null_mut(),
-                    GetModuleHandleW(null()),
-                    null(),
-                );
+                let (_, _, w, h) = rect;
+                let hwnd = match create_guarded_window(&class, &title, WS_POPUP, 0, w, h) {
+                    Ok(h) => h,
+                    Err(_) => {
+                        let _ = ready_tx.send((0, 0, false));
+                        return;
+                    }
+                };
                 let ok = !hwnd.is_null();
                 let mut region_set = true;
                 if ok && let Some((l, t, r, b)) = region {
@@ -3508,16 +3720,59 @@ pub(crate) mod test_windows {
     impl Drop for PumpWindow {
         fn drop(&mut self) {
             self.resume();
+            verify_test_window_safe(self.id, "PumpWindow");
             unsafe {
                 PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0);
             }
             if let Some(j) = self.join.take() {
                 let _ = j.join();
             }
+            forget_test_window(self.id);
         }
     }
-}
 
+    /// The guard's own checks: visible/topmost requests are refused, safe parameters are hidden,
+    /// off-screen, tool-window and non-activating, and a real pump window passes the checks and
+    /// is held in the registry until it is dropped.
+    #[test]
+    fn desktop_guard_refuses_visible_and_topmost_test_windows() {
+        let _quiet = SuppressGuardReport::new();
+        assert!(
+            safe_test_window_params(WS_POPUP | WS_VISIBLE, 0)
+                .unwrap_err()
+                .contains("WS_VISIBLE"),
+            "a visible test window must be refused"
+        );
+        assert!(
+            safe_test_window_params(WS_POPUP, WS_EX_TOPMOST)
+                .unwrap_err()
+                .contains("WS_EX_TOPMOST"),
+            "a topmost test window must be refused"
+        );
+        drop(_quiet);
+        let (style, ex, x, y) = safe_test_window_params(WS_POPUP, 0).expect("safe params");
+        assert_eq!(style & WS_VISIBLE, 0, "test windows are never visible");
+        assert_eq!(ex & SAFE_TEST_EX_STYLE, SAFE_TEST_EX_STYLE);
+        assert_eq!(ex & WS_EX_TOPMOST, 0);
+        assert_eq!((x, y), (TEST_WINDOW_X, TEST_WINDOW_Y));
+
+        let win = PumpWindow::spawn(None);
+        assert!(
+            is_registered_test_window(win.id),
+            "a guarded test window is registered while alive"
+        );
+        assert!(
+            verify_test_window_safe(win.id, "guard-test"),
+            "a guarded test window is hidden, tool-window, non-activating and not foreground"
+        );
+        let id = win.id;
+        drop(win);
+        assert!(
+            !is_registered_test_window(id),
+            "the test window leaves the registry when dropped"
+        );
+    }
+}
 #[cfg(test)]
 mod animation_fallback_live {
     use super::*;
@@ -4868,8 +5123,10 @@ mod region_policy_tests {
     #[test]
     fn repair_detects_exited_open_process_as_dead_owner() {
         use std::os::windows::io::AsRawHandle;
+        use std::os::windows::process::CommandExt;
         let mut child = std::process::Command::new("cmd")
             .args(["/C", "exit", "0"])
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW: no console window on the owner's desktop
             .spawn()
             .expect("spawn short-lived child");
         let pid = child.id();
@@ -5245,20 +5502,20 @@ mod hung_park_region_tests {
             let (reply_tx, reply_rx) = mpsc::channel::<bool>();
             let (ready_tx, ready_rx) = mpsc::channel::<(isize, bool)>();
             let join = std::thread::spawn(move || unsafe {
-                let hwnd = CreateWindowExW(
-                    0,
-                    wide("STATIC").as_ptr(),
-                    wide("planor-hung-region-test").as_ptr(),
+                let hwnd = match super::test_windows::create_guarded_window(
+                    "STATIC",
+                    "planor-hung-region-test",
                     WS_POPUP,
                     0,
-                    0,
                     64,
                     64,
-                    null_mut(),
-                    null_mut(),
-                    GetModuleHandleW(null()),
-                    null(),
-                );
+                ) {
+                    Ok(h) => h,
+                    Err(_) => {
+                        let _ = ready_tx.send((0, false));
+                        return;
+                    }
+                };
                 let ok = !hwnd.is_null();
                 // The application may own a shape region of its own (8x8).
                 let region_set = ok
@@ -5289,6 +5546,10 @@ mod hung_park_region_tests {
                             let _ = reply_tx.send(ok);
                         }
                         Cmd::Stop => {
+                            super::test_windows::verify_test_window_safe(
+                                hwnd as isize,
+                                "HungWindow",
+                            );
                             DestroyWindow(hwnd);
                             break;
                         }
@@ -5330,6 +5591,7 @@ mod hung_park_region_tests {
             if let Some(j) = self.join.take() {
                 let _ = j.join();
             }
+            super::test_windows::forget_test_window(self.id);
             PARKED
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())

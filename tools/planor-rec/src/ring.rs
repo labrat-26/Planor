@@ -1345,6 +1345,7 @@ seg-0-005.ts,5.000000,5.400000
 
     #[test]
     fn ffmpeg_segment_wrap_and_concat_remux_produces_mp4() {
+        use std::os::windows::process::CommandExt;
         let Some(ffmpeg) = util::find_ffmpeg() else {
             return;
         };
@@ -1355,6 +1356,7 @@ seg-0-005.ts,5.000000,5.400000
         let seg_pat = dir.join("seg-0-%03d.ts");
 
         let status = Command::new(&ffmpeg)
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW: no console window on the owner's desktop
             .args([
                 "-hide_banner",
                 "-loglevel",
@@ -1423,6 +1425,7 @@ seg-0-005.ts,5.000000,5.400000
 
         let mp4 = dir.join("video-0.mp4");
         let remux = Command::new(&ffmpeg)
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
             .args([
                 "-hide_banner",
                 "-loglevel",

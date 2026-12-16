@@ -6171,15 +6171,24 @@ fn create_settings_window(
         let style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
         let mut outer = rect(0, 0, mul(width_logical, dpi), mul(height_logical, dpi));
         AdjustWindowRectEx(&mut outer, style, 0, WS_EX_CONTROLPARENT);
+        let (win_w, win_h) = (outer.right - outer.left, outer.bottom - outer.top);
+        // Unit/UI tests create a real top-level window: keep it hidden, off-screen, tool-window
+        // and non-activating so it can never cover, steal focus from or appear over the desktop.
+        #[cfg(test)]
+        let (style, ex_style, win_x, win_y) =
+            crate::win32::test_windows::safe_test_window_params(style, WS_EX_CONTROLPARENT)
+                .expect("safe settings test window");
+        #[cfg(not(test))]
+        let (ex_style, win_x, win_y) = (WS_EX_CONTROLPARENT, CW_USEDEFAULT, CW_USEDEFAULT);
         let hwnd = CreateWindowExW(
-            WS_EX_CONTROLPARENT,
+            ex_style,
             wide("PlanorSettings").as_ptr(),
             wide("Planor Settings").as_ptr(),
             style,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            outer.right - outer.left,
-            outer.bottom - outer.top,
+            win_x,
+            win_y,
+            win_w,
+            win_h,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             instance,
@@ -6187,6 +6196,11 @@ fn create_settings_window(
         );
         if hwnd.is_null() {
             return Err("cannot create the settings window".into());
+        }
+        #[cfg(test)]
+        if let Err(e) = crate::win32::test_windows::certify_test_window(hwnd, "settings-ui", true) {
+            DestroyWindow(hwnd);
+            return Err(e.into());
         }
         let mk = |class: &str, style: u32, ex: u32, id: usize| {
             CreateWindowExW(
@@ -6889,7 +6903,9 @@ mod tests {
     unsafe fn destroy_settings(ptr: *mut State) {
         let s = unsafe { &mut *ptr };
         if !s.hwnd.is_null() {
+            crate::win32::test_windows::verify_test_window_safe(s.hwnd as isize, "settings-ui");
             unsafe { DestroyWindow(s.hwnd) };
+            crate::win32::test_windows::forget_test_window(s.hwnd as isize);
         }
         STATE.store(std::ptr::null_mut(), Ordering::Relaxed);
         drop(unsafe { Box::from_raw(ptr) });

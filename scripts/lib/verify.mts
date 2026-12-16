@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { DESKTOP_GUARD_MARKER, UNIT_NO_DESKTOP_ENV, desktopGuardWarning } from "./desktop_guard.mts";
 
 export interface RebuildResult {
   pid: number;
@@ -450,11 +451,15 @@ export async function runVerify(
 
   const results: VerifyTestResult[] = [];
   if (opts.tier !== "live") {
+    const guardEnv: Record<string, string> = { [UNIT_NO_DESKTOP_ENV]: "1" };
+    const guardWarning = desktopGuardWarning(root);
+    if (guardWarning) console.log(`WARNING: ${guardWarning}`);
     console.log("== building workspace test executables");
     const pre = spawnSync("cargo", ["test", "--no-run", "--workspace"], {
       cwd: root,
       stdio: "inherit",
       windowsHide: true,
+      env: { ...process.env, ...guardEnv },
     });
     if (pre.status !== 0) {
       throw new Error("cargo test --no-run --workspace failed");
@@ -468,12 +473,17 @@ export async function runVerify(
         const spec = unitSpecs[idx++];
         const slug = spec.name.replace(/[^a-zA-Z0-9_-]+/g, "_");
         const logPath = path.join(outDir, `unit_${slug}.log`);
-        const r = await runCargoAsync(root, spec.args, logPath);
+        const r = await runCargoAsync(root, spec.args, logPath, guardEnv);
         const status = r.ok ? "PASS" : "FAIL";
         const counts = parseTestCounts(r.text);
         console.log(
           `${status.padEnd(6)} unit :: ${spec.name} (${(r.durationMs / 1000).toFixed(2)}s, ${countsLabel(counts)})`,
         );
+        if (r.text.includes(DESKTOP_GUARD_MARKER)) {
+          console.log(
+            `WARNING: unit :: ${spec.name} reported a desktop-touching test (${DESKTOP_GUARD_MARKER}); see ${logPath}`,
+          );
+        }
         results.push({
           name: `unit :: ${spec.name}`,
           tier: "unit",
@@ -497,6 +507,7 @@ export async function runVerify(
         cwd: root,
         encoding: "utf8",
         windowsHide: true,
+        env: { ...process.env, ...guardEnv },
       });
       const text = `${res.stdout ?? ""}${res.stderr ?? ""}`;
       fs.writeFileSync(nodeLog, text, "utf8");
