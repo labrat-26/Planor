@@ -14044,6 +14044,84 @@ fn stop_succeeds_and_keeps_an_unrestorable_window_in_the_journal() {
     assert!(!h.engine.journal.entries.contains_key(&102));
 }
 
+/// #182: a managed window that hides itself (WS_VISIBLE cleared while the process stays alive, as Chrome leaves a
+/// closed window in background mode) must stay hidden across `planor stop`: `Journal::restore` must never show a
+/// window the application hid. A visible managed window still comes back visible at its saved rect.
+#[test]
+fn stop_keeps_a_hidden_window_hidden_and_restores_a_visible_one() {
+    let mut h = SimHarness::with_setup(primary_only_rig(), test_cfg(), |sim| {
+        sim.add_window(SimWindow::new(
+            101,
+            Rect {
+                x: 0,
+                y: 0,
+                w: 800,
+                h: 1000,
+            },
+        ));
+        sim.add_window(SimWindow::new(
+            102,
+            Rect {
+                x: 400,
+                y: 0,
+                w: 800,
+                h: 1000,
+            },
+        ));
+    });
+    h.settle();
+    let saved_101 = {
+        let saved = &h.engine.journal.entries[&101];
+        let [l, t, r, b] = saved.rect;
+        Rect {
+            x: l,
+            y: t,
+            w: r - l,
+            h: b - t,
+        }
+    };
+    assert!(
+        h.engine.journal.entries.contains_key(&101),
+        "precondition: the visible window is captured in the recovery journal"
+    );
+    assert!(
+        h.engine.journal.entries.contains_key(&102),
+        "precondition: the second visible window is captured too"
+    );
+    // Chrome hides the closed window: WS_VISIBLE is cleared, the placement stays as it was, the process lives on.
+    h.desktop
+        .0
+        .lock()
+        .unwrap()
+        .windows
+        .get_mut(&101)
+        .unwrap()
+        .visible = false;
+    h.engine.event(Event::Window(EVENT_OBJECT_HIDE, 101));
+    h.settle();
+    assert!(
+        h.engine.strips.values().all(|s| s.locate(101).is_none()),
+        "a hidden window leaves the strip at once"
+    );
+    h.stop_clean();
+    let g = h.desktop.0.lock().unwrap();
+    let hidden = &g.windows[&101];
+    assert!(
+        !hidden.visible,
+        "planor stop must keep a hidden window hidden; it was shown again"
+    );
+    assert_eq!(
+        hidden.rect, saved_101,
+        "the hidden window's saved geometry is restored without showing it"
+    );
+    assert_eq!(hidden.cookie, 0, "the recovery cookie is removed");
+    let visible = &g.windows[&102];
+    assert!(
+        visible.visible,
+        "a visible managed window must come back visible after stop"
+    );
+}
+
 /// N-028 / N-029: after a 3-finger scroll without autofocus the view stays where the fingers left it while the OS
 /// foreground is still the window that was focused before. A popup, menu or the Win+W note box takes the foreground
 /// and gives it back to that same window: the "return" must not drag the view back to that window.

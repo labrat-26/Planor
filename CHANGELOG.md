@@ -3,6 +3,20 @@
 All notable changes to Planor and its developer tooling harness are documented here.
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-16
+
+Parked browser windows keep playing video.
+
+### Fixed
+- Parking now uses the edge of the monitor work area, above the taskbar. The old strip on the monitor edge sat under the taskbar, which let Chromium treat the window as covered and stop painting it. Measured on Chrome 159, Edge 159 and Firefox 162: about 115 frames per 2 s while parked. A 1 px shadow line stays visible on the screen edge.
+- `planor stop` no longer shows a window that was hidden before; it restores only the window position.
+- Live tests can no longer kill or minimize a browser they did not launch (they once ran `taskkill /IM chrome.exe` and minimized your own Chrome). Every kill checks the launched process and its throwaway profile.
+
+### Known limits
+- A fully invisible method (layered window, alpha 0) was measured and works, but needs extra writes to another app's window, so it is a follow-up. Only 125% DPI was measured. Firefox was measured standalone, not through Planor.
+- One live test, the borderless fullscreen video scroll test, fails at setup on this machine, also on the previous commit.
+- No GitHub CI; verification is local.
+
 ## [0.15.0] - 2026-12-15
 
 Known limits: parked browsers keep playing through a hiding region that other apps can overwrite in a tiny gap; Win+W reports live only in the local planor.db; three-screen, portrait and touchpad behavior is untested on real hardware; Chrome windows were seen hidden after the real-browser live tests (cause not found).

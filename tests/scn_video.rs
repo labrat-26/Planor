@@ -632,6 +632,45 @@ fn primary_monitor_bounds() -> RECT {
     mons()[0].0
 }
 
+/// Visible frame of a top-level window (DWM extended frame bounds, or the outer rect when DWM cannot
+/// report it). While a hiding region is set DWM can collapse these bounds to the outer rect; the top
+/// edge is still the visible top edge for the horizontal park edges used here.
+fn parked_visible_frame(hwnd: isize) -> RECT {
+    let mut r = RECT::default();
+    let ok = unsafe {
+        DwmGetWindowAttribute(
+            hwnd as _,
+            DWMWA_EXTENDED_FRAME_BOUNDS as _,
+            (&mut r as *mut RECT).cast(),
+            std::mem::size_of::<RECT>() as _,
+        )
+    };
+    if ok < 0 || r.right <= r.left || r.bottom <= r.top {
+        unsafe { GetWindowRect(hwnd as _, &mut r) };
+    }
+    r
+}
+
+/// The monitor a window is nearest to and that monitor's work area, as Windows reports them now.
+fn monitor_rects_for_window(hwnd: isize) -> (RECT, RECT) {
+    unsafe {
+        let h = MonitorFromWindow(hwnd as _, MONITOR_DEFAULTTONEAREST);
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        GetMonitorInfoW(h, &mut mi);
+        (mi.rcMonitor, mi.rcWork)
+    }
+}
+
+fn intersect_rect(a: RECT, b: RECT) -> RECT {
+    RECT {
+        left: a.left.max(b.left),
+        top: a.top.max(b.top),
+        right: a.right.min(b.right),
+        bottom: a.bottom.min(b.bottom),
+    }
+}
+
 fn claim_fg(hwnd: isize) {
     for _ in 0..4 {
         if take_foreground(hwnd) && fg() == hwnd {
@@ -1089,6 +1128,7 @@ fn fullscreen_borderless_d3d11_video_window_scroll_preserves_frame() {
         "setup: the borderless video's client is the h - 1 frame"
     );
     let presents = video.presents();
+    let work = primary_work();
 
     let parked_seen = Cell::new(false);
     let samples = Cell::new(0usize);
@@ -1099,10 +1139,11 @@ fn fullscreen_borderless_d3d11_video_window_scroll_preserves_frame() {
             (w - mon_w).abs() <= 2 && (h - mon_h).abs() <= 2,
             "{when}: the fullscreen video frame {w}x{h} must stay within 2 px of the monitor {mon_w}x{mon_h}"
         );
-        // Parked = at most a 2 px sliver of the window is left on this monitor (it stays on a monitor so the app
-        // keeps painting, hidden by an empty window region), or none at all.
-        let sliver_x = (r.right.min(mon.right) - r.left.max(mon.left)).max(0);
-        let sliver_y = (r.bottom.min(mon.bottom) - r.top.max(mon.top)).max(0);
+        // Parked = at most a 2 px sliver of the window is left on the monitor work area (its park edge is
+        // the work-area edge above the taskbar, so it stays on a monitor and the app keeps painting, hidden
+        // by an empty window region), or none at all.
+        let sliver_x = (r.right.min(work.right) - r.left.max(work.left)).max(0);
+        let sliver_y = (r.bottom.min(work.bottom) - r.top.max(work.top)).max(0);
         if sliver_x <= 2 || sliver_y <= 2 {
             parked_seen.set(true);
         }
@@ -1847,8 +1888,8 @@ fn parked_video_restores_visible_after_clean_stop_and_restart_adoption() {
         tile_of(&daemon_state(&d), video.hwnd).is_some_and(|t| t["parked"].as_bool() == Some(true)),
         "setup: the video never got parked"
     );
-    // Default parking keeps the browser-class video on its monitor's 1 px strip behind the
-    // hardened hiding region (marker + region hash + region), so it keeps painting.
+    // Default parking keeps the browser-class video on its monitor work area's 1 px strip behind
+    // the hardened hiding region (marker + region hash + region), so it keeps painting.
     assert!(
         wait_until(Duration::from_secs(2), || {
             window_region_kind(video.hwnd) != 0
@@ -1975,7 +2016,6 @@ fn parked_video_restores_visible_after_clean_stop_and_restart_adoption() {
 #[ignore]
 fn parked_video_keeps_painting_with_default_region_park() {
     aware();
-    let mon = primary_monitor_bounds();
     let s0 = Sentinel::at(0, 0, 40, 40);
     let s1 = Sentinel::at(1, 0, 120, 160);
     let video = VideoWindow::new(320, 80, 640, 480);
@@ -2006,12 +2046,15 @@ fn parked_video_keeps_painting_with_default_region_park() {
         "parked video must have a Planor marker, region hash and hiding region"
     );
     let r = video.rect();
-    let strip_w = (r.right.min(mon.right) - r.left.max(mon.left)).max(0);
-    let strip_h = (r.bottom.min(mon.bottom) - r.top.max(mon.top)).max(0);
+    let (mon, work) = monitor_rects_for_window(video.hwnd);
+    let strip = intersect_rect(r, work);
+    let strip_w = (strip.right - strip.left).max(0);
+    let strip_h = (strip.bottom - strip.top).max(0);
     assert!(
         (strip_w <= 2 || strip_h <= 2) && strip_w > 0 && strip_h > 0,
-        "default region parking keeps only a 1 px strip on its monitor: {:?} vs {:?}",
+        "default region parking keeps only a 1 px strip on its work area: {:?} vs work {:?} (monitor {:?})",
         (r.left, r.top, r.right, r.bottom),
+        (work.left, work.top, work.right, work.bottom),
         (mon.left, mon.top, mon.right, mon.bottom)
     );
     let before = video.presents();
@@ -2389,6 +2432,7 @@ fn window_process(hwnd: isize) -> Option<u32> {
 struct Browser {
     hwnd: isize,
     pid: u32,
+    exe_name: String,
     child: Child,
     window_owner: Option<OwnedHandle>,
     profile: PathBuf,
@@ -2457,6 +2501,16 @@ impl Browser {
     /// starts with `n<digits>` and that did not exist before the launch.
     fn launch(name: &str) -> Option<Self> {
         let exe = Self::exe(name)?;
+        let exe_name = exe
+            .file_name()
+            .and_then(OsStr::to_str)
+            .unwrap_or("")
+            .to_string();
+        assert!(
+            !exe_name.is_empty(),
+            "{name}: browser executable has no file name: {}",
+            exe.display()
+        );
         let before = browser_windows();
         let profile =
             std::env::temp_dir().join(format!("planor-test-{name}-{}", std::process::id()));
@@ -2492,6 +2546,7 @@ impl Browser {
         let mut browser = Self {
             hwnd: 0,
             pid: child.id(),
+            exe_name,
             child,
             window_owner: None,
             profile,
@@ -2523,6 +2578,13 @@ impl Browser {
                     assert!(
                         process_in_tree(owner, browser.pid, &parents),
                         "{name}: unrelated browser window {h:#x} from pid {owner} appeared; it was not touched"
+                    );
+                    assert!(
+                        process_runs_identity(owner, &browser.exe_name, &browser.profile),
+                        "{name}: window {h:#x} is owned by pid {owner}, which does not run the test's own \
+                         {} with profile {}; it was not touched",
+                        browser.exe_name,
+                        browser.profile.display()
                     );
                     let raw = unsafe {
                         windows_sys::Win32::System::Threading::OpenProcess(
@@ -2558,7 +2620,12 @@ impl Browser {
                         process_in_tree(owner, browser.pid, &parents),
                         "{name}: window owner pid {owner} is no longer in the launched tree"
                     );
-                    close_other_windows_of(h, owner);
+                    assert!(
+                        process_runs_identity(owner, &browser.exe_name, &browser.profile),
+                        "{name}: window owner pid {owner} no longer runs the test profile {}; it was not touched",
+                        browser.profile.display()
+                    );
+                    close_other_windows_of(h, owner, &browser.exe_name, &browser.profile);
                     return Some(browser);
                 }
             }
@@ -2584,23 +2651,32 @@ impl Browser {
 
 impl Drop for Browser {
     fn drop(&mut self) {
-        // Only the retained launch root and its current descendants may be terminated. Never terminate a window
-        // owner separately, even if a browser delegated a window to it. Firefox relaunches itself: the spawned root
-        // is a short-lived launcher whose child is the real browser, so when the root has already exited its live
-        // children (their parent id is the root's pid, which the Child handle keeps from being reused) are killed.
+        // Only the retained launch root and its current descendants may be terminated, and only when the process
+        // runs this test's own browser executable with the test's throwaway profile directory in its command line.
+        // Never terminate a window owner separately, even if a browser delegated a window to it. Firefox relaunches
+        // itself: the spawned root is a short-lived launcher whose child is the real browser, so when the root has
+        // already exited its live children (their parent id is the root's pid, which the Child handle keeps from
+        // being reused) are verified and killed one by one.
         let root_alive = matches!(self.child.try_wait(), Ok(None));
         let targets: Vec<u32> = if root_alive {
             vec![self.pid]
         } else {
             tree_children(self.pid)
         };
-        let kill = |pid: u32| -> bool {
-            Command::new("taskkill")
-                .args(["/T", "/F", "/PID", &pid.to_string()])
-                .output()
-                .is_ok_and(|out| out.status.success())
+        let terminated = if root_alive {
+            process_runs_identity(self.pid, &self.exe_name, &self.profile)
+                && kill_verified_pid(self.pid)
+        } else {
+            let mut ok = true;
+            for &pid in &targets {
+                if !process_runs_identity(pid, &self.exe_name, &self.profile) {
+                    ok = false;
+                    continue;
+                }
+                ok &= kill_verified_pid(pid);
+            }
+            ok
         };
-        let terminated = targets.iter().all(|&pid| kill(pid));
         if !terminated {
             eprintln!(
                 "browser tree of root {} was not safely terminated; the test profile {} was left alone",
@@ -2654,12 +2730,18 @@ fn other_windows_of(keep: isize) -> Vec<isize> {
     q.out
 }
 
-/// Close only other windows still owned by the verified, handle-retained browser process.
-fn close_other_windows_of(keep: isize, owner: u32) {
+/// Close only other windows still owned by the verified, handle-retained browser process, after confirming that
+/// the process still runs the test's browser executable with the test's throwaway profile.
+fn close_other_windows_of(keep: isize, owner: u32, exe_name: &str, profile: &Path) {
     assert_eq!(
         window_process(keep),
         Some(owner),
         "browser window changed owner"
+    );
+    assert!(
+        process_runs_identity(owner, exe_name, profile),
+        "browser owner pid {owner} does not run {exe_name} with the test profile {}; no window was closed",
+        profile.display()
     );
     for h in other_windows_of(keep) {
         assert_eq!(
@@ -2667,7 +2749,10 @@ fn close_other_windows_of(keep: isize, owner: u32) {
             Some(owner),
             "extra browser window changed owner"
         );
-        unsafe { PostMessageW(h as _, WM_CLOSE, 0, 0) };
+        assert!(
+            close_window_of_verified_process(h, exe_name, profile),
+            "extra browser window {h:#x} is not owned by the verified test browser; it was not closed"
+        );
     }
     let until = Instant::now() + Duration::from_secs(5);
     while window_process(keep) == Some(owner)
@@ -2865,7 +2950,10 @@ fn tileable_windows_of_exe(class: &str, exe: &std::path::Path) -> Vec<String> {
 /// without a frozen or black frame. Chromium stops painting a window whose rectangle touches no monitor, and also
 /// one its native occlusion tracker thinks is covered. Fails (0 frames while parked) when parking moves the window
 /// off every monitor.
-fn browser_keeps_painting_while_parked(name: &str) {
+///
+/// `parked_min_frames` is the inclusive minimum frames per 2 s for every parked sample; the existing tests pass
+/// 60, while the work-area regression tests pass 41 for "strictly above 40 per 2 s".
+fn browser_keeps_painting_while_parked_with(name: &str, parked_min_frames: u64) {
     aware();
     let Some(exe) = Browser::exe(name) else {
         println!("SKIPPED_NO_{}", name.to_uppercase());
@@ -2959,14 +3047,99 @@ fn browser_keeps_painting_while_parked(name: &str) {
     // Give Chromium's occlusion tracker time to settle, then sample for 6 s.
     thread::sleep(Duration::from_millis(1500));
     let samples: Vec<u64> = (0..3).map(|_| browser.frames_over(2000)).collect();
+    let frame = parked_visible_frame(browser.hwnd);
+    let (mon_bounds, work) = monitor_rects_for_window(browser.hwnd);
+    let inter = intersect_rect(frame, work);
+    let iw = inter.right - inter.left;
+    let ih = inter.bottom - inter.top;
     let r = {
         let mut r = RECT::default();
         unsafe { GetWindowRect(browser.hwnd as _, &mut r) };
         (r.left, r.top, r.right, r.bottom)
     };
+    println!(
+        "{name}: on-screen={on_screen}, parked samples={samples:?} frames/2s, outer rect={r:?}, \
+         frame=[{},{},{},{}], work=[{},{},{},{}], monitor=[{},{},{},{}], intersection=[{},{},{},{}]",
+        frame.left,
+        frame.top,
+        frame.right,
+        frame.bottom,
+        work.left,
+        work.top,
+        work.right,
+        work.bottom,
+        mon_bounds.left,
+        mon_bounds.top,
+        mon_bounds.right,
+        mon_bounds.bottom,
+        inter.left,
+        inter.top,
+        inter.right,
+        inter.bottom
+    );
     assert!(
-        samples.iter().all(|&f| f >= 60),
-        "{name}: a parked browser must keep painting (frames per 2 s while parked: {samples:?}, window rect {r:?})"
+        samples.iter().all(|&f| f >= parked_min_frames),
+        "{name}: a parked browser must keep painting (frames per 2 s while parked: {samples:?}, \
+         minimum {parked_min_frames}, window rect {r:?}, frame [{},{},{},{}], monitor \
+         [{},{},{},{}], work area [{},{},{},{}])",
+        frame.left,
+        frame.top,
+        frame.right,
+        frame.bottom,
+        mon_bounds.left,
+        mon_bounds.top,
+        mon_bounds.right,
+        mon_bounds.bottom,
+        work.left,
+        work.top,
+        work.right,
+        work.bottom
+    );
+    // The parked window must overlap the real monitor work area by a 1 px strip on an edge (above the
+    // taskbar), not sit only in the taskbar row. This fails with the old monitor-bounds bottom park: its
+    // frame starts at the monitor's last row, below the work area.
+    assert!(
+        iw > 0 && ih > 0 && (iw == 1 || ih == 1),
+        "{name}: the parked browser must overlap the monitor work area by a 1 px strip, not \
+         only the taskbar/monitor edge: frame [{},{},{},{}], work [{},{},{},{}], monitor \
+         [{},{},{},{}], intersection [{},{},{},{}]",
+        frame.left,
+        frame.top,
+        frame.right,
+        frame.bottom,
+        work.left,
+        work.top,
+        work.right,
+        work.bottom,
+        mon_bounds.left,
+        mon_bounds.top,
+        mon_bounds.right,
+        mon_bounds.bottom,
+        inter.left,
+        inter.top,
+        inter.right,
+        inter.bottom
+    );
+    let on_edge = inter.left == work.left
+        || inter.right == work.right
+        || inter.top == work.top
+        || inter.bottom == work.bottom;
+    assert!(
+        on_edge,
+        "{name}: the 1 px work-area overlap must be on a work-area edge: frame [{},{},{},{}], \
+         work [{},{},{},{}], intersection [{},{},{},{}]",
+        frame.left,
+        frame.top,
+        frame.right,
+        frame.bottom,
+        work.left,
+        work.top,
+        work.right,
+        work.bottom,
+        inter.left,
+        inter.top,
+        inter.right,
+        inter.bottom
     );
     // Back on screen it paints as before.
     claim_fg(browser.hwnd);
@@ -2975,6 +3148,7 @@ fn browser_keeps_painting_while_parked(name: &str) {
         "{name}: layout did not settle after refocusing"
     );
     let back = browser.frames_over(2000);
+    println!("{name}: post-restore frames/2s={back}");
     assert!(
         back >= 60,
         "{name}: the browser must paint after it returns (frames/2s={back})"
@@ -2982,6 +3156,10 @@ fn browser_keeps_painting_while_parked(name: &str) {
     drop(browser);
     d.stop();
     drop((s0, s1, s2));
+}
+
+fn browser_keeps_painting_while_parked(name: &str) {
+    browser_keeps_painting_while_parked_with(name, 60);
 }
 
 #[test]
@@ -2994,6 +3172,154 @@ fn chrome_keeps_painting_while_parked() {
 #[ignore]
 fn edge_keeps_painting_while_parked() {
     browser_keeps_painting_while_parked("edge");
+}
+
+/// Work-area parking regression: the browser parks on a 1 px strip of the real work area (above the
+/// taskbar) and keeps painting at strictly more than 40 frames per 2 s. Fails on the old monitor-bounds
+/// bottom park on a bottom-taskbar desktop (0 frames while parked).
+#[test]
+#[ignore]
+fn chrome_keeps_painting_on_work_area_park_edge() {
+    browser_keeps_painting_while_parked_with("chrome", 41);
+}
+
+/// Edge variant of `chrome_keeps_painting_on_work_area_park_edge`.
+#[test]
+#[ignore]
+fn edge_keeps_painting_on_work_area_park_edge() {
+    browser_keeps_painting_while_parked_with("edge", 41);
+}
+
+/// Saved outer rect of the recovery-journal row for `pid` in the isolated test daemon's database.
+fn journal_saved_rect(d: &Daemon, pid: u32) -> Option<(i32, i32, i32, i32)> {
+    let out = d.call_output(&["db", "sql", "SELECT raw_json FROM recovery_windows"]);
+    if !out.status.success() {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    for row in v["rows"].as_array()? {
+        let raw = row["raw_json"].as_str()?;
+        let saved: serde_json::Value = serde_json::from_str(raw).ok()?;
+        if saved["pid"].as_u64() == Some(pid as u64) {
+            let r = saved["rect"].as_array()?;
+            return Some((
+                r[0].as_i64()? as i32,
+                r[1].as_i64()? as i32,
+                r[2].as_i64()? as i32,
+                r[3].as_i64()? as i32,
+            ));
+        }
+    }
+    None
+}
+
+/// #182: a managed browser window that hides itself (WS_VISIBLE cleared while the process stays alive, the shape
+/// Chrome leaves for a closed window kept alive in background mode) must stay hidden across a clean `planor stop`:
+/// the restore clears its hiding-region marker and recovery cookie and puts it back at its saved rect without
+/// showing it. Fails before the fix: stop called SetWindowPlacement with the saved SW_SHOWNORMAL and showed it again.
+#[test]
+#[ignore]
+fn hidden_chrome_window_stays_hidden_across_clean_stop() {
+    aware();
+    let Some(exe) = Browser::exe("chrome") else {
+        println!("SKIPPED_NO_CHROME");
+        return;
+    };
+    let others = planor_pids();
+    if !others.is_empty() {
+        // A paused daemon ignores window events and places nothing, so it cannot tile the test's browser. Any other
+        // running planor.exe (an active daemon of any instance) would tile the test's browser too and fight the strip.
+        let paused = Command::new(EXE)
+            .args(["state", "--json"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok())
+            .and_then(|v| v["paused"].as_bool())
+            .unwrap_or(false);
+        assert!(
+            paused,
+            "another planor.exe is running (pids {others:?}); it tiles the test's browser too, so stop or pause it first"
+        );
+    }
+    let foreign = tileable_windows_of_exe(Browser::class("chrome"), &exe);
+    assert!(
+        foreign.is_empty(),
+        "close the open chrome windows first (titles {foreign:?})"
+    );
+    let mut d = Daemon::new("browser-hidden-stop");
+    tile_process(&d, Browser::class("chrome"), "chrome.exe");
+    d.start();
+    let browser = Browser::launch("chrome").expect("chrome launch");
+    assert_ne!(browser.hwnd, 0, "no frame-counting chrome window appeared");
+    let s0 = Sentinel::at(0, 0, 40, 40);
+    let s1 = Sentinel::at(1, 0, 120, 40);
+    assert!(
+        wait_settled(&d, 3, Duration::from_secs(6)),
+        "layout did not settle; tiles: {}",
+        tiles_summary(&daemon_state(&d))
+    );
+    claim_fg(browser.hwnd);
+    assert!(
+        wait_settled(&d, 3, Duration::from_secs(4)),
+        "layout did not settle after focusing the browser"
+    );
+    let saved_rect = journal_saved_rect(&d, browser.pid).expect("journal row for the test browser");
+    // Hide the managed window while it is the visible tile (the background-mode closed-window shape).
+    unsafe { ShowWindow(browser.hwnd as _, SW_HIDE) };
+    thread::sleep(Duration::from_millis(700));
+    let before = browser_window_states()
+        .into_iter()
+        .find(|w| w.hwnd == browser.hwnd)
+        .expect("browser window state before stop");
+    assert!(
+        !before.visible && !before.iconic && !before.cloaked,
+        "precondition: the browser window is hidden: {}",
+        before.describe()
+    );
+    d.stop();
+    thread::sleep(Duration::from_millis(400));
+    let after = browser_window_states()
+        .into_iter()
+        .find(|w| w.hwnd == browser.hwnd)
+        .expect("browser window state after stop");
+    assert!(
+        !after.visible,
+        "clean stop must keep a hidden window hidden (#182): {}",
+        after.describe()
+    );
+    assert!(
+        !after.iconic && !after.cloaked,
+        "the hidden window stays non-iconic and uncloaked: {}",
+        after.describe()
+    );
+    assert_eq!(
+        after.rect,
+        saved_rect,
+        "clean stop restores the hidden window's saved geometry without showing it: {}",
+        after.describe()
+    );
+    assert!(
+        after.marker.is_none() && after.region_hash.is_none() && after.recovery_cookie.is_none(),
+        "clean stop clears the hiding-region marker, hash and recovery cookie: {}",
+        after.describe()
+    );
+    assert_eq!(
+        window_region_kind(browser.hwnd),
+        0,
+        "clean stop clears the hiding region"
+    );
+    // A restarted daemon must not manage the hidden window again.
+    d.start();
+    thread::sleep(Duration::from_millis(700));
+    assert!(
+        tile_of(&daemon_state(&d), browser.hwnd).is_none(),
+        "a hidden window must not be tiled again after a restart"
+    );
+    let _ = d.call_args(&["stop"]);
+    drop(browser);
+    drop((s0, s1));
+    let _ = d.p.take().map(|mut p| p.kill());
 }
 
 #[test]

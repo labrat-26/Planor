@@ -1272,6 +1272,499 @@ fn take_foreground(h: isize) -> bool {
     }
     fg() == h
 }
+// ---- Read-only window-state probe (#182) ---------------------------------------------------------------------
+/// Read-only snapshot of one top-level window: visibility, iconic state, DWM cloak, rectangle, Planor's
+/// marker/hash/cookie properties, and the owning process and owner window. Nothing in this probe sends a
+/// message or changes a window, so it is safe to call for another process's browser windows at any time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WindowState {
+    hwnd: isize,
+    pid: u32,
+    process: String,
+    class: String,
+    title: String,
+    visible: bool,
+    iconic: bool,
+    cloaked: bool,
+    rect: (i32, i32, i32, i32),
+    style: u32,
+    ex_style: u32,
+    owner: isize,
+    marker: Option<usize>,
+    region_hash: Option<usize>,
+    park_owner_pid: Option<usize>,
+    recovery_cookie: Option<usize>,
+}
+impl WindowState {
+    /// `hwnd=0x.. pid=.. proc=.. class=.. title=".." visible=.. iconic=.. cloaked=.. rect=l,t,r,b style=0x.. ex=0x..
+    /// owner=0x.. marker=.. hash=.. ownerpid=.. cookie=..` on one line.
+    fn describe(&self) -> String {
+        let (l, t, r, b) = self.rect;
+        format!(
+            "hwnd=0x{:X} pid={} proc={} class={} title={:?} visible={} iconic={} cloaked={} rect={l},{t},{r},{b} \
+             style=0x{:08X} ex=0x{:08X} owner=0x{:X} marker={} hash={} ownerpid={} cookie={}",
+            self.hwnd,
+            self.pid,
+            self.process,
+            self.class,
+            self.title,
+            u8::from(self.visible),
+            u8::from(self.iconic),
+            u8::from(self.cloaked),
+            self.style,
+            self.ex_style,
+            self.owner,
+            opt_hex(self.marker),
+            opt_hex(self.region_hash),
+            opt_hex(self.park_owner_pid),
+            opt_hex(self.recovery_cookie),
+        )
+    }
+    fn rect(&self) -> RECT {
+        let (l, t, r, b) = self.rect;
+        RECT {
+            left: l,
+            top: t,
+            right: r,
+            bottom: b,
+        }
+    }
+}
+fn opt_hex(v: Option<usize>) -> String {
+    v.map(|x| format!("0x{x:X}")).unwrap_or_else(|| "-".into())
+}
+/// Basename of the executable of `pid`, lowercase; empty when the process cannot be opened.
+fn process_exe_name(pid: u32) -> String {
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    };
+    if pid == 0 {
+        return String::new();
+    }
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return String::new();
+        }
+        let mut path = [0u16; 1024];
+        let mut len = path.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, 0, path.as_mut_ptr(), &mut len);
+        CloseHandle(h);
+        if ok == 0 {
+            return String::new();
+        }
+        String::from_utf16_lossy(&path[..len as usize])
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+    }
+}
+/// Read-only state of one top-level window, or None when the handle is no longer a window.
+fn window_state(hwnd: isize) -> Option<WindowState> {
+    unsafe {
+        if IsWindow(hwnd as _) == 0 {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd as _, &mut pid);
+        let mut cb = [0u16; 256];
+        let n = GetClassNameW(hwnd as _, cb.as_mut_ptr(), 256).max(0) as usize;
+        let class = String::from_utf16_lossy(&cb[..n.min(cb.len())]);
+        let mut tb = [0u16; 512];
+        let m = GetWindowTextW(hwnd as _, tb.as_mut_ptr(), 512).max(0) as usize;
+        let title = String::from_utf16_lossy(&tb[..m.min(tb.len())]);
+        let mut r = RECT::default();
+        GetWindowRect(hwnd as _, &mut r);
+        let mut cloaked_value = 0u32;
+        let cloaked = DwmGetWindowAttribute(
+            hwnd as _,
+            DWMWA_CLOAKED as _,
+            (&mut cloaked_value as *mut u32).cast(),
+            4,
+        ) >= 0
+            && cloaked_value != 0;
+        let prop = |name: &str| -> Option<usize> {
+            let tag = wide(name);
+            let v = GetPropW(hwnd as _, tag.as_ptr());
+            (!v.is_null()).then_some(v as usize)
+        };
+        Some(WindowState {
+            hwnd,
+            pid,
+            process: process_exe_name(pid),
+            class,
+            title,
+            visible: IsWindowVisible(hwnd as _) != 0,
+            iconic: IsIconic(hwnd as _) != 0,
+            cloaked,
+            rect: (r.left, r.top, r.right, r.bottom),
+            style: GetWindowLongW(hwnd as _, GWL_STYLE) as u32,
+            ex_style: GetWindowLongW(hwnd as _, GWL_EXSTYLE) as u32,
+            owner: GetWindow(hwnd as _, GW_OWNER) as isize,
+            marker: prop("Planor.Parked.HidingRegion"),
+            region_hash: prop("Planor.Parked.RegionHash"),
+            park_owner_pid: prop("Planor.Parked.OwnerPid"),
+            recovery_cookie: prop("Planor.Recovery.Identity"),
+        })
+    }
+}
+/// Read-only state of every top-level window that exists at the call.
+fn all_window_states() -> Vec<WindowState> {
+    let mut handles: Vec<isize> = vec![];
+    unsafe extern "system" fn cb(h: HWND, l: isize) -> i32 {
+        unsafe { (*(l as *mut Vec<isize>)).push(h as isize) };
+        1
+    }
+    unsafe { EnumWindows(Some(cb), &mut handles as *mut _ as isize) };
+    handles.into_iter().filter_map(window_state).collect()
+}
+/// Every browser-class top-level window (Chromium `Chrome_WidgetWin*` or Firefox `MozillaWindowClass`),
+/// visible or not, including untitled helper windows. Sorted by handle for stable snapshots.
+fn browser_window_states() -> Vec<WindowState> {
+    let mut v: Vec<WindowState> = all_window_states()
+        .into_iter()
+        .filter(|w| w.class.starts_with("Chrome_WidgetWin") || w.class == "MozillaWindowClass")
+        .collect();
+    v.sort_by_key(|w| w.hwnd);
+    v
+}
+/// Browser-class top-level windows owned by `pid`.
+fn browser_window_states_of_pid(pid: u32) -> Vec<WindowState> {
+    browser_window_states()
+        .into_iter()
+        .filter(|w| w.pid == pid)
+        .collect()
+}
+/// Print a labelled read-only snapshot of the browser-class windows and return it. Every line starts with `PROBE`.
+fn probe_browser_windows(label: &str) -> Vec<WindowState> {
+    let states = browser_window_states();
+    println!("PROBE {label}: {} browser-class window(s)", states.len());
+    for w in &states {
+        println!("PROBE   {}", w.describe());
+    }
+    states
+}
+/// True for the #182 fault shape: a browser window that is not visible, not iconic and not cloaked, with no
+/// Planor hiding-region marker on it.
+fn is_hidden_unmarked(w: &WindowState) -> bool {
+    w.class.starts_with("Chrome_WidgetWin")
+        && !w.visible
+        && !w.iconic
+        && !w.cloaked
+        && w.marker.is_none()
+        && w.owner == 0
+        && w.ex_style & WS_EX_TOOLWINDOW == 0
+}
+/// Visible, unowned, resizable top-level windows of processes running `exe_name` (lowercase basename, e.g.
+/// "chrome.exe") whose class starts with `class_prefix`: the windows a tile rule for that process would manage.
+/// Browser tests use this to refuse to run beside the owner's browser windows instead of touching them.
+fn visible_tileable_windows_of_exe(exe_name: &str, class_prefix: &str) -> Vec<WindowState> {
+    all_window_states()
+        .into_iter()
+        .filter(|w| w.process.eq_ignore_ascii_case(exe_name))
+        .filter(|w| w.class.starts_with(class_prefix))
+        .filter(|w| {
+            w.visible
+                && !w.iconic
+                && w.owner == 0
+                && w.ex_style & WS_EX_TOOLWINDOW == 0
+                && w.style & WS_THICKFRAME != 0
+        })
+        .collect()
+}
+
+// ---- Safe process cleanup and window ownership guards (#182) -------------------------------------------------
+// A test may close a window of, or kill, only a process it launched itself: a process whose image matches the
+// launched program and whose command line carries the test's own throwaway profile directory. Cleanup never
+// targets an image name, so it cannot hit the owner's browser or editor that the test did not start.
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtQueryInformationProcess(
+        process: HANDLE,
+        class: u32,
+        info: *mut core::ffi::c_void,
+        len: u32,
+        ret: *mut u32,
+    ) -> i32;
+}
+const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
+/// Command line of another process, read with `NtQueryInformationProcess(ProcessCommandLineInformation)`.
+/// Read-only; None when the process is gone or cannot be opened.
+fn process_command_line(pid: u32) -> Option<String> {
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let mut buf = vec![0u8; 8192];
+        let mut ret = 0u32;
+        let status = NtQueryInformationProcess(
+            h,
+            PROCESS_COMMAND_LINE_INFORMATION,
+            buf.as_mut_ptr().cast(),
+            buf.len() as u32,
+            &mut ret,
+        );
+        CloseHandle(h);
+        if status < 0 {
+            return None;
+        }
+        // UNICODE_STRING: Length u16 at 0, MaximumLength u16 at 2, Buffer pointer at offset 8 on x64.
+        let len = u16::from_ne_bytes([buf[0], buf[1]]) as usize;
+        let ptr = usize::from_ne_bytes([buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15]]);
+        if len == 0 {
+            return Some(String::new());
+        }
+        if ptr == 0 {
+            return None;
+        }
+        let base = buf.as_ptr() as usize;
+        let off = ptr.checked_sub(base)?;
+        if off + len > buf.len() {
+            return None;
+        }
+        let words = std::slice::from_raw_parts(buf.as_ptr().add(off).cast::<u16>(), len / 2);
+        Some(String::from_utf16_lossy(words))
+    }
+}
+/// Current process table as a pid -> parent pid map; None when the snapshot fails (a failed snapshot never
+/// authorizes a cleanup).
+fn process_parent_map() -> Option<std::collections::HashMap<u32, u32>> {
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+    };
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut entry = PROCESSENTRY32W {
+            dwSize: size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Process32FirstW(snapshot, &mut entry) == 0 {
+            CloseHandle(snapshot);
+            return None;
+        }
+        let mut parents = std::collections::HashMap::new();
+        loop {
+            parents.insert(entry.th32ProcessID, entry.th32ParentProcessID);
+            if Process32NextW(snapshot, &mut entry) == 0 {
+                break;
+            }
+        }
+        CloseHandle(snapshot);
+        Some(parents)
+    }
+}
+/// True when `pid` is `root` or a descendant of `root` in the current process table.
+fn pid_in_process_tree(pid: u32, root: u32) -> bool {
+    if pid == 0 || root == 0 {
+        return false;
+    }
+    let Some(parents) = process_parent_map() else {
+        return false;
+    };
+    let mut current = pid;
+    let mut seen = std::collections::HashSet::new();
+    loop {
+        if current == root {
+            return true;
+        }
+        if current == 0 || !seen.insert(current) {
+            return false;
+        }
+        let Some(&parent) = parents.get(&current) else {
+            return false;
+        };
+        current = parent;
+    }
+}
+/// Normalize a path prefix for a command-line comparison: lowercase, forward slashes, no trailing slash.
+fn normalized_path_text(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+/// True when `pid` runs `exe_name` (case-insensitive basename) and its command line contains `identity`'s path:
+/// the test's own throwaway profile directory. Only such a process may be closed or killed by a test.
+fn process_runs_identity(pid: u32, exe_name: &str, identity: &Path) -> bool {
+    if pid == 0 || exe_name.is_empty() {
+        return false;
+    }
+    if !process_exe_name(pid).eq_ignore_ascii_case(exe_name) {
+        return false;
+    }
+    let needle = normalized_path_text(identity);
+    if needle.is_empty() {
+        return false;
+    }
+    let Some(cmdline) = process_command_line(pid) else {
+        return false;
+    };
+    cmdline.replace('/', "\\").to_ascii_lowercase().contains(&needle)
+}
+/// The only taskkill argument list a test may use: `/PID <pid> /T /F` for a pid the caller already verified with
+/// `process_runs_identity`. There is no form for an image name, so a kill by image name cannot be expressed here.
+fn verified_taskkill_args(pid: u32) -> Option<Vec<String>> {
+    if pid == 0 {
+        return None;
+    }
+    Some(vec!["/PID".into(), pid.to_string(), "/T".into(), "/F".into()])
+}
+/// Kill `pid` (after `process_runs_identity` confirmed it is the test's own process) through taskkill.
+fn kill_verified_pid(pid: u32) -> bool {
+    let Some(args) = verified_taskkill_args(pid) else {
+        return false;
+    };
+    match Command::new("taskkill")
+        .args(&args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+    {
+        Ok(out) if out.status.success() => true,
+        Ok(out) => {
+            eprintln!(
+                "taskkill {args:?} failed ({}): {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+            false
+        }
+        Err(e) => {
+            eprintln!("taskkill {args:?} could not start: {e}");
+            false
+        }
+    }
+}
+/// Kill the launched process tree rooted at `root`, but only when `root` passes `process_runs_identity`. When the
+/// launched root already exited (a browser or app that relaunched itself), its live children from the process table
+/// are checked one by one with the same identity test and only verified children are killed. Returns true when at
+/// least one verified target was killed and every verified kill succeeded; touches nothing otherwise.
+fn kill_verified_tree(root: u32, exe_name: &str, identity: &Path) -> bool {
+    if process_runs_identity(root, exe_name, identity) {
+        return kill_verified_pid(root);
+    }
+    let Some(parents) = process_parent_map() else {
+        return false;
+    };
+    let mut killed_any = false;
+    let mut all_ok = true;
+    for (&pid, &parent) in &parents {
+        if parent == root && pid != root && process_runs_identity(pid, exe_name, identity) {
+            killed_any = true;
+            all_ok &= kill_verified_pid(pid);
+        }
+    }
+    killed_any && all_ok
+}
+/// Post WM_CLOSE to `hwnd` only when the window belongs to a process that passes `process_runs_identity` (the
+/// test's launched program and throwaway profile). Returns false and posts nothing otherwise.
+fn close_window_of_verified_process(hwnd: isize, exe_name: &str, identity: &Path) -> bool {
+    let Some(w) = window_state(hwnd) else {
+        return false;
+    };
+    if !process_runs_identity(w.pid, exe_name, identity) {
+        return false;
+    }
+    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(hwnd as _, WM_CLOSE, 0, 0) != 0 }
+}
+/// Process id that owns top-level window `hwnd` (not the thread id `GetWindowThreadProcessId` returns).
+fn window_process_id(hwnd: isize) -> Option<u32> {
+    window_state(hwnd).map(|w| w.pid).filter(|&p| p != 0)
+}
+
+/// #182 guard: a taskkill argument list built by a test can only target one verified pid, never an image name.
+#[test]
+fn verified_taskkill_arguments_never_name_an_image() {
+    assert!(verified_taskkill_args(0).is_none(), "pid 0 is never a valid target");
+    let args = verified_taskkill_args(4242).expect("a nonzero pid has arguments");
+    assert_eq!(args.first().map(String::as_str), Some("/PID"));
+    assert_eq!(args.get(1).map(String::as_str), Some("4242"));
+    let image_switch = ["/", "IM"].concat();
+    assert!(
+        args.iter().all(|a| !a.eq_ignore_ascii_case(&image_switch)),
+        "a kill by image name must never be expressible: {args:?}"
+    );
+}
+
+/// #182 guard: the identity check reads the real command line and requires both the image name and the test's
+/// throwaway profile directory; a process that does not carry the profile can never be closed or killed.
+#[test]
+fn verified_process_identity_requires_the_test_profile() {
+    let own_pid = std::process::id();
+    let own_line = process_command_line(own_pid).expect("own process command line");
+    assert!(
+        own_line.to_ascii_lowercase().contains("scn_apps") || own_line.contains(':'),
+        "unexpected own command line: {own_line:?}"
+    );
+    let fake = std::env::temp_dir().join("planor-guard-nonexistent-profile");
+    assert!(
+        !process_runs_identity(own_pid, "chrome.exe", &fake),
+        "the test process must not look like a Chrome with a foreign profile"
+    );
+    assert!(
+        !process_runs_identity(0, "chrome.exe", &fake),
+        "pid 0 is never a verified process"
+    );
+}
+
+/// #182 guard: cleanup kills only a process that carries the test's own image name and throwaway profile; an
+/// unverified process stays alive and `kill_verified_tree` returns false.
+#[test]
+fn verified_kill_refuses_an_unverified_process_and_kills_a_verified_one() {
+    let profile = std::env::temp_dir().join(format!(
+        "planor-guard-profile-{}",
+        std::process::id()
+    ));
+    // A harmless child whose command line carries a unique identity text (the throwaway profile stand-in).
+    let mut child = Command::new("cmd.exe")
+        .args([
+            "/C",
+            &format!(
+                "ping -n 25 127.0.0.1 > nul & rem \"{}\"",
+                profile.display()
+            ),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn cmd.exe");
+    let pid = child.id();
+
+    // Wrong image name and wrong profile: nothing may be killed.
+    assert!(!process_runs_identity(pid, "chrome.exe", &profile));
+    let other_profile = std::env::temp_dir().join(format!(
+        "planor-guard-other-{}",
+        std::process::id()
+    ));
+    assert!(!process_runs_identity(pid, "cmd.exe", &other_profile));
+    assert!(!kill_verified_tree(pid, "cmd.exe", &other_profile));
+    assert!(
+        child.try_wait().expect("try_wait").is_none(),
+        "the guard must leave an unverified process alive"
+    );
+    // Right image name and the identity in its command line: allowed.
+    assert!(
+        eventually(2, || process_runs_identity(pid, "cmd.exe", &profile)),
+        "the spawned child must carry the identity text in its command line"
+    );
+    assert!(
+        kill_verified_tree(pid, "cmd.exe", &profile),
+        "a verified test process must be killed"
+    );
+    let _ = child.wait();
+}
+
 /// Physical monitor list: (monitor rect, work rect), primary first. Orientation: w>=h landscape.
 fn mons() -> Vec<(RECT, RECT)> {
     aware();

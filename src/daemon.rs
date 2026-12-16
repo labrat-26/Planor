@@ -6607,7 +6607,9 @@ impl<B: WindowBackend> Engine<B> {
     fn transfer_dialogs(&mut self, id: isize, owner: Rect, area: Rect) -> bool {
         let mut moves = vec![];
         for dlg in self.backend.windows() {
-            if self.backend.owner(dlg) == id {
+            // A hidden owned dialog carries no usable placement (GetWindowPlacement reports SW_HIDE): capturing it
+            // would let a later restore act on a window the app hid.
+            if self.backend.owner(dlg) == id && self.backend.is_visible(dlg) {
                 let Some(r) = self.backend.frame(dlg) else {
                     return false;
                 };

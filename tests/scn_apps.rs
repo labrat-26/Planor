@@ -546,11 +546,19 @@ fn browser_disposable_windows_are_tiled_animated_and_closed_cleanly() {
         app_window("msedge.exe", "Chrome_WidgetWin_1", &title)
     });
     let Some(first) = first else {
+        let _ = kill_verified_tree(child.id(), "msedge.exe", &prof);
         let _ = child.kill();
         let _ = fs::remove_dir_all(&prof);
         panic!("Edge window with title {title:?} did not appear");
     };
     let first_hwnd = first.hwnd;
+    let first_pid = window_process_id(first_hwnd).unwrap_or(0);
+    assert!(
+        pid_in_process_tree(first_pid, child.id())
+            && process_runs_identity(first_pid, "msedge.exe", &prof),
+        "Edge window {first_hwnd:#x} (pid {first_pid}) is not the test's own Edge with profile {}; it was not touched",
+        prof.display()
+    );
 
     let mut d = animated_app_daemon("app-edge", "180", "msedge.exe");
     d.start();
@@ -584,11 +592,17 @@ fn browser_disposable_windows_are_tiled_animated_and_closed_cleanly() {
         app_window("msedge.exe", "Chrome_WidgetWin_1", &title).filter(|w| w.hwnd != first_hwnd)
     });
     let Some(second) = second else {
+        let _ = kill_verified_tree(child.id(), "msedge.exe", &prof);
         let _ = child.kill();
         let _ = fs::remove_dir_all(&prof);
         panic!("second Edge window did not appear");
     };
     let second_hwnd = second.hwnd;
+    assert_eq!(
+        window_process_id(second_hwnd),
+        Some(first_pid),
+        "second Edge window {second_hwnd:#x} must belong to the test's verified Edge process {first_pid}"
+    );
     let both = eventually(10, || {
         [first_hwnd, second_hwnd].iter().all(|&h| {
             let (Some(t), Some(r)) = (tile_of(&d, h), visible_frame(h)) else {
@@ -659,9 +673,10 @@ fn browser_disposable_windows_are_tiled_animated_and_closed_cleanly() {
     assert!(back, "browser windows lost after hotplug round trip");
 
     // Close the second window: the daemon drops its tile and keeps the first one placed.
-    unsafe {
-        PostMessageW(second_hwnd as _, WM_CLOSE, 0, 0);
-    }
+    assert!(
+        close_window_of_verified_process(second_hwnd, "msedge.exe", &prof),
+        "second Edge window {second_hwnd:#x} is not owned by the test's verified Edge; it was not closed"
+    );
     let gone = eventually(8, || tile_of(&d, second_hwnd).is_none());
     assert!(
         gone,
@@ -685,16 +700,14 @@ fn browser_disposable_windows_are_tiled_animated_and_closed_cleanly() {
         visible_frame(first_hwnd)
     );
     d.stop();
-    // Clean up our own disposable browser windows and profile.
-    unsafe {
-        PostMessageW(first_hwnd as _, WM_CLOSE, 0, 0);
-    }
+    // Clean up our own disposable browser windows and profile only.
+    assert!(
+        close_window_of_verified_process(first_hwnd, "msedge.exe", &prof),
+        "first Edge window {first_hwnd:#x} is not owned by the test's verified Edge; it was not closed"
+    );
     thread::sleep(Duration::from_millis(600));
-    let _ = Command::new("taskkill")
-        .args(["/PID", &child.id().to_string(), "/T", "/F"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    let _ = kill_verified_tree(first_pid, "msedge.exe", &prof);
+    let _ = kill_verified_tree(child.id(), "msedge.exe", &prof);
     let _ = child.kill();
     let _ = child.wait();
     for _ in 0..10 {
@@ -780,17 +793,6 @@ fn native_explorer_window_opens_tiled_and_closes_cleanly() {
 
 // ---- 4. Chromium tab tear-out/reparent with a disposable Chrome profile and a sentinel neighbour ----
 
-struct MinimizedChrome(Vec<isize>);
-impl Drop for MinimizedChrome {
-    fn drop(&mut self) {
-        for &h in &self.0 {
-            unsafe {
-                ShowWindow(h as _, SW_RESTORE);
-            }
-        }
-    }
-}
-
 fn root_at_point(x: i32, y: i32) -> isize {
     unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) as isize }
 }
@@ -825,19 +827,18 @@ fn browser_tab_tear_out_reparents_without_blanking_or_neighbour_jump() {
     }
     let primary = ms[0].0;
     let target = ms[1].0;
-    // Owner Chrome windows are minimized for the test: the daemon's rule tiles chrome.exe, so a
-    // visible owner window would be tiled too. They are restored when the guard drops.
-    let other: Vec<isize> = top_windows()
-        .into_iter()
-        .filter(|w| w.process == "chrome.exe" && w.class == "Chrome_WidgetWin_1")
-        .map(|w| w.hwnd)
-        .collect();
-    for &h in &other {
-        unsafe {
-            ShowWindow(h as _, SW_MINIMIZE);
-        }
-    }
-    let _guard = MinimizedChrome(other);
+    // The test daemon's rule tiles chrome.exe, so a visible window of the owner's Chrome would be tiled into the
+    // test's strip. The test never minimizes, restores or closes a Chrome window it did not launch: it refuses to
+    // run beside the owner's Chrome windows (the same rule as scn_video's real-browser tests).
+    let foreign = visible_tileable_windows_of_exe("chrome.exe", "Chrome_WidgetWin_1");
+    assert!(
+        foreign.is_empty(),
+        "close the open Chrome windows first (windows {:?}); the test's tile rule would tile them too",
+        foreign
+            .iter()
+            .map(|w| format!("{:#x} {:?}", w.hwnd, w.title))
+            .collect::<Vec<_>>()
+    );
 
     let dir = std::env::temp_dir().join(format!("planor-live-tearout-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
@@ -858,7 +859,8 @@ fn browser_tab_tear_out_reparents_without_blanking_or_neighbour_jump() {
     )
     .unwrap();
     let url = |p: &Path| format!("file:///{}", p.to_string_lossy().replace('\\', "/"));
-    let prof_arg = format!("--user-data-dir={}", dir.join("prof").to_string_lossy());
+    let prof_dir = dir.join("prof");
+    let prof_arg = format!("--user-data-dir={}", prof_dir.to_string_lossy());
     let mut child = Command::new(chrome)
         .args([
             prof_arg.as_str(),
@@ -879,16 +881,22 @@ fn browser_tab_tear_out_reparents_without_blanking_or_neighbour_jump() {
         thread::sleep(Duration::from_millis(250));
         app_window("chrome.exe", "Chrome_WidgetWin_1", &title_a)
     }) else {
-        let _ = Command::new("taskkill")
-            .args(["/IM", "chrome.exe", "/F"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        // Clean up only the Chrome tree this test launched: never by image name.
+        let _ = kill_verified_tree(child.id(), "chrome.exe", &prof_dir);
+        let _ = child.kill();
+        let _ = child.wait();
         let _ = fs::remove_dir_all(&dir);
         panic!("disposable Chrome window with title {title_a:?} did not appear");
     };
     let chrome_hwnd = win.hwnd;
-    let chrome_pid = unsafe { GetWindowThreadProcessId(chrome_hwnd as _, null_mut()) };
+    let chrome_pid = window_process_id(chrome_hwnd).unwrap_or(0);
+    assert!(
+        pid_in_process_tree(chrome_pid, child.id())
+            && process_runs_identity(chrome_pid, "chrome.exe", &prof_dir),
+        "disposable Chrome window {chrome_hwnd:#x} (pid {chrome_pid}) is not the test's own Chrome with profile {}; \
+         it was not touched",
+        prof_dir.display()
+    );
     let sentinel = Sentinel::new(0, 0);
     let sent_hwnd = sentinel.hwnd;
     let mut d = animated_app_daemon_with_sentinel("app-tearout", "180", "chrome.exe");
@@ -994,6 +1002,16 @@ fn browser_tab_tear_out_reparents_without_blanking_or_neighbour_jump() {
         panic!("the torn-out tab window {title_b:?} did not appear");
     };
     let torn_hwnd = torn.hwnd;
+    assert_eq!(
+        window_process_id(torn_hwnd),
+        Some(chrome_pid),
+        "the torn-out window {torn_hwnd:#x} must belong to the test's launched Chrome process {chrome_pid}"
+    );
+    assert!(
+        process_runs_identity(chrome_pid, "chrome.exe", &prof_dir),
+        "pid {chrome_pid} does not run the test's Chrome profile {}; its window was not touched",
+        prof_dir.display()
+    );
     let placed = eventually(12, || {
         let Some(st) = state_json(&d) else {
             return false;
@@ -1065,17 +1083,17 @@ fn browser_tab_tear_out_reparents_without_blanking_or_neighbour_jump() {
     d.stop();
     drop(sentinel);
     for h in [chrome_hwnd, torn_hwnd] {
-        unsafe {
-            PostMessageW(h as _, WM_CLOSE, 0, 0);
+        if window_state(h).is_some() {
+            assert!(
+                close_window_of_verified_process(h, "chrome.exe", &prof_dir),
+                "window {h:#x} is not owned by the test's disposable Chrome (profile {}); it was not closed",
+                prof_dir.display()
+            );
         }
     }
     thread::sleep(Duration::from_millis(500));
-    if chrome_pid != 0 {
-        let _ = Command::new("taskkill")
-            .args(["/PID", &chrome_pid.to_string(), "/T", "/F"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+    if chrome_pid != 0 && !kill_verified_tree(chrome_pid, "chrome.exe", &prof_dir) {
+        let _ = kill_verified_tree(child.id(), "chrome.exe", &prof_dir);
     }
     let _ = child.kill();
     let _ = child.wait();
@@ -1148,17 +1166,6 @@ fn copy_tree(src: &Path, dst: &Path) {
     }
 }
 
-fn kill_pid_tree(pid: u32) {
-    if pid == 0 {
-        return;
-    }
-    let _ = Command::new("taskkill")
-        .args(["/PID", &pid.to_string(), "/T", "/F"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-}
-
 #[test]
 #[ignore]
 fn vscode_electron_window_tiles_animates_and_survives_hotplug() {
@@ -1207,7 +1214,12 @@ fn vscode_electron_window_tiles_animates_and_survives_hotplug() {
         panic!("VS Code window titled {folder:?} did not appear within 20 s");
     };
     let hwnd = win.hwnd;
-    let wpid = unsafe { GetWindowThreadProcessId(hwnd as _, null_mut()) };
+    let wpid = window_process_id(hwnd).unwrap_or(0);
+    assert!(
+        pid_in_process_tree(wpid, child.id()) && process_runs_identity(wpid, "code.exe", &proj),
+        "VS Code window {hwnd:#x} (pid {wpid}) is not the test's own VS Code for {}; it was not touched",
+        proj.display()
+    );
 
     // Pre-position on the second monitor before the daemon starts, so it tiles there.
     move_window_center(hwnd, ms[1].1);
@@ -1289,9 +1301,15 @@ fn vscode_electron_window_tiles_animates_and_survives_hotplug() {
         visible_frame(hwnd)
     );
     d2.stop();
-    unsafe { PostMessageW(hwnd as _, WM_CLOSE, 0, 0) };
+    if window_state(hwnd).is_some() {
+        assert!(
+            close_window_of_verified_process(hwnd, "code.exe", &proj),
+            "VS Code window {hwnd:#x} is not owned by the test's VS Code; it was not closed"
+        );
+    }
     thread::sleep(Duration::from_millis(600));
-    kill_pid_tree(wpid);
+    let _ = kill_verified_tree(wpid, "code.exe", &proj);
+    let _ = kill_verified_tree(child.id(), "code.exe", &proj);
     let _ = child.kill();
     let _ = child.wait();
     for _ in 0..10 {
@@ -1379,7 +1397,7 @@ fn intellij_idea_window_tiles_animates_and_survives_hotplug() {
         thread::sleep(Duration::from_millis(300));
         app_window("idea64.exe", "SunAwtFrame", &folder)
     }) else {
-        kill_pid_tree(child.id());
+        let _ = kill_verified_tree(child.id(), "idea64.exe", &proj);
         let _ = child.kill();
         let _ = fs::remove_dir_all(&dir);
         println!(
@@ -1388,7 +1406,12 @@ fn intellij_idea_window_tiles_animates_and_survives_hotplug() {
         return;
     };
     let hwnd = win.hwnd;
-    let wpid = unsafe { GetWindowThreadProcessId(hwnd as _, null_mut()) };
+    let wpid = window_process_id(hwnd).unwrap_or(0);
+    assert!(
+        pid_in_process_tree(wpid, child.id()) && process_runs_identity(wpid, "idea64.exe", &proj),
+        "IntelliJ window {hwnd:#x} (pid {wpid}) is not the test's own IntelliJ for {}; it was not touched",
+        proj.display()
+    );
 
     move_window_center(hwnd, ms[1].1);
     thread::sleep(Duration::from_millis(400));
@@ -1466,9 +1489,15 @@ fn intellij_idea_window_tiles_animates_and_survives_hotplug() {
         visible_frame(hwnd)
     );
     d2.stop();
-    unsafe { PostMessageW(hwnd as _, WM_CLOSE, 0, 0) };
+    if window_state(hwnd).is_some() {
+        assert!(
+            close_window_of_verified_process(hwnd, "idea64.exe", &proj),
+            "IntelliJ window {hwnd:#x} is not owned by the test's IntelliJ; it was not closed"
+        );
+    }
     thread::sleep(Duration::from_millis(800));
-    kill_pid_tree(wpid);
+    let _ = kill_verified_tree(wpid, "idea64.exe", &proj);
+    let _ = kill_verified_tree(child.id(), "idea64.exe", &proj);
     let _ = child.kill();
     let _ = child.wait();
     for _ in 0..15 {

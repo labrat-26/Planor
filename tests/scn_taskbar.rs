@@ -389,7 +389,7 @@ fn clicking_a_peek_reveals_that_window() {
             .iter()
             .filter_map(|w| {
                 let v = w.visible();
-                // A parked window keeps a 1 px sliver on its monitor (hidden by an empty window region): not cover.
+                // A parked window keeps a 1 px sliver on its monitor work area's edge (hidden by an empty window region): not cover.
                 (v.right > work.left + 2
                     && v.left < work.right - 2
                     && v.bottom > work.top + 2

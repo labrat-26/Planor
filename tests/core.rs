@@ -2833,3 +2833,48 @@ fn fullscreen_exit_restores_the_strip_offset_it_had_before_entering() {
     assert_eq!(gone.columns[0].length, 1000);
     assert!(check_strip_invariants(&gone, 28).is_empty());
 }
+
+/// #182: scenario tests must never kill a process by image name, and must not run taskkill directly: every kill
+/// goes through the verified process-tree helper in `tests/common/helpers.rs`, which requires the launched image
+/// name and the test's own throwaway profile directory in the target's command line. The image-name switch is
+/// spelled here without its literal form, so this guard can scan its own source and helpers.
+#[test]
+fn scenario_tests_never_kill_a_process_by_image_name() {
+    let image_switch = ["/", "IM"].concat();
+    let sources: [(&str, &str); 16] = [
+        ("tests/common/helpers.rs", include_str!("common/helpers.rs")),
+        ("tests/scn_apps.rs", include_str!("scn_apps.rs")),
+        ("tests/scn_video.rs", include_str!("scn_video.rs")),
+        ("tests/scn_animation.rs", include_str!("scn_animation.rs")),
+        ("tests/scn_exit.rs", include_str!("scn_exit.rs")),
+        ("tests/scn_drag.rs", include_str!("scn_drag.rs")),
+        ("tests/scn_overlay.rs", include_str!("scn_overlay.rs")),
+        ("tests/scn_taskbar.rs", include_str!("scn_taskbar.rs")),
+        (
+            "tests/scn_multiscreen.rs",
+            include_str!("scn_multiscreen.rs"),
+        ),
+        ("tests/scn_scroll.rs", include_str!("scn_scroll.rs")),
+        ("tests/scn_focus.rs", include_str!("scn_focus.rs")),
+        ("tests/scn_display.rs", include_str!("scn_display.rs")),
+        ("tests/live.rs", include_str!("live.rs")),
+        (
+            "tests/native_switch_probe.rs",
+            include_str!("native_switch_probe.rs"),
+        ),
+        ("tests/anim.rs", include_str!("anim.rs")),
+        ("tests/prop_core.rs", include_str!("prop_core.rs")),
+    ];
+    for (name, src) in sources {
+        assert!(
+            !src.contains(&image_switch),
+            "{name} contains the taskkill image-name switch; a test must kill only a verified process tree it launched"
+        );
+        if name != "tests/common/helpers.rs" {
+            assert!(
+                !src.contains("taskkill"),
+                "{name} runs taskkill directly; use kill_verified_tree/kill_verified_pid from tests/common/helpers.rs so the target image and throwaway profile are verified before any kill"
+            );
+        }
+    }
+}
