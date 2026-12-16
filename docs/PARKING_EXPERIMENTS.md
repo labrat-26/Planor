@@ -6,15 +6,29 @@ window (Chrome, Edge, Firefox) so it is not visible, which parking method keeps 
 restores the window exactly?
 
 **Answer in one line:** On this machine the current method (A: 1 px park at the monitor's bottom
-edge behind a `SetWindowRgn` hiding region) does **not** keep painting — the 1 px strip sits on the
-taskbar row (`y = 1199`, taskbar `y = 1140..1199`), and Chrome/Edge produce 0 frames per 2 s while
-Firefox produces about 1 frame per 2 s. Moving the same 1 px strip to the bottom edge of the work
-area just above the taskbar (A3, `y = 1139`) or to the top edge (A2, `y = 0`) keeps painting on all
-three browsers. The layered-window method (D) also keeps painting on all three, with no visible
-pixel and no input. No method hides the browser **and** keeps it painting with zero foreign writes
-across all three browsers: G1 does it without an extra window write on Chrome/Edge only by
-requiring browser launch flags, and F has no browser write but only works by leaving a visible opaque
-cover window over the screen area (and swallowing clicks). Details, ranking and raw data below.
+edge behind a `SetWindowRgn` hiding region) does **not** keep painting in the standalone probe — the
+1 px strip sits on the taskbar row (`y = 1199`, taskbar `y = 1140..1199`), and Chrome/Edge produce
+0 frames per 2 s while Firefox produces about 1 frame per 2 s. Moving the same 1 px strip to the
+bottom edge of the work area just above the taskbar (A3, `y = 1139`) or to the top edge (A2,
+`y = 0`) keeps painting on all three browsers. The layered-window method (D) also keeps painting on
+all three, with no visible pixel and no input. No method hides the browser **and** keeps it painting
+with zero foreign writes across all three browsers: G1 does it without an extra window write on
+Chrome/Edge only by requiring browser launch flags, and F has no browser write but only works by
+leaving a visible opaque cover window over the screen area (and swallowing clicks). Details, ranking
+and raw data below.
+
+**Final decision (lead, after the measurements):** implement **A3** in Planor as the production
+fix — park the 1 px strip on the edge of the monitor **work area** (above the taskbar) instead of
+the monitor bounds, keeping the existing hardened region code. `physical_park_rect` now takes the
+work rect and monitor bounds for each monitor, prefers the work-area bottom edge (`y = work.bottom
+- 1`), then the work-area top edge, then the right and left work-area edges, still rejecting any
+candidate that touches a neighbouring monitor. In the live Planor tests (isolated test daemon,
+throwaway Chrome/Edge profiles) the parked window now sits at `y = 1139` on the 1920×1200 monitor
+with work area `1920×1140` and paints at 116/116/127 frames per 2 s (Chrome) and 111/117/130
+frames per 2 s (Edge); before the fix the same live tests parked at `y = 1199` (work-area geometry
+check failed) with 117/116/129 (Chrome) and 99/117/117 (Edge) frames per 2 s. The 1 px DWM shadow
+line remains visible with A3; **D (layered alpha 0) is the follow-up candidate if the 1 px shadow
+line is not acceptable**.
 
 ## Environment and method
 
@@ -333,15 +347,14 @@ of foreign writes.
    desktop move works but freezes 0/0), F4 (frozen), G0/G2 (minimize freezes), I (foreign
    `DWMWA_CLOAK` `E_ACCESSDENIED`).
 
-**Recommendation.** If foreign style writes are allowed with a committed recovery contract
-(save/restore the original ex-style), use **D**: it is the only method that works on all three
-browsers with truly zero visible pixels (no shadow line), no input and no taskbar/Alt+Tab entry.
-If the strategy's rejection of foreign style/alpha-zero writes stands, the safest measured fix is
-**A3**: change the existing 1 px park from the monitor's bottom edge (`y=1199`, behind the taskbar)
-to the work-area bottom edge (`y=1139`) — or use A2 top edge — keeping the existing hiding region
-and its recovery machinery; do not keep A's current geometry, because it does not paint on this
-taskbar layout. For Chrome/Edge only, G1 is the lowest-mutation option if the owner accepts the
-launch flags.
+**Recommendation.** The lead chose **A3** as the production fix (see Final decision above): change
+the existing 1 px park from the monitor's bottom edge (`y=1199`, behind the taskbar) to the work-area
+bottom edge (`y=1139`) — or use A2 top edge — keeping the existing hiding region and its recovery
+machinery. If the 1 px DWM shadow line is not acceptable, **D** is the follow-up candidate: if
+foreign style writes are allowed with a committed recovery contract (save/restore the original
+ex-style), D is the only method that works on all three browsers with truly zero visible pixels (no
+shadow line), no input and no taskbar/Alt+Tab entry. For Chrome/Edge only, G1 is the
+lowest-mutation option if the owner accepts the launch flags.
 
 **No-foreign-write answer.** No method both hides the browser without leaving a visible opaque
 cover on the screen and keeps it painting with zero foreign writes across Chrome, Edge and
