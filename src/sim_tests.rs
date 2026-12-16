@@ -17236,6 +17236,87 @@ fn a_rejected_window_that_is_still_maximized_is_restored_so_it_can_tile() {
     h.stop_clean();
 }
 
+/// Win+W 2026-12-16 #4: a window whose minimum could not be queried when it was tiled got a 1 px
+/// cached column minimum. After the wheel shrank the column below the app's real minimum, the
+/// verified `Event::Rejected` grew the column but left the minimum at 1 px, so the next wheel
+/// shrink went below the minimum again. Raising the minimum on rejection stops that.
+#[test]
+fn a_rejected_growing_frame_raises_the_column_minimum_so_resize_cannot_shrink_below_it() {
+    let mut h = SimHarness::with_setup(three_monitor_rig(), note_cfg(), |sim| {
+        for (i, id) in [101isize, 102].into_iter().enumerate() {
+            let mut w = SimWindow::new(
+                id,
+                Rect {
+                    x: 100 + 300 * i as i32,
+                    y: 100,
+                    w: 600,
+                    h: 400,
+                },
+            );
+            w.min_w = 1; // app did not answer WM_GETMINMAXINFO when first tiled
+            sim.add_window(w);
+        }
+        sim.foreground = 101;
+    });
+    let key = (1, "MON0".to_string());
+    focus(&mut h, 102);
+    h.settle();
+    let col = h.engine.strips[&key].locate(102).unwrap().0;
+    let zone = h
+        .engine
+        .edge_zones()
+        .into_iter()
+        .find(|z| z.1 == key && z.2 == col)
+        .expect("resize border of the focused column");
+    let c = (zone.0.x + zone.0.w / 2, zone.0.y + zone.0.h / 2);
+    h.desktop.0.lock().unwrap().cursor = c;
+    for _ in 0..12 {
+        h.engine.event(Event::Wheel {
+            delta: -120,
+            tilt: false,
+            shift: false,
+            x: c.0,
+            y: c.1,
+        });
+        h.settle_quiet();
+    }
+    let shrunk = h.engine.strips[&key].columns[col].length;
+    assert!(
+        shrunk < 627,
+        "precondition: column shrank below the app's real minimum, got {shrunk}"
+    );
+    // The app now proves a 627 px minimum; the renderer verified the refused frame against
+    // WM_GETMINMAXINFO and emits it as Event::Rejected for the current scene.
+    h.desktop
+        .0
+        .lock()
+        .unwrap()
+        .windows
+        .get_mut(&102)
+        .unwrap()
+        .min_w = 627;
+    let cur = h.rect(102);
+    let seq = h.engine.seq;
+    h.engine
+        .event(Event::Rejected(seq, vec![(102, Rect { w: 627, ..cur })]));
+    h.settle_quiet();
+    assert_eq!(
+        h.engine.strips[&key].columns[col].length, 627,
+        "the rejected grow still widens the column"
+    );
+    h.engine
+        .strips
+        .get_mut(&key)
+        .unwrap()
+        .resize(col, 100, false);
+    let after = h.engine.strips[&key].columns[col].length;
+    assert!(
+        after >= 627,
+        "a resize after rejection must stop at the app's verified minimum 627, got {after}"
+    );
+    h.stop_clean();
+}
+
 // ---- 2026-12-10 note #16: "explorer crashed and window became unresponsive" ----
 //
 // While explorer.exe is down the virtual-desktop query fails (`None`). The tick treated that as a desktop switch:

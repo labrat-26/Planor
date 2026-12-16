@@ -3205,12 +3205,16 @@ pub(crate) fn snap_growing_tile_for_handoff(
 ) -> bool {
     let handoff = matches!(action, "open_close" | "minimize");
     let grows = target.w > origin.w + 2 || target.h > origin.h + 2;
+    // The origin may be an in-flight animated rect that crosses the monitor edge (for example a
+    // newborn window interrupted mid-open, Win+W 2026-12-16 #6): it still overlaps the target,
+    // and snapping the real window to the target avoids sliding an origin-sized proxy across the
+    // screen with nothing covering the rest of the slot.
     handoff
         && !has_sprite
         && grows
         && origin.w > 0
         && origin.h > 0
-        && intersect(target, origin) == Some(origin)
+        && intersect(target, origin).is_some()
 }
 /// Resolve an underneath sprite's clip against its neighbour's visual rect. When the neighbour now
 /// covers the whole monitor (a remaining window snapped to the vacated space), clipping against its
@@ -8833,6 +8837,19 @@ mod tests {
                 w: 1200,
                 h: 1140
             }
+        ));
+        // Win+W 2026-12-16 #6: a remaining window interrupted mid-open has an in-flight origin
+        // that extends past the monitor edge; it still overlaps the full-width target and must snap.
+        assert!(snap_growing_tile_for_handoff(
+            "open_close",
+            false,
+            Rect {
+                x: 1508,
+                y: 0,
+                w: 957,
+                h: 1140
+            },
+            full
         ));
         // Once the neighbour covers the monitor, clipping against its new rect would drop the
         // closing sprite; draw it on top clipped to the old boundary instead.

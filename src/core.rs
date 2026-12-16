@@ -476,6 +476,16 @@ impl Strip {
         self.columns[i].fit = true;
         self.scroll(0);
     }
+    /// Raise column `i`'s minimum length to `minimum` (never lowers it, never past the strip
+    /// length). Used when a window keeps a larger frame than requested after a resize: the app
+    /// refused the smaller size, so later wheel/border resizes must stop at it.
+    pub fn raise_minimum(&mut self, i: usize, minimum: i32) {
+        let cap = self.area.length();
+        let minimum = minimum.clamp(1, cap);
+        if let Some(c) = self.columns.get_mut(i) {
+            c.minimum = c.minimum.max(minimum);
+        }
+    }
     /// Touchpad scrolling: focus follows the column nearest the middle of the monitor, except at the
     /// ends of the strip, where the first and last column are always reachable.
     pub fn focus_nearest_center(&mut self) {

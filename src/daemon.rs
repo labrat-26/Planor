@@ -6815,6 +6815,13 @@ impl<B: WindowBackend> Engine<B> {
                             if s.area.horizontal() { r.w } else { r.h }.min(s.area.length());
                         if length > s.columns[i].length {
                             s.resize(i, length, false);
+                            // The renderer verified this refusal against the app's real minimum:
+                            // remember it so wheel/border resizes cannot shrink the column below it
+                            // again (Win+W 2026-12-16 #4: a Firefox column with a 1 px cached
+                            // minimum was wheel-shrunk past 627 px three times and stayed glitched).
+                            if length < s.area.length() {
+                                s.raise_minimum(i, length);
+                            }
                             self.fit_axis.remove(&id);
                             self.force_place = true;
                             self.dirty = true;
