@@ -3038,291 +3038,135 @@ fn edge_keeps_painting_while_parked() {
     browser_keeps_painting_while_parked("edge");
 }
 
-/// #182 probe 2: a disposable Chrome window that is MAXIMIZED when Planor captures and parks it, then a clean test-daemon
-/// stop. Prints the saved recovery-journal JSON (show/flags) and the read-only window snapshots.
+/// Saved outer rect of the recovery-journal row for `pid` in the isolated test daemon's database.
+fn journal_saved_rect(d: &Daemon, pid: u32) -> Option<(i32, i32, i32, i32)> {
+    let out = d.call_output(&["db", "sql", "SELECT raw_json FROM recovery_windows"]);
+    if !out.status.success() {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    for row in v["rows"].as_array()? {
+        let raw = row["raw_json"].as_str()?;
+        let saved: serde_json::Value = serde_json::from_str(raw).ok()?;
+        if saved["pid"].as_u64() == Some(pid as u64) {
+            let r = saved["rect"].as_array()?;
+            return Some((
+                r[0].as_i64()? as i32,
+                r[1].as_i64()? as i32,
+                r[2].as_i64()? as i32,
+                r[3].as_i64()? as i32,
+            ));
+        }
+    }
+    None
+}
+
+/// #182: a managed browser window that hides itself (WS_VISIBLE cleared while the process stays alive, the shape
+/// Chrome leaves for a closed window kept alive in background mode) must stay hidden across a clean `planor stop`:
+/// the restore clears its hiding-region marker and recovery cookie and puts it back at its saved rect without
+/// showing it. Fails before the fix: stop called SetWindowPlacement with the saved SW_SHOWNORMAL and showed it again.
 #[test]
 #[ignore]
-fn chrome_maximized_park_stop_probe() {
+fn hidden_chrome_window_stays_hidden_across_clean_stop() {
     aware();
     let Some(exe) = Browser::exe("chrome") else {
         println!("SKIPPED_NO_CHROME");
         return;
     };
+    let others = planor_pids();
+    if !others.is_empty() {
+        // A paused daemon ignores window events and places nothing, so it cannot tile the test's browser. Any other
+        // running planor.exe (an active daemon of any instance) would tile the test's browser too and fight the strip.
+        let paused = Command::new(EXE)
+            .args(["state", "--json"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok())
+            .and_then(|v| v["paused"].as_bool())
+            .unwrap_or(false);
+        assert!(
+            paused,
+            "another planor.exe is running (pids {others:?}); it tiles the test's browser too, so stop or pause it first"
+        );
+    }
     let foreign = tileable_windows_of_exe(Browser::class("chrome"), &exe);
     assert!(
         foreign.is_empty(),
         "close the open chrome windows first (titles {foreign:?})"
     );
-    let mut d = Daemon::new("chrome-max-probe");
+    let mut d = Daemon::new("browser-hidden-stop");
     tile_process(&d, Browser::class("chrome"), "chrome.exe");
     d.start();
     let browser = Browser::launch("chrome").expect("chrome launch");
-    assert_ne!(browser.hwnd, 0);
-    unsafe { ShowWindow(browser.hwnd as _, SW_MAXIMIZE) };
-    thread::sleep(Duration::from_millis(600));
-    probe_browser_windows("maximized");
+    assert_ne!(browser.hwnd, 0, "no frame-counting chrome window appeared");
     let s0 = Sentinel::at(0, 0, 40, 40);
     let s1 = Sentinel::at(1, 0, 120, 40);
-    let s2 = Sentinel::at(2, 0, 200, 40);
     assert!(
-        wait_settled(&d, 4, Duration::from_secs(6)),
-        "layout did not settle; tiles: {}",
-        tiles_summary(&daemon_state(&d))
-    );
-    claim_fg(s0.hwnd);
-    assert!(wait_settled(&d, 4, Duration::from_secs(4)));
-    let mut parked = false;
-    for &s in [s1.hwnd, s2.hwnd].iter().cycle().take(6) {
-        claim_fg(s);
-        if wait_settled(&d, 4, Duration::from_secs(4))
-            && tile_of(&daemon_state(&d), browser.hwnd)
-                .is_some_and(|t| t["parked"].as_bool() == Some(true))
-        {
-            parked = true;
-            break;
-        }
-    }
-    assert!(parked, "setup: the maximized browser must park");
-    assert!(
-        wait_until(Duration::from_secs(2), || {
-            window_region_kind(browser.hwnd) != 0 && has_park_marker(browser.hwnd)
-        }),
-        "setup: the parked browser must carry a hiding region and marker"
-    );
-    thread::sleep(Duration::from_millis(400));
-    probe_browser_windows("maximized-parked");
-    let journal = d.call_output(&["db", "sql", "SELECT raw_json FROM recovery_windows"]);
-    println!(
-        "PROBE journal={:?}",
-        String::from_utf8_lossy(&journal.stdout)
-    );
-    d.stop();
-    thread::sleep(Duration::from_millis(500));
-    probe_browser_windows("maximized-after-stop");
-    d.start();
-    thread::sleep(Duration::from_millis(1500));
-    probe_browser_windows("maximized-after-restart");
-    let _ = d.call_args(&["stop"]);
-    drop(browser);
-    drop((s0, s1, s2));
-    let _ = d.p.take().map(|mut p| p.kill());
-}
-
-/// #182 probe 3: a disposable Chrome window hidden with `ShowWindow(SW_HIDE)` (the shape Chrome's background-mode
-/// close leaves: visible=0, normal rect, process alive) while it is (a) the active visible tile and (b) parked behind
-/// the hiding region; then a clean test-daemon stop and restart. Shows what Planor's hide handling and journal
-/// restore do to a hidden browser window.
-#[test]
-#[ignore]
-fn chrome_hidden_window_planor_probe() {
-    aware();
-    let Some(exe) = Browser::exe("chrome") else {
-        println!("SKIPPED_NO_CHROME");
-        return;
-    };
-    let foreign = tileable_windows_of_exe(Browser::class("chrome"), &exe);
-    assert!(
-        foreign.is_empty(),
-        "close the open chrome windows first (titles {foreign:?})"
-    );
-    // (a) hidden while it is the active visible tile.
-    {
-        let mut d = Daemon::new("chrome-hide-a");
-        tile_process(&d, Browser::class("chrome"), "chrome.exe");
-        d.start();
-        let browser = Browser::launch("chrome").expect("chrome launch");
-        let s0 = Sentinel::at(0, 0, 40, 40);
-        let s1 = Sentinel::at(1, 0, 120, 40);
-        assert!(
-            wait_settled(&d, 3, Duration::from_secs(6)),
-            "layout did not settle; tiles: {}",
-            tiles_summary(&daemon_state(&d))
-        );
-        claim_fg(browser.hwnd);
-        assert!(wait_settled(&d, 3, Duration::from_secs(4)));
-        probe_browser_windows("a-tiled");
-        unsafe { ShowWindow(browser.hwnd as _, SW_HIDE) };
-        thread::sleep(Duration::from_millis(800));
-        probe_browser_windows("a-hidden");
-        let st = daemon_state(&d);
-        println!(
-            "PROBE a-state tiles={} parked={:?}",
-            st["tiles"].as_array().map(|t| t.len()).unwrap_or(0),
-            st["parked"]
-        );
-        d.stop();
-        thread::sleep(Duration::from_millis(500));
-        probe_browser_windows("a-after-stop");
-        d.start();
-        thread::sleep(Duration::from_millis(1200));
-        probe_browser_windows("a-after-restart");
-        let _ = d.call_args(&["stop"]);
-        drop(browser);
-        drop((s0, s1));
-        let _ = d.p.take().map(|mut p| p.kill());
-    }
-    // (b) hidden while it is parked behind the hiding region.
-    {
-        let mut d = Daemon::new("chrome-hide-b");
-        tile_process(&d, Browser::class("chrome"), "chrome.exe");
-        d.start();
-        let browser = Browser::launch("chrome").expect("chrome launch");
-        let s0 = Sentinel::at(0, 0, 40, 40);
-        let s1 = Sentinel::at(1, 0, 120, 40);
-        let s2 = Sentinel::at(2, 0, 200, 40);
-        assert!(
-            wait_settled(&d, 4, Duration::from_secs(6)),
-            "layout did not settle; tiles: {}",
-            tiles_summary(&daemon_state(&d))
-        );
-        claim_fg(browser.hwnd);
-        assert!(wait_settled(&d, 4, Duration::from_secs(4)));
-        let mut parked = false;
-        for &s in [s0.hwnd, s1.hwnd, s2.hwnd].iter().cycle().take(9) {
-            claim_fg(s);
-            if wait_settled(&d, 4, Duration::from_secs(4))
-                && tile_of(&daemon_state(&d), browser.hwnd)
-                    .is_some_and(|t| t["parked"].as_bool() == Some(true))
-            {
-                parked = true;
-                break;
-            }
-        }
-        assert!(parked, "setup: the browser must park");
-        assert!(
-            wait_until(Duration::from_secs(2), || {
-                window_region_kind(browser.hwnd) != 0 && has_park_marker(browser.hwnd)
-            }),
-            "setup: parked browser must carry a region and marker"
-        );
-        probe_browser_windows("b-parked");
-        unsafe { ShowWindow(browser.hwnd as _, SW_HIDE) };
-        thread::sleep(Duration::from_millis(800));
-        probe_browser_windows("b-hidden");
-        let st = daemon_state(&d);
-        println!(
-            "PROBE b-state tiles={} parked={:?}",
-            st["tiles"].as_array().map(|t| t.len()).unwrap_or(0),
-            st["parked"]
-        );
-        d.stop();
-        thread::sleep(Duration::from_millis(500));
-        probe_browser_windows("b-after-stop");
-        d.start();
-        thread::sleep(Duration::from_millis(1200));
-        probe_browser_windows("b-after-restart");
-        let _ = d.call_args(&["stop"]);
-        drop(browser);
-        drop((s0, s1, s2));
-        let _ = d.p.take().map(|mut p| p.kill());
-    }
-}
-
-/// #182 reproduction probe: a disposable Chrome window parked behind the hiding region, then a clean test-daemon
-/// stop, restart, and force-kill adoption, with a read-only window-state snapshot after each step. Prints every
-/// `PROBE` line with `--nocapture`; asserts only the setup so a snapshot shows the real state even when it is wrong.
-#[test]
-#[ignore]
-fn chrome_park_stop_restart_window_state_probe() {
-    aware();
-    let Some(exe) = Browser::exe("chrome") else {
-        println!("SKIPPED_NO_CHROME");
-        return;
-    };
-    let foreign = tileable_windows_of_exe(Browser::class("chrome"), &exe);
-    assert!(
-        foreign.is_empty(),
-        "close the open chrome windows first (titles {foreign:?})"
-    );
-    probe_browser_windows("before-daemon");
-    let mut d = Daemon::new("chrome-probe");
-    tile_process(&d, Browser::class("chrome"), "chrome.exe");
-    d.start();
-    let browser = Browser::launch("chrome").expect("chrome launch");
-    assert_ne!(
-        browser.hwnd, 0,
-        "no frame-counting chrome window appeared within 15 s"
-    );
-    thread::sleep(Duration::from_millis(500));
-    probe_browser_windows("launched");
-    let s0 = Sentinel::at(0, 0, 40, 40);
-    let s1 = Sentinel::at(1, 0, 120, 40);
-    let s2 = Sentinel::at(2, 0, 200, 40);
-    assert!(
-        wait_settled(&d, 4, Duration::from_secs(6)),
+        wait_settled(&d, 3, Duration::from_secs(6)),
         "layout did not settle; tiles: {}",
         tiles_summary(&daemon_state(&d))
     );
     claim_fg(browser.hwnd);
     assert!(
-        wait_settled(&d, 4, Duration::from_secs(4)),
+        wait_settled(&d, 3, Duration::from_secs(4)),
         "layout did not settle after focusing the browser"
     );
-    let mut parked = false;
-    for &s in [s0.hwnd, s1.hwnd, s2.hwnd].iter().cycle().take(9) {
-        claim_fg(s);
-        if wait_settled(&d, 4, Duration::from_secs(4))
-            && tile_of(&daemon_state(&d), browser.hwnd)
-                .is_some_and(|t| t["parked"].as_bool() == Some(true))
-        {
-            parked = true;
-            break;
-        }
-    }
+    let saved_rect = journal_saved_rect(&d, browser.pid).expect("journal row for the test browser");
+    // Hide the managed window while it is the visible tile (the background-mode closed-window shape).
+    unsafe { ShowWindow(browser.hwnd as _, SW_HIDE) };
+    thread::sleep(Duration::from_millis(700));
+    let before = browser_window_states()
+        .into_iter()
+        .find(|w| w.hwnd == browser.hwnd)
+        .expect("browser window state before stop");
     assert!(
-        parked,
-        "setup: focusing the sentinels must park the browser"
+        !before.visible && !before.iconic && !before.cloaked,
+        "precondition: the browser window is hidden: {}",
+        before.describe()
     );
-    assert!(
-        wait_until(Duration::from_secs(2), || {
-            window_region_kind(browser.hwnd) != 0 && has_park_marker(browser.hwnd)
-        }),
-        "setup: the parked browser must carry a hiding region and marker"
-    );
-    thread::sleep(Duration::from_millis(500));
-    probe_browser_windows("parked");
     d.stop();
-    thread::sleep(Duration::from_millis(500));
-    probe_browser_windows("after-clean-stop");
-    d.start();
+    thread::sleep(Duration::from_millis(400));
+    let after = browser_window_states()
+        .into_iter()
+        .find(|w| w.hwnd == browser.hwnd)
+        .expect("browser window state after stop");
     assert!(
-        wait_settled(&d, 4, Duration::from_secs(6)),
-        "layout did not settle after restart; tiles: {}",
-        tiles_summary(&daemon_state(&d))
+        !after.visible,
+        "clean stop must keep a hidden window hidden (#182): {}",
+        after.describe()
     );
-    thread::sleep(Duration::from_millis(500));
-    probe_browser_windows("after-restart");
-    // Park again, then kill the daemon without a restore (a crashed or force-killed session).
-    let mut parked2 = false;
-    for &s in [s2.hwnd, s1.hwnd, s0.hwnd].iter().cycle().take(12) {
-        claim_fg(s);
-        if wait_settled(&d, 4, Duration::from_secs(4))
-            && tile_of(&daemon_state(&d), browser.hwnd)
-                .is_some_and(|t| t["parked"].as_bool() == Some(true))
-        {
-            parked2 = true;
-            break;
-        }
-    }
-    assert!(parked2, "second park did not happen");
     assert!(
-        wait_until(Duration::from_secs(2), || {
-            window_region_kind(browser.hwnd) != 0 && has_park_marker(browser.hwnd)
-        }),
-        "second park must carry a hiding region and marker"
+        !after.iconic && !after.cloaked,
+        "the hidden window stays non-iconic and uncloaked: {}",
+        after.describe()
     );
-    probe_browser_windows("parked-again");
-    d.kill();
-    thread::sleep(Duration::from_millis(500));
-    probe_browser_windows("after-kill");
+    assert_eq!(
+        after.rect,
+        saved_rect,
+        "clean stop restores the hidden window's saved geometry without showing it: {}",
+        after.describe()
+    );
+    assert!(
+        after.marker.is_none() && after.region_hash.is_none() && after.recovery_cookie.is_none(),
+        "clean stop clears the hiding-region marker, hash and recovery cookie: {}",
+        after.describe()
+    );
+    assert_eq!(
+        window_region_kind(browser.hwnd),
+        0,
+        "clean stop clears the hiding region"
+    );
+    // A restarted daemon must not manage the hidden window again.
     d.start();
-    thread::sleep(Duration::from_millis(1500));
-    probe_browser_windows("after-adoption-start");
+    thread::sleep(Duration::from_millis(700));
+    assert!(
+        tile_of(&daemon_state(&d), browser.hwnd).is_none(),
+        "a hidden window must not be tiled again after a restart"
+    );
     let _ = d.call_args(&["stop"]);
     drop(browser);
-    thread::sleep(Duration::from_millis(300));
-    probe_browser_windows("after-browser-drop");
-    drop((s0, s1, s2));
+    drop((s0, s1));
     let _ = d.p.take().map(|mut p| p.kill());
 }
 

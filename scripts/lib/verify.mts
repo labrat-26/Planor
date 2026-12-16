@@ -238,6 +238,7 @@ export const EXCLUSIVE_LIVE_TESTS: Readonly<Record<string, readonly string[]>> =
     "chrome_keeps_painting_while_parked",
     "edge_keeps_painting_while_parked",
     "firefox_keeps_painting_while_parked",
+    "hidden_chrome_window_stays_hidden_across_clean_stop",
     "d3d11_flip_video_window_scroll_no_resize_or_cover",
     "fullscreen_borderless_d3d11_video_window_scroll_preserves_frame",
   ],
