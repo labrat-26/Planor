@@ -625,6 +625,15 @@ pub struct Sprite {
     pub underneath: Option<Underneath>,
 }
 
+/// True when a tile's final slot fills (nearly) the whole monitor. On Windows the work area leaves
+/// out the taskbar, so a 90% threshold on both axes accepts a full-monitor tile in either
+/// orientation while rejecting half-width/height tiles and grouped columns.
+pub fn fills_monitor(slot: Rect, mon: Rect) -> bool {
+    mon.w > 0
+        && mon.h > 0
+        && i64::from(slot.w) * 10 >= i64::from(mon.w) * 9
+        && i64::from(slot.h) * 10 >= i64::from(mon.h) * 9
+}
 /// Resolve queued requests into sprites. `slot_of` gives a window's final rectangle (Open, Restore, Fullscreen,
 /// and Open's origin neighbour); `last_rect` gives a window's pre-scene rectangle (Close, Minimize, Fullscreen,
 /// and Close's neighbour); `monitor_of` gives the monitor and empty-screen entry side for a rectangle.
@@ -637,6 +646,14 @@ pub fn resolve(
     limit: usize,
 ) -> Vec<Sprite> {
     let mut out = Vec::new();
+    // Two windows closing in the same scene must not tuck under each other or under a neighbour
+    // that is still sliding in: keep them on the top-layer edge slide so a closing window never
+    // disappears and no frame loses its last moving tile.
+    let multiple_closes = requests
+        .iter()
+        .filter(|r| r.effect == Effect::Close)
+        .count()
+        > 1;
     for r in requests {
         let sprite = match r.effect {
             Effect::Open => {
@@ -718,25 +735,23 @@ pub fn resolve(
                 let Some((mon, entry)) = monitor_of(from) else {
                     continue;
                 };
-                let (to, underneath) = if let Some(anchor) = r.origin.filter(|&a| a != r.id)
-                    && let Some(anchor_rect) = last_rect(anchor).or_else(|| slot_of(anchor))
-                {
-                    // When the remaining neighbour grows to fill the monitor, the closing window
-                    // must stay on top of it while it leaves (Win+W 2026-12-16 #5): use the
-                    // top-layer edge slide instead of tucking underneath the neighbour.
-                    let fills_monitor = slot_of(anchor).is_some_and(|slot| {
-                        let covers = |inner: Rect| {
-                            slot.x <= inner.x
-                                && slot.y <= inner.y
-                                && slot.x + slot.w >= inner.x + inner.w
-                                && slot.y + slot.h >= inner.y + inner.h
-                        };
-                        covers(from) && covers(anchor_rect)
-                    });
+                // A live anchor is a remaining tile whose final slot does not fill the monitor,
+                // and only for a single close in this scene. A second close, a missing anchor
+                // (also closing / already removed), and a remaining neighbour that grows to fill
+                // the monitor all use the top-layer edge slide (Win+W 2026-12-16 #5).
+                let live_anchor = if multiple_closes {
+                    None
+                } else {
+                    match r.origin.filter(|&a| a != r.id) {
+                        Some(anchor) => slot_of(anchor)
+                            .filter(|slot| !fills_monitor(*slot, mon))
+                            .map(|slot| (anchor, last_rect(anchor).unwrap_or(slot))),
+                        None => None,
+                    }
+                };
+                let (to, underneath) = if let Some((anchor, anchor_rect)) = live_anchor {
                     let (tucked, clip) = tuck_behind(from, anchor_rect, mon.horizontal());
-                    if fills_monitor {
-                        (open_from(from, mon, entry), None)
-                    } else if tucked != from {
+                    if tucked != from {
                         (
                             tucked,
                             Some(Underneath {
@@ -749,7 +764,8 @@ pub fn resolve(
                         (open_from(from, mon, entry), None)
                     }
                 } else {
-                    // Closing the last window on the monitor mirrors empty-monitor Open.
+                    // Closing the last window, closing beside a growing/moving neighbour, or
+                    // coalesced with another close: slide out the monitor edge on top.
                     (open_from(from, mon, entry), None)
                 };
                 Sprite {

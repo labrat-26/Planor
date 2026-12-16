@@ -2855,6 +2855,9 @@ fn carry_vanishing_sprites(
             sp.to,
             planor::anim::sample(sp.effect, sp.from, sp.to, progress).rect,
         );
+        // If the neighbour this sprite tucked under has closed too, finish on the top layer
+        // instead of clipping against an anchor that is gone (Win+W 2026-12-16 #5).
+        let underneath = sp.underneath.filter(|u| next_tile_ids.contains(&u.anchor));
         next.push(planor::anim::Sprite {
             from: Rect {
                 x: f.x as i32,
@@ -2862,6 +2865,7 @@ fn carry_vanishing_sprites(
                 w: f.w as i32,
                 h: f.h as i32,
             },
+            underneath,
             ..*sp
         });
     }
@@ -3202,9 +3206,18 @@ pub(crate) fn snap_growing_tile_for_handoff(
     has_sprite: bool,
     origin: Rect,
     target: Rect,
+    work: Rect,
 ) -> bool {
     let handoff = matches!(action, "open_close" | "minimize");
     let grows = target.w > origin.w + 2 || target.h > origin.h + 2;
+    // A remaining window that grows into the full work area must snap even when its old strip
+    // position was scrolled off-monitor (Win+W 2026-12-16 #5 double close): otherwise its
+    // resizing stand-in only covers the part it has grown so far and leaves a blank region
+    // while closing sprites slide out.
+    let fills_work = target.x <= work.x + 2
+        && target.y <= work.y + 2
+        && target.x + target.w + 2 >= work.x + work.w
+        && target.y + target.h + 2 >= work.y + work.h;
     // The origin may be an in-flight animated rect that crosses the monitor edge (for example a
     // newborn window interrupted mid-open, Win+W 2026-12-16 #6): it still overlaps the target,
     // and snapping the real window to the target avoids sliding an origin-sized proxy across the
@@ -3214,7 +3227,7 @@ pub(crate) fn snap_growing_tile_for_handoff(
         && grows
         && origin.w > 0
         && origin.h > 0
-        && intersect(target, origin).is_some()
+        && (intersect(target, origin).is_some() || fills_work)
 }
 /// Resolve an underneath sprite's clip against its neighbour's visual rect. When the neighbour now
 /// covers the whole monitor (a remaining window snapped to the vacated space), clipping against its
@@ -4592,8 +4605,13 @@ impl RenderState {
                 && (o.h - t.rect.h).abs() <= 2
             {
                 self.origins.insert(t.id, t.rect);
-            } else if snap_growing_tile_for_handoff(s.action, sprite_ids.contains(&t.id), o, t.rect)
-            {
+            } else if snap_growing_tile_for_handoff(
+                s.action,
+                sprite_ids.contains(&t.id),
+                o,
+                t.rect,
+                t.bound,
+            ) {
                 self.origins.insert(t.id, t.rect);
             }
         }
@@ -8801,28 +8819,32 @@ mod tests {
             "open_close",
             false,
             half,
-            full
+            full,
+            bound
         ));
         assert!(snap_growing_tile_for_handoff(
-            "minimize", false, right, full
+            "minimize", false, right, full, bound
         ));
         assert!(!snap_growing_tile_for_handoff(
             "open_close",
             true,
             half,
-            full
+            full,
+            bound
         ));
         assert!(!snap_growing_tile_for_handoff(
             "open_close",
             false,
             full,
-            full
+            full,
+            bound
         ));
         assert!(!snap_growing_tile_for_handoff(
             "drag_reflow",
             false,
             half,
-            full
+            full,
+            bound
         ));
         assert!(!snap_growing_tile_for_handoff(
             "open_close",
@@ -8833,7 +8855,8 @@ mod tests {
                 y: 0,
                 w: 1200,
                 h: 1140
-            }
+            },
+            bound
         ));
         // Win+W 2026-12-16 #6: a remaining window interrupted mid-open has an in-flight origin
         // that extends past the monitor edge; it still overlaps the full-width target and must snap.
@@ -8846,7 +8869,23 @@ mod tests {
                 w: 957,
                 h: 1140
             },
-            full
+            full,
+            bound
+        ));
+        // Win+W 2026-12-16 #5 double close: the last remaining window can start scrolled off the
+        // monitor (negative x) and still grow into the full work area; it must snap at once so
+        // the closing sprites slide out over a filled screen, never a blank one.
+        assert!(snap_growing_tile_for_handoff(
+            "open_close",
+            false,
+            Rect {
+                x: -963,
+                y: 0,
+                w: 957,
+                h: 1140
+            },
+            full,
+            bound
         ));
         // Once the neighbour covers the monitor, the closing sprite stays on top clipped to the
         // monitor, not to the neighbour's old edge (Win+W 2026-12-16 #5).
@@ -11093,6 +11132,25 @@ mod sprite_layer_and_staging_tests {
         assert_eq!(restored.len(), 1);
         super::carry_vanishing_sprites(&[close], &mut restored, &HashSet::new(), 0.95);
         assert_eq!(restored.len(), 1);
+        // A carried close whose anchor also closed must stay on top: never tuck under a gone
+        // window and lose its visible area.
+        let anchored = Sprite {
+            underneath: Some(planor::anim::Underneath {
+                anchor: 7,
+                anchor_rect: from,
+                clip: planor::anim::ClipSide::RightOf,
+            }),
+            ..close
+        };
+        let mut anchor_remains = vec![later_close];
+        super::carry_vanishing_sprites(&[anchored], &mut anchor_remains, &HashSet::from([7]), 0.25);
+        assert_eq!(anchor_remains[1].underneath, anchored.underneath);
+        let mut anchor_gone = vec![later_close];
+        super::carry_vanishing_sprites(&[anchored], &mut anchor_gone, &HashSet::new(), 0.25);
+        assert_eq!(
+            anchor_gone[1].underneath, None,
+            "a carried close must not tuck under an anchor that closed in the next scene"
+        );
     }
 
     #[test]

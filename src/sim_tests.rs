@@ -18536,3 +18536,146 @@ fn startup_scan_does_not_broadcast_native_animation_changes_for_existing_windows
         "the startup scan does not touch the system animation setting"
     );
 }
+
+/// Win+W 2026-12-16 #5 follow-up: two windows that close together reflow the strip around them.
+/// The closing windows must keep top-layer edge-slide sprites (never tucked under a neighbour that
+/// is closing, scrolling in, or growing), and a surviving single window must fill the work area so
+/// no animation frame is left blank.
+#[test]
+fn closing_two_windows_at_once_puts_both_closes_on_top_and_keeps_the_screen_covered() {
+    let cases: &[(usize, &[(usize, usize)])] = &[
+        (3, &[(0, 1), (1, 2), (0, 2)]),
+        (4, &[(0, 1), (1, 2), (2, 3), (0, 3)]),
+        (5, &[(0, 1), (2, 3), (3, 4)]),
+    ];
+    for &(n, pairs) in cases {
+        for &(a, b) in pairs {
+            let mut h = SimHarness::with_setup(primary_only_rig(), anim_cfg(), move |sim| {
+                for i in 0..n {
+                    sim.add_window(SimWindow::new(
+                        101 + i as isize,
+                        Rect {
+                            x: 100 + 100 * i as i32,
+                            y: 70,
+                            w: 360,
+                            h: 240,
+                        },
+                    ));
+                }
+                sim.foreground = 101 + (n - 1) as isize;
+            });
+            h.settle();
+            let work = h.engine.displays[0].1;
+            let ids: Vec<isize> = (0..n).map(|i| 101 + i as isize).collect();
+            let closing = [ids[a], ids[b]];
+            let before = scene_count(&h);
+            for id in closing {
+                h.desktop
+                    .0
+                    .lock()
+                    .unwrap()
+                    .windows
+                    .get_mut(&id)
+                    .unwrap()
+                    .visible = false;
+                h.engine.event(Event::Window(EVENT_OBJECT_HIDE, id));
+                h.desktop.0.lock().unwrap().windows.remove(&id);
+                h.engine.event(Event::Window(EVENT_OBJECT_DESTROY, id));
+            }
+            h.settle();
+            let scenes = h.desktop.0.lock().unwrap().scenes[before..].to_vec();
+            let scene = scenes.last().expect("a scene after the closes");
+            assert_eq!(
+                scene.tiles.len(),
+                n - 2,
+                "n={n} pair=({a},{b}): remaining tiles"
+            );
+            if n == 3 {
+                let only = scene.tiles[0].1;
+                assert_eq!(
+                    only, work,
+                    "n=3 pair=({a},{b}): the last remaining window fills the work area"
+                );
+            }
+            let closes: Vec<_> = scene
+                .sprites
+                .iter()
+                .filter(|sp| sp.effect == planor::anim::Effect::Close)
+                .collect();
+            assert_eq!(
+                closes.len(),
+                2,
+                "n={n} pair=({a},{b}): both closing windows animate: {:?}",
+                scene.sprites
+            );
+            for sp in closes {
+                assert_eq!(
+                    sp.underneath, None,
+                    "n={n} pair=({a},{b}): a coalesced close stays on top: {sp:?}"
+                );
+                assert_eq!(sp.to.x, sp.from.x, "slides straight out the top edge");
+                assert_eq!(sp.to.w, sp.from.w);
+                assert_eq!(sp.to.h, sp.from.h);
+                assert!(
+                    sp.to.y + sp.to.h <= work.y,
+                    "the closing window ends fully above the monitor: {sp:?}"
+                );
+            }
+            h.stop_clean();
+        }
+    }
+}
+
+#[test]
+fn closes_one_frame_apart_never_anchor_a_sprite_on_a_window_that_is_gone() {
+    for n in [3usize, 4] {
+        let mut h = SimHarness::with_setup(primary_only_rig(), anim_cfg(), move |sim| {
+            for i in 0..n {
+                sim.add_window(SimWindow::new(
+                    101 + i as isize,
+                    Rect {
+                        x: 100 + 100 * i as i32,
+                        y: 70,
+                        w: 360,
+                        h: 240,
+                    },
+                ));
+            }
+            sim.foreground = 101 + (n - 1) as isize;
+        });
+        h.settle();
+        let ids: Vec<isize> = (0..n).map(|i| 101 + i as isize).collect();
+        let before = scene_count(&h);
+        for id in [ids[n - 2], ids[n - 1]] {
+            h.desktop
+                .0
+                .lock()
+                .unwrap()
+                .windows
+                .get_mut(&id)
+                .unwrap()
+                .visible = false;
+            h.engine.event(Event::Window(EVENT_OBJECT_HIDE, id));
+            h.desktop.0.lock().unwrap().windows.remove(&id);
+            h.engine.event(Event::Window(EVENT_OBJECT_DESTROY, id));
+            h.settle();
+        }
+        let scenes = h.desktop.0.lock().unwrap().scenes[before..].to_vec();
+        for scene in &scenes {
+            for sp in scene
+                .sprites
+                .iter()
+                .filter(|sp| sp.effect == planor::anim::Effect::Close)
+            {
+                if let Some(u) = sp.underneath {
+                    assert!(
+                        scene.tiles.iter().any(|t| t.0 == u.anchor),
+                        "n={n}: a close sprite must not tuck under a window that is no longer a tile: {sp:?} tiles={:?}",
+                        scene.tiles
+                    );
+                }
+            }
+        }
+        h.stop_clean();
+    }
+}
