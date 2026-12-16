@@ -632,6 +632,45 @@ fn primary_monitor_bounds() -> RECT {
     mons()[0].0
 }
 
+/// Visible frame of a top-level window (DWM extended frame bounds, or the outer rect when DWM cannot
+/// report it). While a hiding region is set DWM can collapse these bounds to the outer rect; the top
+/// edge is still the visible top edge for the horizontal park edges used here.
+fn parked_visible_frame(hwnd: isize) -> RECT {
+    let mut r = RECT::default();
+    let ok = unsafe {
+        DwmGetWindowAttribute(
+            hwnd as _,
+            DWMWA_EXTENDED_FRAME_BOUNDS as _,
+            (&mut r as *mut RECT).cast(),
+            std::mem::size_of::<RECT>() as _,
+        )
+    };
+    if ok < 0 || r.right <= r.left || r.bottom <= r.top {
+        unsafe { GetWindowRect(hwnd as _, &mut r) };
+    }
+    r
+}
+
+/// The monitor a window is nearest to and that monitor's work area, as Windows reports them now.
+fn monitor_rects_for_window(hwnd: isize) -> (RECT, RECT) {
+    unsafe {
+        let h = MonitorFromWindow(hwnd as _, MONITOR_DEFAULTTONEAREST);
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        GetMonitorInfoW(h, &mut mi);
+        (mi.rcMonitor, mi.rcWork)
+    }
+}
+
+fn intersect_rect(a: RECT, b: RECT) -> RECT {
+    RECT {
+        left: a.left.max(b.left),
+        top: a.top.max(b.top),
+        right: a.right.min(b.right),
+        bottom: a.bottom.min(b.bottom),
+    }
+}
+
 fn claim_fg(hwnd: isize) {
     for _ in 0..4 {
         if take_foreground(hwnd) && fg() == hwnd {
@@ -2907,7 +2946,10 @@ fn tileable_windows_of_exe(class: &str, exe: &std::path::Path) -> Vec<String> {
 /// without a frozen or black frame. Chromium stops painting a window whose rectangle touches no monitor, and also
 /// one its native occlusion tracker thinks is covered. Fails (0 frames while parked) when parking moves the window
 /// off every monitor.
-fn browser_keeps_painting_while_parked(name: &str) {
+///
+/// `parked_min_frames` is the inclusive minimum frames per 2 s for every parked sample; the existing tests pass
+/// 60, while the work-area regression tests pass 41 for "strictly above 40 per 2 s".
+fn browser_keeps_painting_while_parked_with(name: &str, parked_min_frames: u64) {
     aware();
     let Some(exe) = Browser::exe(name) else {
         println!("SKIPPED_NO_{}", name.to_uppercase());
@@ -3001,14 +3043,99 @@ fn browser_keeps_painting_while_parked(name: &str) {
     // Give Chromium's occlusion tracker time to settle, then sample for 6 s.
     thread::sleep(Duration::from_millis(1500));
     let samples: Vec<u64> = (0..3).map(|_| browser.frames_over(2000)).collect();
+    let frame = parked_visible_frame(browser.hwnd);
+    let (mon_bounds, work) = monitor_rects_for_window(browser.hwnd);
+    let inter = intersect_rect(frame, work);
+    let iw = inter.right - inter.left;
+    let ih = inter.bottom - inter.top;
     let r = {
         let mut r = RECT::default();
         unsafe { GetWindowRect(browser.hwnd as _, &mut r) };
         (r.left, r.top, r.right, r.bottom)
     };
+    println!(
+        "{name}: on-screen={on_screen}, parked samples={samples:?} frames/2s, outer rect={r:?}, \
+         frame=[{},{},{},{}], work=[{},{},{},{}], monitor=[{},{},{},{}], intersection=[{},{},{},{}]",
+        frame.left,
+        frame.top,
+        frame.right,
+        frame.bottom,
+        work.left,
+        work.top,
+        work.right,
+        work.bottom,
+        mon_bounds.left,
+        mon_bounds.top,
+        mon_bounds.right,
+        mon_bounds.bottom,
+        inter.left,
+        inter.top,
+        inter.right,
+        inter.bottom
+    );
     assert!(
-        samples.iter().all(|&f| f >= 60),
-        "{name}: a parked browser must keep painting (frames per 2 s while parked: {samples:?}, window rect {r:?})"
+        samples.iter().all(|&f| f >= parked_min_frames),
+        "{name}: a parked browser must keep painting (frames per 2 s while parked: {samples:?}, \
+         minimum {parked_min_frames}, window rect {r:?}, frame [{},{},{},{}], monitor \
+         [{},{},{},{}], work area [{},{},{},{}])",
+        frame.left,
+        frame.top,
+        frame.right,
+        frame.bottom,
+        mon_bounds.left,
+        mon_bounds.top,
+        mon_bounds.right,
+        mon_bounds.bottom,
+        work.left,
+        work.top,
+        work.right,
+        work.bottom
+    );
+    // The parked window must overlap the real monitor work area by a 1 px strip on an edge (above the
+    // taskbar), not sit only in the taskbar row. This fails with the old monitor-bounds bottom park: its
+    // frame starts at the monitor's last row, below the work area.
+    assert!(
+        iw > 0 && ih > 0 && (iw == 1 || ih == 1),
+        "{name}: the parked browser must overlap the monitor work area by a 1 px strip, not \
+         only the taskbar/monitor edge: frame [{},{},{},{}], work [{},{},{},{}], monitor \
+         [{},{},{},{}], intersection [{},{},{},{}]",
+        frame.left,
+        frame.top,
+        frame.right,
+        frame.bottom,
+        work.left,
+        work.top,
+        work.right,
+        work.bottom,
+        mon_bounds.left,
+        mon_bounds.top,
+        mon_bounds.right,
+        mon_bounds.bottom,
+        inter.left,
+        inter.top,
+        inter.right,
+        inter.bottom
+    );
+    let on_edge = inter.left == work.left
+        || inter.right == work.right
+        || inter.top == work.top
+        || inter.bottom == work.bottom;
+    assert!(
+        on_edge,
+        "{name}: the 1 px work-area overlap must be on a work-area edge: frame [{},{},{},{}], \
+         work [{},{},{},{}], intersection [{},{},{},{}]",
+        frame.left,
+        frame.top,
+        frame.right,
+        frame.bottom,
+        work.left,
+        work.top,
+        work.right,
+        work.bottom,
+        inter.left,
+        inter.top,
+        inter.right,
+        inter.bottom
     );
     // Back on screen it paints as before.
     claim_fg(browser.hwnd);
@@ -3017,6 +3144,7 @@ fn browser_keeps_painting_while_parked(name: &str) {
         "{name}: layout did not settle after refocusing"
     );
     let back = browser.frames_over(2000);
+    println!("{name}: post-restore frames/2s={back}");
     assert!(
         back >= 60,
         "{name}: the browser must paint after it returns (frames/2s={back})"
@@ -3024,6 +3152,10 @@ fn browser_keeps_painting_while_parked(name: &str) {
     drop(browser);
     d.stop();
     drop((s0, s1, s2));
+}
+
+fn browser_keeps_painting_while_parked(name: &str) {
+    browser_keeps_painting_while_parked_with(name, 60);
 }
 
 #[test]
@@ -3036,6 +3168,22 @@ fn chrome_keeps_painting_while_parked() {
 #[ignore]
 fn edge_keeps_painting_while_parked() {
     browser_keeps_painting_while_parked("edge");
+}
+
+/// Work-area parking regression: the browser parks on a 1 px strip of the real work area (above the
+/// taskbar) and keeps painting at strictly more than 40 frames per 2 s. Fails on the old monitor-bounds
+/// bottom park on a bottom-taskbar desktop (0 frames while parked).
+#[test]
+#[ignore]
+fn chrome_keeps_painting_on_work_area_park_edge() {
+    browser_keeps_painting_while_parked_with("chrome", 41);
+}
+
+/// Edge variant of `chrome_keeps_painting_on_work_area_park_edge`.
+#[test]
+#[ignore]
+fn edge_keeps_painting_on_work_area_park_edge() {
+    browser_keeps_painting_while_parked_with("edge", 41);
 }
 
 /// Saved outer rect of the recovery-journal row for `pid` in the isolated test daemon's database.
