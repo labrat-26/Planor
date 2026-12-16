@@ -1,4 +1,7 @@
 mod backend;
+// Shared with build.rs through #[path]; compiled here for the unit tests only.
+#[cfg(test)]
+mod build_info;
 mod config_watch;
 mod cue;
 mod daemon;
