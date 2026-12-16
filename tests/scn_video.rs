@@ -2389,6 +2389,7 @@ fn window_process(hwnd: isize) -> Option<u32> {
 struct Browser {
     hwnd: isize,
     pid: u32,
+    exe_name: String,
     child: Child,
     window_owner: Option<OwnedHandle>,
     profile: PathBuf,
@@ -2457,6 +2458,16 @@ impl Browser {
     /// starts with `n<digits>` and that did not exist before the launch.
     fn launch(name: &str) -> Option<Self> {
         let exe = Self::exe(name)?;
+        let exe_name = exe
+            .file_name()
+            .and_then(OsStr::to_str)
+            .unwrap_or("")
+            .to_string();
+        assert!(
+            !exe_name.is_empty(),
+            "{name}: browser executable has no file name: {}",
+            exe.display()
+        );
         let before = browser_windows();
         let profile =
             std::env::temp_dir().join(format!("planor-test-{name}-{}", std::process::id()));
@@ -2492,6 +2503,7 @@ impl Browser {
         let mut browser = Self {
             hwnd: 0,
             pid: child.id(),
+            exe_name,
             child,
             window_owner: None,
             profile,
@@ -2523,6 +2535,13 @@ impl Browser {
                     assert!(
                         process_in_tree(owner, browser.pid, &parents),
                         "{name}: unrelated browser window {h:#x} from pid {owner} appeared; it was not touched"
+                    );
+                    assert!(
+                        process_runs_identity(owner, &browser.exe_name, &browser.profile),
+                        "{name}: window {h:#x} is owned by pid {owner}, which does not run the test's own \
+                         {} with profile {}; it was not touched",
+                        browser.exe_name,
+                        browser.profile.display()
                     );
                     let raw = unsafe {
                         windows_sys::Win32::System::Threading::OpenProcess(
@@ -2558,7 +2577,12 @@ impl Browser {
                         process_in_tree(owner, browser.pid, &parents),
                         "{name}: window owner pid {owner} is no longer in the launched tree"
                     );
-                    close_other_windows_of(h, owner);
+                    assert!(
+                        process_runs_identity(owner, &browser.exe_name, &browser.profile),
+                        "{name}: window owner pid {owner} no longer runs the test profile {}; it was not touched",
+                        browser.profile.display()
+                    );
+                    close_other_windows_of(h, owner, &browser.exe_name, &browser.profile);
                     return Some(browser);
                 }
             }
@@ -2584,23 +2608,32 @@ impl Browser {
 
 impl Drop for Browser {
     fn drop(&mut self) {
-        // Only the retained launch root and its current descendants may be terminated. Never terminate a window
-        // owner separately, even if a browser delegated a window to it. Firefox relaunches itself: the spawned root
-        // is a short-lived launcher whose child is the real browser, so when the root has already exited its live
-        // children (their parent id is the root's pid, which the Child handle keeps from being reused) are killed.
+        // Only the retained launch root and its current descendants may be terminated, and only when the process
+        // runs this test's own browser executable with the test's throwaway profile directory in its command line.
+        // Never terminate a window owner separately, even if a browser delegated a window to it. Firefox relaunches
+        // itself: the spawned root is a short-lived launcher whose child is the real browser, so when the root has
+        // already exited its live children (their parent id is the root's pid, which the Child handle keeps from
+        // being reused) are verified and killed one by one.
         let root_alive = matches!(self.child.try_wait(), Ok(None));
         let targets: Vec<u32> = if root_alive {
             vec![self.pid]
         } else {
             tree_children(self.pid)
         };
-        let kill = |pid: u32| -> bool {
-            Command::new("taskkill")
-                .args(["/T", "/F", "/PID", &pid.to_string()])
-                .output()
-                .is_ok_and(|out| out.status.success())
+        let terminated = if root_alive {
+            process_runs_identity(self.pid, &self.exe_name, &self.profile)
+                && kill_verified_pid(self.pid)
+        } else {
+            let mut ok = true;
+            for &pid in &targets {
+                if !process_runs_identity(pid, &self.exe_name, &self.profile) {
+                    ok = false;
+                    continue;
+                }
+                ok &= kill_verified_pid(pid);
+            }
+            ok
         };
-        let terminated = targets.iter().all(|&pid| kill(pid));
         if !terminated {
             eprintln!(
                 "browser tree of root {} was not safely terminated; the test profile {} was left alone",
@@ -2654,12 +2687,18 @@ fn other_windows_of(keep: isize) -> Vec<isize> {
     q.out
 }
 
-/// Close only other windows still owned by the verified, handle-retained browser process.
-fn close_other_windows_of(keep: isize, owner: u32) {
+/// Close only other windows still owned by the verified, handle-retained browser process, after confirming that
+/// the process still runs the test's browser executable with the test's throwaway profile.
+fn close_other_windows_of(keep: isize, owner: u32, exe_name: &str, profile: &Path) {
     assert_eq!(
         window_process(keep),
         Some(owner),
         "browser window changed owner"
+    );
+    assert!(
+        process_runs_identity(owner, exe_name, profile),
+        "browser owner pid {owner} does not run {exe_name} with the test profile {}; no window was closed",
+        profile.display()
     );
     for h in other_windows_of(keep) {
         assert_eq!(
@@ -2667,7 +2706,10 @@ fn close_other_windows_of(keep: isize, owner: u32) {
             Some(owner),
             "extra browser window changed owner"
         );
-        unsafe { PostMessageW(h as _, WM_CLOSE, 0, 0) };
+        assert!(
+            close_window_of_verified_process(h, exe_name, profile),
+            "extra browser window {h:#x} is not owned by the verified test browser; it was not closed"
+        );
     }
     let until = Instant::now() + Duration::from_secs(5);
     while window_process(keep) == Some(owner)
@@ -2994,6 +3036,294 @@ fn chrome_keeps_painting_while_parked() {
 #[ignore]
 fn edge_keeps_painting_while_parked() {
     browser_keeps_painting_while_parked("edge");
+}
+
+/// #182 probe 2: a disposable Chrome window that is MAXIMIZED when Planor captures and parks it, then a clean test-daemon
+/// stop. Prints the saved recovery-journal JSON (show/flags) and the read-only window snapshots.
+#[test]
+#[ignore]
+fn chrome_maximized_park_stop_probe() {
+    aware();
+    let Some(exe) = Browser::exe("chrome") else {
+        println!("SKIPPED_NO_CHROME");
+        return;
+    };
+    let foreign = tileable_windows_of_exe(Browser::class("chrome"), &exe);
+    assert!(
+        foreign.is_empty(),
+        "close the open chrome windows first (titles {foreign:?})"
+    );
+    let mut d = Daemon::new("chrome-max-probe");
+    tile_process(&d, Browser::class("chrome"), "chrome.exe");
+    d.start();
+    let browser = Browser::launch("chrome").expect("chrome launch");
+    assert_ne!(browser.hwnd, 0);
+    unsafe { ShowWindow(browser.hwnd as _, SW_MAXIMIZE) };
+    thread::sleep(Duration::from_millis(600));
+    probe_browser_windows("maximized");
+    let s0 = Sentinel::at(0, 0, 40, 40);
+    let s1 = Sentinel::at(1, 0, 120, 40);
+    let s2 = Sentinel::at(2, 0, 200, 40);
+    assert!(
+        wait_settled(&d, 4, Duration::from_secs(6)),
+        "layout did not settle; tiles: {}",
+        tiles_summary(&daemon_state(&d))
+    );
+    claim_fg(s0.hwnd);
+    assert!(wait_settled(&d, 4, Duration::from_secs(4)));
+    let mut parked = false;
+    for &s in [s1.hwnd, s2.hwnd].iter().cycle().take(6) {
+        claim_fg(s);
+        if wait_settled(&d, 4, Duration::from_secs(4))
+            && tile_of(&daemon_state(&d), browser.hwnd)
+                .is_some_and(|t| t["parked"].as_bool() == Some(true))
+        {
+            parked = true;
+            break;
+        }
+    }
+    assert!(parked, "setup: the maximized browser must park");
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            window_region_kind(browser.hwnd) != 0 && has_park_marker(browser.hwnd)
+        }),
+        "setup: the parked browser must carry a hiding region and marker"
+    );
+    thread::sleep(Duration::from_millis(400));
+    probe_browser_windows("maximized-parked");
+    let journal = d.call_output(&["db", "sql", "SELECT raw_json FROM recovery_windows"]);
+    println!(
+        "PROBE journal={:?}",
+        String::from_utf8_lossy(&journal.stdout)
+    );
+    d.stop();
+    thread::sleep(Duration::from_millis(500));
+    probe_browser_windows("maximized-after-stop");
+    d.start();
+    thread::sleep(Duration::from_millis(1500));
+    probe_browser_windows("maximized-after-restart");
+    let _ = d.call_args(&["stop"]);
+    drop(browser);
+    drop((s0, s1, s2));
+    let _ = d.p.take().map(|mut p| p.kill());
+}
+
+/// #182 probe 3: a disposable Chrome window hidden with `ShowWindow(SW_HIDE)` (the shape Chrome's background-mode
+/// close leaves: visible=0, normal rect, process alive) while it is (a) the active visible tile and (b) parked behind
+/// the hiding region; then a clean test-daemon stop and restart. Shows what Planor's hide handling and journal
+/// restore do to a hidden browser window.
+#[test]
+#[ignore]
+fn chrome_hidden_window_planor_probe() {
+    aware();
+    let Some(exe) = Browser::exe("chrome") else {
+        println!("SKIPPED_NO_CHROME");
+        return;
+    };
+    let foreign = tileable_windows_of_exe(Browser::class("chrome"), &exe);
+    assert!(
+        foreign.is_empty(),
+        "close the open chrome windows first (titles {foreign:?})"
+    );
+    // (a) hidden while it is the active visible tile.
+    {
+        let mut d = Daemon::new("chrome-hide-a");
+        tile_process(&d, Browser::class("chrome"), "chrome.exe");
+        d.start();
+        let browser = Browser::launch("chrome").expect("chrome launch");
+        let s0 = Sentinel::at(0, 0, 40, 40);
+        let s1 = Sentinel::at(1, 0, 120, 40);
+        assert!(
+            wait_settled(&d, 3, Duration::from_secs(6)),
+            "layout did not settle; tiles: {}",
+            tiles_summary(&daemon_state(&d))
+        );
+        claim_fg(browser.hwnd);
+        assert!(wait_settled(&d, 3, Duration::from_secs(4)));
+        probe_browser_windows("a-tiled");
+        unsafe { ShowWindow(browser.hwnd as _, SW_HIDE) };
+        thread::sleep(Duration::from_millis(800));
+        probe_browser_windows("a-hidden");
+        let st = daemon_state(&d);
+        println!(
+            "PROBE a-state tiles={} parked={:?}",
+            st["tiles"].as_array().map(|t| t.len()).unwrap_or(0),
+            st["parked"]
+        );
+        d.stop();
+        thread::sleep(Duration::from_millis(500));
+        probe_browser_windows("a-after-stop");
+        d.start();
+        thread::sleep(Duration::from_millis(1200));
+        probe_browser_windows("a-after-restart");
+        let _ = d.call_args(&["stop"]);
+        drop(browser);
+        drop((s0, s1));
+        let _ = d.p.take().map(|mut p| p.kill());
+    }
+    // (b) hidden while it is parked behind the hiding region.
+    {
+        let mut d = Daemon::new("chrome-hide-b");
+        tile_process(&d, Browser::class("chrome"), "chrome.exe");
+        d.start();
+        let browser = Browser::launch("chrome").expect("chrome launch");
+        let s0 = Sentinel::at(0, 0, 40, 40);
+        let s1 = Sentinel::at(1, 0, 120, 40);
+        let s2 = Sentinel::at(2, 0, 200, 40);
+        assert!(
+            wait_settled(&d, 4, Duration::from_secs(6)),
+            "layout did not settle; tiles: {}",
+            tiles_summary(&daemon_state(&d))
+        );
+        claim_fg(browser.hwnd);
+        assert!(wait_settled(&d, 4, Duration::from_secs(4)));
+        let mut parked = false;
+        for &s in [s0.hwnd, s1.hwnd, s2.hwnd].iter().cycle().take(9) {
+            claim_fg(s);
+            if wait_settled(&d, 4, Duration::from_secs(4))
+                && tile_of(&daemon_state(&d), browser.hwnd)
+                    .is_some_and(|t| t["parked"].as_bool() == Some(true))
+            {
+                parked = true;
+                break;
+            }
+        }
+        assert!(parked, "setup: the browser must park");
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                window_region_kind(browser.hwnd) != 0 && has_park_marker(browser.hwnd)
+            }),
+            "setup: parked browser must carry a region and marker"
+        );
+        probe_browser_windows("b-parked");
+        unsafe { ShowWindow(browser.hwnd as _, SW_HIDE) };
+        thread::sleep(Duration::from_millis(800));
+        probe_browser_windows("b-hidden");
+        let st = daemon_state(&d);
+        println!(
+            "PROBE b-state tiles={} parked={:?}",
+            st["tiles"].as_array().map(|t| t.len()).unwrap_or(0),
+            st["parked"]
+        );
+        d.stop();
+        thread::sleep(Duration::from_millis(500));
+        probe_browser_windows("b-after-stop");
+        d.start();
+        thread::sleep(Duration::from_millis(1200));
+        probe_browser_windows("b-after-restart");
+        let _ = d.call_args(&["stop"]);
+        drop(browser);
+        drop((s0, s1, s2));
+        let _ = d.p.take().map(|mut p| p.kill());
+    }
+}
+
+/// #182 reproduction probe: a disposable Chrome window parked behind the hiding region, then a clean test-daemon
+/// stop, restart, and force-kill adoption, with a read-only window-state snapshot after each step. Prints every
+/// `PROBE` line with `--nocapture`; asserts only the setup so a snapshot shows the real state even when it is wrong.
+#[test]
+#[ignore]
+fn chrome_park_stop_restart_window_state_probe() {
+    aware();
+    let Some(exe) = Browser::exe("chrome") else {
+        println!("SKIPPED_NO_CHROME");
+        return;
+    };
+    let foreign = tileable_windows_of_exe(Browser::class("chrome"), &exe);
+    assert!(
+        foreign.is_empty(),
+        "close the open chrome windows first (titles {foreign:?})"
+    );
+    probe_browser_windows("before-daemon");
+    let mut d = Daemon::new("chrome-probe");
+    tile_process(&d, Browser::class("chrome"), "chrome.exe");
+    d.start();
+    let browser = Browser::launch("chrome").expect("chrome launch");
+    assert_ne!(
+        browser.hwnd, 0,
+        "no frame-counting chrome window appeared within 15 s"
+    );
+    thread::sleep(Duration::from_millis(500));
+    probe_browser_windows("launched");
+    let s0 = Sentinel::at(0, 0, 40, 40);
+    let s1 = Sentinel::at(1, 0, 120, 40);
+    let s2 = Sentinel::at(2, 0, 200, 40);
+    assert!(
+        wait_settled(&d, 4, Duration::from_secs(6)),
+        "layout did not settle; tiles: {}",
+        tiles_summary(&daemon_state(&d))
+    );
+    claim_fg(browser.hwnd);
+    assert!(
+        wait_settled(&d, 4, Duration::from_secs(4)),
+        "layout did not settle after focusing the browser"
+    );
+    let mut parked = false;
+    for &s in [s0.hwnd, s1.hwnd, s2.hwnd].iter().cycle().take(9) {
+        claim_fg(s);
+        if wait_settled(&d, 4, Duration::from_secs(4))
+            && tile_of(&daemon_state(&d), browser.hwnd)
+                .is_some_and(|t| t["parked"].as_bool() == Some(true))
+        {
+            parked = true;
+            break;
+        }
+    }
+    assert!(
+        parked,
+        "setup: focusing the sentinels must park the browser"
+    );
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            window_region_kind(browser.hwnd) != 0 && has_park_marker(browser.hwnd)
+        }),
+        "setup: the parked browser must carry a hiding region and marker"
+    );
+    thread::sleep(Duration::from_millis(500));
+    probe_browser_windows("parked");
+    d.stop();
+    thread::sleep(Duration::from_millis(500));
+    probe_browser_windows("after-clean-stop");
+    d.start();
+    assert!(
+        wait_settled(&d, 4, Duration::from_secs(6)),
+        "layout did not settle after restart; tiles: {}",
+        tiles_summary(&daemon_state(&d))
+    );
+    thread::sleep(Duration::from_millis(500));
+    probe_browser_windows("after-restart");
+    // Park again, then kill the daemon without a restore (a crashed or force-killed session).
+    let mut parked2 = false;
+    for &s in [s2.hwnd, s1.hwnd, s0.hwnd].iter().cycle().take(12) {
+        claim_fg(s);
+        if wait_settled(&d, 4, Duration::from_secs(4))
+            && tile_of(&daemon_state(&d), browser.hwnd)
+                .is_some_and(|t| t["parked"].as_bool() == Some(true))
+        {
+            parked2 = true;
+            break;
+        }
+    }
+    assert!(parked2, "second park did not happen");
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            window_region_kind(browser.hwnd) != 0 && has_park_marker(browser.hwnd)
+        }),
+        "second park must carry a hiding region and marker"
+    );
+    probe_browser_windows("parked-again");
+    d.kill();
+    thread::sleep(Duration::from_millis(500));
+    probe_browser_windows("after-kill");
+    d.start();
+    thread::sleep(Duration::from_millis(1500));
+    probe_browser_windows("after-adoption-start");
+    let _ = d.call_args(&["stop"]);
+    drop(browser);
+    thread::sleep(Duration::from_millis(300));
+    probe_browser_windows("after-browser-drop");
+    drop((s0, s1, s2));
+    let _ = d.p.take().map(|mut p| p.kill());
 }
 
 #[test]
