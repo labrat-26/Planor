@@ -3218,18 +3218,18 @@ pub(crate) fn snap_growing_tile_for_handoff(
 }
 /// Resolve an underneath sprite's clip against its neighbour's visual rect. When the neighbour now
 /// covers the whole monitor (a remaining window snapped to the vacated space), clipping against its
-/// new rect would drop the closing sprite completely; keep the sprite drawn above that neighbour,
-/// clipped against its pre-close rect so the slide-under animation stays visible (#194).
+/// new rect would drop the closing sprite completely; draw the sprite on top clipped to the
+/// monitor instead of to the neighbour's old edge, so it stays visible while it leaves
+/// (Win+W 2026-12-16 #5).
 pub(crate) fn resolve_underneath_sprite_clip(
     bound: Rect,
     anchor_visual: Rect,
-    anchor_before: Rect,
     side: planor::anim::ClipSide,
 ) -> Option<(Rect, bool)> {
     match planor::anim::clip_rect_for_underneath(bound, anchor_visual, side) {
         Some(clip) => Some((clip, false)),
-        None => planor::anim::clip_rect_for_underneath(bound, anchor_before, side)
-            .map(|clip| (clip, true)),
+        None if intersect(anchor_visual, bound) == Some(bound) => Some((bound, true)),
+        None => None,
     }
 }
 /// While a scene is actively animating (`t < 1.`), keep a parked resizing tile at its pre-scene
@@ -6161,12 +6161,9 @@ impl RenderState {
                         .get(&u.anchor)
                         .copied()
                         .unwrap_or(u.anchor_rect);
-                    let Some((clip_world, on_top)) = resolve_underneath_sprite_clip(
-                        clip_bound,
-                        anchor_vis,
-                        u.anchor_rect,
-                        u.clip,
-                    ) else {
+                    let Some((clip_world, on_top)) =
+                        resolve_underneath_sprite_clip(clip_bound, anchor_vis, u.clip)
+                    else {
                         continue;
                     };
                     draw.clip = Some(Rect {
@@ -8851,22 +8848,14 @@ mod tests {
             },
             full
         ));
-        // Once the neighbour covers the monitor, clipping against its new rect would drop the
-        // closing sprite; draw it on top clipped to the old boundary instead.
+        // Once the neighbour covers the monitor, the closing sprite stays on top clipped to the
+        // monitor, not to the neighbour's old edge (Win+W 2026-12-16 #5).
         assert_eq!(
-            resolve_underneath_sprite_clip(bound, full, half, planor::anim::ClipSide::RightOf),
-            Some((
-                Rect {
-                    x: 957,
-                    y: 0,
-                    w: 963,
-                    h: 1140
-                },
-                true
-            ))
+            resolve_underneath_sprite_clip(bound, full, planor::anim::ClipSide::RightOf),
+            Some((bound, true))
         );
         // A neighbour that has not covered the monitor keeps the ordinary underneath layer and moving
-        // boundary (the clip uses the visual rect, not the pre-close rect).
+        // boundary (the clip uses the visual rect).
         assert_eq!(
             resolve_underneath_sprite_clip(
                 bound,
@@ -8876,7 +8865,6 @@ mod tests {
                     w: 1400,
                     h: 1140
                 },
-                half,
                 planor::anim::ClipSide::RightOf
             ),
             Some((
@@ -8890,7 +8878,7 @@ mod tests {
             ))
         );
         assert_eq!(
-            resolve_underneath_sprite_clip(bound, right, right, planor::anim::ClipSide::RightOf),
+            resolve_underneath_sprite_clip(bound, right, planor::anim::ClipSide::RightOf),
             None
         );
     }

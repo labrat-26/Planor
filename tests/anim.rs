@@ -826,7 +826,8 @@ fn non_empty_close_slides_underneath_neighbour_and_last_close_keeps_edge_slide()
     let left = r(0, 0, 957, 1032);
     let right = r(963, 0, 957, 1032);
 
-    // Closing right window with left neighbour remaining: slides left underneath left neighbour.
+    // Closing right window while the left neighbour grows to fill the monitor: stays on top
+    // and slides out the monitor edge (Win+W 2026-12-16 #5), not underneath the neighbour.
     let close_right = resolve(
         &[Request {
             id: 2,
@@ -843,17 +844,11 @@ fn non_empty_close_slides_underneath_neighbour_and_last_close_keeps_edge_slide()
         MAX_CONCURRENT,
     );
     assert_eq!(close_right[0].from, right);
-    assert_eq!(close_right[0].to, left);
-    assert_eq!(
-        close_right[0].underneath,
-        Some(Underneath {
-            anchor: 1,
-            anchor_rect: left,
-            clip: ClipSide::RightOf,
-        })
-    );
+    assert_eq!(close_right[0].to, open_from(right, MON, Entry::Top));
+    assert_eq!(close_right[0].underneath, None);
 
-    // Closing leftmost window with right neighbour remaining: slides right underneath right neighbour.
+    // Closing leftmost window while the right neighbour grows to fill the monitor: same top-layer
+    // edge slide.
     let close_left = resolve(
         &[Request {
             id: 1,
@@ -870,15 +865,8 @@ fn non_empty_close_slides_underneath_neighbour_and_last_close_keeps_edge_slide()
         MAX_CONCURRENT,
     );
     assert_eq!(close_left[0].from, left);
-    assert_eq!(close_left[0].to, right);
-    assert_eq!(
-        close_left[0].underneath,
-        Some(Underneath {
-            anchor: 2,
-            anchor_rect: right,
-            clip: ClipSide::LeftOf,
-        })
-    );
+    assert_eq!(close_left[0].to, open_from(left, MON, Entry::Top));
+    assert_eq!(close_left[0].underneath, None);
 
     // Closing the last window on the monitor (origin: None): keeps current top-edge slide.
     let full = r(0, 0, 1920, 1032);
@@ -942,15 +930,11 @@ fn portrait_non_empty_open_and_close_slide_underneath_vertically() {
         |_| Some(pmon),
         MAX_CONCURRENT,
     );
-    assert_eq!((closed[0].from, closed[0].to), (bottom, top));
     assert_eq!(
-        closed[0].underneath,
-        Some(Underneath {
-            anchor: 1,
-            anchor_rect: top,
-            clip: ClipSide::Below,
-        })
+        (closed[0].from, closed[0].to),
+        (bottom, open_from(bottom, pmon.0, pmon.1))
     );
+    assert_eq!(closed[0].underneath, None);
 }
 
 #[test]

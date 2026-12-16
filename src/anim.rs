@@ -721,8 +721,22 @@ pub fn resolve(
                 let (to, underneath) = if let Some(anchor) = r.origin.filter(|&a| a != r.id)
                     && let Some(anchor_rect) = last_rect(anchor).or_else(|| slot_of(anchor))
                 {
+                    // When the remaining neighbour grows to fill the monitor, the closing window
+                    // must stay on top of it while it leaves (Win+W 2026-12-16 #5): use the
+                    // top-layer edge slide instead of tucking underneath the neighbour.
+                    let fills_monitor = slot_of(anchor).is_some_and(|slot| {
+                        let covers = |inner: Rect| {
+                            slot.x <= inner.x
+                                && slot.y <= inner.y
+                                && slot.x + slot.w >= inner.x + inner.w
+                                && slot.y + slot.h >= inner.y + inner.h
+                        };
+                        covers(from) && covers(anchor_rect)
+                    });
                     let (tucked, clip) = tuck_behind(from, anchor_rect, mon.horizontal());
-                    if tucked != from {
+                    if fills_monitor {
+                        (open_from(from, mon, entry), None)
+                    } else if tucked != from {
                         (
                             tucked,
                             Some(Underneath {

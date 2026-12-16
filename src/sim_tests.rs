@@ -14554,7 +14554,9 @@ fn anim_empty_screen_uses_edge_slide_and_non_empty_slides_underneath_neighbour()
         "precondition: anchor shrank"
     );
 
-    // Closing the leftmost window (201) while 202 remains slides 201 right underneath 202.
+    // Closing the leftmost window (201) while 202 remains: 202 grows to fill the monitor, so the
+    // closing window stays on top and slides out the monitor edge, not underneath 202
+    // (Win+W 2026-12-16 #5).
     let before = scene_count(&h);
     h.desktop.0.lock().unwrap().windows.remove(&201);
     h.engine.event(Event::Window(EVENT_OBJECT_DESTROY, 201));
@@ -14563,14 +14565,16 @@ fn anim_empty_screen_uses_edge_slide_and_non_empty_slides_underneath_neighbour()
     assert_eq!(sc1.len(), 1, "non-empty close emits one sprite: {sc1:?}");
     assert_eq!(sc1[0].effect, planor::anim::Effect::Close);
     assert_eq!(sc1[0].from, w1_rect);
-    assert_eq!(sc1[0].to.x, w2_rect.x, "tucks behind 202's left edge");
     assert_eq!(
-        sc1[0].underneath,
-        Some(planor::anim::Underneath {
-            anchor: 202,
-            anchor_rect: w2_rect,
-            clip: planor::anim::ClipSide::LeftOf,
-        })
+        sc1[0].underneath, None,
+        "closing above the growing neighbour keeps the top-layer edge slide"
+    );
+    assert_eq!(sc1[0].to.x, w1_rect.x);
+    assert_eq!(sc1[0].to.w, w1_rect.w);
+    assert!(
+        sc1[0].to.y + sc1[0].to.h <= 0,
+        "closing landscape window slides off top: {:?}",
+        sc1[0]
     );
 
     // Closing the last remaining window (202) leaves the monitor empty -> keeps edge slide.
