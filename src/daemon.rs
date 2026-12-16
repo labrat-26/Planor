@@ -340,7 +340,7 @@ pub(crate) struct HotCfg {
     /// `animation.reduced_motion_scope`: "all" (the default, also for an unknown value) also stops the slides and the scroll
     /// animation under reduced motion; "effects" stops only the window effects.
     pub anim_reduced_motion_all: bool,
-    /// `animation.drag_opacity`: opacity of Planor-drawn moving windows and hold-preview shadow copies (0.2..1).
+    /// `animation.drag_opacity`: opacity of the dragged window alone (0.2..1); every other window stays opaque.
     pub drag_opacity: f32,
     /// `animation.hold_preview_ms`: stationary drag hold time that opens the live stack shadow preview.
     pub hold_preview_ms: u64,
@@ -1025,15 +1025,13 @@ impl<B: WindowBackend> Engine<B> {
         // lands past the current viewport clips its own shadow copy away and the preview misses it.
         preview.select(d.id);
         preview.reveal(peek);
-        let held_opacity = self.hot.drag_opacity.clamp(0.2, 1.0);
-        // The other copies are always softer than the dragged one, also at the 0.2 floor of `drag_opacity`
-        // (clamping them to 0.2 there made every shadow equal the dragged one).
-        let other_opacity = (held_opacity * 0.65).clamp(0.05, 1.0);
         preview
             .rects(peek)
             .into_iter()
             .filter_map(|(id, rect)| {
                 let rect = clip(rect, preview.area)?;
+                // Only the dragged window's own copy is translucent; every other window's copy stays opaque.
+                let dragged = id == d.id;
                 Some(render::ShadowTile {
                     id,
                     cookie: self
@@ -1043,11 +1041,8 @@ impl<B: WindowBackend> Engine<B> {
                         .map(|saved| saved.cookie)
                         .unwrap_or(0),
                     rect,
-                    opacity: if id == d.id {
-                        held_opacity
-                    } else {
-                        other_opacity
-                    },
+                    dragged,
+                    opacity: render::drag_only_opacity(dragged, self.hot.drag_opacity),
                 })
             })
             .collect()
@@ -4184,6 +4179,11 @@ impl<B: WindowBackend> Engine<B> {
             force_place,
             sprites,
             drag_opacity: hot.drag_opacity,
+            dragged_id: self
+                .drag
+                .as_ref()
+                .filter(|d| d.moved && !d.resizing && !d.visuals_cleared)
+                .map(|d| d.id),
             reduced_motion: hot.anim_follow_reduced_motion && !self.windows_motion_on(),
             slot_bar,
             shadow_preview,

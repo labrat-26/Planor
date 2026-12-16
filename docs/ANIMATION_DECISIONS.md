@@ -114,17 +114,18 @@ Decisions made while building:
 
 ## 2026-12-15 visual notes batch (#190, #197, #202, #204, #206, #208, #209)
 
-- **Moving opacity (#190):** `animation.drag_opacity` defaults to `0.85` (validated 0.20..=1.0, hot-reload).
-  It applies to direct-manipulation motion (`drag_reflow` and `scroll` sprites, live DWM thumbnails and captured
-  proxies while moving) and to the dragged copy in the hold preview; fullscreen, open/close and minimize/restore
-  keep full opacity so the no-fade and pixel-visibility contracts stay exact. `anim::sample_with_opacity` owns the
-  pure rule; `render::moving_opacity_for_action` scopes it to the scene action. Rest is opaque. The raw OS-dragged
-  real window remains native (an overlay cannot alpha another process window without breaking the hole/click path).
+- **Dragged-window opacity (#190):** `animation.drag_opacity` defaults to `0.85` (validated 0.20..=1.0, hot-reload).
+  Owner rule: only the dragged window uses `drag_opacity`; every other Planor-drawn window stays fully opaque
+  (moving neighbours, carried group members, scroll stand-ins, live thumbnails/captured proxies, open/close and
+  minimize/restore sprites, and the other hold-preview copies). `render::drag_only_opacity` and
+  `render::drawn_window_opacity` own the pure rule; the scene action no longer adds opacity. Rest is opaque.
+  The raw OS-dragged real window remains native (an overlay cannot alpha another process window without breaking
+  the hole/click path).
 - **Hold shadow preview (#206):** `animation.hold_preview_ms` defaults to `2000` (0 disables, max 10000). A stationary
-  drag held that long shows the complete future layout as live captured shadow copies (dragged window at
-  `drag_opacity`, others at 65% of it) with a soft dark backing and rim; the renderer keeps a capture source for the
-  dragged window too (it has no tile during the drag). Moving, changing target, or dropping clears it and restarts
-  the hold timer. Reduced motion keeps the preview static.
+  drag held that long shows the complete future layout as live captured shadow copies with a soft dark backing and
+  rim; the copy of the dragged window (`ShadowTile::dragged`) is drawn at `drag_opacity`, every other window's copy
+  is fully opaque. The renderer keeps a capture source for the dragged window too (it has no tile during the drag).
+  Moving, changing target, or dropping clears it and restarts the hold timer. Reduced motion keeps the preview static.
 - **White slot bar (#208):** `cue::SlotBar` (4 px core + soft glow, thin white rounded bar) sits on the target's
   insertion edge or in an open stack gap in plain drag and group modes, clipped to the work area, with a gentle
   gliding highlight (static under reduced motion); cleared on drop.
@@ -156,15 +157,14 @@ Decisions made while building:
   would leave the style changed. Hiding the real dragged window and drawing a translucent captured proxy instead
   would remove the window the OS move loop, input capture (`MOVE_CAPTURE`) and WGC/thumbnails are reading from, so it
   breaks the exact input and capture guarantees the drag relies on. The safe scope therefore stays what Planor owns:
-  direct-manipulation sprites/proxies in `drag_reflow` and `scroll` (including live DWM thumbnails), the carried
-  window's border, and the hold shadow copy of the dragged window at `animation.drag_opacity`; the raw OS frame
-  remains native while it is being moved.
+  the carried window's border and the hold shadow copy of the dragged window at `animation.drag_opacity`; the raw
+  OS frame remains native while it is being moved, and every other Planor-drawn window stays fully opaque.
 - **Probe fixes:** (1) `diagnostics.win_w_enabled` now gates the Win+W hook flag (`win32::note_hotkey_enabled`), not
   only `diagnostics.enabled`; (2) a reload that turns `animation.native_replacement` off restores every per-window
   `DWMWA_TRANSITIONS_FORCEDISABLED` switch Planor set, not only the global fallback; (3) `[[rules]]` edits that arrive
   while paused/locked/desktop-locked stay pending and apply on resume/unlock, release a hung window without dropping
   its recovery journal entry, and cancel an active drag/topmost lift cleanly; (4) hold-preview shadow copies of the
-  non-dragged tiles stay softer at the 0.2 `drag_opacity` floor, and the previewed strip scrolls to the dragged
+  non-dragged tiles stay fully opaque at the 0.2 `drag_opacity` floor, and the previewed strip scrolls to the dragged
   window like the real drop so its shadow is not clipped off-screen; (5) the white slot bar and hold preview were
   checked on the negative-X portrait monitor; (6) the auto-flagger checks `BorderSnap` against the computed tile rect
   the overlay actually paints (clipped to the work area), not the app's real frame (a 1 px DWM frame outside the work

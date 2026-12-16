@@ -17708,6 +17708,84 @@ fn rules_reload_releases_and_retiles_windows_without_a_restart() {
     h.stop_clean();
 }
 
+/// Owner rule: only the dragged window may use `animation.drag_opacity`; every other window in the
+/// scene (neighbours, carried group members, stand-ins, open/close sprites and the other hold-preview
+/// copies) stays fully opaque for every drag kind.
+fn assert_only_dragged_window_is_translucent(
+    scene: &crate::backend::sim::SimSceneSummary,
+    label: &str,
+) {
+    let drag_opacity = scene.drag_opacity.clamp(0.2, 1.0);
+    for (id, _) in &scene.tiles {
+        for moving in [true, false] {
+            let expected = if moving && scene.dragged_id == Some(*id) {
+                drag_opacity
+            } else {
+                1.0
+            };
+            let got = render::drawn_window_opacity(
+                *id,
+                scene.dragged_id,
+                scene.drag_opacity,
+                scene.action,
+                moving,
+            );
+            assert!(
+                (got - expected).abs() < 1e-6,
+                "{label}: tile {id} moving={moving} opacity {got} != {expected} (action {})",
+                scene.action
+            );
+        }
+    }
+    for sp in &scene.sprites {
+        let moving_opacity = render::drawn_window_opacity(
+            sp.id,
+            scene.dragged_id,
+            scene.drag_opacity,
+            scene.action,
+            true,
+        );
+        let frame =
+            planor::anim::sample_with_opacity(sp.effect, sp.from, sp.to, 0.4, moving_opacity);
+        let fullscreen = matches!(
+            sp.effect,
+            planor::anim::Effect::FullscreenEnter | planor::anim::Effect::FullscreenExit
+        );
+        let expected = if scene.dragged_id == Some(sp.id) && !fullscreen {
+            drag_opacity
+        } else {
+            1.0
+        };
+        assert!(
+            (frame.opacity - expected).abs() < 1e-6,
+            "{label}: sprite {} {:?} opacity {} != {expected} (action {})",
+            sp.id,
+            sp.effect,
+            frame.opacity,
+            scene.action
+        );
+    }
+    for sh in &scene.shadow_preview {
+        let expected = if scene.dragged_id == Some(sh.id) {
+            drag_opacity
+        } else {
+            1.0
+        };
+        assert_eq!(
+            sh.dragged,
+            scene.dragged_id == Some(sh.id),
+            "{label}: hold-preview copy {} must be marked dragged only for the dragged window",
+            sh.id
+        );
+        assert!(
+            (sh.opacity - expected).abs() < 1e-6,
+            "{label}: hold-preview copy {} opacity {} != {expected}",
+            sh.id,
+            sh.opacity
+        );
+    }
+}
+
 /// #206: a stationary drag held for the configured hold time shows the complete live stack shadow layout,
 /// with the dragged window translucent at drag_opacity; moving clears it again. Reduced motion keeps the
 /// preview static (the scene reports the reduced-motion flag).
@@ -17754,15 +17832,18 @@ fn a_two_second_hold_shows_the_live_stack_shadow_preview_with_dragged_transparen
         "dragged shadow is translucent at drag_opacity: {}",
         held.opacity
     );
+    assert!(held.dragged, "the dragged shadow copy is marked dragged");
     assert!(shadows.iter().any(|s| s.id == 102));
     assert!(shadows.iter().any(|s| s.id == 103));
     assert!(
         shadows
             .iter()
             .filter(|s| s.id != 101)
-            .all(|s| s.opacity < held.opacity),
-        "other shadow copies are softer than the dragged one"
+            .all(|s| !s.dragged && s.opacity == 1.0),
+        "other shadow copies stay fully opaque: {:?}",
+        scene.shadow_preview
     );
+    assert_only_dragged_window_is_translucent(&scene, "held drag");
     // Moving the pointer clears the preview and restarts the hold timer.
     h.desktop.0.lock().unwrap().cursor = (at.0 + 24, at.1);
     h.engine.tick().unwrap();
@@ -18245,9 +18326,10 @@ fn rules_reload_mid_drag_and_repeated_reloads_stay_stable() {
     h.stop_clean();
 }
 
-/// #206: at the minimum `drag_opacity` (0.2) the other shadow copies stay softer than the dragged one.
+/// #206: at the minimum `drag_opacity` (0.2) only the dragged shadow copy is translucent; the other
+/// shadow copies stay fully opaque.
 #[test]
-fn hold_preview_shadows_stay_softer_at_the_minimum_drag_opacity() {
+fn hold_preview_shadows_stay_opaque_at_the_minimum_drag_opacity() {
     let mut cfg = note_cfg();
     cfg["animation"]["drag_opacity"] = toml::Value::Float(0.2);
     let mut h = SimHarness::with_setup(three_monitor_rig(), cfg, three_per_monitor);
@@ -18281,19 +18363,326 @@ fn hold_preview_shadows_stay_softer_at_the_minimum_drag_opacity() {
         .find(|s| s.id == 101)
         .expect("dragged shadow");
     assert!((held.opacity - 0.2).abs() < 1e-6);
+    assert!(held.dragged);
     assert!(
         scene
             .shadow_preview
             .iter()
             .filter(|s| s.id != 101)
-            .all(|s| s.opacity < held.opacity - 0.01),
-        "others must stay visibly softer at the opacity floor: {:?}",
+            .all(|s| !s.dragged && s.opacity == 1.0),
+        "others must stay fully opaque at the opacity floor: {:?}",
         scene.shadow_preview
     );
+    assert_only_dragged_window_is_translucent(&scene, "held drag at floor");
     h.desktop.0.lock().unwrap().keys_down.remove(&0x01);
     drop_now(&mut h, 101);
     let after = h.desktop.0.lock().unwrap().scenes.last().cloned().unwrap();
     assert!(after.shadow_preview.is_empty(), "drop clears the preview");
+    h.stop_clean();
+}
+
+/// Owner rule: during a mouse click-drag only the dragged window may use `drag_opacity`; the
+/// neighbours that move aside stay fully opaque, even in a `drag_reflow` scene.
+#[test]
+fn mouse_click_drag_keeps_moving_neighbours_opaque() {
+    let mut cfg = note_cfg();
+    cfg["animation"]["enabled"] = toml::Value::Boolean(true);
+    cfg["animation"]["duration_ms"] = toml::Value::Integer(180);
+    cfg["animation"]["drag_reflow"] = toml::Value::Boolean(true);
+    cfg["animation"]["drag_opacity"] = toml::Value::Float(0.6);
+    let mut h = SimHarness::with_setup(three_monitor_rig(), cfg, three_per_monitor);
+    h.engine.group_mode = true;
+    focus(&mut h, 101);
+    let before = scene_count(&h);
+    let b = visible_rect(
+        &h,
+        102,
+        Rect {
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+        },
+    );
+    let at = (b.x + b.w * 3 / 8, b.y + b.h / 2);
+    mouse_hold(&mut h, 101, at);
+    h.settle_quiet();
+    let scenes = h.desktop.0.lock().unwrap().scenes[before..].to_vec();
+    let drag_scene = scenes
+        .iter()
+        .rev()
+        .find(|s| s.action == "drag_reflow")
+        .unwrap_or_else(|| panic!("the drag reflows neighbours: {scenes:?}"));
+    assert_eq!(
+        drag_scene.dragged_id,
+        Some(101),
+        "the carried window is the only dragged window"
+    );
+    assert!(
+        drag_scene.tiles.iter().any(|(id, _)| *id == 102),
+        "the neighbour is drawn while it makes room"
+    );
+    assert!(
+        !drag_scene.tiles.iter().any(|(id, _)| *id == 101),
+        "the dragged window is the real OS window with its own hole"
+    );
+    assert_eq!(
+        render::drawn_window_opacity(102, Some(101), 0.6, "drag_reflow", true),
+        1.0,
+        "the moving neighbour is fully opaque"
+    );
+    for s in &scenes {
+        assert_only_dragged_window_is_translucent(s, "mouse click-drag");
+    }
+    h.desktop.0.lock().unwrap().keys_down.remove(&0x01);
+    h.engine.event(Event::Window(EVENT_SYSTEM_MOVESIZEEND, 101));
+    h.settle();
+    h.stop_clean();
+}
+
+/// Owner rule: in a group drag the members carried behind the dragged window stay fully opaque;
+/// only the primary dragged window may use `drag_opacity`.
+#[test]
+fn group_drag_carried_members_stay_opaque() {
+    let mut cfg = note_cfg();
+    cfg["animation"]["enabled"] = toml::Value::Boolean(true);
+    cfg["animation"]["duration_ms"] = toml::Value::Integer(180);
+    cfg["animation"]["drag_reflow"] = toml::Value::Boolean(true);
+    cfg["animation"]["drag_opacity"] = toml::Value::Float(0.6);
+    let mut h = SimHarness::with_setup(three_monitor_rig(), cfg, three_per_monitor);
+    make_group(&mut h, "MON0", &[102, 103]);
+    let key = (1, "MON0".to_string());
+    let (active, other) = {
+        let s = &h.engine.strips[&key];
+        let c = &s.columns[s.locate(102).unwrap().0];
+        let a = s.active().unwrap();
+        (a, *c.members.iter().find(|m| **m != a).unwrap())
+    };
+    let before = scene_count(&h);
+    let b = visible_rect(
+        &h,
+        101,
+        Rect {
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+        },
+    );
+    mouse_hold(&mut h, active, (b.x + b.w * 3 / 8, b.y + b.h / 2));
+    h.settle_quiet();
+    let scenes = h.desktop.0.lock().unwrap().scenes[before..].to_vec();
+    let lead = h.desktop.0.lock().unwrap().windows[&active].rect;
+    let drag_scene = scenes
+        .iter()
+        .rev()
+        .find(|s| s.dragged_id == Some(active))
+        .unwrap_or_else(|| panic!("the group drag names the dragged window: {scenes:?}"));
+    assert_eq!(
+        drag_scene
+            .tiles
+            .iter()
+            .find(|(id, _)| *id == other)
+            .map(|(_, r)| *r),
+        Some(lead),
+        "the carried member folds behind the dragged window"
+    );
+    assert_eq!(
+        render::drawn_window_opacity(other, Some(active), 0.6, "drag_reflow", true),
+        1.0,
+        "the folded group member is fully opaque"
+    );
+    for s in &scenes {
+        assert_only_dragged_window_is_translucent(s, "group drag");
+    }
+    h.desktop.0.lock().unwrap().keys_down.remove(&0x01);
+    h.engine
+        .event(Event::Window(EVENT_SYSTEM_MOVESIZEEND, active));
+    h.settle();
+    h.stop_clean();
+}
+
+/// Owner rule: a touchpad (pad) drag keeps every other window opaque; only the carried window
+/// is identified as dragged.
+#[test]
+fn touchpad_drag_keeps_other_windows_opaque() {
+    let mut cfg = note_cfg();
+    cfg["animation"]["enabled"] = toml::Value::Boolean(true);
+    cfg["animation"]["duration_ms"] = toml::Value::Integer(180);
+    cfg["animation"]["drag_reflow"] = toml::Value::Boolean(true);
+    cfg["animation"]["drag_opacity"] = toml::Value::Float(0.6);
+    cfg["touchpad"]["swipe_fling_enabled"] = toml::Value::Boolean(false);
+    cfg["touchpad"]["drag_axis_lock"] = toml::Value::Boolean(false);
+    let mut h = SimHarness::with_setup(three_monitor_rig(), cfg, three_per_monitor);
+    h.engine.group_mode = true;
+    focus(&mut h, 101);
+    let before = scene_count(&h);
+    h.engine.event(Event::Contacts(four(500., 500.)));
+    for i in 1..=20 {
+        h.engine
+            .event(Event::Contacts(four(500. + 6. * i as f64, 500.)));
+        h.engine.tick().unwrap();
+        if h.engine.pad.is_some() {
+            break;
+        }
+    }
+    assert!(h.engine.pad.is_some(), "the pad drag started");
+    let drag_id = h.engine.drag.as_ref().expect("pad drag session").id;
+    let b = visible_rect(
+        &h,
+        102,
+        Rect {
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+        },
+    );
+    let at = (b.x + b.w * 3 / 8, b.y + b.h / 2);
+    h.desktop.0.lock().unwrap().cursor = at;
+    if let Some(p) = h.engine.pad.as_mut() {
+        p.cursor = (at.0 as f64, at.1 as f64);
+    }
+    h.engine.tick().unwrap();
+    h.settle_quiet();
+    h.engine
+        .advance_drag_timers_for_test(Duration::from_millis(300));
+    h.engine.fast_tick();
+    h.settle_quiet();
+    let scenes = h.desktop.0.lock().unwrap().scenes[before..].to_vec();
+    assert!(
+        scenes.iter().any(|s| s.action == "drag_reflow"),
+        "the pad drag previews and reflows"
+    );
+    let drag_scene = scenes
+        .iter()
+        .rev()
+        .find(|s| s.dragged_id == Some(drag_id))
+        .unwrap_or_else(|| panic!("the pad-dragged window is identified: {scenes:?}"));
+    assert_eq!(drag_scene.dragged_id, Some(drag_id));
+    for s in &scenes {
+        assert_only_dragged_window_is_translucent(s, "touchpad drag");
+    }
+    h.engine.event(Event::Contacts(vec![]));
+    h.settle();
+    h.stop_clean();
+}
+
+/// Owner rule: a tab tear-off opens the new window's sprite while the source window is being
+/// dragged; the new window's sprite stays fully opaque, and only the dragged source is marked.
+#[test]
+fn tab_tearoff_open_sprite_stays_opaque_while_the_source_is_dragged() {
+    let mut cfg = anim_cfg();
+    cfg["animation"]["duration_ms"] = toml::Value::Integer(180);
+    cfg["animation"]["drag_reflow"] = toml::Value::Boolean(true);
+    cfg["animation"]["drag_opacity"] = toml::Value::Float(0.6);
+    let mut h = SimHarness::with_setup(primary_only_rig(), cfg, |sim| {
+        sim.add_window(SimWindow::new(
+            101,
+            Rect {
+                x: 0,
+                y: 0,
+                w: 900,
+                h: 1000,
+            },
+        ));
+        sim.add_window(SimWindow::new(
+            102,
+            Rect {
+                x: 960,
+                y: 0,
+                w: 900,
+                h: 1000,
+            },
+        ));
+        sim.foreground = 101;
+    });
+    h.engine.group_mode = true;
+    focus(&mut h, 101);
+    let before = scene_count(&h);
+    let b = visible_rect(
+        &h,
+        102,
+        Rect {
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+        },
+    );
+    mouse_hold(&mut h, 101, (b.x + b.w * 3 / 8, b.y + b.h / 2));
+    h.settle_quiet();
+    assert!(
+        h.engine.drag.is_some(),
+        "the source window is still dragged"
+    );
+    let torn_id = h.desktop.0.lock().unwrap().add_window(SimWindow::new(
+        201,
+        Rect {
+            x: 400,
+            y: 200,
+            w: 800,
+            h: 600,
+        },
+    ));
+    h.engine.event(Event::Window(EVENT_OBJECT_SHOW, torn_id));
+    h.settle_quiet();
+    let scenes = h.desktop.0.lock().unwrap().scenes[before..].to_vec();
+    let torn_scene = scenes
+        .iter()
+        .rev()
+        .find(|s| s.sprites.iter().any(|sp| sp.id == torn_id))
+        .unwrap_or_else(|| panic!("the torn-off window opens with a sprite: {scenes:?}"));
+    assert_eq!(
+        torn_scene.dragged_id,
+        Some(101),
+        "the source window stays the only dragged window"
+    );
+    assert!(
+        torn_scene
+            .sprites
+            .iter()
+            .all(|sp| sp.id != torn_scene.dragged_id.unwrap()),
+        "the torn-off window is not the dragged window"
+    );
+    for s in &scenes {
+        assert_only_dragged_window_is_translucent(s, "tab tear-off");
+    }
+    h.desktop.0.lock().unwrap().keys_down.remove(&0x01);
+    h.engine
+        .event(Event::Window(EVENT_SYSTEM_MOVESIZEEND, torn_id));
+    h.settle_quiet();
+    h.stop_clean();
+}
+
+/// Owner rule: scroll stand-ins are fully opaque; `drag_opacity` is not a scroll effect.
+#[test]
+fn scroll_stand_ins_stay_opaque() {
+    let mut cfg = note_cfg();
+    cfg["animation"]["enabled"] = toml::Value::Boolean(true);
+    cfg["animation"]["duration_ms"] = toml::Value::Integer(180);
+    cfg["animation"]["drag_opacity"] = toml::Value::Float(0.6);
+    let mut h = SimHarness::with_setup(three_monitor_rig(), cfg, three_per_monitor);
+    focus(&mut h, 101);
+    let before = scene_count(&h);
+    h.engine.event(Event::Contacts(vec![(300., 300.); 3]));
+    for i in 1..=10 {
+        h.engine
+            .event(Event::Contacts(vec![(300. - 10. * i as f64, 300.); 3]));
+        h.engine.tick().unwrap();
+    }
+    h.settle_quiet();
+    let scenes = h.desktop.0.lock().unwrap().scenes[before..].to_vec();
+    assert!(
+        scenes.iter().any(|s| s.action == "scroll"),
+        "the touchpad scroll emitted scroll scenes"
+    );
+    for s in &scenes {
+        assert_eq!(s.dragged_id, None, "no window is dragged during a scroll");
+        assert_only_dragged_window_is_translucent(s, "scroll");
+    }
+    h.engine.event(Event::Contacts(vec![]));
+    h.settle();
     h.stop_clean();
 }
 

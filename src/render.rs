@@ -101,8 +101,12 @@ pub struct Scene {
     /// Window animations Planor draws itself (open, close, minimize, restore, full screen): each is a snapshot of
     /// the window scaled, moved and faded on the GPU over the scene's duration. Empty when none play.
     pub sprites: Vec<planor::anim::Sprite>,
-    /// #190: opacity of Planor-drawn windows while they move (0.2..1, default 0.85).
+    /// #190: opacity of the dragged window only (0.2..1, default 0.85). Every other Planor-drawn
+    /// window stays fully opaque.
     pub drag_opacity: f32,
+    /// Id of the window currently carried by a mouse or touchpad drag (`None` otherwise): the only
+    /// window that may be drawn at `drag_opacity`.
+    pub dragged_id: Option<isize>,
     /// #202/#208/#209: honour Windows/Planor reduced motion (static visuals, no pulses or shimmers).
     pub reduced_motion: bool,
     /// #208: white insertion bar between target slot edges / monitor edge during drag and group mode.
@@ -118,6 +122,9 @@ pub struct ShadowTile {
     /// Recovery cookie of the window: the capture source key is `(id, cookie)`.
     pub cookie: usize,
     pub rect: Rect,
+    /// True only for the copy of the dragged window itself (drawn at `drag_opacity`).
+    pub dragged: bool,
+    /// `drag_opacity` for the dragged copy, 1.0 for every other window's copy.
     pub opacity: f32,
 }
 pub enum Message {
@@ -873,12 +880,31 @@ pub(crate) struct BorderLine {
 /// The carried window's border is drawn on ONE monitor: the one holding the window's centre. A window straddling
 /// monitors (or one whose frame grows when it crosses a DPI boundary) must not leave outline fragments on a
 /// neighbouring screen.
-/// #190: the configured drag opacity applies to direct-manipulation movement (drag reflow and scroll
-/// stand-ins). Window open/close/minimize/fullscreen effects keep their full-opacity contract so existing
-/// pixel checks (and the no-fade rule for a fullscreen switch) stay exact.
-pub(crate) fn moving_opacity_for_action(action: &str, drag_opacity: f32) -> f32 {
-    if matches!(action, "drag_reflow" | "scroll") {
+/// #190: `animation.drag_opacity` belongs to the dragged window alone (clamped to its 0.2 floor).
+/// Every other Planor-drawn window stays fully opaque: neighbours moving aside, carried group
+/// members, open/close/minimize/fullscreen sprites, scroll stand-ins and the other hold-preview
+/// copies never use the drag opacity, whatever the scene action is.
+pub(crate) fn drag_only_opacity(dragged: bool, drag_opacity: f32) -> f32 {
+    if dragged {
         drag_opacity.clamp(0.2, 1.0)
+    } else {
+        1.0
+    }
+}
+
+/// Opacity of a Planor-drawn window stand-in or sprite in a scene. While `moving` (or drawn as a
+/// live stand-in) only the dragged window (`dragged_id`) uses `drag_opacity`; every other window
+/// stays fully opaque whatever the scene `action` is. At rest every window is fully opaque.
+pub(crate) fn drawn_window_opacity(
+    id: isize,
+    dragged_id: Option<isize>,
+    drag_opacity: f32,
+    action: &str,
+    moving: bool,
+) -> f32 {
+    let _ = action;
+    if moving {
+        drag_only_opacity(dragged_id == Some(id), drag_opacity)
     } else {
         1.0
     }
@@ -5058,7 +5084,6 @@ impl RenderState {
     }
     unsafe fn build_all_hosts(&mut self, s: &Scene, t: f64, park: i32, open_handoff: bool) -> bool {
         unsafe {
-            let scene_opacity = moving_opacity_for_action(s.action, s.drag_opacity);
             let scratch = &mut self.scratch;
             scratch.placements.clear();
             scratch.cover_placements.clear();
@@ -5487,7 +5512,13 @@ impl RenderState {
                                 key,
                                 tile.rect,
                                 t.min(1.),
-                                scene_opacity,
+                                drawn_window_opacity(
+                                    sp.id,
+                                    s.dragged_id,
+                                    s.drag_opacity,
+                                    s.action,
+                                    true,
+                                ),
                                 confirm_painted,
                                 &mut painted_now,
                             );
@@ -5692,6 +5723,13 @@ impl RenderState {
                     // would hide under a neighbour's stand-in. While a cue shows on this monitor, stand-ins are
                     // captured pictures (drawn before the cue) instead of thumbnails.
                     let live_proxy = live_proxy || (cue_on_monitor && !tile.pinned);
+                    let tile_opacity = drawn_window_opacity(
+                        tile.id,
+                        s.dragged_id,
+                        s.drag_opacity,
+                        s.action,
+                        moving || live_proxy,
+                    );
                     if !moving && !s.live && tile.fullscreen && tile.rect == host.b {
                         full = true
                     }
@@ -5848,7 +5886,13 @@ impl RenderState {
                                         drawn,
                                         src_r,
                                         bitmap.clone(),
-                                        if moving { scene_opacity } else { 1.0 },
+                                        drawn_window_opacity(
+                                            tile.id,
+                                            s.dragged_id,
+                                            s.drag_opacity,
+                                            s.action,
+                                            moving,
+                                        ),
                                     ));
                                 }
                                 host.hide_thumbnail(tile.id);
@@ -5887,11 +5931,7 @@ impl RenderState {
                         {
                             host.apply_rgn_holes(&cut);
                         }
-                        let proxy_opacity = if moving || live_proxy {
-                            scene_opacity
-                        } else {
-                            1.0
-                        };
+                        let proxy_opacity = tile_opacity;
                         let thumb_opacity = (proxy_opacity.clamp(0.2, 1.0) * 255.0).round() as u8;
                         let thumb_ok = proxy_thumb
                             && host.thumbnail(tile.id, rs, c, !defer_show, thumb_opacity);
@@ -6121,7 +6161,13 @@ impl RenderState {
                                 key,
                                 sp.from,
                                 t,
-                                scene_opacity,
+                                drawn_window_opacity(
+                                    sp.id,
+                                    s.dragged_id,
+                                    s.drag_opacity,
+                                    s.action,
+                                    true,
+                                ),
                                 false,
                                 &mut painted_now,
                             )
@@ -6323,7 +6369,7 @@ impl RenderState {
                         },
                         opacity: st.opacity,
                         bitmap,
-                        focused: (st.opacity - s.drag_opacity).abs() < 0.01,
+                        focused: st.dragged,
                     });
                 }
                 scratch.world_holes = scratch.mine.clone();
@@ -9938,6 +9984,7 @@ mod tests {
             force_place: false,
             sprites: Vec::new(),
             drag_opacity: 0.85,
+            dragged_id: None,
             reduced_motion: false,
             slot_bar: None,
             shadow_preview: Vec::new(),
@@ -10049,6 +10096,7 @@ mod tests {
             force_place: true,
             sprites: Vec::new(),
             drag_opacity: 0.85,
+            dragged_id: None,
             reduced_motion: false,
             slot_bar: None,
             shadow_preview: Vec::new(),
@@ -10103,6 +10151,7 @@ mod tests {
             force_place: true,
             sprites: Vec::new(),
             drag_opacity: 0.85,
+            dragged_id: None,
             reduced_motion: false,
             slot_bar: None,
             shadow_preview: Vec::new(),
@@ -12340,19 +12389,104 @@ mod sprite_layer_and_staging_tests {
 }
 
 #[cfg(test)]
-mod moving_opacity_tests {
-    use super::moving_opacity_for_action;
+mod drag_opacity_tests {
+    use super::{drag_only_opacity, drawn_window_opacity};
 
+    /// Owner rule: only the dragged window uses `animation.drag_opacity`. Every other drawn window
+    /// (moving neighbours, carried group members, stand-ins, sprites and other shadow copies) stays
+    /// fully opaque for every drag kind and every scene action.
     #[test]
-    fn drag_and_scroll_use_the_configured_opacity_while_window_effects_stay_opaque() {
-        assert!((moving_opacity_for_action("drag_reflow", 0.85) - 0.85).abs() < 1e-6);
-        assert!((moving_opacity_for_action("scroll", 0.85) - 0.85).abs() < 1e-6);
-        assert_eq!(moving_opacity_for_action("open_close", 0.85), 1.0);
-        assert_eq!(moving_opacity_for_action("minimize", 0.85), 1.0);
-        assert_eq!(moving_opacity_for_action("fullscreen", 0.85), 1.0);
-        assert_eq!(moving_opacity_for_action("idle", 0.85), 1.0);
-        assert_eq!(moving_opacity_for_action("drag_reflow", 0.05), 0.2);
-        assert_eq!(moving_opacity_for_action("scroll", 2.0), 1.0);
+    fn only_the_dragged_window_uses_drag_opacity_for_every_drag_kind() {
+        // Mouse click-drag, touchpad drag, group drag and tab tear-off: the dragged window is
+        // translucent at the configured opacity, clamped to the documented 0.2 floor and 1.0 cap.
+        assert!((drag_only_opacity(true, 0.85) - 0.85).abs() < 1e-6);
+        assert_eq!(drag_only_opacity(true, 0.05), 0.2);
+        assert_eq!(drag_only_opacity(true, 2.0), 1.0);
+        // Every other window: opaque at any drag opacity, even at the 0.2 floor.
+        for opacity in [0.2, 0.6, 0.85, 1.0, 2.0] {
+            assert_eq!(drag_only_opacity(false, opacity), 1.0);
+        }
+        // Direct-manipulation scenes: even while dragging (drag_reflow) or scrolling, only the
+        // dragged window is translucent; moving neighbours, carried group members and stand-ins are
+        // fully opaque. Other actions are opaque for every window.
+        for (action, dragged) in [
+            ("drag_reflow", Some(101)),
+            ("scroll", Some(101)),
+            ("drag_reflow", None),
+            ("scroll", None),
+            ("open_close", Some(101)),
+            ("minimize", Some(101)),
+            ("fullscreen", Some(101)),
+            ("resize", Some(101)),
+            ("stack_switch", Some(101)),
+            ("idle", Some(101)),
+        ] {
+            for id in [101, 102, 103] {
+                for moving in [true, false] {
+                    let expected = if moving && dragged == Some(id) {
+                        0.85
+                    } else {
+                        1.0
+                    };
+                    assert!(
+                        (drawn_window_opacity(id, dragged, 0.85, action, moving) - expected).abs()
+                            < 1e-6,
+                        "{action}: window {id} moving={moving} must be {expected}"
+                    );
+                }
+            }
+        }
+        // Sprites representing other windows (open/close/minimize/restore/fullscreen) are opaque even
+        // while a drag is active; the dragged window's own sprite would use drag_opacity.
+        for effect in [
+            planor::anim::Effect::Open,
+            planor::anim::Effect::Close,
+            planor::anim::Effect::Minimize,
+            planor::anim::Effect::Restore,
+            planor::anim::Effect::FullscreenEnter,
+            planor::anim::Effect::FullscreenExit,
+        ] {
+            let from = planor::Rect {
+                x: 0,
+                y: 0,
+                w: 900,
+                h: 600,
+            };
+            let to = planor::Rect {
+                x: 100,
+                y: 0,
+                w: 900,
+                h: 600,
+            };
+            for action in [
+                "drag_reflow",
+                "scroll",
+                "open_close",
+                "minimize",
+                "fullscreen",
+            ] {
+                let other = drawn_window_opacity(102, Some(101), 0.85, action, true);
+                let frame = planor::anim::sample_with_opacity(effect, from, to, 0.4, other);
+                assert_eq!(
+                    frame.opacity, 1.0,
+                    "{action}/{effect:?} of another window must stay opaque during a drag"
+                );
+                let dragged = drawn_window_opacity(101, Some(101), 0.85, action, true);
+                let frame = planor::anim::sample_with_opacity(effect, from, to, 0.4, dragged);
+                let expected = if matches!(
+                    effect,
+                    planor::anim::Effect::FullscreenEnter | planor::anim::Effect::FullscreenExit
+                ) {
+                    1.0
+                } else {
+                    0.85
+                };
+                assert!(
+                    (frame.opacity - expected).abs() < 1e-6,
+                    "{action}/{effect:?} of the dragged window must be {expected}"
+                );
+            }
+        }
     }
 }
 

@@ -752,6 +752,8 @@ pub(crate) mod sim {
         /// The window animations Planor draws this scene (GPU sprites in the real renderer).
         pub sprites: Vec<planor::anim::Sprite>,
         pub drag_opacity: f32,
+        /// The window carried by the active drag: the only one allowed to use `drag_opacity`.
+        pub dragged_id: Option<isize>,
         pub reduced_motion: bool,
         pub slot_bar: Option<crate::cue::SlotBar>,
         pub shadow_preview: Vec<render::ShadowTile>,
@@ -931,6 +933,7 @@ pub(crate) mod sim {
                 cue: scene.cue.clone(),
                 drag_border: scene.drag_border,
                 drag_opacity: scene.drag_opacity,
+                dragged_id: scene.dragged_id,
                 reduced_motion: scene.reduced_motion,
                 slot_bar: scene.slot_bar,
                 shadow_preview: scene.shadow_preview.clone(),
