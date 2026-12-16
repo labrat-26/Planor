@@ -3,6 +3,21 @@
 All notable changes to Planor and its developer tooling harness are documented here.
 ## [Unreleased]
 
+## [0.16.1] - 2026-12-16
+
+### Fixed
+- Only the dragged window is translucent while you drag. Neighbours, group members, scroll windows and hold-preview copies of other windows stay fully opaque.
+- The dragged window itself is now drawn translucent (a temporary layered style). The original style is saved to the recovery journal first and restored on drop, cancel, crash, `planor stop` and the next start; elevated, Store, fullscreen and already-layered windows are skipped. `PLANOR_DRAG_ALPHA=0` turns it off.
+- A closing window stays on top of a neighbour that grows to fill the screen, and two windows closing together no longer blank the screen.
+- Choosing a profile in Chrome no longer slides a small thumbnail across the screen; a window resized below its minimum width by the wheel no longer shrinks repeatedly.
+- Settings: page width resyncs when the vertical scrollbar appears, so narrow layouts no longer clip the cards by about 21 px.
+
+### Added
+- Every Win+W report and incident records the Planor version, build commit and exe path (database schema 3, additive migration).
+
+### Known limits
+- The translucent dragged window and the Settings fix were not checked live with real Chrome, Edge, Firefox or Explorer before this release candidate.
+
 ## [0.16.0] - 2026-12-16
 
 Parked browser windows keep playing video.
