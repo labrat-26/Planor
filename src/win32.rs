@@ -4140,6 +4140,7 @@ mod region_policy_tests {
             normal: [100, 100, 500, 400],
             rect: [100, 100, 300, 300],
             topmost: false,
+            drag_alpha: None,
         };
         let backend = Win32Backend;
         let results = backend.restore_window_batch(&[(id, &saved)]);
@@ -4744,6 +4745,7 @@ mod region_policy_tests {
             normal: [110, 110, 510, 410],
             rect: [110, 110, 310, 310],
             topmost: false,
+            drag_alpha: None,
         };
         let backend = Win32Backend;
         let results = backend.restore_window_batch(&[(id, &saved)]);
@@ -4791,6 +4793,7 @@ mod region_policy_tests {
             normal: [120, 120, 520, 420],
             rect: [120, 120, 320, 320],
             topmost: false,
+            drag_alpha: None,
         };
         let backend = Win32Backend;
         crate::backend::set_restore_deadline_for_test(80);
@@ -4979,6 +4982,7 @@ mod region_policy_tests {
             normal: [140, 140, 540, 440],
             rect: [140, 140, 340, 340],
             topmost: false,
+            drag_alpha: None,
         };
         crate::region::test_hooks::force_clear_outcome(
             id,
@@ -5025,6 +5029,7 @@ mod region_policy_tests {
             normal: [160, 160, 560, 460],
             rect: [160, 160, 360, 360],
             topmost: false,
+            drag_alpha: None,
         };
         for _ in 0..2 {
             crate::region::test_hooks::force_clear_outcome(
@@ -6042,5 +6047,131 @@ mod note_hotkey_tests {
         assert!(!note_hotkey_enabled(&parse(
             "[diagnostics]\nenabled = false\nwin_w_enabled = true\n"
         )));
+    }
+}
+
+#[cfg(test)]
+mod drag_alpha_win32_tests {
+    use super::*;
+    use crate::alpha::{capture_original, request_apply, request_restore, restored_settled};
+    use crate::backend::{Win32Backend, WindowBackend};
+    use std::time::{Duration, Instant};
+
+    fn poll_until(mut cond: impl FnMut() -> bool) -> bool {
+        let until = Instant::now() + Duration::from_secs(3);
+        loop {
+            if cond() {
+                return true;
+            }
+            if Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    fn ex_style(id: isize) -> u32 {
+        unsafe { GetWindowLongPtrW(id as _, GWL_EXSTYLE) as u32 }
+    }
+    fn layered(id: isize) -> Option<(u32, u8, u32)> {
+        let mut color = 0u32;
+        let mut alpha = 0u8;
+        let mut flags = 0u32;
+        let ok = unsafe { GetLayeredWindowAttributes(id as _, &mut color, &mut alpha, &mut flags) };
+        (ok != 0).then_some((color, alpha, flags))
+    }
+
+    #[test]
+    fn real_window_alpha_set_and_restore_keeps_exact_ex_style() {
+        let win = test_windows::PumpWindow::spawn(None);
+        let id = win.id;
+        let original = ex_style(id) | 0x10; // an extra original bit proves exact equality
+        unsafe { SetWindowLongPtrW(id as _, GWL_EXSTYLE, original as isize) };
+        let saved = capture_original(id, std::process::id()).expect("plain window capturable");
+        assert_eq!(saved.ex_style, original);
+        assert!(saved.layered.is_none());
+        request_apply(id, saved.clone(), 217);
+        assert!(
+            poll_until(|| layered(id).is_some_and(|(_, a, f)| a == 217 && f & LWA_ALPHA != 0)),
+            "alpha applied to the real window"
+        );
+        assert_ne!(ex_style(id) & WS_EX_LAYERED, 0);
+        request_restore(id, saved.clone());
+        assert!(poll_until(|| restored_settled(id, &saved)));
+        assert_eq!(
+            ex_style(id),
+            original,
+            "exact original GWL_EXSTYLE restored"
+        );
+        assert_eq!(ex_style(id) & WS_EX_LAYERED, 0);
+    }
+
+    #[test]
+    fn already_layered_plain_alpha_is_overridden_and_exactly_restored() {
+        let win = test_windows::PumpWindow::spawn(None);
+        let id = win.id;
+        let ex = ex_style(id) | WS_EX_LAYERED;
+        unsafe {
+            SetWindowLongPtrW(id as _, GWL_EXSTYLE, ex as isize);
+            assert_ne!(SetLayeredWindowAttributes(id as _, 0, 180, LWA_ALPHA), 0);
+        }
+        let saved = capture_original(id, std::process::id()).expect("plain layered capturable");
+        assert_eq!(saved.layered.as_ref().unwrap().alpha, 180);
+        request_apply(id, saved.clone(), 217);
+        assert!(
+            poll_until(|| layered(id).is_some_and(|(_, a, _)| a == 217)),
+            "alpha overridden"
+        );
+        request_restore(id, saved.clone());
+        assert!(poll_until(|| restored_settled(id, &saved)));
+        assert_eq!(ex_style(id), ex, "exact original ex-style restored");
+        let (color, alpha, flags) = layered(id).expect("still layered");
+        assert_eq!((color, alpha, flags), (0, 180, LWA_ALPHA));
+    }
+
+    #[test]
+    fn already_layered_colorkey_window_is_skipped() {
+        let win = test_windows::PumpWindow::spawn(None);
+        let id = win.id;
+        let ex = ex_style(id) | WS_EX_LAYERED;
+        unsafe {
+            SetWindowLongPtrW(id as _, GWL_EXSTYLE, ex as isize);
+            assert_ne!(
+                SetLayeredWindowAttributes(id as _, 0x0011_2233, 128, LWA_COLORKEY | LWA_ALPHA),
+                0
+            );
+        }
+        assert!(
+            capture_original(id, std::process::id()).is_none(),
+            "a colour-key layered window is unsafe and skipped"
+        );
+        let backend = Win32Backend;
+        assert!(backend.drag_alpha_capture(id).is_none());
+        assert_eq!(ex_style(id), ex);
+        let (color, alpha, flags) = layered(id).expect("still layered");
+        assert_eq!(
+            (color, alpha, flags),
+            (0x0011_2233, 128, LWA_COLORKEY | LWA_ALPHA)
+        );
+    }
+
+    #[test]
+    fn unresponsive_window_fails_the_2ms_probe_and_is_not_changed() {
+        let mut win = test_windows::PumpWindow::spawn(None);
+        let id = win.id;
+        let before = ex_style(id);
+        let saved = capture_original(id, std::process::id()).expect("plain window capturable");
+        win.suspend();
+        let started = Instant::now();
+        request_apply(id, saved.clone(), 217);
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "request_apply must not block the caller"
+        );
+        std::thread::sleep(Duration::from_millis(40));
+        assert_eq!(ex_style(id), before, "suspended window must not be written");
+        assert!(layered(id).is_none());
+        win.resume();
+        request_restore(id, saved.clone());
+        assert!(poll_until(|| restored_settled(id, &saved)));
     }
 }

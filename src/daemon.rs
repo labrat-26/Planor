@@ -17,6 +17,9 @@ pub(crate) struct Saved {
     pub normal: [i32; 4],
     pub rect: [i32; 4],
     pub topmost: bool,
+    /// Original ex-style/layered attributes recorded before the drag-window alpha write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drag_alpha: Option<crate::alpha::DragAlphaSaved>,
 }
 /// Longest the daemon thread waits for the renderer to acknowledge a clear or stop. The renderer can be blocked in a
 /// placement call on a hung window; past this the daemon carries on (and `planor stop` still exits, #133).
@@ -85,6 +88,35 @@ impl Journal {
             self.save()?;
         }
         Ok(())
+    }
+    /// Force a durable save even inside a scan batch.
+    pub(crate) fn save_durable(&mut self) -> Result<crate::db::RecoveryWrite> {
+        let was_deferred = self.defer_save;
+        self.defer_save = false;
+        let saved = self.save();
+        self.defer_save = was_deferred;
+        saved
+    }
+    /// Record or clear a window's drag-window alpha original state and persist it durably BEFORE
+    /// the first foreign style write. Rolls the in-memory field back on a persistence error.
+    pub(crate) fn set_drag_alpha_record(
+        &mut self,
+        id: isize,
+        drag_alpha: Option<crate::alpha::DragAlphaSaved>,
+    ) -> Result<crate::db::RecoveryWrite> {
+        let Some(entry) = self.entries.get_mut(&id) else {
+            return Err("window has no recovery journal entry".into());
+        };
+        let previous = std::mem::replace(&mut entry.drag_alpha, drag_alpha);
+        match self.save_durable() {
+            Ok(write) => Ok(write),
+            Err(e) => {
+                if let Some(entry) = self.entries.get_mut(&id) {
+                    entry.drag_alpha = previous;
+                }
+                Err(e)
+            }
+        }
     }
     pub(crate) fn save(&mut self) -> Result<crate::db::RecoveryWrite> {
         if self.defer_save {
@@ -193,6 +225,7 @@ impl Journal {
                 normal: info.normal,
                 rect: info.rect,
                 topmost: info.topmost,
+                drag_alpha: None,
             },
         );
         // Capture must be durable before the first park of this window: force the write even
@@ -649,6 +682,27 @@ pub(crate) struct PadDrag {
     pub col_axis: Option<bool>,
     pub col_accum: (f64, f64),
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DragAlphaPhase {
+    /// Journal record queued on the DB writer: no foreign write may happen until it is durable.
+    Recording,
+    /// Journal record durable; the alpha apply was queued on the bounded worker.
+    Applied,
+}
+/// The active translucent dragged-window session.
+pub(crate) struct ActiveDragAlpha {
+    pub id: isize,
+    pub saved: crate::alpha::DragAlphaSaved,
+    pub alpha: u8,
+    pub phase: DragAlphaPhase,
+}
+/// A dragged-window alpha restore waiting for the worker to put the exact original state back.
+pub(crate) struct RestoringDragAlpha {
+    pub id: isize,
+    pub saved: crate::alpha::DragAlphaSaved,
+    pub requested: bool,
+    pub last_request: Instant,
+}
 /// One tile's placement as last sent to the renderer: id, rect, monitor, pinned, fullscreen, preview, hidden, bound.
 pub(crate) type TileGeom = (isize, Rect, String, bool, bool, bool, bool, Rect);
 /// Manhattan pointer jitter allowed inside a wheel-border resize latch before it releases: small hand or
@@ -811,6 +865,12 @@ pub(crate) struct Engine<B: WindowBackend> {
     pub edge_latch: Option<(Key, usize, bool, (i32, i32))>,
     pub edge_frac: f64,
     pub drag: Option<DragSession>,
+    /// Translucent dragged-window session (only the dragged window uses `animation.drag_opacity`).
+    pub drag_alpha: Option<ActiveDragAlpha>,
+    /// Restores of the exact original ex-style/layered attributes waiting to be confirmed.
+    pub drag_alpha_restores: Vec<RestoringDragAlpha>,
+    /// Dragged window id skipped for this drag (unsafe window or failed capture): avoid retrying.
+    pub drag_alpha_skip: Option<isize>,
     pub last_scan: Instant,
     pub last_flagger: Instant,
     pub placed: HashMap<isize, (u64, Rect)>,
@@ -926,6 +986,9 @@ impl<B: WindowBackend> Engine<B> {
             edge_latch: None,
             edge_frac: 0.,
             drag: None,
+            drag_alpha: None,
+            drag_alpha_restores: Vec::new(),
+            drag_alpha_skip: None,
             last_scan: Instant::now(),
             last_flagger: Instant::now(),
             placed: Default::default(),
@@ -1156,6 +1219,201 @@ impl<B: WindowBackend> Engine<B> {
             .unwrap_or(0)
             + 1024;
         self.backend.frame(id).is_some_and(|r| r.x >= park_x - 2)
+    }
+    /// The dragged window id that should currently be translucent, if any. Only a mouse
+    /// click-drag, touchpad drag or tab tear-off (moved, not resizing) qualifies; the hidden
+    /// `PLANOR_DRAG_ALPHA=0` opt-out and `drag_opacity = 1.0` keep the old opaque behavior.
+    fn drag_window_wants_alpha(&self) -> Option<isize> {
+        if !crate::alpha::enabled_for(self.hot.drag_opacity)
+            || self.paused
+            || self.locked
+            || self.blocked()
+        {
+            return None;
+        }
+        self.drag
+            .as_ref()
+            .filter(|d| d.moved && !d.resizing && !d.visuals_cleared)
+            .map(|d| d.id)
+    }
+    fn drag_alpha_fullscreen(&self, id: isize) -> bool {
+        if let Some(d) = self.drag.as_ref()
+            && self
+                .strips
+                .get(&d.key)
+                .is_some_and(|s| s.fullscreen_id() == Some(id))
+        {
+            return true;
+        }
+        self.backend.frame(id).is_some_and(|frame| {
+            self.displays
+                .iter()
+                .any(|(_, _, b)| crate::alpha::rect_fills_monitor(frame, *b))
+        })
+    }
+    fn drag_alpha_capture_for(&self, id: isize) -> Option<crate::alpha::DragAlphaSaved> {
+        if !self.journal.entries.contains_key(&id) {
+            return None;
+        }
+        if self.backend.is_hung(id) {
+            return None;
+        }
+        if self.backend.window_is_elevated(id) != Some(false) {
+            return None;
+        }
+        let process = self.backend.process_name(id);
+        let class = self.backend.class_of(id);
+        if crate::alpha::unsafe_window_kind(&process, &class) {
+            return None;
+        }
+        if self.drag_alpha_fullscreen(id) {
+            return None;
+        }
+        self.backend.drag_alpha_capture(id)
+    }
+    /// Advance the translucent dragged-window state machine: record the original state durably in
+    /// the recovery journal before the first write, queue the alpha apply on the bounded worker,
+    /// and restore the exact original state on every drag end/cancel/close/topology/pause path.
+    pub(crate) fn sync_drag_alpha(&mut self) {
+        let want = self.drag_window_wants_alpha();
+        if self.drag_alpha_skip.is_some_and(|id| Some(id) != want) {
+            self.drag_alpha_skip = None;
+        }
+        if self.drag_alpha.as_ref().is_some_and(|a| Some(a.id) != want)
+            && let Some(active) = self.drag_alpha.take()
+        {
+            self.drag_alpha_restores.push(RestoringDragAlpha {
+                id: active.id,
+                saved: active.saved,
+                requested: false,
+                last_request: Instant::now() - Duration::from_millis(500),
+            });
+        }
+        if let Some(id) = want
+            && self.drag_alpha.is_none()
+            && self.drag_alpha_skip != Some(id)
+            && !self.drag_alpha_restores.iter().any(|r| r.id == id)
+        {
+            if let Some(saved) = self.drag_alpha_capture_for(id) {
+                let alpha = crate::alpha::target_alpha(self.hot.drag_opacity);
+                match self.journal.set_drag_alpha_record(id, Some(saved.clone())) {
+                    Ok(crate::db::RecoveryWrite::Committed) => {
+                        if self.backend.drag_alpha_apply(id, &saved, alpha) {
+                            self.drag_alpha = Some(ActiveDragAlpha {
+                                id,
+                                saved,
+                                alpha,
+                                phase: DragAlphaPhase::Applied,
+                            });
+                        } else {
+                            let _ = self.journal.set_drag_alpha_record(id, None);
+                            self.drag_alpha_skip = Some(id);
+                        }
+                    }
+                    Ok(crate::db::RecoveryWrite::Pending) => {
+                        self.drag_alpha = Some(ActiveDragAlpha {
+                            id,
+                            saved,
+                            alpha,
+                            phase: DragAlphaPhase::Recording,
+                        });
+                    }
+                    Err(e) => {
+                        diag::trace(format!(
+                            "DRAGALPHA journal record failed for hwnd {id}: {e}"
+                        ));
+                        self.drag_alpha_skip = Some(id);
+                    }
+                }
+            } else {
+                self.drag_alpha_skip = Some(id);
+            }
+        }
+        // Never write the foreign style before the journal commit is durable: retry a pending
+        // record on every sync until the DB writer acknowledges it.
+        let recording = self
+            .drag_alpha
+            .as_ref()
+            .filter(|a| a.phase == DragAlphaPhase::Recording)
+            .map(|a| (a.id, a.saved.clone(), a.alpha));
+        if let Some((id, saved, alpha)) = recording {
+            match self.journal.save_durable() {
+                Ok(crate::db::RecoveryWrite::Committed) => {
+                    if self.backend.drag_alpha_apply(id, &saved, alpha) {
+                        if let Some(a) = self.drag_alpha.as_mut()
+                            && a.id == id
+                        {
+                            a.phase = DragAlphaPhase::Applied;
+                        }
+                    } else {
+                        let _ = self.journal.set_drag_alpha_record(id, None);
+                        if self.drag_alpha.as_ref().is_some_and(|a| a.id == id) {
+                            self.drag_alpha = None;
+                        }
+                        self.drag_alpha_skip = Some(id);
+                    }
+                }
+                Ok(crate::db::RecoveryWrite::Pending) => {}
+                Err(e) => {
+                    diag::trace(format!(
+                        "DRAGALPHA journal commit failed for hwnd {id}: {e}"
+                    ));
+                    let _ = self.journal.set_drag_alpha_record(id, None);
+                    if self.drag_alpha.as_ref().is_some_and(|a| a.id == id) {
+                        self.drag_alpha = None;
+                    }
+                    self.drag_alpha_skip = Some(id);
+                }
+            }
+        }
+        let mut i = 0;
+        while i < self.drag_alpha_restores.len() {
+            let (id, saved, restored) = {
+                let r = &self.drag_alpha_restores[i];
+                (
+                    r.id,
+                    r.saved.clone(),
+                    self.backend.drag_alpha_restored(r.id, &r.saved),
+                )
+            };
+            if restored {
+                if self
+                    .journal
+                    .entries
+                    .get(&id)
+                    .is_some_and(|s| s.drag_alpha.is_some())
+                    && let Err(e) = self.journal.set_drag_alpha_record(id, None)
+                {
+                    diag::trace(format!("DRAGALPHA journal clear failed for hwnd {id}: {e}"));
+                }
+                self.drag_alpha_restores.remove(i);
+                continue;
+            }
+            let should_request = {
+                let r = &self.drag_alpha_restores[i];
+                !r.requested || r.last_request.elapsed() >= Duration::from_millis(120)
+            };
+            if should_request {
+                self.backend.drag_alpha_restore(id, &saved);
+                if self.backend.drag_alpha_restored(id, &saved) {
+                    if self
+                        .journal
+                        .entries
+                        .get(&id)
+                        .is_some_and(|s| s.drag_alpha.is_some())
+                        && let Err(e) = self.journal.set_drag_alpha_record(id, None)
+                    {
+                        diag::trace(format!("DRAGALPHA journal clear failed for hwnd {id}: {e}"));
+                    }
+                    self.drag_alpha_restores.remove(i);
+                    continue;
+                }
+                let r = &mut self.drag_alpha_restores[i];
+                r.requested = true;
+                r.last_request = Instant::now();
+            }
+            i += 1;
+        }
     }
     /// Pick the spatially nearest other monitor on the same desktop that still has an active window.
     fn nearest_other_active_monitor(&self, from: &Key) -> Option<(String, isize)> {
@@ -1943,6 +2201,7 @@ impl<B: WindowBackend> Engine<B> {
             Command::Pause => {
                 self.clear_scroll_state();
                 self.paused = true;
+                self.sync_drag_alpha();
                 // A request queued before the pause would play as a stale sprite on resume.
                 self.anim.clear_pending();
                 self.clear()?;
@@ -3368,6 +3627,7 @@ impl<B: WindowBackend> Engine<B> {
         }
     }
     pub(crate) fn layout(&mut self) -> Result<()> {
+        self.sync_drag_alpha();
         // Safety net for #108 L1 (the daemon loop calls `layout` every pass): any other way out of a live gesture
         // that sends no scene (momentum cancelled by a focus change, a settle that returned early, a blocked
         // desktop) still ends it. Not while a settle is queued: that settle sends the final scene itself, and a
@@ -6904,6 +7164,7 @@ impl<B: WindowBackend> Engine<B> {
                 }
                 self.clear_scroll_state();
                 self.drag = None;
+                self.sync_drag_alpha();
                 let _ = self.clear();
                 self.deadline = Some(Instant::now() + Duration::from_millis(1500))
             }
@@ -7769,6 +8030,9 @@ pub fn run() -> Result<()> {
         edge_latch: None,
         edge_frac: 0.,
         drag: None,
+        drag_alpha: None,
+        drag_alpha_restores: Vec::new(),
+        drag_alpha_skip: None,
         last_scan: Instant::now(),
         last_flagger: Instant::now(),
         placed: Default::default(),
@@ -7862,6 +8126,100 @@ pub fn run() -> Result<()> {
         diag::trace(format!("shutdown journal restore incomplete: {e}"));
     }
     result
+}
+/// `planor repair-regions [--confirm]`: report or restore drag-window alpha originals left in
+/// the recovery journal by a crashed/killed daemon (or a drag interrupted by a crash). Never
+/// touches a live daemon's active drag. Only the drag-alpha field is cleared on confirm; the
+/// placement journal entry stays for the normal restore/start/stop path.
+pub fn repair_journal_drag_alpha(confirm: bool) -> Result<Vec<String>> {
+    let db_path = crate::db::resolve_db_path()?;
+    if !db_path.exists() {
+        return Ok(Vec::new());
+    }
+    let mut journal = Journal::open(db_path)?;
+    repair_journal_drag_alpha_with(
+        &mut journal,
+        &Win32Backend,
+        confirm,
+        crate::alpha::daemon_instance_running(),
+    )
+}
+
+pub(crate) fn repair_journal_drag_alpha_with<B: WindowBackend>(
+    journal: &mut Journal,
+    backend: &B,
+    confirm: bool,
+    live_daemon: bool,
+) -> Result<Vec<String>> {
+    let ids: Vec<isize> = journal
+        .entries
+        .iter()
+        .filter(|(_, s)| s.drag_alpha.is_some())
+        .map(|(&id, _)| id)
+        .collect();
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    if live_daemon {
+        return Ok(vec![format!(
+            "SKIPPED {0} drag-opacity journal entr{1}: a Planor daemon is running and owns them",
+            ids.len(),
+            if ids.len() == 1 { "y" } else { "ies" }
+        )]);
+    }
+    let mut lines = Vec::new();
+    for id in ids {
+        let Some(saved) = journal.entries.get(&id).cloned() else {
+            continue;
+        };
+        let Some(alpha) = saved.drag_alpha.as_ref() else {
+            continue;
+        };
+        let valid = backend.get_window_pid(id) == Some(saved.pid)
+            && backend.get_recovery_cookie(id) == saved.cookie;
+        if !valid {
+            if confirm {
+                journal.set_drag_alpha_record(id, None)?;
+                lines.push(format!(
+                    "cleared stale drag-opacity record for hwnd={id:#x} (window gone or identity changed)"
+                ));
+            } else {
+                lines.push(format!(
+                    "would clear stale drag-opacity record for hwnd={id:#x} (window gone or identity changed)"
+                ));
+            }
+            continue;
+        }
+        if !confirm {
+            lines.push(format!(
+                "would restore drag opacity for hwnd={id:#x} ex_style={:#x} layered={}",
+                alpha.ex_style,
+                alpha.layered.is_some()
+            ));
+            continue;
+        }
+        backend.drag_alpha_restore(id, alpha);
+        if backend.drag_alpha_restored(id, alpha) {
+            journal.set_drag_alpha_record(id, None)?;
+            lines.push(format!(
+                "restored exact original ex-style/layered attributes for hwnd={id:#x}"
+            ));
+        } else {
+            // A real Win32 restore is asynchronous: wait bounded, then re-check.
+            crate::alpha::request_restore(id, alpha.clone());
+            if crate::alpha::wait_restored(id, alpha, Duration::from_millis(500)) {
+                journal.set_drag_alpha_record(id, None)?;
+                lines.push(format!(
+                    "restored exact original ex-style/layered attributes for hwnd={id:#x}"
+                ));
+            } else {
+                lines.push(format!(
+                    "NOT restored for hwnd={id:#x}: restore was not confirmed within 500 ms (window may be hung); journal record kept"
+                ));
+            }
+        }
+    }
+    Ok(lines)
 }
 /// Rescue path for `planor stop` when no daemon is running: restore every window recorded by a
 /// previous (crashed or force-killed) session and clear the recovery journal.
@@ -7994,6 +8352,7 @@ mod tests {
                 normal: [0, 0, 10, 10],
                 rect: [0, 0, 10, 10],
                 topmost: false,
+                drag_alpha: None,
             },
         );
         let hint = retained_restore_hint(&entries);
@@ -8048,6 +8407,7 @@ mod tests {
             normal: [140, 140, 540, 440],
             rect: [140, 140, 340, 340],
             topmost: false,
+            drag_alpha: None,
         };
         let path = std::env::temp_dir().join(format!(
             "planor-journal-restore-retry-{}.json",
@@ -8129,6 +8489,7 @@ mod tests {
             normal: [160, 160, 560, 460],
             rect: [160, 160, 360, 360],
             topmost: false,
+            drag_alpha: None,
         };
         let path = std::env::temp_dir().join(format!(
             "planor-journal-restore-busy-{}.json",
@@ -8215,6 +8576,36 @@ mod tests {
         let _ = fs::remove_dir_all(&bad);
     }
 
+    /// Additive journal schema: an old `Saved` JSON row without `drag_alpha` deserializes with None,
+    /// and a row with it round-trips the exact original ex-style/layered attributes.
+    #[test]
+    fn journal_drag_alpha_field_is_additively_migrated() {
+        let old = r#"{"pid":123,"cookie":7,"flags":0,"show":1,"min":[0,0],"max":[0,0],"normal":[0,0,10,10],"rect":[0,0,10,10],"topmost":false}"#;
+        let saved: Saved = serde_json::from_str(old).expect("old journal row parses");
+        assert!(saved.drag_alpha.is_none(), "missing field migrates to None");
+        assert!(
+            !serde_json::to_string(&saved)
+                .unwrap()
+                .contains("drag_alpha"),
+            "None stays omitted for old-shape rows"
+        );
+        let with_alpha = Saved {
+            drag_alpha: Some(crate::alpha::DragAlphaSaved {
+                pid: 123,
+                ex_style: 0x0010_0100,
+                layered: Some(crate::alpha::LayeredAttributes {
+                    flags: 0x2,
+                    color_key: 0,
+                    alpha: 180,
+                }),
+            }),
+            ..saved
+        };
+        let raw = serde_json::to_string(&with_alpha).unwrap();
+        let back: Saved = serde_json::from_str(&raw).unwrap();
+        assert_eq!(back.drag_alpha, with_alpha.drag_alpha);
+    }
+
     #[test]
     fn stale_journal() {
         let path = std::env::temp_dir().join(format!("journal-{}.json", std::process::id()));
@@ -8231,6 +8622,7 @@ mod tests {
                 normal: [0; 4],
                 rect: [0; 4],
                 topmost: false,
+                drag_alpha: None,
             },
         );
         j.save().unwrap();

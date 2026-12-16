@@ -119,8 +119,8 @@ Decisions made while building:
   (moving neighbours, carried group members, scroll stand-ins, live thumbnails/captured proxies, open/close and
   minimize/restore sprites, and the other hold-preview copies). `render::drag_only_opacity` and
   `render::drawn_window_opacity` own the pure rule; the scene action no longer adds opacity. Rest is opaque.
-  The raw OS-dragged real window remains native (an overlay cannot alpha another process window without breaking
-  the hole/click path).
+  The dragged real OS window is also translucent now via `alpha.rs` (`WS_EX_LAYERED` + `LWA_ALPHA`), with
+  exact original-style restore and crash recovery (see the 2026-12-16 entry below).
 - **Hold shadow preview (#206):** `animation.hold_preview_ms` defaults to `2000` (0 disables, max 10000). A stationary
   drag held that long shows the complete future layout as live captured shadow copies with a soft dark backing and
   rim; the copy of the dragged window (`ShadowTile::dragged`) is drawn at `drag_opacity`, every other window's copy
@@ -148,7 +148,7 @@ Decisions made while building:
 
 ## 2026-12-15 independent post-implementation probe
 
-- **#190 raw native OS-dragged window stays opaque (feasibility):** rendering the dragged real window at alpha from
+- **#190 raw native OS-dragged window stays opaque (first pass; superseded by 2026-12-16 below):** rendering the dragged real window at alpha from
   outside is not safe with the current overlay/hole/capture contract. Windows has no per-window alpha API that does
   not require changing the target window: `SetLayeredWindowAttributes(..., LWA_ALPHA)` needs `WS_EX_LAYERED` on the
   app's own window, which Planor can set cross-process only at the same integrity level (UIPI refuses elevated apps)
@@ -172,6 +172,30 @@ Decisions made while building:
   bars are frozen under reduced motion and the menu animation timer re-syncs when `follow_reduced_motion` is edited
   or Windows broadcasts a settings change; (8) the centred OSD uses each monitor's own DPI (125% primary next to
   100% displays) and the fling label arrow matches the direction.
+
+## 2026-12-16 translucent dragged window (owner follow-up)
+
+- **Owner request:** the dragged window itself must look translucent ("clicked and dragged"), and every
+  other window must stay fully opaque. `animation.drag_opacity` now reaches the real dragged window.
+- **Implementation (`src/alpha.rs`):** while a mouse click-drag, touchpad drag or tab tear-off is held
+  (moved, not resizing), set `WS_EX_LAYERED` on the dragged window and
+  `SetLayeredWindowAttributes(hwnd, 0, round(drag_opacity * 255), LWA_ALPHA)`. A short 3-step fade-in runs on
+  the worker; restoring fades back toward the original layered alpha (2 steps) and then sets the EXACT
+  original `GWL_EXSTYLE` and original layered attributes (or removes `WS_EX_LAYERED` if the window was not
+  layered originally). Every drag end, cancel, close, topology change, pause and stop restores it.
+- **Recovery:** `Saved::drag_alpha` is an additive journal field (`#[serde(default)]`, omitted when None, old
+  `recovery_windows.raw_json` rows parse as None). It is persisted durably BEFORE the first foreign write;
+  journal restore on next start, `planor stop`, `recover()` and `planor repair-regions --confirm` restore the
+  exact original state (repair-regions only clears the drag-alpha field and keeps the placement entry).
+- **Safety:** skip elevated/unknown-integrity windows (UIPI), UWP/ApplicationFrameHost windows
+  (`ApplicationFrameWindow`, `Windows.UI.Core.CoreWindow`, `applicationframehost.exe`), fullscreen windows,
+  windows already layered with a color key or per-pixel alpha, hung windows, and any window that fails the
+  bounded 2 ms `WM_NULL` probe. All foreign writes run on a 2-worker bounded pool after that probe: the daemon
+  and render threads only enqueue and poll, never block on a hung app. Hidden opt-out `PLANOR_DRAG_ALPHA=0` and
+  `animation.drag_opacity = 1.0` keep the old opaque behavior.
+- **Live check still needed:** a real Chrome/Edge/Firefox/Explorer tab drag or OS move loop with the style and
+  alpha write during the modal loop, to confirm no black repaint, no move-loop interference and exact restore
+  on drop/crash.
 
 ## 2026-12-15 follow-up probe (N-078/#218, N-079/#219, close/Firefox captures)
 

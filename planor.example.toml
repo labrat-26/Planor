@@ -59,6 +59,7 @@ fullscreen = true
 # Opacity (0.20..=1.0) of the dragged window alone. Every other window (moving neighbours, group members,
 # opening/closing windows, scroll stand-ins and the other hold-preview copies) stays fully opaque.
 # 0.85 gives the restrained translucent look; 1.0 keeps the dragged window fully opaque.
+# Hidden opt-out: PLANOR_DRAG_ALPHA=0 in the environment also disables it (no settings key).
 drag_opacity = 0.85
 # A stationary drag held this long (ms, 0 = off) shows a live shadow preview of the stack layout it will drop into,
 # with the dragged window drawn at drag_opacity. Reduced motion keeps the preview static.
