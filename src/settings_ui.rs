@@ -6892,12 +6892,39 @@ mod tests {
         token
     }
 
-    fn isolated_env() {
+    /// RAII guard restoring the environment variables `isolated_env` overrides, so a settings
+    /// test never leaks PLANOR_INSTANCE / PLANOR_THEME / PLANOR_TEST_MODE into parallel tests
+    /// (sim_tests reads PLANOR_INSTANCE through `crate::instance()`).
+    struct IsolatedEnvGuard {
+        saved: [(&'static str, Option<std::ffi::OsString>); 3],
+    }
+
+    impl Drop for IsolatedEnvGuard {
+        fn drop(&mut self) {
+            unsafe {
+                for (key, value) in &self.saved {
+                    match value {
+                        Some(v) => std::env::set_var(key, v),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+        }
+    }
+
+    fn isolated_env() -> IsolatedEnvGuard {
+        let keys = ["PLANOR_INSTANCE", "PLANOR_THEME", "PLANOR_TEST_MODE"];
+        let saved = [
+            (keys[0], std::env::var_os(keys[0])),
+            (keys[1], std::env::var_os(keys[1])),
+            (keys[2], std::env::var_os(keys[2])),
+        ];
         unsafe {
             std::env::set_var("PLANOR_INSTANCE", format!("uitest-{}", std::process::id()));
             std::env::set_var("PLANOR_THEME", "light");
             std::env::set_var("PLANOR_TEST_MODE", "1");
         }
+        IsolatedEnvGuard { saved }
     }
 
     unsafe fn destroy_settings(ptr: *mut State) {
@@ -7299,7 +7326,7 @@ mod tests {
     #[ignore]
     fn keyboard_results_editor_escape_and_back_work_through_window_messages() {
         let _lock = WINDOW_TEST_LOCK.lock().unwrap();
-        isolated_env();
+        let _env = isolated_env();
         let token = start_gdiplus();
         let db = temp_db("keyboard");
         seed_visual_db(&db);
@@ -7377,7 +7404,7 @@ mod tests {
     #[ignore]
     fn draft_guard_and_restore_work_through_the_settings_ui() {
         let _lock = WINDOW_TEST_LOCK.lock().unwrap();
-        isolated_env();
+        let _env = isolated_env();
         let token = start_gdiplus();
         let db = temp_db("behavior");
         seed_visual_db(&db);
@@ -7430,7 +7457,7 @@ mod tests {
     #[ignore]
     fn visual_snapshots_desktop_and_narrow_use_an_isolated_db() {
         let _lock = WINDOW_TEST_LOCK.lock().unwrap();
-        isolated_env();
+        let _env = isolated_env();
         let token = start_gdiplus();
         let out = Path::new("build/settings-visual");
         let db = temp_db("visual");
@@ -7929,7 +7956,7 @@ mod tests {
     #[test]
     fn layout_keeps_every_control_inside_the_viewport_at_every_size_and_dpi() {
         let _lock = WINDOW_TEST_LOCK.lock().unwrap();
-        isolated_env();
+        let _env = isolated_env();
         let token = start_gdiplus();
         let db = temp_db("bounds");
         seed_visual_db(&db);
@@ -8012,7 +8039,7 @@ mod tests {
     #[test]
     fn resize_and_dpi_change_relayout_every_control_inside_the_client() {
         let _lock = WINDOW_TEST_LOCK.lock().unwrap();
-        isolated_env();
+        let _env = isolated_env();
         let token = start_gdiplus();
         let db = temp_db("resize");
         seed_visual_db(&db);
@@ -8141,7 +8168,7 @@ mod tests {
     #[test]
     fn content_scrolls_vertically_and_the_last_control_is_reachable() {
         let _lock = WINDOW_TEST_LOCK.lock().unwrap();
-        isolated_env();
+        let _env = isolated_env();
         let token = start_gdiplus();
         let db = temp_db("scroll");
         seed_visual_db(&db);

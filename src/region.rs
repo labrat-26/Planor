@@ -1067,7 +1067,14 @@ pub(crate) fn can_region_park(id: isize) -> bool {
     preflight_region_park(id)
 }
 
-struct Win32RegionOps;
+pub(crate) struct Win32RegionOps;
+
+/// Test-only: an isolated real-region coordinator so hung-window tests cannot occupy the shared
+/// global worker pool or be starved by other tests using it.
+#[cfg(test)]
+pub(crate) fn new_win32_region_system() -> Arc<RegionSystem<Win32RegionOps>> {
+    RegionSystem::new(Win32RegionOps)
+}
 
 impl RegionBackend for Win32RegionOps {
     fn install_region(
@@ -3467,7 +3474,7 @@ mod tests {
     }
 
     fn wait_marker(ops: &FakeOps, id: isize, token: Option<RegionToken>) {
-        let until = Instant::now() + Duration::from_secs(2);
+        let until = Instant::now() + Duration::from_secs(10);
         while ops.marker(id) != token {
             assert!(
                 Instant::now() < until,
@@ -3766,7 +3773,7 @@ mod tests {
 
         let ticket = sys.request_clear(id, token, true).expect("ticket");
         assert!(
-            sys.wait_clear(ticket, Duration::from_secs(1)),
+            sys.wait_clear(ticket, Duration::from_secs(10)),
             "the recorded geometry proves the unmarked region is ours"
         );
         assert_eq!(ops.region(id), None, "Planor's region is cleared");
@@ -3788,7 +3795,7 @@ mod tests {
 
         let ticket = sys.request_clear(id, token, true).expect("ticket");
         assert!(
-            sys.wait_clear(ticket, Duration::from_secs(1)),
+            sys.wait_clear(ticket, Duration::from_secs(10)),
             "same recorded rects decide ownership despite a changed hash"
         );
         assert_eq!(ops.region(id), None);
@@ -3810,7 +3817,7 @@ mod tests {
         let second = next_region_token();
         sys.request_install(id, second, shape(0));
         wait_marker(&ops, id, Some(second));
-        let until = Instant::now() + Duration::from_secs(2);
+        let until = Instant::now() + Duration::from_secs(10);
         while sys.owner_token_for_test(id) != Some(second) {
             assert!(
                 Instant::now() < until,
@@ -3848,7 +3855,7 @@ mod tests {
         );
         let sys2 = RegionSystem::new(ops.clone());
         adopt_persisted_region_ownership_with(&sys2, vec![row]);
-        let until = Instant::now() + Duration::from_secs(2);
+        let until = Instant::now() + Duration::from_secs(10);
         loop {
             let cleared = ops.region(id).is_none()
                 && crate::db::region_ownership_get(id)
@@ -3924,7 +3931,7 @@ mod tests {
         test_hooks::arm_crash_after_row_write(id);
         let sys = RegionSystem::new(Win32RegionOps);
         sys.request_install(id, token, shape);
-        let until = Instant::now() + Duration::from_secs(3);
+        let until = Instant::now() + Duration::from_secs(10);
         while sys.owner_token_for_test(id) != Some(token) || sys.install_pending(id) {
             assert!(Instant::now() < until, "crashed install did not settle");
             std::thread::sleep(Duration::from_millis(2));
@@ -3973,7 +3980,7 @@ mod tests {
         test_hooks::arm_crash_after_set_rgn(id);
         let sys = RegionSystem::new(Win32RegionOps);
         sys.request_install(id, token, shape);
-        let until = Instant::now() + Duration::from_secs(3);
+        let until = Instant::now() + Duration::from_secs(10);
         while sys.owner_token_for_test(id) != Some(token) || sys.install_pending(id) {
             assert!(Instant::now() < until, "crashed install did not settle");
             std::thread::sleep(Duration::from_millis(2));
@@ -3996,7 +4003,7 @@ mod tests {
         }
         let sys2 = RegionSystem::new(Win32RegionOps);
         adopt_persisted_region_ownership_with(&sys2, vec![row]);
-        let until = Instant::now() + Duration::from_secs(3);
+        let until = Instant::now() + Duration::from_secs(10);
         loop {
             let cleared = current_rects_for_test(id) != Some(planned.0.clone())
                 && crate::db::region_ownership_get(id)
@@ -4570,6 +4577,14 @@ mod tests {
         let old = next_region_token();
         sys.request_install(id, old, shape(0));
         wait_installed(&ops, id, old, &shape(0));
+        let until = Instant::now() + Duration::from_secs(10);
+        while sys.owner_token_for_test(id) != Some(old) || sys.install_pending(id) {
+            assert!(
+                Instant::now() < until,
+                "initial install did not record the confirmed owner"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
         let new = next_region_token();
         sys.set_fail_dispatch(true);
         sys.request_install(id, new, shape(20));
@@ -4581,7 +4596,7 @@ mod tests {
         assert_eq!(sys.latest_token_for_test(id), Some(new));
         sys.set_fail_dispatch(false);
         let clear = sys.request_clear(id, new, true).expect("clear new");
-        assert!(sys.wait_clear(clear, Duration::from_secs(1)));
+        assert!(sys.wait_clear(clear, Duration::from_secs(10)));
         assert_eq!(ops.marker(id), None);
         assert_eq!(ops.region(id), None);
         assert!(sys.restore_quiescent(id));

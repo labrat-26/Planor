@@ -2699,7 +2699,7 @@ impl<B: WindowBackend> Engine<B> {
         if self.drag.is_some() || self.pad.is_some() {
             return;
         }
-        let isolated = !crate::instance().is_empty();
+        let isolated = self.backend.isolated_instance();
         let own_pid = std::process::id();
         let mut seen_tile = false;
         let mut behind: Vec<isize> = Vec::new();
@@ -8499,7 +8499,7 @@ mod tests {
     /// inside the shared deadline.
     #[test]
     fn journal_restore_keeps_entry_when_busy_window_never_confirms() {
-        let win = crate::win32::test_windows::PumpWindow::spawn_class(
+        let mut win = crate::win32::test_windows::PumpWindow::spawn_class(
             "STATIC",
             "planor-journal-restore-busy",
             (470, 320, 64, 64),
@@ -8524,6 +8524,17 @@ mod tests {
         while crate::region::install_pending(id) || !crate::region::has_parked_region(id) {
             assert!(std::time::Instant::now() < until, "install did not finish");
             std::thread::sleep(Duration::from_millis(2));
+        }
+        // Keep the window genuinely busy while the restore deadline passes, so a late background
+        // retry cannot clear the region before the assertion under a loaded machine.
+        win.suspend();
+        let hung_until = std::time::Instant::now() + Duration::from_secs(10);
+        while crate::win32::responds_within(id, 50) {
+            assert!(
+                std::time::Instant::now() < hung_until,
+                "test window did not become hung"
+            );
+            std::thread::sleep(Duration::from_millis(5));
         }
         let backend = Win32Backend;
         backend.set_recovery_cookie(id, 1).unwrap();
@@ -8582,7 +8593,9 @@ mod tests {
             },
             "placement not restored while unconfirmed"
         );
-        // Let the background automatic retry clear the owned region, then clean up.
+        // Let the window answer again, then let the background automatic retry clear the owned
+        // region and clean up.
+        win.resume();
         let until = std::time::Instant::now() + Duration::from_secs(10);
         while crate::region::has_parked_region(id) {
             assert!(

@@ -92,6 +92,12 @@ pub(crate) trait WindowBackend {
     fn is_hung(&self, _id: isize) -> bool {
         false
     }
+    /// Whether this backend runs inside an isolated test instance (`PLANOR_INSTANCE`); only the
+    /// real Win32 backend reads the environment. The simulated desktop is never isolated by an
+    /// environment variable set by an unrelated parallel test.
+    fn isolated_instance(&self) -> bool {
+        !crate::instance().is_empty()
+    }
     fn move_window_async(&self, id: isize, x: i32, y: i32);
     /// Executable file name of the window's process (`code.exe`), lowercase; empty when unknown.
     fn process_name(&self, _id: isize) -> String {
@@ -1532,6 +1538,10 @@ pub(crate) mod sim {
                 .windows
                 .get(&id)
                 .is_some_and(|w| w.hung)
+        }
+
+        fn isolated_instance(&self) -> bool {
+            false
         }
 
         fn raise_no_activate(&self, id: isize) {

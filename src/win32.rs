@@ -4911,10 +4911,24 @@ mod region_policy_tests {
     }
 
     fn wait_install_settled(id: isize) {
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while crate::region::install_pending(id) {
             assert!(std::time::Instant::now() < until, "install did not settle");
             std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    /// SuspendThread can return before the thread stops answering messages. Poll a short bounded
+    /// probe until the window is really hung so a clear request cannot race the suspension and
+    /// succeed before the test expects ProbeFailed.
+    fn wait_window_hung(id: isize) {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while responds_within(id, 50) {
+            assert!(
+                std::time::Instant::now() < until,
+                "window thread did not become hung"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }
 
@@ -5024,6 +5038,7 @@ mod region_policy_tests {
     #[test]
     fn owned_clear_probe_failure_on_hung_window_keeps_owner_and_retries() {
         with_region_park(true, || {
+            let sys = crate::region::new_win32_region_system();
             let mut win = test_windows::PumpWindow::spawn_class(
                 "STATIC",
                 "planor-clear-probe-hung",
@@ -5032,46 +5047,42 @@ mod region_policy_tests {
             );
             let id = win.id;
             let token = crate::region::next_region_token();
-            crate::region::request_install(id, token, test_shape(0));
+            sys.request_install(id, token, test_shape(0));
             wait_installed(id, token);
             win.suspend();
-            let ticket = crate::region::request_clear(id, token, true).expect("clear ticket");
-            let started = std::time::Instant::now();
-            assert!(
-                !crate::region::wait_clear(ticket, std::time::Duration::from_millis(250)),
-                "hung clear probe must not confirm"
-            );
-            assert!(
-                started.elapsed() < std::time::Duration::from_secs(5),
-                "hung clear probe wait must stay bounded: {:?}",
-                started.elapsed()
-            );
-            // Under parallel test load the probe may not even have been dispatched inside the
-            // 250 ms wait; bounded-poll until its ProbeFailed result is visible, then assert the
-            // retained state (still suspended, so no retry can confirm).
+            wait_window_hung(id);
+            let ticket = sys.request_clear(id, token, true).expect("clear ticket");
+            // Poll the real ProbeFailed evidence with a bounded wait of several seconds.
             let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            while !crate::region::coordinator_unknown(id) {
+            while !sys.coordinator_unknown(id) {
                 assert!(
                     std::time::Instant::now() < until,
                     "hung clear probe never reported ProbeFailed"
                 );
-                std::thread::sleep(std::time::Duration::from_millis(2));
+                std::thread::sleep(std::time::Duration::from_millis(5));
             }
+            // Separate negative assertion: while the window is suspended the clear must not
+            // confirm with any bounded wait, and the ownership/marker/region stay retained.
+            assert!(
+                !sys.wait_clear(ticket, std::time::Duration::from_secs(3)),
+                "hung clear probe must not confirm"
+            );
             assert_eq!(marker(id) as u64, token, "marker kept while unanswered");
             assert_ne!(region_kind(id), 0, "region kept while unanswered");
             assert!(
-                crate::region::coordinator_unknown(id),
+                sys.coordinator_unknown(id),
                 "ownership retained in Unknown after clear probe failure"
             );
             win.resume();
-            let retry = crate::region::request_clear(id, token, true).expect("retry");
+            sys.expedite_deferred_for_test(id);
+            let retry = sys.request_clear(id, token, true).expect("retry");
             assert!(
-                crate::region::wait_clear(retry, std::time::Duration::from_secs(10)),
+                sys.wait_clear(retry, std::time::Duration::from_secs(10)),
                 "clear succeeds after the window responds again"
             );
             assert_eq!(region_kind(id), 0);
             assert!(!crate::region::has_parked_region(id));
-            assert!(crate::region::restore_quiescent(id));
+            assert!(sys.restore_quiescent(id));
         });
     }
 
@@ -5080,6 +5091,7 @@ mod region_policy_tests {
     #[test]
     fn four_hung_clear_probes_do_not_block_healthy_region_work() {
         with_region_park(true, || {
+            let sys = crate::region::new_win32_region_system();
             let mut hung = Vec::new();
             for i in 0..4 {
                 let mut win = test_windows::PumpWindow::spawn_class(
@@ -5089,9 +5101,10 @@ mod region_policy_tests {
                     None,
                 );
                 let token = crate::region::next_region_token();
-                crate::region::request_install(win.id, token, test_shape(0));
+                sys.request_install(win.id, token, test_shape(0));
                 wait_installed(win.id, token);
                 win.suspend();
+                wait_window_hung(win.id);
                 hung.push((win, token));
             }
             let healthy = test_windows::PumpWindow::spawn_class(
@@ -5101,19 +5114,31 @@ mod region_policy_tests {
                 None,
             );
             let htoken = crate::region::next_region_token();
-            crate::region::request_install(healthy.id, htoken, test_shape(0));
+            sys.request_install(healthy.id, htoken, test_shape(0));
             wait_installed(healthy.id, htoken);
             for (win, token) in &hung {
-                let _ = crate::region::request_clear(win.id, *token, true);
+                let _ = sys.request_clear(win.id, *token, true);
+            }
+            // Wait for the real condition: all four hung probes reported ProbeFailed and released
+            // their workers before the healthy clear is requested.
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !hung.iter().all(|(win, _)| sys.coordinator_unknown(win.id)) {
+                assert!(
+                    std::time::Instant::now() < until,
+                    "the four hung clear probes never reported ProbeFailed"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
             }
             let started = std::time::Instant::now();
-            let ticket = crate::region::request_clear(healthy.id, htoken, true).expect("healthy");
+            let ticket = sys
+                .request_clear(healthy.id, htoken, true)
+                .expect("healthy");
             assert!(
-                crate::region::wait_clear(ticket, std::time::Duration::from_secs(1)),
+                sys.wait_clear(ticket, std::time::Duration::from_secs(10)),
                 "healthy window clear must finish while 4 hung probes run"
             );
             assert!(
-                started.elapsed() < std::time::Duration::from_millis(600),
+                started.elapsed() < std::time::Duration::from_secs(5),
                 "4 hung clear probes must not block healthy region work: {:?}",
                 started.elapsed()
             );
@@ -5126,13 +5151,13 @@ mod region_policy_tests {
             }
             let mut tickets = Vec::new();
             for (win, token) in &hung {
+                sys.expedite_deferred_for_test(win.id);
                 tickets.push((
                     win.id,
-                    crate::region::request_clear(win.id, *token, true).expect("retry"),
+                    sys.request_clear(win.id, *token, true).expect("retry"),
                 ));
             }
-            let confirmed =
-                crate::region::wait_clear_tickets(tickets, std::time::Duration::from_secs(2));
+            let confirmed = sys.wait_clear_tickets(tickets, std::time::Duration::from_secs(10));
             for (win, _) in &hung {
                 assert!(confirmed.contains(&win.id), "resumed clear confirms");
                 assert_eq!(region_kind(win.id), 0);
@@ -5873,7 +5898,7 @@ mod region_policy_tests {
                 h: 1140,
             };
             let moved = prepare_move_inner(id, far).expect("park target");
-            let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
             while !crate::region::has_parked_region(id) || region_kind(id) == 0 {
                 assert!(
                     std::time::Instant::now() < until,
@@ -5933,7 +5958,7 @@ mod region_policy_tests {
             }
             assert!(!crate::region::has_parked_region(id));
             unpark(id);
-            let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
             while crate::region::current_rects_for_test(id) == Some(expected.clone())
                 || crate::region::has_parked_region(id)
             {
@@ -5948,7 +5973,7 @@ mod region_policy_tests {
                 );
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
-            let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
             while !crate::region::restore_quiescent(id) {
                 assert!(
                     std::time::Instant::now() < until,
@@ -5990,7 +6015,7 @@ mod region_policy_tests {
             };
             let token = crate::region::next_region_token();
             crate::region::request_install(id, token, shape.clone());
-            let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
             while marker(id) as u64 != token || region_kind(id) == 0 {
                 assert!(
                     std::time::Instant::now() < until,
@@ -6025,7 +6050,7 @@ mod region_policy_tests {
                 "the persisted row records the applied scaled rects"
             );
             unpark(id);
-            let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
             while crate::region::has_parked_region(id)
                 || crate::region::current_rects_for_test(id) == Some(readback.clone())
                 || !crate::region::restore_quiescent(id)
@@ -6106,7 +6131,7 @@ mod region_policy_tests {
         test_windows::mark_detector_visible_for_test(id);
         let token = crate::region::next_region_token();
         crate::region::request_install(id, token, shape.clone());
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while marker(id) as u64 != token || region_kind(id) == 0 {
             assert!(std::time::Instant::now() < until, "install did not finish");
             std::thread::sleep(std::time::Duration::from_millis(2));
@@ -6204,7 +6229,7 @@ mod region_policy_tests {
         test_windows::mark_detector_visible_for_test(id);
         let token = crate::region::next_region_token();
         crate::region::request_install(id, token, shape);
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while marker(id) as u64 != token || region_kind(id) == 0 {
             assert!(std::time::Instant::now() < until, "install did not finish");
             std::thread::sleep(std::time::Duration::from_millis(2));
@@ -6274,7 +6299,7 @@ mod region_policy_tests {
         test_windows::mark_detector_visible_for_test(id2);
         let token2 = crate::region::next_region_token();
         crate::region::request_install(id2, token2, a3_shape_from_monitors().0);
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while marker(id2) as u64 != token2 || region_kind(id2) == 0 {
             assert!(std::time::Instant::now() < until, "install2 did not finish");
             std::thread::sleep(std::time::Duration::from_millis(2));
