@@ -92,6 +92,12 @@ pub(crate) trait WindowBackend {
     fn is_hung(&self, _id: isize) -> bool {
         false
     }
+    /// Whether this backend runs inside an isolated test instance (`PLANOR_INSTANCE`); only the
+    /// real Win32 backend reads the environment. The simulated desktop is never isolated by an
+    /// environment variable set by an unrelated parallel test.
+    fn isolated_instance(&self) -> bool {
+        !crate::instance().is_empty()
+    }
     fn move_window_async(&self, id: isize, x: i32, y: i32);
     /// Executable file name of the window's process (`code.exe`), lowercase; empty when unknown.
     fn process_name(&self, _id: isize) -> String {
@@ -256,12 +262,17 @@ impl WindowBackend for Win32Backend {
         // Collect in-process park tokens and enqueue all clear requests before waiting once.
         let mut tokens: Vec<(isize, Option<crate::region::RegionToken>)> = Vec::new();
         let mut tickets: Vec<(isize, crate::region::ClearTicket)> = Vec::new();
+        let mut adopted: std::collections::HashSet<isize> = std::collections::HashSet::new();
         for &(id, _) in items {
             let token = win32::restore_fence_start(id);
-            if let Some(t) = token
-                && let Some(ticket) = crate::region::request_clear(id, t, true)
+            if let Some(t) = token {
+                if let Some(ticket) = crate::region::request_clear(id, t, true) {
+                    tickets.push((id, ticket));
+                }
+            } else if let Some(ticket) = crate::region::request_persisted_clear_if_matches(id, true)
             {
                 tickets.push((id, ticket));
+                adopted.insert(id);
             }
             tokens.push((id, token));
         }
@@ -271,7 +282,7 @@ impl WindowBackend for Win32Backend {
             let id = *id;
             // Confirmed requires the fenced coordinator to be quiescent AND the marker absent,
             // and any journaled drag alpha restored to its exact original state.
-            let clear_ok = token.is_none() || confirmed.contains(&id);
+            let clear_ok = (token.is_none() && !adopted.contains(&id)) || confirmed.contains(&id);
             let alpha_ok = saved
                 .drag_alpha
                 .as_ref()
@@ -1527,6 +1538,10 @@ pub(crate) mod sim {
                 .windows
                 .get(&id)
                 .is_some_and(|w| w.hung)
+        }
+
+        fn isolated_instance(&self) -> bool {
+            false
         }
 
         fn raise_no_activate(&self, id: isize) {

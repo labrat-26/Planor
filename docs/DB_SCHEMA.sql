@@ -1,5 +1,5 @@
 -- =============================================================================
--- Planor Unified SQLite Schema (schema_version = 3)
+-- Planor Unified SQLite Schema (schema_version = 4)
 -- =============================================================================
 -- Single-file SQLite database (`planor.db`) holding ALL Planor runtime state:
 --   1.  Metadata & versioning             (`meta`)
@@ -14,6 +14,7 @@
 --   8.  Win+W notes & evidence windows    (`incidents`, `notes`)
 --   9.  Recorded touchpad gestures        (`gesture_recordings`, `gesture_events`)
 --  10.  Visual verification findings      (`verification_findings`)
+--  11.  Hiding-region ownership           (`region_ownership`)
 --
 -- Database path resolution:
 --   1. `PLANOR_DB_PATH` env var (isolated tests / overrides)
@@ -42,6 +43,9 @@
 --     (the Planor build that created the row; existing rows are backfilled from `sessions`
 --     where known, else stay NULL), and `v_incident_summary` is recreated with
 --     `app_version` and `build_commit`.
+--   - v3 -> v4: add `region_ownership` (persistent proof of every hiding region Planor installs on
+--     a foreign window: window + process identity, the exact applied region rect list, window rect
+--     and DPI at install, the Planor build, and the installing/installed/clearing/cleared state).
 --
 -- Export & Import:
 --   - Export: online SQLite backup (`VACUUM INTO` / Backup API) -> clean single `.db`.
@@ -68,7 +72,7 @@ CREATE TABLE IF NOT EXISTS meta (
 );
 
 -- Seeded keys:
---   'schema_version' -> '3'
+--   'schema_version' -> '4'
 --   'config_version' -> '1' (incremented on every settings/rules save or DB import)
 --   'created_at_ms'  -> Unix epoch milliseconds
 --   'app_version'    -> Cargo package version
@@ -139,6 +143,29 @@ CREATE TABLE IF NOT EXISTS system_backup (
     original_json  TEXT NOT NULL,
     modified_at_ms INTEGER NOT NULL
 );
+
+-- Persistent ownership proof for every hiding region Planor installs on a foreign window. The row
+-- is written BEFORE SetWindowRgn (state = 'installing') so a crash can never leave a Planor region
+-- whose rect list is not recorded; after SetWindowRgn succeeds the exact rect list GetWindowRgn
+-- returns is stored (state = 'installed'). Clears move it to 'clearing' and then 'cleared'.
+CREATE TABLE IF NOT EXISTS region_ownership (
+    hwnd             INTEGER PRIMARY KEY,
+    pid              INTEGER NOT NULL,
+    process_created  INTEGER NOT NULL DEFAULT 0, -- process creation FILETIME (identity with pid)
+    rects_json       TEXT NOT NULL,              -- canonical window-relative rects [[l,t,r,b], ...]
+    window_left      INTEGER,
+    window_top       INTEGER,
+    window_right     INTEGER,
+    window_bottom    INTEGER,
+    dpi              INTEGER,
+    app_version      TEXT NOT NULL DEFAULT '',
+    build_commit     TEXT NOT NULL DEFAULT '',
+    state            TEXT NOT NULL CHECK (state IN ('installing', 'installed', 'clearing', 'cleared')),
+    recorded_at_ms   INTEGER NOT NULL,
+    updated_at_ms    INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_region_ownership_state ON region_ownership(state);
 
 -- -----------------------------------------------------------------------------
 -- 4. Daemon Sessions (anchors QPC microsecond clocks to wall-clock time)

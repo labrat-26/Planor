@@ -3,6 +3,18 @@
 All notable changes to Planor and its developer tooling harness are documented here.
 ## [Unreleased]
 
+## [0.16.2] - 2026-12-17
+
+Follow-up to the v0.16.1 title-bar hotfix.
+
+### Fixed
+- Hiding-region ownership is now recorded in `planor.db` (new `region_ownership` table, schema 4, additive migration): window identity, the exact rectangles Planor applied, DPI and build, with an installing, installed, clearing, cleared state written before the change. On clear, restart, stop and repair, Planor compares the window's current region with the recorded rectangles: equal means ours and it is cleared; different means the app changed it and it is kept. A region with no record is never cleared automatically.
+- A detector flags a managed browser or video window whose unmarked region clips a caption-height strip (more than 40 px) or a full edge, once per window per session, into the trace, the exceptions table and the auto-flagger, and `planor repair-regions` lists it with its rectangles; `--confirm` clears only what it lists.
+- Region tests no longer fail under load (bounded polling instead of short deadlines).
+
+### Known limits
+- The detector and repair listing were verified with unit tests and real test windows, not live against Chrome, Edge or Firefox. On today's PC several live animation tests (minimize, closing with a dark matte, fullscreen landing, launching app) failed, and the minimize and dark-matte ones also fail on the old v0.14.3-era commit `ee972ac`, so they look environmental. The real-browser live tests were skipped because the owner's Chrome was open.
+
 ## [0.16.1] - 2026-12-16
 
 **Hotfix for v0.16.0:** browser-class windows (Chrome, Edge, VS Code, Electron apps, Firefox) could come back from parking with their title bar clipped (tab strip and window buttons missing) and the region never cleared. v0.16.0 parks them at the work-area edge behind a hiding region; clearing it depended on a hash that did not match when the window was DPI-virtualized or the geometry differed, so Planor judged its own region to be the app's and kept it. Planor now records the exact rectangles it applied and clears a region that matches them, still never touching a region it cannot prove is its own. If a window in v0.16.0 is already clipped, restarting that app clears it.

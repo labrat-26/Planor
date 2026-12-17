@@ -6,7 +6,7 @@ This guide is the canonical reference for all LLMs and developers working on Pla
 - **Scripting language**: **Node.js native TypeScript (`.mts`)** executed directly by Node without compilation or `node_modules` (`node scripts/planor.mts <cmd>`). All legacy PowerShell `.ps1` scripts have been retired and `.git/hooks/pre-commit` blocks adding new `.ps1` files.
 - **Persistence**: **One portable SQLite file (`planor.db`)** holds all runtime state — settings (with default/min/max bounds), window rules, crash recovery, OS backups, sessions (admin elevation, OS build, CPU cores, monitors, theme), full screen topology (`screens`), observed windows (`windows_seen` with exe path, admin/UIPI, DPI, styles, min/max bounds), panics/errors (`exceptions`), traces, profiler spans, marks, OS/GPU counters, frame telemetry, overlay render frames, embedded DXGI video frames, Win+W notes, 2-minute continuous-trace incidents, recorded gestures, and verification findings.
 
-Full schema DDL: [`docs/DB_SCHEMA.sql`](DB_SCHEMA.sql) (26 tables, 36 indexes, 4 views, schema_version 3).
+Full schema DDL: [`docs/DB_SCHEMA.sql`](DB_SCHEMA.sql) (27 tables, schema_version 4).
 
 Every Win+W note and incident records the running build: `app_version` (crate version), `build_commit` (short git commit embedded by `build.rs`, `-dirty` when tracked files had changes, `unknown` without git) and `exe_path` (installed vs dev executable). Existing rows are backfilled from `sessions` where known when an older database is opened; older exports import and migrate on reopen.
 

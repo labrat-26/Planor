@@ -873,6 +873,8 @@ pub(crate) struct Engine<B: WindowBackend> {
     pub drag_alpha_skip: Option<isize>,
     pub last_scan: Instant,
     pub last_flagger: Instant,
+    /// Periodic cheap check for unmarked suspicious hiding regions on managed visible tiles.
+    pub last_region_check: Instant,
     pub placed: HashMap<isize, (u64, Rect)>,
     pub covering: HashMap<isize, Instant>,
     pub max_refresh_hz: f64,
@@ -991,6 +993,7 @@ impl<B: WindowBackend> Engine<B> {
             drag_alpha_skip: None,
             last_scan: Instant::now(),
             last_flagger: Instant::now(),
+            last_region_check: Instant::now(),
             placed: Default::default(),
             covering: HashMap::new(),
             max_refresh_hz,
@@ -2160,7 +2163,11 @@ impl<B: WindowBackend> Engine<B> {
                 // A window that cannot be restored (hung app, refused placement) stays in the recovery journal for
                 // the next `planor stop` / start. Stop still succeeds: the pipe server only exits on a successful
                 // stop, so failing here left the daemon running (#133).
-                if self.journal.restore(&self.backend).is_err() {
+                let restore_result = self.journal.restore(&self.backend);
+                let _ = crate::region::clear_persisted_region_ownership_for_shutdown(
+                    Duration::from_millis(500),
+                );
+                if restore_result.is_err() {
                     let kept = self.journal.entries.len();
                     let hint = retained_restore_hint(&self.journal.entries);
                     return Ok(format!(
@@ -2254,7 +2261,11 @@ impl<B: WindowBackend> Engine<B> {
             Command::Key { name } if name == "panic_exit" => {
                 self.paused = true;
                 self.clear()?;
-                if self.journal.restore(&self.backend).is_err() {
+                let restore_result = self.journal.restore(&self.backend);
+                let _ = crate::region::clear_persisted_region_ownership_for_shutdown(
+                    Duration::from_millis(500),
+                );
+                if restore_result.is_err() {
                     let kept = self.journal.entries.len();
                     return Ok(format!(
                         "exit; {kept} window(s) could not be restored and stay in the recovery journal"
@@ -2688,7 +2699,7 @@ impl<B: WindowBackend> Engine<B> {
         if self.drag.is_some() || self.pad.is_some() {
             return;
         }
-        let isolated = !crate::instance().is_empty();
+        let isolated = self.backend.isolated_instance();
         let own_pid = std::process::id();
         let mut seen_tile = false;
         let mut behind: Vec<isize> = Vec::new();
@@ -2757,6 +2768,7 @@ impl<B: WindowBackend> Engine<B> {
             return Ok(());
         }
         self.retry_capture_failures();
+        self.check_unmarked_damaged_regions();
         // Own-process windows (Win+W note box, Settings) are skipped by WINEVENT_SKIPOWNPROCESS,
         // so poll foreground changes here to remove/restore the focus highlight promptly.
         // Debounce transient NULL foregrounds (common during window activation) for 2 ticks so
@@ -3392,6 +3404,33 @@ impl<B: WindowBackend> Engine<B> {
         self.select(self.backend.foreground());
         self.reveal()
     }
+    fn check_unmarked_damaged_regions(&mut self) {
+        // Unit tests use SimBackend/scripted ticks; the detector is covered by direct Win32 tests.
+        if cfg!(test) {
+            return;
+        }
+        if self.last_region_check.elapsed() < Duration::from_millis(1000) {
+            return;
+        }
+        self.last_region_check = Instant::now();
+        let mut ids: Vec<isize> = Vec::new();
+        for strip in self.strips.values() {
+            for col in &strip.columns {
+                for &id in &col.members {
+                    if ids.len() < 128 {
+                        ids.push(id);
+                    }
+                }
+            }
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        ids.truncate(128);
+        for id in ids {
+            let _ = crate::win32::report_damaged_unmarked_region(id, self.seq as i64);
+        }
+    }
+
     fn settle_pending_rolls(&mut self) {
         let mut settled_any = false;
         for s in self.strips.values_mut() {
@@ -7916,6 +7955,12 @@ pub fn run() -> Result<()> {
     crate::db::start_live_writer(db_path.clone(), diag_cfg.clone())?;
     // Report-only sweep of legacy hiding-region markers left by a previous process (never clears).
     win32::report_legacy_region_markers_at_startup();
+    // Adopt every persisted hiding-region ownership row: compare the window identity and current
+    // region rects with the recorded rects; equal rows are cleared asynchronously on the region
+    // workers, different rows are dropped (the app changed the region).
+    crate::region::adopt_persisted_region_ownership();
+    // Startup sweep of unmarked suspicious regions (trace + exception + auto-flagger finding).
+    win32::report_damaged_unmarked_regions_at_startup();
     // Learned per-app minimum window sizes: used when an app does not answer WM_GETMINMAXINFO (hung or starting).
     win32::load_learned_min_sizes(crate::db::load_app_min_sizes(&db_path));
     crate::recorder::sync_with_config(&diag_cfg, crate::test_mode());
@@ -8035,6 +8080,7 @@ pub fn run() -> Result<()> {
         drag_alpha_skip: None,
         last_scan: Instant::now(),
         last_flagger: Instant::now(),
+        last_region_check: Instant::now(),
         placed: Default::default(),
         covering: HashMap::new(),
         max_refresh_hz,
@@ -8116,6 +8162,8 @@ pub fn run() -> Result<()> {
     let _ = rx.recv_timeout(RENDERER_ACK_TIMEOUT);
     crate::recorder::stop();
     let restored = engine.journal.restore(&engine.backend);
+    let _ =
+        crate::region::clear_persisted_region_ownership_for_shutdown(Duration::from_millis(500));
     win32::restore_system(&db_path);
     crate::db::stop_live_writer("clean");
     win32::SHUTDOWN_DONE.store(true, std::sync::atomic::Ordering::Release);
@@ -8451,7 +8499,7 @@ mod tests {
     /// inside the shared deadline.
     #[test]
     fn journal_restore_keeps_entry_when_busy_window_never_confirms() {
-        let win = crate::win32::test_windows::PumpWindow::spawn_class(
+        let mut win = crate::win32::test_windows::PumpWindow::spawn_class(
             "STATIC",
             "planor-journal-restore-busy",
             (470, 320, 64, 64),
@@ -8476,6 +8524,17 @@ mod tests {
         while crate::region::install_pending(id) || !crate::region::has_parked_region(id) {
             assert!(std::time::Instant::now() < until, "install did not finish");
             std::thread::sleep(Duration::from_millis(2));
+        }
+        // Keep the window genuinely busy while the restore deadline passes, so a late background
+        // retry cannot clear the region before the assertion under a loaded machine.
+        win.suspend();
+        let hung_until = std::time::Instant::now() + Duration::from_secs(10);
+        while crate::win32::responds_within(id, 50) {
+            assert!(
+                std::time::Instant::now() < hung_until,
+                "test window did not become hung"
+            );
+            std::thread::sleep(Duration::from_millis(5));
         }
         let backend = Win32Backend;
         backend.set_recovery_cookie(id, 1).unwrap();
@@ -8534,7 +8593,9 @@ mod tests {
             },
             "placement not restored while unconfirmed"
         );
-        // Let the background automatic retry clear the owned region, then clean up.
+        // Let the window answer again, then let the background automatic retry clear the owned
+        // region and clean up.
+        win.resume();
         let until = std::time::Instant::now() + Duration::from_secs(10);
         while crate::region::has_parked_region(id) {
             assert!(

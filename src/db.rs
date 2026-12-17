@@ -29,7 +29,27 @@ use std::{
 };
 
 pub const SCHEMA_SQL: &str = include_str!("../docs/DB_SCHEMA.sql");
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
+/// Minimal idempotent DDL for the persisted hiding-region ownership table (matches
+/// `docs/DB_SCHEMA.sql`); used by the v3 -> v4 migration and by worker-thread writes.
+pub(crate) const REGION_OWNERSHIP_DDL: &str = "
+CREATE TABLE IF NOT EXISTS region_ownership (
+    hwnd             INTEGER PRIMARY KEY,
+    pid              INTEGER NOT NULL,
+    process_created  INTEGER NOT NULL DEFAULT 0,
+    rects_json       TEXT NOT NULL,
+    window_left      INTEGER,
+    window_top       INTEGER,
+    window_right     INTEGER,
+    window_bottom    INTEGER,
+    dpi              INTEGER,
+    app_version      TEXT NOT NULL DEFAULT '',
+    build_commit     TEXT NOT NULL DEFAULT '',
+    state            TEXT NOT NULL CHECK (state IN ('installing', 'installed', 'clearing', 'cleared')),
+    recorded_at_ms   INTEGER NOT NULL,
+    updated_at_ms    INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_region_ownership_state ON region_ownership(state);";
 /// Crate version embedded at compile time; stored on every Win+W note and incident.
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Short git commit embedded by `build.rs` (`<hash>`, `<hash>-dirty`, or `unknown` without git).
@@ -1027,6 +1047,7 @@ pub fn open_or_create(path: &Path) -> Result<Connection> {
     if !is_new {
         migrate_v1_to_v2(&mut conn)?;
         migrate_v2_to_v3(&mut conn)?;
+        migrate_v3_to_v4(&mut conn)?;
     }
     conn.execute_batch(SCHEMA_SQL)?;
     ensure_seeded(&mut conn, is_new)?;
@@ -1206,6 +1227,13 @@ fn migrate_v2_to_v3(conn: &mut Connection) -> Result<()> {
     }
     // A changed view definition needs DROP VIEW, then DB_SCHEMA.sql's CREATE VIEW IF NOT EXISTS.
     conn.execute_batch("DROP VIEW IF EXISTS v_incident_summary;")?;
+    Ok(())
+}
+
+/// v3 -> v4: add `region_ownership` (persistent proof of every hiding region Planor installs on a
+/// foreign window, written before `SetWindowRgn`). Additive and idempotent.
+fn migrate_v3_to_v4(conn: &mut Connection) -> Result<()> {
+    conn.execute_batch(REGION_OWNERSHIP_DDL)?;
     Ok(())
 }
 
@@ -1534,6 +1562,234 @@ pub fn load_rules(conn: &Connection) -> Result<Vec<DbRule>> {
 // -----------------------------------------------------------------------------
 // Crash Recovery & OS System Backup (replaces recovery.json & system-settings.json)
 // -----------------------------------------------------------------------------
+
+pub const REGION_STATE_INSTALLING: &str = "installing";
+pub const REGION_STATE_INSTALLED: &str = "installed";
+pub const REGION_STATE_CLEARING: &str = "clearing";
+pub const REGION_STATE_CLEARED: &str = "cleared";
+
+/// Persistent ownership record for one hiding region Planor installed on a foreign window.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegionOwnershipRow {
+    pub hwnd: isize,
+    pub pid: u32,
+    pub process_created: u64,
+    pub rects: Vec<(i32, i32, i32, i32)>,
+    pub window_rect: Option<(i32, i32, i32, i32)>,
+    pub dpi: Option<u32>,
+    pub app_version: String,
+    pub build_commit: String,
+    pub state: String,
+}
+
+/// Database path used by region-ownership rows. Unit tests use one shared in-memory database,
+/// never the owner's planor.db and never a file on disk.
+pub(crate) fn region_ownership_db_path() -> Result<PathBuf> {
+    #[cfg(test)]
+    {
+        Ok(PathBuf::from(":memory:"))
+    }
+    #[cfg(not(test))]
+    {
+        resolve_db_path()
+    }
+}
+
+static REGION_CONN: OnceLock<Mutex<Option<(PathBuf, Connection)>>> = OnceLock::new();
+
+fn open_region_db_file(path: &Path) -> Result<Connection> {
+    #[cfg(test)]
+    if path == Path::new(":memory:") {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(REGION_OWNERSHIP_DDL)?;
+        return Ok(conn);
+    }
+    if path.exists() {
+        let conn = Connection::open(path)?;
+        let _ = conn.busy_timeout(Duration::from_millis(5000));
+        conn.execute_batch(REGION_OWNERSHIP_DDL)?;
+        return Ok(conn);
+    }
+    #[cfg(test)]
+    {
+        let conn = open_or_create(path)?;
+        let _ = conn.busy_timeout(Duration::from_millis(5000));
+        return Ok(conn);
+    }
+    #[cfg(not(test))]
+    {
+        Err(format!("planor database does not exist: {}", path.display()).into())
+    }
+}
+
+fn with_region_conn<T>(f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    let path = region_ownership_db_path()?;
+    let cell = REGION_CONN.get_or_init(|| Mutex::new(None));
+    let mut g = cell.lock().unwrap_or_else(|e| e.into_inner());
+    let reopen = !matches!(g.as_ref(), Some((p, _)) if p == &path);
+    if reopen {
+        let conn = open_region_db_file(&path)?;
+        *g = Some((path, conn));
+    }
+    f(&g.as_ref().expect("region connection opened").1)
+}
+
+fn region_row_from_sql(r: &rusqlite::Row<'_>) -> rusqlite::Result<RegionOwnershipRow> {
+    let rects_json: String = r.get(3)?;
+    let rects = serde_json::from_str(&rects_json).unwrap_or_default();
+    let wl: Option<i32> = r.get(4)?;
+    let wt: Option<i32> = r.get(5)?;
+    let wr: Option<i32> = r.get(6)?;
+    let wb: Option<i32> = r.get(7)?;
+    Ok(RegionOwnershipRow {
+        hwnd: r.get::<_, i64>(0)? as isize,
+        pid: r.get::<_, i64>(1)? as u32,
+        process_created: r.get::<_, i64>(2)? as u64,
+        rects,
+        window_rect: match (wl, wt, wr, wb) {
+            (Some(l), Some(t), Some(r_), Some(b)) => Some((l, t, r_, b)),
+            _ => None,
+        },
+        dpi: r.get::<_, Option<i64>>(8)?.map(|v| v as u32),
+        app_version: r.get(9)?,
+        build_commit: r.get(10)?,
+        state: r.get(11)?,
+    })
+}
+
+/// Insert or replace the ownership row for `hwnd`.
+pub(crate) fn region_ownership_upsert(row: &RegionOwnershipRow) -> Result<()> {
+    let now = now_unix_ms();
+    let rects_json = serde_json::to_string(&row.rects)?;
+    let (wl, wt, wr, wb) = match row.window_rect {
+        Some((l, t, r, b)) => (Some(l), Some(t), Some(r), Some(b)),
+        None => (None, None, None, None),
+    };
+    with_region_conn(|conn| {
+        conn.execute(
+            "INSERT INTO region_ownership
+             (hwnd, pid, process_created, rects_json, window_left, window_top, window_right, window_bottom,
+              dpi, app_version, build_commit, state, recorded_at_ms, updated_at_ms)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)
+             ON CONFLICT(hwnd) DO UPDATE SET
+               pid = excluded.pid,
+               process_created = excluded.process_created,
+               rects_json = excluded.rects_json,
+               window_left = excluded.window_left,
+               window_top = excluded.window_top,
+               window_right = excluded.window_right,
+               window_bottom = excluded.window_bottom,
+               dpi = excluded.dpi,
+               app_version = excluded.app_version,
+               build_commit = excluded.build_commit,
+               state = excluded.state,
+               updated_at_ms = excluded.updated_at_ms",
+            params![
+                row.hwnd as i64,
+                row.pid as i64,
+                row.process_created as i64,
+                rects_json,
+                wl,
+                wt,
+                wr,
+                wb,
+                row.dpi.map(|d| d as i64),
+                row.app_version,
+                row.build_commit,
+                row.state,
+                now
+            ],
+        )?;
+        Ok(())
+    })
+}
+
+/// Update the applied rect list / window state after `SetWindowRgn` (state -> installed).
+pub(crate) fn region_ownership_update_applied(
+    hwnd: isize,
+    rects: &[(i32, i32, i32, i32)],
+    window_rect: Option<(i32, i32, i32, i32)>,
+    dpi: Option<u32>,
+    state: &str,
+) -> Result<bool> {
+    let rects_json = serde_json::to_string(rects)?;
+    let (wl, wt, wr, wb) = match window_rect {
+        Some((l, t, r, b)) => (Some(l), Some(t), Some(r), Some(b)),
+        None => (None, None, None, None),
+    };
+    with_region_conn(|conn| {
+        let n = conn.execute(
+            "UPDATE region_ownership SET
+               rects_json = ?2, window_left = ?3, window_top = ?4, window_right = ?5, window_bottom = ?6,
+               dpi = ?7, state = ?8, updated_at_ms = ?9
+             WHERE hwnd = ?1",
+            params![
+                hwnd as i64,
+                rects_json,
+                wl,
+                wt,
+                wr,
+                wb,
+                dpi.map(|d| d as i64),
+                state,
+                now_unix_ms()
+            ],
+        )?;
+        Ok(n > 0)
+    })
+}
+
+pub(crate) fn region_ownership_set_state(hwnd: isize, state: &str) -> Result<()> {
+    with_region_conn(|conn| {
+        conn.execute(
+            "UPDATE region_ownership SET state = ?2, updated_at_ms = ?3 WHERE hwnd = ?1",
+            params![hwnd as i64, state, now_unix_ms()],
+        )?;
+        Ok(())
+    })
+}
+
+pub(crate) fn region_ownership_delete(hwnd: isize) -> Result<()> {
+    with_region_conn(|conn| {
+        conn.execute(
+            "DELETE FROM region_ownership WHERE hwnd = ?1",
+            params![hwnd as i64],
+        )?;
+        Ok(())
+    })
+}
+
+pub(crate) fn region_ownership_get(hwnd: isize) -> Result<Option<RegionOwnershipRow>> {
+    with_region_conn(|conn| {
+        let row = conn
+            .query_row(
+                "SELECT hwnd, pid, process_created, rects_json, window_left, window_top, window_right,
+                        window_bottom, dpi, app_version, build_commit, state
+                 FROM region_ownership WHERE hwnd = ?1",
+                params![hwnd as i64],
+                region_row_from_sql,
+            )
+            .optional()?;
+        Ok(row)
+    })
+}
+
+/// Active (installing / installed / clearing) ownership rows.
+pub(crate) fn region_ownership_list() -> Result<Vec<RegionOwnershipRow>> {
+    with_region_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT hwnd, pid, process_created, rects_json, window_left, window_top, window_right,
+                    window_bottom, dpi, app_version, build_commit, state
+             FROM region_ownership WHERE state != 'cleared' ORDER BY hwnd",
+        )?;
+        let rows = stmt.query_map([], region_row_from_sql)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    })
+}
 
 pub fn recovery_load_all(path: &Path) -> Result<Vec<(isize, String)>> {
     let conn = open_or_create(path)?;
@@ -6111,5 +6367,88 @@ mod tests {
             text.contains(&format!("v={APP_VERSION} ({BUILD_COMMIT})")),
             "summary text names the build: {text}"
         );
+    }
+
+    #[test]
+    fn v3_database_migrates_to_region_ownership_and_crud_round_trips() {
+        let p = temp_db("migrate_v3_v4");
+        let _ = std::fs::remove_file(&p);
+        {
+            let conn = open_or_create(&p).unwrap();
+            conn.execute_batch(
+                "DROP TABLE region_ownership;
+                 UPDATE meta SET value = '3' WHERE key = 'schema_version';",
+            )
+            .unwrap();
+        }
+        let conn = open_or_create(&p).unwrap();
+        let has_table: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='region_ownership'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(has_table, 1, "v3 -> v4 creates region_ownership");
+        let version: String = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'schema_version'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION.to_string());
+        drop(conn);
+
+        let hwnd = 4_242_424isize;
+        let row = RegionOwnershipRow {
+            hwnd,
+            pid: 1234,
+            process_created: 987_654_321,
+            rects: vec![(0, 0, 8, 61), (0, 61, 973, 1148)],
+            window_rect: Some((-8, 0, 965, 1148)),
+            dpi: Some(120),
+            app_version: APP_VERSION.to_string(),
+            build_commit: BUILD_COMMIT.to_string(),
+            state: REGION_STATE_INSTALLING.to_string(),
+        };
+        region_ownership_upsert(&row).unwrap();
+        let got = region_ownership_get(hwnd).unwrap().expect("row stored");
+        assert_eq!(got, row);
+        assert!(
+            region_ownership_list()
+                .unwrap()
+                .iter()
+                .any(|r| r.hwnd == hwnd && r.state == REGION_STATE_INSTALLING)
+        );
+        assert!(
+            region_ownership_update_applied(
+                hwnd,
+                &[(1, 2, 3, 4)],
+                Some((10, 20, 100, 200)),
+                Some(144),
+                REGION_STATE_INSTALLED,
+            )
+            .unwrap()
+        );
+        let got = region_ownership_get(hwnd).unwrap().unwrap();
+        assert_eq!(got.state, REGION_STATE_INSTALLED);
+        assert_eq!(got.rects, vec![(1, 2, 3, 4)]);
+        assert_eq!(got.dpi, Some(144));
+        region_ownership_set_state(hwnd, REGION_STATE_CLEARING).unwrap();
+        assert_eq!(
+            region_ownership_get(hwnd).unwrap().unwrap().state,
+            REGION_STATE_CLEARING
+        );
+        region_ownership_set_state(hwnd, REGION_STATE_CLEARED).unwrap();
+        assert!(
+            !region_ownership_list()
+                .unwrap()
+                .iter()
+                .any(|r| r.hwnd == hwnd)
+        );
+        region_ownership_delete(hwnd).unwrap();
+        assert!(region_ownership_get(hwnd).unwrap().is_none());
+        let _ = std::fs::remove_file(&p);
     }
 }

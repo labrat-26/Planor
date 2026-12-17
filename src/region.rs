@@ -41,7 +41,12 @@ use windows_sys::Win32::{
         GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, OpenProcess,
         PROCESS_QUERY_LIMITED_INFORMATION,
     },
-    UI::WindowsAndMessaging::{GetPropW, RemovePropW, SetPropW},
+    UI::{
+        HiDpi::GetDpiForWindow,
+        WindowsAndMessaging::{
+            GetPropW, GetWindowRect, GetWindowThreadProcessId, IsWindow, RemovePropW, SetPropW,
+        },
+    },
 };
 
 pub(crate) type RegionToken = u64;
@@ -403,6 +408,138 @@ pub(crate) fn shape_rects(shape: &RegionShape) -> RegionRects {
     RegionRects::from_rects(cells)
 }
 
+/// Window process identity (pid + creation time), used to bind a persisted ownership row to the
+/// exact window process and reject a reused HWND.
+fn window_process_identity(id: isize) -> Option<(u32, u64)> {
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(id as _, &mut pid);
+        if pid == 0 {
+            return None;
+        }
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return Some((pid, 0));
+        }
+        let created = process_creation_time_handle(h).unwrap_or(0);
+        CloseHandle(h);
+        Some((pid, created))
+    }
+}
+
+fn window_rect_and_dpi(id: isize) -> (Option<(i32, i32, i32, i32)>, Option<u32>) {
+    unsafe {
+        let mut r = WinRect::default();
+        let rect =
+            (GetWindowRect(id as _, &mut r) != 0).then_some((r.left, r.top, r.right, r.bottom));
+        let dpi = GetDpiForWindow(id as _);
+        (rect, (dpi > 0).then_some(dpi))
+    }
+}
+
+fn ownership_row(
+    id: isize,
+    rects: &RegionRects,
+    state: &str,
+) -> Option<crate::db::RegionOwnershipRow> {
+    let (pid, process_created) = window_process_identity(id)?;
+    let (window_rect, dpi) = window_rect_and_dpi(id);
+    Some(crate::db::RegionOwnershipRow {
+        hwnd: id,
+        pid,
+        process_created,
+        rects: rects.0.clone(),
+        window_rect,
+        dpi,
+        app_version: crate::db::APP_VERSION.to_string(),
+        build_commit: crate::db::BUILD_COMMIT.to_string(),
+        state: state.to_string(),
+    })
+}
+
+/// Persist an ownership row before a foreign-window region write. Returns false when the row
+/// could not be stored (the install must not proceed without persisted proof).
+fn persist_ownership_row(id: isize, rects: &RegionRects, state: &str) -> bool {
+    let Some(row) = ownership_row(id, rects, state) else {
+        crate::diag::trace(format!(
+            "region ownership: cannot read window identity for hwnd {id:#x}"
+        ));
+        return false;
+    };
+    match crate::db::region_ownership_upsert(&row) {
+        Ok(()) => true,
+        Err(e) => {
+            crate::diag::trace(format!(
+                "region ownership: row write failed for hwnd {id:#x}: {e}"
+            ));
+            false
+        }
+    }
+}
+
+fn persist_ownership_applied(id: isize, rects: &RegionRects, state: &str) {
+    let (window_rect, dpi) = window_rect_and_dpi(id);
+    if let Err(e) =
+        crate::db::region_ownership_update_applied(id, &rects.0, window_rect, dpi, state)
+        && !persist_ownership_row(id, rects, state)
+    {
+        crate::diag::trace(format!(
+            "region ownership: applied row update failed for hwnd {id:#x}: {e}"
+        ));
+    }
+}
+
+fn persist_ownership_state(id: isize, state: &str) {
+    if let Err(e) = crate::db::region_ownership_set_state(id, state) {
+        crate::diag::trace(format!(
+            "region ownership: state {state} update failed for hwnd {id:#x}: {e}"
+        ));
+    }
+}
+
+fn restore_ownership_row_after_failed_install(
+    id: isize,
+    previous: Option<crate::db::RegionOwnershipRow>,
+) {
+    match previous {
+        Some(row) => {
+            if let Err(e) = crate::db::region_ownership_upsert(&row) {
+                crate::diag::trace(format!(
+                    "region ownership: previous row restore failed for hwnd {id:#x}: {e}"
+                ));
+            }
+        }
+        None => {
+            if let Err(e) = crate::db::region_ownership_delete(id) {
+                crate::diag::trace(format!(
+                    "region ownership: row cleanup failed for hwnd {id:#x}: {e}"
+                ));
+            }
+        }
+    }
+}
+
+fn persisted_row_rects(row: &crate::db::RegionOwnershipRow) -> RegionRects {
+    RegionRects::from_rects(row.rects.iter().copied())
+}
+
+fn persisted_row_identity_matches(id: isize, row: &crate::db::RegionOwnershipRow) -> bool {
+    window_process_identity(id).is_some_and(|(pid, created)| {
+        pid == row.pid && (row.process_created == 0 || created == row.process_created)
+    })
+}
+
+/// True when the active persisted row for `id` matches the window identity and `cur` rect list.
+fn persisted_row_proves_current(id: isize, cur: &RegionRects) -> bool {
+    let Ok(Some(row)) = crate::db::region_ownership_get(id) else {
+        return false;
+    };
+    if row.state == crate::db::REGION_STATE_CLEARED {
+        return false;
+    }
+    persisted_row_identity_matches(id, &row) && persisted_row_rects(&row) == *cur
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RegionOutcome {
     Installed,
@@ -434,9 +571,11 @@ impl RegionOutcome {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum InstallOutcome {
-    Installed,
+    /// Installed successfully; carries the exact canonical rect list read back from
+    /// `GetWindowRgn` immediately after `SetWindowRgn` (the effective ownership proof).
+    Installed(RegionRects),
     /// Existing app/foreign region (or a same-process marker whose current region hash no longer
     /// matches) was kept; the window must park far away and gets no Planor region.
     PreservedApp,
@@ -444,6 +583,13 @@ pub(crate) enum InstallOutcome {
     ProbeFailed,
     /// Install failed or rollback was uncertain; the coordinator keeps ownership in Unknown.
     Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RegionReadNow {
+    NoRegion,
+    Rects(RegionRects),
+    Error,
 }
 
 pub(crate) trait RegionBackend: Send + Sync + 'static {
@@ -454,10 +600,6 @@ pub(crate) trait RegionBackend: Send + Sync + 'static {
         shape: &RegionShape,
         known_owner: Option<&OwnedRegion>,
     ) -> InstallOutcome;
-    /// Canonical rect list of the window's current region after an install (None when absent or
-    /// unreadable). This is the region the system actually applied (it can differ in scale from
-    /// the built shape for a DPI-virtualized target window).
-    fn applied_region_rects(&self, id: isize) -> Option<RegionRects>;
     /// Clear a hiding region owned by this process. `owner` is the coordinator's proof; the
     /// backend verifies marker token, stored hash and current region against the recorded
     /// applied rects / shape before changing anything.
@@ -465,6 +607,18 @@ pub(crate) trait RegionBackend: Send + Sync + 'static {
     /// Clear a Planor-marked region without an ownership proof. ONLY the user-confirmed
     /// `planor repair-regions --confirm` command calls this; no automatic path may call it.
     fn clear_marked_region(&self, id: isize) -> RegionOutcome;
+    /// Clear a region proven by a persisted `planor.db` ownership row: the window identity and
+    /// current region rect list are re-verified against the row before any change.
+    fn clear_adopted_region(
+        &self,
+        id: isize,
+        expected: &RegionRects,
+        pid: u32,
+        process_created: u64,
+    ) -> RegionOutcome;
+    fn window_present(&self, id: isize) -> bool;
+    fn identity_matches(&self, id: isize, pid: u32, process_created: u64) -> bool;
+    fn read_region_rects(&self, id: isize) -> RegionReadNow;
 }
 
 fn build_region(shape: &RegionShape) -> windows_sys::Win32::Graphics::Gdi::HRGN {
@@ -615,10 +769,82 @@ fn clear_window_region(id: isize, still_ours: impl Fn(&RegionRects) -> bool) -> 
 
 #[cfg(test)]
 pub(crate) fn current_rects_for_test(id: isize) -> Option<Vec<RegionRect>> {
+    current_window_region_rects(id).map(|r| r.0)
+}
+
+/// Current canonical window-region rect list, or None when the window has no region / read error.
+pub(crate) fn current_window_region_rects(id: isize) -> Option<RegionRects> {
     match current_region_rects(id) {
-        CurrentRects::Rects(r) => Some(r.0),
+        CurrentRects::Rects(r) => Some(r),
         _ => None,
     }
+}
+
+/// Canonical rects of `window_w x window_h` (window-relative, origin 0,0) that are NOT covered by
+/// `region`. Used by the detector to tell a caption/edge strip clip from a small rounded corner.
+pub(crate) fn region_uncovered(window_w: i32, window_h: i32, region: &RegionRects) -> RegionRects {
+    if window_w <= 0 || window_h <= 0 {
+        return RegionRects::default();
+    }
+    let inside: Vec<RegionRect> = region
+        .0
+        .iter()
+        .filter_map(|&(l, t, r, b)| {
+            let (l, t, r, b) = (l.max(0), t.max(0), r.min(window_w), b.min(window_h));
+            (r > l && b > t).then_some((l, t, r, b))
+        })
+        .collect();
+    let mut xs = vec![0, window_w];
+    let mut ys = vec![0, window_h];
+    for &(l, t, r, b) in &inside {
+        xs.push(l);
+        xs.push(r);
+        ys.push(t);
+        ys.push(b);
+    }
+    xs.sort_unstable();
+    xs.dedup();
+    ys.sort_unstable();
+    ys.dedup();
+    let mut cells = Vec::new();
+    for yw in ys.windows(2) {
+        for xw in xs.windows(2) {
+            let (x0, x1, y0, y1) = (xw[0], xw[1], yw[0], yw[1]);
+            if x1 <= x0 || y1 <= y0 {
+                continue;
+            }
+            let covered = inside
+                .iter()
+                .any(|&(l, t, r, b)| x0 >= l && x1 <= r && y0 >= t && y1 <= b);
+            if !covered {
+                cells.push((x0, y0, x1, y1));
+            }
+        }
+    }
+    RegionRects::from_rects(cells)
+}
+
+/// Window identity for repair/adoption listings (pid + process creation time).
+pub(crate) fn window_identity_for_repair(id: isize) -> Option<(u32, u64)> {
+    window_process_identity(id)
+}
+
+/// User-confirmed clear of an unmarked region whose current rect list equals `expected` (the
+/// listed rects). Used only by `planor repair-regions --confirm`; never by an automatic path.
+pub(crate) fn clear_user_confirmed_unmarked_region(id: isize, expected: &RegionRects) -> bool {
+    if !crate::win32::responds_within(id, INSTALL_PROBE_MS) {
+        return false;
+    }
+    if !matches!(current_region_rects(id), CurrentRects::Rects(ref r) if *r == *expected) {
+        return false;
+    }
+    persist_ownership_state(id, crate::db::REGION_STATE_CLEARING);
+    if !clear_window_region(id, |r| r == expected) {
+        return false;
+    }
+    remove_planor_props_after_adoption(id);
+    persist_ownership_state(id, crate::db::REGION_STATE_CLEARED);
+    true
 }
 
 #[cfg(test)]
@@ -841,7 +1067,14 @@ pub(crate) fn can_region_park(id: isize) -> bool {
     preflight_region_park(id)
 }
 
-struct Win32RegionOps;
+pub(crate) struct Win32RegionOps;
+
+/// Test-only: an isolated real-region coordinator so hung-window tests cannot occupy the shared
+/// global worker pool or be starved by other tests using it.
+#[cfg(test)]
+pub(crate) fn new_win32_region_system() -> Arc<RegionSystem<Win32RegionOps>> {
+    RegionSystem::new(Win32RegionOps)
+}
 
 impl RegionBackend for Win32RegionOps {
     fn install_region(
@@ -865,12 +1098,36 @@ impl RegionBackend for Win32RegionOps {
         // park far away instead.
         match precheck_existing_region(id, true, known_owner) {
             ExistingRegion::Fail => return InstallOutcome::Failed,
-            ExistingRegion::Preserve => return InstallOutcome::PreservedApp,
+            ExistingRegion::Preserve => {
+                if let Ok(Some(row)) = crate::db::region_ownership_get(id)
+                    && persisted_row_identity_matches(id, &row)
+                {
+                    match current_region_rects(id) {
+                        CurrentRects::NoRegion => {
+                            persist_ownership_state(id, crate::db::REGION_STATE_CLEARED);
+                        }
+                        CurrentRects::Rects(cur) if cur != persisted_row_rects(&row) => {
+                            let _ = crate::db::region_ownership_delete(id);
+                        }
+                        _ => {}
+                    }
+                }
+                return InstallOutcome::PreservedApp;
+            }
             ExistingRegion::Installable => {}
         }
         let Some(hash) = shape_hash(shape) else {
             return InstallOutcome::Failed;
         };
+        // Persistent ownership proof BEFORE any property or SetWindowRgn write: even a crash
+        // between this row and SetWindowRgn leaves the exact rect list recorded in planor.db.
+        let planned = shape_rects(shape);
+        let previous_row = crate::db::region_ownership_get(id).ok().flatten();
+        if !persist_ownership_row(id, &planned, crate::db::REGION_STATE_INSTALLING) {
+            return InstallOutcome::Failed;
+        }
+        #[cfg(test)]
+        test_hooks::crash_if_armed_after_row_write(id);
         // Remember an owned park's marker/hash/pid (repark) so a failed install can restore them
         // instead of leaving the old Planor region without properties.
         let previous = marker_value(id)
@@ -897,6 +1154,7 @@ impl RegionBackend for Win32RegionOps {
                     "region install: hash property rollback failed for hwnd {id:#x}"
                 ));
             }
+            restore_ownership_row_after_failed_install(id, previous_row);
             return InstallOutcome::Failed;
         }
         if !set_prop(id, &pid_tag, pid as usize) {
@@ -919,6 +1177,7 @@ impl RegionBackend for Win32RegionOps {
                     "region install: OwnerPid SetProp failed and rollback failed for hwnd {id:#x}"
                 ));
             }
+            restore_ownership_row_after_failed_install(id, previous_row);
             return InstallOutcome::Failed;
         }
         if !set_prop(id, &marker_tag, token as usize) {
@@ -941,6 +1200,7 @@ impl RegionBackend for Win32RegionOps {
                     "region install: marker SetProp failed and rollback failed for hwnd {id:#x}"
                 ));
             }
+            restore_ownership_row_after_failed_install(id, previous_row);
             return InstallOutcome::Failed;
         }
         #[cfg(test)]
@@ -953,6 +1213,7 @@ impl RegionBackend for Win32RegionOps {
                     "region install: region build failed and property rollback incomplete for hwnd {id:#x}"
                 ));
             }
+            restore_ownership_row_after_failed_install(id, previous_row);
             return InstallOutcome::Failed;
         }
         if unsafe { SetWindowRgn(id as _, rgn, 0) } == 0 {
@@ -966,16 +1227,19 @@ impl RegionBackend for Win32RegionOps {
                     "region install: SetWindowRgn failed and property rollback incomplete for hwnd {id:#x}"
                 ));
             }
+            restore_ownership_row_after_failed_install(id, previous_row);
             return InstallOutcome::Failed;
         }
-        InstallOutcome::Installed
-    }
-
-    fn applied_region_rects(&self, id: isize) -> Option<RegionRects> {
-        match current_region_rects(id) {
-            CurrentRects::Rects(r) => Some(r),
-            _ => None,
-        }
+        #[cfg(test)]
+        test_hooks::crash_if_armed_after_set_rgn(id);
+        // Record the exact applied rect list read back from GetWindowRgn (a DPI-virtualized target
+        // yields scaled rects here; they are still the effective ownership proof).
+        let applied = match current_region_rects(id) {
+            CurrentRects::Rects(r) => r,
+            _ => planned,
+        };
+        persist_ownership_applied(id, &applied, crate::db::REGION_STATE_INSTALLED);
+        InstallOutcome::Installed(applied)
     }
 
     fn clear_region(&self, id: isize, owned: &OwnedRegion) -> RegionOutcome {
@@ -1000,8 +1264,9 @@ impl RegionBackend for Win32RegionOps {
             // while the region stayed), clear it. Otherwise remove only an orphan hash/OwnerPid
             // of ours and never touch the region.
             if let CurrentRects::Rects(cur) = &live
-                && matches_owned(cur)
+                && (matches_owned(cur) || persisted_row_proves_current(id, cur))
             {
+                persist_ownership_state(id, crate::db::REGION_STATE_CLEARING);
                 if !clear_window_region(id, |r| r == cur || matches_owned(r)) {
                     return RegionOutcome::Failed;
                 }
@@ -1017,7 +1282,19 @@ impl RegionBackend for Win32RegionOps {
                 {
                     return RegionOutcome::Failed;
                 }
+                persist_ownership_state(id, crate::db::REGION_STATE_CLEARED);
                 return RegionOutcome::Cleared;
+            }
+            // The current region (if any) does not match our recorded geometry: the app changed
+            // it or it is already absent. Drop a stale ownership row without touching the region.
+            if let Ok(Some(row)) = crate::db::region_ownership_get(id) {
+                if persisted_row_identity_matches(id, &row) {
+                    if matches!(live, CurrentRects::NoRegion) {
+                        persist_ownership_state(id, crate::db::REGION_STATE_CLEARED);
+                    } else if matches!(live, CurrentRects::Rects(_)) {
+                        let _ = crate::db::region_ownership_delete(id);
+                    }
+                }
             }
             if let Some(h) = stored_hash_value(id) {
                 if Some(h) == shape_hash(&owned.shape)
@@ -1055,10 +1332,13 @@ impl RegionBackend for Win32RegionOps {
                 if !remove_hash_if_value(id, stored) {
                     return RegionOutcome::Failed;
                 }
+                persist_ownership_state(id, crate::db::REGION_STATE_CLEARED);
                 RegionOutcome::Cleared
             }
             CurrentRects::Rects(cur) => {
-                let ours = hash_region_rects(&cur) == stored || matches_owned(&cur);
+                let ours = hash_region_rects(&cur) == stored
+                    || matches_owned(&cur)
+                    || persisted_row_proves_current(id, &cur);
                 if !ours {
                     // The app replaced our hiding region after we marked it: remove only our
                     // properties and keep the app region.
@@ -1071,9 +1351,15 @@ impl RegionBackend for Win32RegionOps {
                     if !remove_hash_if_value(id, stored) {
                         return RegionOutcome::Failed;
                     }
+                    if let Ok(Some(row)) = crate::db::region_ownership_get(id)
+                        && persisted_row_identity_matches(id, &row)
+                    {
+                        let _ = crate::db::region_ownership_delete(id);
+                    }
                     return RegionOutcome::PreservedApp;
                 }
                 // Clear order: SetWindowRgn(NULL), then marker, OwnerPid, hash.
+                persist_ownership_state(id, crate::db::REGION_STATE_CLEARING);
                 if !clear_window_region(id, |r| r == &cur || matches_owned(r)) {
                     // Keep properties for a retry: a region without its marker must not be left.
                     return RegionOutcome::Failed;
@@ -1087,6 +1373,7 @@ impl RegionBackend for Win32RegionOps {
                 if !remove_hash_if_value(id, stored) {
                     return RegionOutcome::Failed;
                 }
+                persist_ownership_state(id, crate::db::REGION_STATE_CLEARED);
                 RegionOutcome::Cleared
             }
         }
@@ -1116,6 +1403,7 @@ impl RegionBackend for Win32RegionOps {
                     if !remove_hash_if_value(id, stored) {
                         return RegionOutcome::Failed;
                     }
+                    persist_ownership_state(id, crate::db::REGION_STATE_CLEARED);
                     return RegionOutcome::Cleared;
                 }
                 CurrentRegion::Hash(cur) if cur != stored => {
@@ -1130,9 +1418,11 @@ impl RegionBackend for Win32RegionOps {
                     if !remove_hash_if_value(id, stored) {
                         return RegionOutcome::Failed;
                     }
+                    let _ = crate::db::region_ownership_delete(id);
                     return RegionOutcome::PreservedApp;
                 }
                 CurrentRegion::Hash(_) => {
+                    persist_ownership_state(id, crate::db::REGION_STATE_CLEARING);
                     if unsafe { SetWindowRgn(id as _, std::ptr::null_mut(), 1) } == 0 {
                         return RegionOutcome::Failed;
                     }
@@ -1145,12 +1435,14 @@ impl RegionBackend for Win32RegionOps {
                     if !remove_hash_if_value(id, stored) {
                         return RegionOutcome::Failed;
                     }
+                    persist_ownership_state(id, crate::db::REGION_STATE_CLEARED);
                     return RegionOutcome::Cleared;
                 }
             }
         }
         // Legacy marker (no hash) from a dead Planor process: clear order is SetWindowRgn(NULL),
         // marker, hash.
+        persist_ownership_state(id, crate::db::REGION_STATE_CLEARING);
         if unsafe { SetWindowRgn(id as _, std::ptr::null_mut(), 1) } == 0 {
             return RegionOutcome::Failed;
         }
@@ -1163,8 +1455,97 @@ impl RegionBackend for Win32RegionOps {
         if stored_hash_value(id).is_some() && !remove_prop_checked(id, &parked_region_hash_tag()) {
             return RegionOutcome::Failed;
         }
+        persist_ownership_state(id, crate::db::REGION_STATE_CLEARED);
         RegionOutcome::Cleared
     }
+
+    fn clear_adopted_region(
+        &self,
+        id: isize,
+        expected: &RegionRects,
+        pid: u32,
+        process_created: u64,
+    ) -> RegionOutcome {
+        if !crate::win32::responds_within(id, INSTALL_PROBE_MS) {
+            return RegionOutcome::ProbeFailed;
+        }
+        if unsafe { IsWindow(id as _) } == 0
+            || !persisted_row_identity_matches(
+                id,
+                &crate::db::RegionOwnershipRow {
+                    hwnd: id,
+                    pid,
+                    process_created,
+                    rects: expected.0.clone(),
+                    window_rect: None,
+                    dpi: None,
+                    app_version: String::new(),
+                    build_commit: String::new(),
+                    state: String::new(),
+                },
+            )
+        {
+            let _ = crate::db::region_ownership_delete(id);
+            return RegionOutcome::PreservedApp;
+        }
+        if let Some(marker) = marker_value(id)
+            && token_owner_alive(id, marker)
+        {
+            // A live Planor daemon owns the marker: never clear it by adoption.
+            return RegionOutcome::LiveOwner;
+        }
+        match current_region_rects(id) {
+            CurrentRects::Error => RegionOutcome::Unknown,
+            CurrentRects::NoRegion => {
+                remove_planor_props_after_adoption(id);
+                persist_ownership_state(id, crate::db::REGION_STATE_CLEARED);
+                RegionOutcome::NoMarker
+            }
+            CurrentRects::Rects(cur) => {
+                if cur != *expected {
+                    // The app changed the region: keep it and delete the stale row.
+                    let _ = crate::db::region_ownership_delete(id);
+                    return RegionOutcome::PreservedApp;
+                }
+                persist_ownership_state(id, crate::db::REGION_STATE_CLEARING);
+                if !clear_window_region(id, |r| r == expected || r == &cur) {
+                    return RegionOutcome::Failed;
+                }
+                remove_planor_props_after_adoption(id);
+                persist_ownership_state(id, crate::db::REGION_STATE_CLEARED);
+                RegionOutcome::Cleared
+            }
+        }
+    }
+
+    fn window_present(&self, id: isize) -> bool {
+        unsafe { IsWindow(id as _) != 0 }
+    }
+
+    fn identity_matches(&self, id: isize, pid: u32, process_created: u64) -> bool {
+        window_process_identity(id).is_some_and(|(p, created)| {
+            p == pid && (process_created == 0 || created == process_created)
+        })
+    }
+
+    fn read_region_rects(&self, id: isize) -> RegionReadNow {
+        match current_region_rects(id) {
+            CurrentRects::NoRegion => RegionReadNow::NoRegion,
+            CurrentRects::Rects(r) => RegionReadNow::Rects(r),
+            CurrentRects::Error => RegionReadNow::Error,
+        }
+    }
+}
+
+fn remove_planor_props_after_adoption(id: isize) {
+    if let Some(marker) = marker_value(id)
+        && token_owner_alive(id, marker)
+    {
+        return;
+    }
+    let _ = remove_prop_checked(id, &parked_region_tag());
+    let _ = remove_prop_checked(id, &parked_region_owner_pid_tag());
+    let _ = remove_prop_checked(id, &parked_region_hash_tag());
 }
 
 #[derive(Clone)]
@@ -1180,6 +1561,13 @@ enum ClearKind {
     Owned(RegionToken),
     /// User-confirmed repair of a marked window with no in-process ownership proof.
     UserConfirmed,
+    /// Clear a region proven by a persisted `planor.db` ownership row (verified again by the
+    /// backend against the window identity and current rect list).
+    Adopted {
+        expected: RegionRects,
+        pid: u32,
+        process_created: u64,
+    },
 }
 
 #[derive(Clone)]
@@ -1511,6 +1899,26 @@ impl<B: RegionBackend> RegionSystem<B> {
         self.request_clear_kind(id, ClearKind::UserConfirmed, want_ticket)
     }
 
+    /// Clear a region proven by a persisted ownership row (startup adoption / stop / restore).
+    pub(crate) fn request_adopted_clear(
+        self: &Arc<Self>,
+        id: isize,
+        expected: RegionRects,
+        pid: u32,
+        process_created: u64,
+        want_ticket: bool,
+    ) -> Option<ClearTicket> {
+        self.request_clear_kind(
+            id,
+            ClearKind::Adopted {
+                expected,
+                pid,
+                process_created,
+            },
+            want_ticket,
+        )
+    }
+
     fn request_clear_kind(
         self: &Arc<Self>,
         id: isize,
@@ -1536,7 +1944,7 @@ impl<B: RegionBackend> RegionSystem<B> {
             let latest = g.windows.get(&id).and_then(|w| w.latest_token);
             let stale = match &kind {
                 ClearKind::Owned(token) => latest.is_some_and(|l| l != *token),
-                ClearKind::UserConfirmed => false,
+                ClearKind::UserConfirmed | ClearKind::Adopted { .. } => false,
             };
             if stale {
                 immediate = Some(RegionOutcome::StaleToken);
@@ -1546,6 +1954,18 @@ impl<B: RegionBackend> RegionSystem<B> {
                 let same_clear = |op: &Op| match (&kind, op) {
                     (ClearKind::Owned(token), Op::Clear(ClearKind::Owned(e))) => e == token,
                     (ClearKind::UserConfirmed, Op::Clear(ClearKind::UserConfirmed)) => true,
+                    (
+                        ClearKind::Adopted {
+                            expected,
+                            pid,
+                            process_created,
+                        },
+                        Op::Clear(ClearKind::Adopted {
+                            expected: e,
+                            pid: p,
+                            process_created: c,
+                        }),
+                    ) => e == expected && p == pid && c == process_created,
                     _ => false,
                 };
                 if let Some(s) = ws.in_flight.as_ref().filter(|s| same_clear(&s.op)) {
@@ -1744,7 +2164,8 @@ impl<B: RegionBackend> RegionSystem<B> {
                                 ws.unknown = true;
                             }
                         }
-                        Op::Clear(ClearKind::UserConfirmed) => {}
+                        Op::Clear(ClearKind::UserConfirmed)
+                        | Op::Clear(ClearKind::Adopted { .. }) => {}
                     }
                     if let Some(waiters) = take_waiters(ws, old.seq) {
                         for w in waiters {
@@ -1798,23 +2219,11 @@ impl<B: RegionBackend> RegionSystem<B> {
                 self.wake.notify_all();
                 return;
             };
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.execute(id, &job.op)
-            }))
-            .unwrap_or(RegionOutcome::Failed);
-            // Read the region actually applied before taking the coordinator lock.
-            let install_applied = match &job.op {
-                Op::Install { shape, .. }
-                    if matches!(outcome, RegionOutcome::Installed | RegionOutcome::Failed) =>
-                {
-                    Some(
-                        self.backend
-                            .applied_region_rects(id)
-                            .unwrap_or_else(|| shape_rects(shape)),
-                    )
-                }
-                _ => None,
-            };
+            let (outcome, install_applied) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.execute(id, &job.op)
+                }))
+                .unwrap_or((RegionOutcome::Failed, None));
             let mut resolves = Vec::new();
             let mut retry_scheduled = false;
             {
@@ -1920,6 +2329,16 @@ impl<B: RegionBackend> RegionSystem<B> {
                                 ws.unknown = ws.owner.is_some();
                             }
                         }
+                        Op::Clear(ClearKind::Adopted { .. }) => {
+                            if outcome.clear_confirmed() {
+                                ws.unknown = false;
+                                if ws.owner.is_none() {
+                                    ws.latest_token = None;
+                                }
+                            } else {
+                                ws.unknown = ws.owner.is_some();
+                            }
+                        }
                     }
                     if !keep_waiters && let Some(waiters) = take_waiters(ws, job.seq) {
                         for w in waiters {
@@ -1937,7 +2356,7 @@ impl<B: RegionBackend> RegionSystem<B> {
         }
     }
 
-    fn execute(&self, id: isize, op: &Op) -> RegionOutcome {
+    fn execute(&self, id: isize, op: &Op) -> (RegionOutcome, Option<RegionRects>) {
         match op {
             Op::Install { token, shape } => {
                 let known_owner = {
@@ -1948,10 +2367,17 @@ impl<B: RegionBackend> RegionSystem<B> {
                     .backend
                     .install_region(id, *token, shape, known_owner.as_ref())
                 {
-                    InstallOutcome::Installed => RegionOutcome::Installed,
-                    InstallOutcome::PreservedApp => RegionOutcome::PreservedApp,
-                    InstallOutcome::ProbeFailed => RegionOutcome::ProbeFailed,
-                    InstallOutcome::Failed => RegionOutcome::Failed,
+                    InstallOutcome::Installed(applied) => (
+                        RegionOutcome::Installed,
+                        Some(if applied.is_empty() {
+                            shape_rects(shape)
+                        } else {
+                            applied
+                        }),
+                    ),
+                    InstallOutcome::PreservedApp => (RegionOutcome::PreservedApp, None),
+                    InstallOutcome::ProbeFailed => (RegionOutcome::ProbeFailed, None),
+                    InstallOutcome::Failed => (RegionOutcome::Failed, None),
                 }
             }
             Op::Clear(ClearKind::Owned(_expected)) => {
@@ -1962,12 +2388,22 @@ impl<B: RegionBackend> RegionSystem<B> {
                     let g = self.lock_inner();
                     g.windows.get(&id).and_then(|ws| ws.owner.clone())
                 };
-                match owner {
+                let outcome = match owner {
                     Some(owned) => self.backend.clear_region(id, &owned),
                     None => RegionOutcome::NoMarker,
-                }
+                };
+                (outcome, None)
             }
-            Op::Clear(ClearKind::UserConfirmed) => self.backend.clear_marked_region(id),
+            Op::Clear(ClearKind::UserConfirmed) => (self.backend.clear_marked_region(id), None),
+            Op::Clear(ClearKind::Adopted {
+                expected,
+                pid,
+                process_created,
+            }) => (
+                self.backend
+                    .clear_adopted_region(id, expected, *pid, *process_created),
+                None,
+            ),
         }
     }
 }
@@ -2110,7 +2546,6 @@ pub(crate) fn request_repair_clear(id: isize, want_ticket: bool) -> Option<Clear
     note_touched(id);
     win32_regions().request_repair_clear(id, want_ticket)
 }
-
 pub(crate) fn install_pending(id: isize) -> bool {
     win32_regions().install_pending(id)
 }
@@ -2184,6 +2619,150 @@ pub(crate) fn wait_clear_tickets(
     win32_regions().wait_clear_tickets(tickets, timeout)
 }
 
+/// Startup adoption: decide ownership of every active persisted region row by comparing the
+/// window identity and current `GetWindowRgn` rect list with the recorded rects. Equal -> queue a
+/// verified clear on the region workers; different -> the app changed it, keep the region and
+/// delete the row. Never blocks the daemon on a region syscall.
+pub(crate) fn adopt_persisted_region_ownership_with<B: RegionBackend>(
+    sys: &Arc<RegionSystem<B>>,
+    rows: Vec<crate::db::RegionOwnershipRow>,
+) {
+    for row in rows {
+        let id = row.hwnd;
+        if row.state == crate::db::REGION_STATE_CLEARED {
+            continue;
+        }
+        if !sys.backend.window_present(id)
+            || !sys
+                .backend
+                .identity_matches(id, row.pid, row.process_created)
+        {
+            let _ = crate::db::region_ownership_delete(id);
+            continue;
+        }
+        let expected = persisted_row_rects(&row);
+        match sys.backend.read_region_rects(id) {
+            RegionReadNow::NoRegion => {
+                let _ = crate::db::region_ownership_set_state(id, crate::db::REGION_STATE_CLEARED);
+            }
+            RegionReadNow::Error => {}
+            RegionReadNow::Rects(cur) => {
+                if cur != expected {
+                    let _ = crate::db::region_ownership_delete(id);
+                    continue;
+                }
+                let _ = crate::db::region_ownership_set_state(id, crate::db::REGION_STATE_CLEARING);
+                let _ =
+                    sys.request_adopted_clear(id, expected, row.pid, row.process_created, false);
+            }
+        }
+    }
+}
+
+pub(crate) fn adopt_persisted_region_ownership() {
+    // Unit tests use the explicit per-row helper with their own backend/window; never let a
+    // concurrently running test daemon touch another test's rows.
+    if cfg!(test) {
+        return;
+    }
+    let Ok(rows) = crate::db::region_ownership_list() else {
+        return;
+    };
+    if rows.is_empty() {
+        return;
+    }
+    adopt_persisted_region_ownership_with(win32_regions(), rows);
+}
+
+/// If `id` has an active persisted ownership row whose identity and current region rects match,
+/// queue a verified adopted clear (returns its ticket when requested).
+pub(crate) fn request_persisted_clear_if_matches(
+    id: isize,
+    want_ticket: bool,
+) -> Option<ClearTicket> {
+    let row = crate::db::region_ownership_get(id).ok().flatten()?;
+    if row.state == crate::db::REGION_STATE_CLEARED {
+        return None;
+    }
+    let sys = win32_regions();
+    if !sys.backend.window_present(id)
+        || !sys
+            .backend
+            .identity_matches(id, row.pid, row.process_created)
+    {
+        let _ = crate::db::region_ownership_delete(id);
+        return None;
+    }
+    let expected = persisted_row_rects(&row);
+    match sys.backend.read_region_rects(id) {
+        RegionReadNow::NoRegion => {
+            let _ = crate::db::region_ownership_set_state(id, crate::db::REGION_STATE_CLEARED);
+            None
+        }
+        RegionReadNow::Error => None,
+        RegionReadNow::Rects(cur) if cur != expected => {
+            let _ = crate::db::region_ownership_delete(id);
+            None
+        }
+        RegionReadNow::Rects(_) => {
+            let _ = crate::db::region_ownership_set_state(id, crate::db::REGION_STATE_CLEARING);
+            sys.request_adopted_clear(id, expected, row.pid, row.process_created, want_ticket)
+        }
+    }
+}
+
+/// Stop/exit sweep: clear active persisted rows whose identity and current rects match, bounded by
+/// one shared deadline. Returns the number of rows still active (kept for the next start).
+pub(crate) fn clear_persisted_region_ownership_for_shutdown(timeout: Duration) -> usize {
+    if cfg!(test) {
+        let _ = timeout;
+        return 0;
+    }
+    let Ok(rows) = crate::db::region_ownership_list() else {
+        return 0;
+    };
+    let sys = win32_regions();
+    let mut tickets: Vec<(isize, ClearTicket)> = Vec::new();
+    for row in &rows {
+        if row.state == crate::db::REGION_STATE_CLEARED {
+            continue;
+        }
+        let id = row.hwnd;
+        if !sys.backend.window_present(id)
+            || !sys
+                .backend
+                .identity_matches(id, row.pid, row.process_created)
+        {
+            let _ = crate::db::region_ownership_delete(id);
+            continue;
+        }
+        let expected = persisted_row_rects(row);
+        match sys.backend.read_region_rects(id) {
+            RegionReadNow::NoRegion => {
+                let _ = crate::db::region_ownership_set_state(id, crate::db::REGION_STATE_CLEARED);
+            }
+            RegionReadNow::Error => {}
+            RegionReadNow::Rects(cur) if cur != expected => {
+                let _ = crate::db::region_ownership_delete(id);
+            }
+            RegionReadNow::Rects(_) => {
+                let _ = crate::db::region_ownership_set_state(id, crate::db::REGION_STATE_CLEARING);
+                if let Some(t) =
+                    sys.request_adopted_clear(id, expected, row.pid, row.process_created, true)
+                {
+                    tickets.push((id, t));
+                }
+            }
+        }
+    }
+    if !tickets.is_empty() {
+        let _ = sys.wait_clear_tickets(tickets, timeout);
+    }
+    crate::db::region_ownership_list()
+        .map(|r| r.len())
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 pub(crate) mod test_hooks {
     use super::*;
@@ -2193,6 +2772,8 @@ pub(crate) mod test_hooks {
         forced_installs: HashMap<isize, Vec<InstallOutcome>>,
         forced_clears: HashMap<isize, Vec<RegionOutcome>>,
         pauses: HashMap<isize, (bool, bool)>,
+        crash_after_row_write: HashSet<isize>,
+        crash_after_set_rgn: HashSet<isize>,
     }
 
     fn hooks() -> &'static (Mutex<HookState>, Condvar) {
@@ -2203,6 +2784,8 @@ pub(crate) mod test_hooks {
                     forced_installs: HashMap::new(),
                     forced_clears: HashMap::new(),
                     pauses: HashMap::new(),
+                    crash_after_row_write: HashSet::new(),
+                    crash_after_set_rgn: HashSet::new(),
                 }),
                 Condvar::new(),
             )
@@ -2249,6 +2832,30 @@ pub(crate) mod test_hooks {
             .forced_clears
             .get_mut(&id)
             .and_then(|v| v.pop())
+    }
+
+    /// Test-only: simulate a crash/panic right after the persisted row is written and before
+    /// SetWindowRgn (the coordinator's catch_unwind records the install as failed).
+    pub(crate) fn arm_crash_after_row_write(id: isize) {
+        hooks().0.lock().unwrap().crash_after_row_write.insert(id);
+    }
+
+    pub(crate) fn crash_if_armed_after_row_write(id: isize) {
+        if hooks().0.lock().unwrap().crash_after_row_write.remove(&id) {
+            panic!("simulated crash after ownership row write, before SetWindowRgn");
+        }
+    }
+
+    /// Test-only: simulate a crash/panic right after SetWindowRgn succeeds and before the applied
+    /// rect list is written back to the ownership row.
+    pub(crate) fn arm_crash_after_set_rgn(id: isize) {
+        hooks().0.lock().unwrap().crash_after_set_rgn.insert(id);
+    }
+
+    pub(crate) fn crash_if_armed_after_set_rgn(id: isize) {
+        if hooks().0.lock().unwrap().crash_after_set_rgn.remove(&id) {
+            panic!("simulated crash after SetWindowRgn, before ownership row update");
+        }
     }
 
     pub(crate) fn arm_install_pause(id: isize) {
@@ -2527,6 +3134,21 @@ mod tests {
         }
     }
 
+    fn persist_fake_ownership(id: isize, rects: &RegionRects, state: &str) -> bool {
+        let row = crate::db::RegionOwnershipRow {
+            hwnd: id,
+            pid: std::process::id(),
+            process_created: 1,
+            rects: rects.0.clone(),
+            window_rect: None,
+            dpi: None,
+            app_version: crate::db::APP_VERSION.to_string(),
+            build_commit: crate::db::BUILD_COMMIT.to_string(),
+            state: state.to_string(),
+        };
+        crate::db::region_ownership_upsert(&row).is_ok()
+    }
+
     impl RegionBackend for FakeOps {
         fn install_region(
             &self,
@@ -2602,12 +3224,19 @@ mod tests {
                     }
                 }
             }
+            let planned = shape_rects(shape);
+            let previous_row = crate::db::region_ownership_get(id).ok().flatten();
+            if !persist_fake_ownership(id, &planned, crate::db::REGION_STATE_INSTALLING) {
+                return InstallOutcome::Failed;
+            }
             let hash = fake_shape_hash(shape);
             {
                 let mut s = self.0.state.lock().unwrap();
                 s.hashes.insert(id, hash);
             }
             if self.take_crash(id, 1) {
+                persist_fake_ownership(id, &planned, crate::db::REGION_STATE_INSTALLING);
+                let _ = previous_row;
                 panic!("fake crash after install step 1 (hash)");
             }
             {
@@ -2624,11 +3253,54 @@ mod tests {
             if self.take_crash(id, 3) {
                 panic!("fake crash after install step 3 (region)");
             }
-            InstallOutcome::Installed
+            persist_fake_ownership(id, &planned, crate::db::REGION_STATE_INSTALLED);
+            InstallOutcome::Installed(planned)
         }
 
-        fn applied_region_rects(&self, id: isize) -> Option<RegionRects> {
-            self.region(id).map(|s| shape_rects(&s))
+        fn window_present(&self, _id: isize) -> bool {
+            true
+        }
+
+        fn identity_matches(&self, _id: isize, _pid: u32, _process_created: u64) -> bool {
+            true
+        }
+
+        fn read_region_rects(&self, id: isize) -> RegionReadNow {
+            match self.region(id) {
+                Some(shape) => RegionReadNow::Rects(shape_rects(&shape)),
+                None => RegionReadNow::NoRegion,
+            }
+        }
+
+        fn clear_adopted_region(
+            &self,
+            id: isize,
+            expected: &RegionRects,
+            _pid: u32,
+            _process_created: u64,
+        ) -> RegionOutcome {
+            let cur = self.region(id).map(|s| shape_rects(&s));
+            match cur {
+                None => {
+                    let _ =
+                        crate::db::region_ownership_set_state(id, crate::db::REGION_STATE_CLEARED);
+                    RegionOutcome::NoMarker
+                }
+                Some(cur) if cur != *expected => {
+                    let _ = crate::db::region_ownership_delete(id);
+                    RegionOutcome::PreservedApp
+                }
+                Some(_) => {
+                    let mut s = self.0.state.lock().unwrap();
+                    s.regions.remove(&id);
+                    s.markers.remove(&id);
+                    s.hashes.remove(&id);
+                    drop(s);
+                    let _ =
+                        crate::db::region_ownership_set_state(id, crate::db::REGION_STATE_CLEARED);
+                    RegionOutcome::Cleared
+                }
+            }
         }
 
         fn clear_region(&self, id: isize, owned: &OwnedRegion) -> RegionOutcome {
@@ -2665,10 +3337,25 @@ mod tests {
                     if s.hashes.get(&id) == Some(&expected) {
                         s.hashes.remove(&id);
                     }
+                    drop(s);
+                    let _ =
+                        crate::db::region_ownership_set_state(id, crate::db::REGION_STATE_CLEARED);
                     return RegionOutcome::Cleared;
                 }
                 if s.hashes.get(&id) == Some(&expected) {
                     s.hashes.remove(&id);
+                }
+                if let Ok(Some(row)) = crate::db::region_ownership_get(id) {
+                    if row.state != crate::db::REGION_STATE_CLEARED {
+                        if s.regions.contains_key(&id) {
+                            let _ = crate::db::region_ownership_delete(id);
+                        } else {
+                            let _ = crate::db::region_ownership_set_state(
+                                id,
+                                crate::db::REGION_STATE_CLEARED,
+                            );
+                        }
+                    }
                 }
                 return RegionOutcome::NoMarker;
             };
@@ -2684,6 +3371,9 @@ mod tests {
                     let mut s = self.0.state.lock().unwrap();
                     s.markers.remove(&id);
                     s.hashes.remove(&id);
+                    drop(s);
+                    let _ =
+                        crate::db::region_ownership_set_state(id, crate::db::REGION_STATE_CLEARED);
                     RegionOutcome::Cleared
                 }
                 Some(cur) => {
@@ -2692,8 +3382,12 @@ mod tests {
                         let mut s = self.0.state.lock().unwrap();
                         s.markers.remove(&id);
                         s.hashes.remove(&id);
+                        drop(s);
+                        let _ = crate::db::region_ownership_delete(id);
                         return RegionOutcome::PreservedApp;
                     }
+                    let _ =
+                        crate::db::region_ownership_set_state(id, crate::db::REGION_STATE_CLEARING);
                     // Clear order: region, marker, hash.
                     self.0.state.lock().unwrap().regions.remove(&id);
                     if self.take_crash(id, 4) {
@@ -2707,6 +3401,8 @@ mod tests {
                     if self.take_crash(id, 6) {
                         panic!("fake crash after clear step 3 (hash)");
                     }
+                    let _ =
+                        crate::db::region_ownership_set_state(id, crate::db::REGION_STATE_CLEARED);
                     RegionOutcome::Cleared
                 }
             }
@@ -2778,7 +3474,7 @@ mod tests {
     }
 
     fn wait_marker(ops: &FakeOps, id: isize, token: Option<RegionToken>) {
-        let until = Instant::now() + Duration::from_secs(2);
+        let until = Instant::now() + Duration::from_secs(10);
         while ops.marker(id) != token {
             assert!(
                 Instant::now() < until,
@@ -3077,7 +3773,7 @@ mod tests {
 
         let ticket = sys.request_clear(id, token, true).expect("ticket");
         assert!(
-            sys.wait_clear(ticket, Duration::from_secs(1)),
+            sys.wait_clear(ticket, Duration::from_secs(10)),
             "the recorded geometry proves the unmarked region is ours"
         );
         assert_eq!(ops.region(id), None, "Planor's region is cleared");
@@ -3099,7 +3795,7 @@ mod tests {
 
         let ticket = sys.request_clear(id, token, true).expect("ticket");
         assert!(
-            sys.wait_clear(ticket, Duration::from_secs(1)),
+            sys.wait_clear(ticket, Duration::from_secs(10)),
             "same recorded rects decide ownership despite a changed hash"
         );
         assert_eq!(ops.region(id), None);
@@ -3121,12 +3817,209 @@ mod tests {
         let second = next_region_token();
         sys.request_install(id, second, shape(0));
         wait_marker(&ops, id, Some(second));
+        let until = Instant::now() + Duration::from_secs(10);
+        while sys.owner_token_for_test(id) != Some(second) {
+            assert!(
+                Instant::now() < until,
+                "second install did not become the owner"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
         assert_eq!(
             ops.region(id),
             Some(shape(0)),
             "the recorded geometry stays ours across a repark"
         );
         assert_eq!(sys.owner_token_for_test(id), Some(second));
+    }
+
+    /// Daemon restart with a persisted ownership row and a region whose marker was lost: a fresh
+    /// coordinator adopts the row, compares the current rect list with the recorded rects, and
+    /// clears the region on the worker.
+    #[test]
+    fn persisted_row_restart_adoption_clears_markerless_region_with_fake_backend() {
+        let ops = FakeOps::new();
+        let sys1 = RegionSystem::new(ops.clone());
+        let id = 76isize;
+        let token = next_region_token();
+        sys1.request_install(id, token, shape(0));
+        wait_installed(&ops, id, token, &shape(0));
+        ops.drop_marker_and_hash(id);
+        let row = crate::db::region_ownership_get(id)
+            .expect("test db")
+            .expect("persisted ownership row from install");
+        assert_eq!(row.state, crate::db::REGION_STATE_INSTALLED);
+        assert_eq!(
+            RegionRects::from_rects(row.rects.iter().copied()),
+            shape_rects(&shape(0))
+        );
+        let sys2 = RegionSystem::new(ops.clone());
+        adopt_persisted_region_ownership_with(&sys2, vec![row]);
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            let cleared = ops.region(id).is_none()
+                && crate::db::region_ownership_get(id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|r| r.state == crate::db::REGION_STATE_CLEARED);
+            if cleared {
+                break;
+            }
+            assert!(
+                Instant::now() < until,
+                "restart adoption did not clear the recorded region (region {:?})",
+                ops.region(id)
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(ops.marker(id), None);
+        assert_eq!(ops.hash(id), None);
+    }
+
+    /// Two builds with different park geometry: a persisted row from one geometry must not clear a
+    /// region whose current rect list differs (the app changed it): keep the region, drop the row.
+    #[test]
+    fn persisted_row_with_different_geometry_keeps_region_and_deletes_row() {
+        let ops = FakeOps::new();
+        let sys1 = RegionSystem::new(ops.clone());
+        let id = 77isize;
+        let token = next_region_token();
+        sys1.request_install(id, token, shape(0));
+        wait_installed(&ops, id, token, &shape(0));
+        let changed = app_shape(0);
+        ops.replace_region_with_app_shape(id, changed.clone());
+        let row = crate::db::region_ownership_get(id)
+            .expect("test db")
+            .expect("persisted row");
+        let sys2 = RegionSystem::new(ops.clone());
+        adopt_persisted_region_ownership_with(&sys2, vec![row]);
+        assert_eq!(
+            ops.region(id),
+            Some(changed),
+            "a different current rect list is not cleared"
+        );
+        assert!(
+            crate::db::region_ownership_get(id)
+                .expect("test db")
+                .is_none(),
+            "the stale row is deleted when the app changed the region"
+        );
+    }
+
+    /// Crash between the persisted row write and SetWindowRgn: the row exists in state installing,
+    /// no region was applied, and restart adoption marks the row cleared without touching anything.
+    #[test]
+    fn persisted_row_crash_before_set_window_rgn_recovers() {
+        let win = crate::win32::test_windows::PumpWindow::spawn_framed(
+            "Chrome_WidgetWin_PlanorRegionTest",
+            "planor-row-crash-before-rgn",
+            (-32000, -32000, 973, 1148),
+        );
+        let id = win.id;
+        let (_, _, bounds) = crate::win32::monitors()[0];
+        let shape = RegionShape {
+            outer: Rect {
+                x: bounds.x - 8,
+                y: bounds.y + bounds.h - 61,
+                w: 973,
+                h: 1148,
+            },
+            bounds: vec![bounds],
+        };
+        let planned = shape_rects(&shape);
+        let token = next_region_token();
+        test_hooks::arm_crash_after_row_write(id);
+        let sys = RegionSystem::new(Win32RegionOps);
+        sys.request_install(id, token, shape);
+        let until = Instant::now() + Duration::from_secs(10);
+        while sys.owner_token_for_test(id) != Some(token) || sys.install_pending(id) {
+            assert!(Instant::now() < until, "crashed install did not settle");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let row = crate::db::region_ownership_get(id)
+            .expect("test db")
+            .expect("row written before SetWindowRgn");
+        assert_eq!(row.state, crate::db::REGION_STATE_INSTALLING);
+        assert_eq!(RegionRects::from_rects(row.rects.clone()), planned);
+        assert_eq!(
+            current_rects_for_test(id),
+            None,
+            "no region was applied before the crash"
+        );
+        let sys2 = RegionSystem::new(Win32RegionOps);
+        adopt_persisted_region_ownership_with(&sys2, vec![row]);
+        assert_eq!(
+            crate::db::region_ownership_get(id).unwrap().unwrap().state,
+            crate::db::REGION_STATE_CLEARED
+        );
+    }
+
+    /// Crash between SetWindowRgn and the row update: the region is installed, the row still says
+    /// installing with the planned rects, and restart adoption clears it by matching the current
+    /// rect list.
+    #[test]
+    fn persisted_row_crash_after_set_window_rgn_recovers_on_restart() {
+        let win = crate::win32::test_windows::PumpWindow::spawn_framed(
+            "Chrome_WidgetWin_PlanorRegionTest",
+            "planor-row-crash-after-rgn",
+            (-32000, -32000, 973, 1148),
+        );
+        let id = win.id;
+        let (_, _, bounds) = crate::win32::monitors()[0];
+        let shape = RegionShape {
+            outer: Rect {
+                x: bounds.x - 8,
+                y: bounds.y + bounds.h - 61,
+                w: 973,
+                h: 1148,
+            },
+            bounds: vec![bounds],
+        };
+        let planned = shape_rects(&shape);
+        let token = next_region_token();
+        test_hooks::arm_crash_after_set_rgn(id);
+        let sys = RegionSystem::new(Win32RegionOps);
+        sys.request_install(id, token, shape);
+        let until = Instant::now() + Duration::from_secs(10);
+        while sys.owner_token_for_test(id) != Some(token) || sys.install_pending(id) {
+            assert!(Instant::now() < until, "crashed install did not settle");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let row = crate::db::region_ownership_get(id)
+            .expect("test db")
+            .expect("row still installing");
+        assert_eq!(row.state, crate::db::REGION_STATE_INSTALLING);
+        assert_eq!(RegionRects::from_rects(row.rects.clone()), planned);
+        assert_eq!(current_rects_for_test(id), Some(planned.0.clone()));
+        // Simulate the dead process's marker/hash: the new process sees them as foreign/dead; remove
+        // them here as if the old process died before the row update.
+        let tag = parked_region_tag();
+        let hash_tag = parked_region_hash_tag();
+        let pid_tag = parked_region_owner_pid_tag();
+        unsafe {
+            RemovePropW(id as _, tag.as_ptr());
+            RemovePropW(id as _, hash_tag.as_ptr());
+            RemovePropW(id as _, pid_tag.as_ptr());
+        }
+        let sys2 = RegionSystem::new(Win32RegionOps);
+        adopt_persisted_region_ownership_with(&sys2, vec![row]);
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            let cleared = current_rects_for_test(id) != Some(planned.0.clone())
+                && crate::db::region_ownership_get(id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|r| r.state == crate::db::REGION_STATE_CLEARED);
+            if cleared {
+                break;
+            }
+            assert!(
+                Instant::now() < until,
+                "restart adoption did not clear the installed region (rects {:?})",
+                current_rects_for_test(id)
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 
     #[test]
@@ -3684,6 +4577,14 @@ mod tests {
         let old = next_region_token();
         sys.request_install(id, old, shape(0));
         wait_installed(&ops, id, old, &shape(0));
+        let until = Instant::now() + Duration::from_secs(10);
+        while sys.owner_token_for_test(id) != Some(old) || sys.install_pending(id) {
+            assert!(
+                Instant::now() < until,
+                "initial install did not record the confirmed owner"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
         let new = next_region_token();
         sys.set_fail_dispatch(true);
         sys.request_install(id, new, shape(20));
@@ -3695,7 +4596,7 @@ mod tests {
         assert_eq!(sys.latest_token_for_test(id), Some(new));
         sys.set_fail_dispatch(false);
         let clear = sys.request_clear(id, new, true).expect("clear new");
-        assert!(sys.wait_clear(clear, Duration::from_secs(1)));
+        assert!(sys.wait_clear(clear, Duration::from_secs(10)));
         assert_eq!(ops.marker(id), None);
         assert_eq!(ops.region(id), None);
         assert!(sys.restore_quiescent(id));
