@@ -1068,7 +1068,7 @@ fn analyze_gestures(file: &std::path::Path) -> Result<()> {
 fn handle_repair_regions(confirm: bool) -> Result<()> {
     let outcomes = win32::repair_marked_regions(confirm);
     if outcomes.is_empty() {
-        println!("no windows with a Planor hiding-region marker");
+        println!("no Planor hiding regions to repair");
     } else {
         for outcome in &outcomes {
             println!("{}", outcome.line(confirm));

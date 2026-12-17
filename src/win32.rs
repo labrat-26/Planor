@@ -2282,6 +2282,189 @@ pub(crate) fn report_legacy_region_markers_at_startup() {
     report_new_legacy_markers(&mut seen, report_legacy_marker);
 }
 
+/// Whether the in-process park table currently holds `id` (region park or in-flight park).
+pub(crate) fn is_region_parked(id: isize) -> bool {
+    PARKED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|(p, _)| *p == id)
+}
+
+/// A non-null, unmarked window region that clips a caption-height top strip or a full edge strip
+/// of a visible, non-parked managed window (the signature of a Planor hiding region left behind).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UnmarkedDamagedRegion {
+    pub hwnd: isize,
+    pub rects: Vec<(i32, i32, i32, i32)>,
+    pub uncovered: Vec<(i32, i32, i32, i32)>,
+    pub window_rect: Rect,
+}
+
+/// Classification shared by the detector and its tests: an uncovered region clips a full-width or
+/// full-height edge strip, or more than 40 px at the top (caption height), in a `w x h` window.
+pub(crate) fn unmarked_region_is_suspicious(
+    w: i32,
+    h: i32,
+    uncovered: &[(i32, i32, i32, i32)],
+) -> bool {
+    uncovered.iter().any(|&(l, t, rr, b)| {
+        let ww = rr - l;
+        let hh = b - t;
+        (l <= 0 && rr >= w && hh > 0) || (t <= 0 && b >= h && ww > 0) || (t <= 0 && hh > 40)
+    })
+}
+
+/// Cheap non-blocking check for an unmarked region that clips a window like a Planor hiding region.
+/// Rounded-corner regions (few px corner notches) are ignored: they never clip a full edge or more
+/// than 40 px at the top. Parked windows and marked windows are ignored.
+pub(crate) fn detect_unmarked_damaged_region(id: isize) -> Option<UnmarkedDamagedRegion> {
+    if crate::region::has_parked_region(id) || is_region_parked(id) {
+        return None;
+    }
+    let test_window = {
+        #[cfg(test)]
+        {
+            test_windows::is_detector_visible_for_test(id)
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    };
+    unsafe {
+        if !test_window && (IsWindowVisible(id as _) == 0 || IsIconic(id as _) != 0) {
+            return None;
+        }
+        let mut cloaked = 0u32;
+        if DwmGetWindowAttribute(
+            id as _,
+            DWMWA_CLOAKED as _,
+            (&mut cloaked as *mut u32).cast(),
+            4,
+        ) >= 0
+            && cloaked != 0
+        {
+            return None;
+        }
+    }
+    if planor_ui_class(&class_of(id)) {
+        return None;
+    }
+    // Only browser/video-class windows ever receive a Planor hiding region; other app regions are
+    // their own and never belong to Planor's detector or repair listing.
+    if !paints_only_when_on_a_monitor(&class_of(id)) {
+        return None;
+    }
+    let region = crate::region::current_window_region_rects(id)?;
+    let mut r = RECT::default();
+    if unsafe { GetWindowRect(id as _, &mut r) } == 0 {
+        return None;
+    }
+    let w = r.right - r.left;
+    let h = r.bottom - r.top;
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let uncovered = crate::region::region_uncovered(w, h, &region);
+    if !unmarked_region_is_suspicious(w, h, &uncovered.0) {
+        return None;
+    }
+    Some(UnmarkedDamagedRegion {
+        hwnd: id,
+        rects: region.0,
+        uncovered: uncovered.0,
+        window_rect: rect(r),
+    })
+}
+
+fn rect_list_text(rects: &[(i32, i32, i32, i32)]) -> String {
+    format!(
+        "[{}]",
+        rects
+            .iter()
+            .map(|(l, t, r, b)| format!("({l},{t},{r},{b})"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    )
+}
+
+static DAMAGED_REGION_SEEN: OnceLock<std::sync::Mutex<std::collections::HashSet<isize>>> =
+    OnceLock::new();
+
+#[cfg(test)]
+pub(crate) fn reset_damaged_region_seen_for_test() {
+    if let Some(seen) = DAMAGED_REGION_SEEN.get() {
+        seen.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
+/// Report one unmarked suspicious region once per HWND per daemon session: trace + exceptions row
+/// + auto-flagger finding with the region rects in the detail. Never clears the region.
+pub(crate) fn report_damaged_unmarked_region(id: isize, seq: i64) -> Option<UnmarkedDamagedRegion> {
+    let info = detect_unmarked_damaged_region(id)?;
+    {
+        let seen = DAMAGED_REGION_SEEN
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+        if !seen.lock().unwrap_or_else(|e| e.into_inner()).insert(id) {
+            return Some(info);
+        }
+    }
+    let proc_name = process_name(id);
+    let class = class_of(id);
+    let title = window_title(id);
+    let pid = unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(id as _, &mut pid);
+        pid
+    };
+    let rects_text = rect_list_text(&info.rects);
+    let uncovered_text = rect_list_text(&info.uncovered);
+    let detail = format!(
+        "unmarked suspicious hiding region on hwnd={id:#x} pid={pid} process={proc_name} class={class} title={title:?} window={},{} {}x{} region_rects={rects_text} clipped_rects={uncovered_text} (not parked, no Planor marker)",
+        info.window_rect.x, info.window_rect.y, info.window_rect.w, info.window_rect.h,
+    );
+    crate::diag::trace(format!("STALE_HIDING_REGION {detail}"));
+    crate::db::record_error(
+        "other",
+        "win32::region::stale_unmarked_region",
+        None,
+        Some(id),
+        None,
+        format!("{detail}; run `planor repair-regions` to inspect and `--confirm` to clear"),
+    );
+    crate::flagger::emit_runtime_flag(
+        "stale_hiding_region",
+        "error",
+        "geometry",
+        seq,
+        Some(id),
+        None,
+        Some(info.window_rect),
+        detail,
+    );
+    Some(info)
+}
+
+/// Daemon-startup sweep of unmarked suspicious regions (bounded; report only, never clears).
+pub(crate) fn report_damaged_unmarked_regions_at_startup() {
+    if cfg!(test) {
+        return;
+    }
+    let mut scanned = 0usize;
+    for id in windows() {
+        if scanned >= 256 {
+            break;
+        }
+        scanned += 1;
+        #[cfg(test)]
+        if !test_windows::allow_test_desktop_read(id) {
+            continue;
+        }
+        let _ = report_damaged_unmarked_region(id, 0);
+    }
+}
+
 /// Place a repaired window inside the nearest monitor's work area at no more than its park
 /// (current parked) size, so it stays visible once the hiding region is cleared.
 pub(crate) fn repair_target_rect(park: Rect, monitors: &[(String, Rect, Rect)]) -> Option<Rect> {
@@ -2334,6 +2517,16 @@ fn restore_repair_geometry(id: isize, park: Rect) -> std::result::Result<Rect, S
 const REPAIR_CLEAR_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Result of one `planor repair-regions` entry (listing or confirmed repair).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RegionRepairKind {
+    /// Planor marker present on the window (legacy marker repair).
+    Marked,
+    /// Persisted `planor.db` ownership row proves the current region rects are Planor's.
+    Recorded,
+    /// Unmarked suspicious region with no ownership record (user confirmation only).
+    Unrecorded,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct RegionRepairOutcome {
     pub hwnd: isize,
@@ -2345,6 +2538,8 @@ pub(crate) struct RegionRepairOutcome {
     pub live: bool,
     pub cleared: bool,
     pub detail: String,
+    pub kind: RegionRepairKind,
+    pub rects: Vec<(i32, i32, i32, i32)>,
 }
 impl RegionRepairOutcome {
     pub(crate) fn line(&self, confirm: bool) -> String {
@@ -2352,20 +2547,55 @@ impl RegionRepairOutcome {
             "hwnd={:#x} pid={} process={} class={} title={:?}",
             self.hwnd, self.pid, self.process, self.class, self.title
         );
-        if self.live {
-            format!(
-                "SKIPPED live marker (belongs to a running Planor daemon): {head} {}",
-                self.detail
-            )
-        } else if !confirm {
-            format!(
-                "would clear hiding region + marker, then place visible: {head} {}",
-                self.detail
-            )
-        } else if self.cleared {
-            format!("cleared hiding region + marker: {head} {}", self.detail)
-        } else {
-            format!("NOT cleared: {head} {}", self.detail)
+        let rects = rect_list_text(&self.rects);
+        match self.kind {
+            RegionRepairKind::Marked => {
+                if self.live {
+                    format!(
+                        "SKIPPED live marker (belongs to a running Planor daemon): {head} {}",
+                        self.detail
+                    )
+                } else if !confirm {
+                    format!(
+                        "would clear hiding region + marker, then place visible: {head} {}",
+                        self.detail
+                    )
+                } else if self.cleared {
+                    format!("cleared hiding region + marker: {head} {}", self.detail)
+                } else {
+                    format!("NOT cleared: {head} {}", self.detail)
+                }
+            }
+            RegionRepairKind::Recorded => {
+                if !confirm {
+                    format!(
+                        "would clear recorded Planor hiding region rects={rects} (matches planor.db ownership record; placement unchanged): {head} {}",
+                        self.detail
+                    )
+                } else if self.cleared {
+                    format!(
+                        "cleared recorded Planor hiding region rects={rects}: {head} {}",
+                        self.detail
+                    )
+                } else {
+                    format!("NOT cleared: {head} rects={rects} {}", self.detail)
+                }
+            }
+            RegionRepairKind::Unrecorded => {
+                if !confirm {
+                    format!(
+                        "would clear UNRECORDED suspicious hiding region rects={rects} (no ownership record; needs --confirm): {head} {}",
+                        self.detail
+                    )
+                } else if self.cleared {
+                    format!(
+                        "cleared UNRECORDED suspicious hiding region rects={rects}: {head} {}",
+                        self.detail
+                    )
+                } else {
+                    format!("NOT cleared: {head} rects={rects} {}", self.detail)
+                }
+            }
         }
     }
 }
@@ -2384,6 +2614,8 @@ pub(crate) fn repair_marked_window(confirm: bool, info: &MarkedWindowInfo) -> Re
         live: false,
         cleared: false,
         detail: String::new(),
+        kind: RegionRepairKind::Marked,
+        rects: Vec::new(),
     };
     let live =
         crate::region::has_parked_region(info.hwnd) && crate::region::marker_owner_alive(info.hwnd);
@@ -2442,12 +2674,151 @@ pub(crate) fn repair_marked_window(confirm: bool, info: &MarkedWindowInfo) -> Re
     out
 }
 
-/// List or repair every marked window. Runs locally in the CLI process, never through the daemon.
+/// List or repair every marked window plus recorded/unrecorded suspicious regions. Runs locally in
+/// the CLI process, never through the daemon.
+/// List or (with `confirm`) repair one persisted ownership row.
+pub(crate) fn repair_recorded_row(
+    confirm: bool,
+    row: &crate::db::RegionOwnershipRow,
+) -> RegionRepairOutcome {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(row.hwnd as _, &mut pid) };
+    let recorded = crate::region::RegionRects::from_rects(row.rects.iter().copied());
+    let mut out = RegionRepairOutcome {
+        hwnd: row.hwnd,
+        pid,
+        process: process_name(row.hwnd),
+        class: class_of(row.hwnd),
+        title: window_title(row.hwnd),
+        live: false,
+        cleared: false,
+        detail: String::new(),
+        kind: RegionRepairKind::Recorded,
+        rects: recorded.0.clone(),
+    };
+    let identity_ok =
+        crate::region::window_identity_for_repair(row.hwnd).is_some_and(|(p, created)| {
+            p == row.pid && (row.process_created == 0 || created == row.process_created)
+        });
+    if !identity_ok {
+        out.detail = "window gone or identity changed (stale record; region untouched)".into();
+        if confirm {
+            let _ = crate::db::region_ownership_delete(row.hwnd);
+            out.cleared = true;
+            out.detail =
+                "deleted stale ownership record (window gone or identity changed; region untouched)"
+                    .into();
+        }
+        return out;
+    }
+    match crate::region::current_window_region_rects(row.hwnd) {
+        None => {
+            out.detail = "recorded region is already gone".into();
+            if confirm {
+                let _ = crate::db::region_ownership_set_state(
+                    row.hwnd,
+                    crate::db::REGION_STATE_CLEARED,
+                );
+                out.cleared = true;
+            }
+        }
+        Some(cur) if cur == recorded => {
+            if !confirm {
+                out.detail = "current window region equals the recorded rects".into();
+            } else if crate::region::clear_user_confirmed_unmarked_region(row.hwnd, &recorded) {
+                out.cleared = true;
+                out.detail = "window placement unchanged".into();
+            } else {
+                out.detail = "region changed before confirmation; nothing cleared".into();
+            }
+        }
+        Some(cur) => {
+            out.rects = cur.0.clone();
+            out.detail = format!(
+                "app changed the region (recorded rects={} vs current rects={}); region kept",
+                rect_list_text(&recorded.0),
+                rect_list_text(&cur.0)
+            );
+            if confirm {
+                let _ = crate::db::region_ownership_delete(row.hwnd);
+                out.detail.push_str("; stale record deleted");
+            }
+        }
+    }
+    out
+}
+
+/// List or (with `confirm`) clear one unmarked suspicious region that has no ownership record.
+pub(crate) fn repair_unrecorded_damaged(
+    confirm: bool,
+    info: &UnmarkedDamagedRegion,
+) -> RegionRepairOutcome {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(info.hwnd as _, &mut pid) };
+    let mut out = RegionRepairOutcome {
+        hwnd: info.hwnd,
+        pid,
+        process: process_name(info.hwnd),
+        class: class_of(info.hwnd),
+        title: window_title(info.hwnd),
+        live: false,
+        cleared: false,
+        detail: format!(
+            "window={},{} {}x{} clipped_rects={}",
+            info.window_rect.x,
+            info.window_rect.y,
+            info.window_rect.w,
+            info.window_rect.h,
+            rect_list_text(&info.uncovered)
+        ),
+        kind: RegionRepairKind::Unrecorded,
+        rects: info.rects.clone(),
+    };
+    if confirm {
+        let expected = crate::region::RegionRects::from_rects(info.rects.iter().copied());
+        if crate::region::clear_user_confirmed_unmarked_region(info.hwnd, &expected) {
+            out.cleared = true;
+        } else {
+            out.detail = format!(
+                "{}; region changed before confirmation; nothing cleared",
+                out.detail
+            );
+        }
+    }
+    out
+}
+
 pub(crate) fn repair_marked_regions(confirm: bool) -> Vec<RegionRepairOutcome> {
-    marked_windows()
+    let mut outcomes: Vec<RegionRepairOutcome> = marked_windows()
         .iter()
         .map(|info| repair_marked_window(confirm, info))
-        .collect()
+        .collect();
+    let mut handled: std::collections::HashSet<isize> = outcomes.iter().map(|o| o.hwnd).collect();
+    for row in crate::db::region_ownership_list().unwrap_or_default() {
+        if row.state == crate::db::REGION_STATE_CLEARED || handled.contains(&row.hwnd) {
+            continue;
+        }
+        if crate::region::has_parked_region(row.hwnd) {
+            continue;
+        }
+        handled.insert(row.hwnd);
+        outcomes.push(repair_recorded_row(confirm, &row));
+    }
+    for id in windows() {
+        if handled.contains(&id) {
+            continue;
+        }
+        #[cfg(test)]
+        if !test_windows::allow_test_desktop_read(id) {
+            continue;
+        }
+        let Some(info) = detect_unmarked_damaged_region(id) else {
+            continue;
+        };
+        handled.insert(id);
+        outcomes.push(repair_unrecorded_damaged(confirm, &info));
+    }
+    outcomes
 }
 
 /// Windows that stop painting once their rectangle touches no monitor (browsers and video players). By
@@ -3561,6 +3932,28 @@ pub(crate) mod test_windows {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .contains(&id)
+    }
+
+    #[cfg(test)]
+    static DETECTOR_VISIBLE_IDS: OnceLock<Mutex<Vec<isize>>> = OnceLock::new();
+
+    /// Test-only: let the hidden-region detector treat this one hidden test window as a visible
+    /// managed tile (unit-tier windows must stay hidden and off-screen).
+    #[cfg(test)]
+    pub(crate) fn mark_detector_visible_for_test(id: isize) {
+        let ids = DETECTOR_VISIBLE_IDS.get_or_init(|| Mutex::new(Vec::new()));
+        let mut g = ids.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.contains(&id) {
+            g.push(id);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_detector_visible_for_test(id: isize) -> bool {
+        DETECTOR_VISIBLE_IDS
+            .get()
+            .map(|ids| ids.lock().unwrap_or_else(|e| e.into_inner()).contains(&id))
+            .unwrap_or(false)
     }
 
     /// Unit-test-only enumeration filter: a test binary may only inspect windows its own test
@@ -5622,6 +6015,15 @@ mod region_policy_tests {
                 readback, built,
                 "DPI-virtualized target readback must be scaled at {dpi} DPI"
             );
+            let row = crate::db::region_ownership_get(id)
+                .expect("test db")
+                .expect("persisted row from install");
+            assert_eq!(row.state, crate::db::REGION_STATE_INSTALLED);
+            assert_eq!(
+                crate::region::RegionRects::from_rects(row.rects.iter().copied()).0,
+                readback,
+                "the persisted row records the applied scaled rects"
+            );
             unpark(id);
             let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
             while crate::region::has_parked_region(id)
@@ -5637,7 +6039,288 @@ mod region_policy_tests {
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
             assert!(!has_hash(id), "the region hash property is removed");
+            assert_eq!(
+                crate::db::region_ownership_get(id).unwrap().unwrap().state,
+                crate::db::REGION_STATE_CLEARED
+            );
         });
+    }
+
+    /// The detector classifies the exact A3 rects as suspicious and ignores rounded-corner regions.
+    #[test]
+    fn detector_classifies_a3_rects_and_ignores_rounded_corners() {
+        let (w, h) = (973, 1148);
+        let exact = crate::region::RegionRects::from_rects([(0, 0, 8, 61), (0, 61, 973, 1148)]);
+        let uncovered = crate::region::region_uncovered(w, h, &exact);
+        assert_eq!(uncovered.0, vec![(8, 0, 973, 61)]);
+        assert!(
+            unmarked_region_is_suspicious(w, h, &uncovered.0),
+            "the A3 rect list clips the top 61 px (>40) and flags"
+        );
+        let rounded = crate::region::RegionRects::from_rects([
+            (4, 0, 969, 1),
+            (2, 1, 971, 2),
+            (1, 2, 972, 4),
+            (0, 4, 973, 1148),
+        ]);
+        let rounded_uncovered = crate::region::region_uncovered(w, h, &rounded);
+        assert!(
+            !unmarked_region_is_suspicious(w, h, &rounded_uncovered.0),
+            "rounded corners are ignored: {:?}",
+            rounded_uncovered.0
+        );
+        let full = crate::region::RegionRects::from_rects([(0, 0, w, h)]);
+        assert!(
+            !unmarked_region_is_suspicious(w, h, &crate::region::region_uncovered(w, h, &full).0),
+            "no clipped area is never suspicious"
+        );
+    }
+
+    fn a3_shape_from_monitors() -> (crate::region::RegionShape, Vec<(i32, i32, i32, i32)>) {
+        let areas = monitors();
+        let (_, work, bounds) = &areas[0];
+        let shape = crate::region::RegionShape {
+            outer: Rect {
+                x: bounds.x - 8,
+                y: work.y + work.h - 1,
+                w: 973,
+                h: 1148,
+            },
+            bounds: vec![*bounds],
+        };
+        let rects = crate::region::shape_rects_for_test(&shape);
+        (shape, rects)
+    }
+
+    /// Real hidden browser-class window: the detector flags the exact A3 rect list, reports it once
+    /// (trace + exceptions row + auto-flagger finding), and ignores a rounded-corner region.
+    #[test]
+    fn detector_flags_exact_rects_reports_once_and_ignores_rounded_region() {
+        let (shape, expected) = a3_shape_from_monitors();
+        let win = test_windows::PumpWindow::spawn_framed(
+            "Chrome_WidgetWin_PlanorRegionTest",
+            "planor-detector-a3",
+            (-32000, -32000, 973, 1148),
+        );
+        let id = win.id;
+        test_windows::mark_detector_visible_for_test(id);
+        let token = crate::region::next_region_token();
+        crate::region::request_install(id, token, shape.clone());
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while marker(id) as u64 != token || region_kind(id) == 0 {
+            assert!(std::time::Instant::now() < until, "install did not finish");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        while crate::region::coordinator_busy(id) || !crate::region::coordinator_owns_for_test(id) {
+            assert!(std::time::Instant::now() < until, "owner not recorded");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(
+            detect_unmarked_damaged_region(id).is_none(),
+            "a marked window is not flagged"
+        );
+        // Remove the marker/hash/OwnerPid as the mismatch cleanup does, leaving the region.
+        let tag = crate::region::parked_region_tag();
+        let hash_tag = crate::region::parked_region_hash_tag();
+        let pid_tag = crate::region::owner_pid_tag_for_test();
+        unsafe {
+            RemovePropW(id as _, tag.as_ptr());
+            RemovePropW(id as _, hash_tag.as_ptr());
+            RemovePropW(id as _, pid_tag.as_ptr());
+        }
+        let info = detect_unmarked_damaged_region(id).expect("unmarked A3 region must be flagged");
+        assert_eq!(info.rects, expected);
+        if crate::region::shape_rects_for_test(&shape) == vec![(0, 0, 8, 61), (0, 61, 973, 1148)] {
+            assert_eq!(info.rects, vec![(0, 0, 8, 61), (0, 61, 973, 1148)]);
+        }
+        crate::win32::reset_damaged_region_seen_for_test();
+        let db = std::env::temp_dir().join(format!(
+            "planor-detector-exc-{}-{id}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&db);
+        crate::db::open_or_create(&db).unwrap();
+        crate::db::set_test_exception_db(Some(db.clone()));
+        let first = report_damaged_unmarked_region(id, 42);
+        let second = report_damaged_unmarked_region(id, 43);
+        crate::db::set_test_exception_db(None);
+        assert_eq!(first.as_ref().map(|i| &i.rects), Some(&expected));
+        assert!(
+            second.is_some(),
+            "dedupe still returns the detected info without a second report"
+        );
+        let out = crate::db::run_premade_query(&db, "crashes", None, 20).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let rows: Vec<_> = v["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["hwnd"].as_i64() == Some(id as i64))
+            .collect();
+        assert_eq!(rows.len(), 1, "reported once per HWND per session: {out}");
+        let msg = rows[0]["message"].as_str().unwrap_or("");
+        assert!(
+            msg.contains("(0,0,8,61)") && msg.contains("(0,61,973,1148)"),
+            "{msg}"
+        );
+        let _ = std::fs::remove_file(&db);
+
+        // Rounded-corner region on another hidden Chrome-class window must not be flagged.
+        let rounded_win = test_windows::PumpWindow::spawn_framed(
+            "Chrome_WidgetWin_PlanorRegionTest",
+            "planor-detector-rounded",
+            (-32000, -32000, 973, 1148),
+        );
+        let rid = rounded_win.id;
+        test_windows::mark_detector_visible_for_test(rid);
+        unsafe {
+            let rgn = CreateRectRgn(4, 0, 969, 1);
+            for (l, t, r, b) in [(2, 1, 971, 2), (1, 2, 972, 4), (0, 4, 973, 1148)] {
+                let part = CreateRectRgn(l, t, r, b);
+                CombineRgn(rgn, rgn, part, RGN_OR);
+                DeleteObject(part as _);
+            }
+            assert_ne!(SetWindowRgn(rid as _, rgn, 0), 0);
+        }
+        assert!(
+            detect_unmarked_damaged_region(rid).is_none(),
+            "a small rounded-corner region must not be flagged: {:?}",
+            detect_unmarked_damaged_region(rid)
+        );
+    }
+
+    /// repair-regions lists a recorded unmarked region with its rects and clears it only on
+    /// `--confirm`; an unrecorded suspicious region is listed with rects and cleared only on
+    /// `--confirm` with a message saying what it clears.
+    #[test]
+    fn repair_lists_recorded_and_unrecorded_regions_with_rects_and_clears_on_confirm() {
+        let (shape, expected) = a3_shape_from_monitors();
+        let win = test_windows::PumpWindow::spawn_framed(
+            "Chrome_WidgetWin_PlanorRegionTest",
+            "planor-repair-recorded",
+            (-32000, -32000, 973, 1148),
+        );
+        let id = win.id;
+        test_windows::mark_detector_visible_for_test(id);
+        let token = crate::region::next_region_token();
+        crate::region::request_install(id, token, shape);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while marker(id) as u64 != token || region_kind(id) == 0 {
+            assert!(std::time::Instant::now() < until, "install did not finish");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        while crate::region::coordinator_busy(id) || !crate::region::coordinator_owns_for_test(id) {
+            assert!(std::time::Instant::now() < until, "owner not recorded");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let tag = crate::region::parked_region_tag();
+        let hash_tag = crate::region::parked_region_hash_tag();
+        let pid_tag = crate::region::owner_pid_tag_for_test();
+        unsafe {
+            RemovePropW(id as _, tag.as_ptr());
+            RemovePropW(id as _, hash_tag.as_ptr());
+            RemovePropW(id as _, pid_tag.as_ptr());
+        }
+        let row = crate::db::region_ownership_get(id)
+            .unwrap()
+            .expect("recorded ownership row");
+        let listed = repair_recorded_row(false, &row);
+        let line = listed.line(false);
+        assert!(
+            line.starts_with("would clear recorded Planor hiding region rects="),
+            "{line}"
+        );
+        assert!(line.contains(&format!("hwnd={id:#x}")), "{line}");
+        assert!(
+            line.contains("(0,61,973,1148)") || expected.is_empty(),
+            "listing includes the rect list: {line}"
+        );
+        let listed_all = repair_marked_regions(false);
+        assert!(
+            listed_all.iter().any(|o| o.hwnd == id),
+            "repair-regions listing includes the recorded window"
+        );
+        assert_eq!(
+            crate::region::current_rects_for_test(id),
+            Some(expected.clone()),
+            "listing must not clear"
+        );
+        let confirmed = repair_recorded_row(true, &row);
+        assert!(confirmed.cleared, "{}", confirmed.line(true));
+        assert!(
+            confirmed
+                .line(true)
+                .starts_with("cleared recorded Planor hiding region rects="),
+            "{}",
+            confirmed.line(true)
+        );
+        assert_ne!(
+            crate::region::current_rects_for_test(id),
+            Some(expected.clone()),
+            "confirm clears the recorded region"
+        );
+        assert_eq!(
+            crate::db::region_ownership_get(id).unwrap().unwrap().state,
+            crate::db::REGION_STATE_CLEARED
+        );
+
+        // Unrecorded suspicious region: no row, no marker.
+        let win2 = test_windows::PumpWindow::spawn_framed(
+            "Chrome_WidgetWin_PlanorRegionTest",
+            "planor-repair-unrecorded",
+            (-32000, -32000, 973, 1148),
+        );
+        let id2 = win2.id;
+        test_windows::mark_detector_visible_for_test(id2);
+        let token2 = crate::region::next_region_token();
+        crate::region::request_install(id2, token2, a3_shape_from_monitors().0);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while marker(id2) as u64 != token2 || region_kind(id2) == 0 {
+            assert!(std::time::Instant::now() < until, "install2 did not finish");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        while crate::region::coordinator_busy(id2) || !crate::region::coordinator_owns_for_test(id2)
+        {
+            assert!(std::time::Instant::now() < until, "owner2 not recorded");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        unsafe {
+            RemovePropW(id2 as _, tag.as_ptr());
+            RemovePropW(id2 as _, hash_tag.as_ptr());
+            RemovePropW(id2 as _, pid_tag.as_ptr());
+        }
+        let _ = crate::db::region_ownership_delete(id2);
+        let info = detect_unmarked_damaged_region(id2).expect("unrecorded A3 region detected");
+        let listed = repair_unrecorded_damaged(false, &info);
+        let line = listed.line(false);
+        assert!(
+            line.contains("UNRECORDED suspicious hiding region"),
+            "{line}"
+        );
+        assert!(line.contains(&format!("hwnd={id2:#x}")), "{line}");
+        assert!(
+            line.contains("rects=["),
+            "listing has the rect list: {line}"
+        );
+        assert_eq!(
+            crate::region::current_rects_for_test(id2),
+            Some(expected.clone()),
+            "listing must not clear an unrecorded region"
+        );
+        let confirmed = repair_unrecorded_damaged(true, &info);
+        assert!(confirmed.cleared, "{}", confirmed.line(true));
+        assert!(
+            confirmed
+                .line(true)
+                .contains("cleared UNRECORDED suspicious hiding region rects="),
+            "{}",
+            confirmed.line(true)
+        );
+        assert_ne!(
+            crate::region::current_rects_for_test(id2),
+            Some(expected),
+            "confirm clears the unrecorded region"
+        );
     }
 }
 
@@ -6228,7 +6911,7 @@ mod hung_park_region_tests {
             };
             crate::region::test_hooks::force_install_outcome(
                 hid,
-                crate::region::InstallOutcome::Installed,
+                crate::region::InstallOutcome::Installed(Default::default()),
             );
             crate::region::request_install(hid, htoken, hshape);
             let until = Instant::now() + Duration::from_secs(10);

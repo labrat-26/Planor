@@ -256,12 +256,17 @@ impl WindowBackend for Win32Backend {
         // Collect in-process park tokens and enqueue all clear requests before waiting once.
         let mut tokens: Vec<(isize, Option<crate::region::RegionToken>)> = Vec::new();
         let mut tickets: Vec<(isize, crate::region::ClearTicket)> = Vec::new();
+        let mut adopted: std::collections::HashSet<isize> = std::collections::HashSet::new();
         for &(id, _) in items {
             let token = win32::restore_fence_start(id);
-            if let Some(t) = token
-                && let Some(ticket) = crate::region::request_clear(id, t, true)
+            if let Some(t) = token {
+                if let Some(ticket) = crate::region::request_clear(id, t, true) {
+                    tickets.push((id, ticket));
+                }
+            } else if let Some(ticket) = crate::region::request_persisted_clear_if_matches(id, true)
             {
                 tickets.push((id, ticket));
+                adopted.insert(id);
             }
             tokens.push((id, token));
         }
@@ -271,7 +276,7 @@ impl WindowBackend for Win32Backend {
             let id = *id;
             // Confirmed requires the fenced coordinator to be quiescent AND the marker absent,
             // and any journaled drag alpha restored to its exact original state.
-            let clear_ok = token.is_none() || confirmed.contains(&id);
+            let clear_ok = (token.is_none() && !adopted.contains(&id)) || confirmed.contains(&id);
             let alpha_ok = saved
                 .drag_alpha
                 .as_ref()
